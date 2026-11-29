@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod telemetry;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, ErrorKind as IoErrorKind, Write};
@@ -8,14 +10,23 @@ use std::path::{Path, PathBuf};
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand};
+use clap_verbosity_flag::{InfoLevel, Verbosity};
+use opentelemetry::KeyValue;
 use turtles_exec::{CancellationToken, ExecError};
 use turtles_model::{
-    CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger, ExitCode, Fingerprint,
-    ProjectConfig, ResolvedRunConfig, ShardSpec, TimeoutMultiplier, TurtlesError, WorkspaceRelPath,
-    open_confined_readonly, sanitize_diagnostic_with_paths, scrub_host_path,
+    CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
+    ExitCode, Fingerprint, ProjectConfig, ResolvedRunConfig, ShardSpec, TimeoutMultiplier,
+    TurtlesError, WorkspaceRelPath, open_confined_readonly, sanitize_diagnostic_with_paths,
+    scrub_host_path,
 };
 use turtles_report::{ReportError, read_report_json};
 use turtles_rewrite::{RewriteError, prescan_rust_source};
+
+pub use telemetry::{
+    DIAGNOSTICS_FILENAME, DeploymentEnvironment, ScopedTelemetryGuard, TelemetryConfig,
+    TelemetryGuard, TelemetryInstruments, init_stage1_global, init_stage1_scoped,
+    install_stage0_panic_hook,
+};
 
 const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 const DEFAULT_CONFIG_REL_PATH: &str = ".turtles.toml";
@@ -24,6 +35,13 @@ const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
 #[derive(Debug, Parser)]
 #[command(name = "turtles", version, about = "Fast Rust mutation testing")]
 pub struct Cli {
+    #[command(flatten)]
+    pub verbosity: Verbosity<InfoLevel>,
+
+    /// Deployment environment tag attached to local telemetry identity
+    #[arg(long, value_enum, default_value_t = DeploymentEnvironment::Local, global = true)]
+    pub deployment_env: DeploymentEnvironment,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -165,11 +183,7 @@ pub fn format_sanitized_panic(info: &PanicHookInfo<'_>, workspace_root: Option<&
 }
 
 pub fn install_sanitizing_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let workspace_root = std::env::current_dir().ok();
-        let line = format_sanitized_panic(info, workspace_root.as_deref());
-        let _ = writeln!(io::stderr(), "{line}");
-    }));
+    install_stage0_panic_hook();
 }
 
 pub fn map_error_to_exit_code(err: &anyhow::Error) -> ExitCode {
@@ -194,11 +208,71 @@ pub fn format_sanitized_error(err: &anyhow::Error, workspace_root: Option<&Path>
     sanitize_diagnostic_with_paths(&raw, workspace_root, MAX_STDERR_LINE_BYTES)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TelemetryInitMode {
+    Global,
+    Scoped,
+}
+
+enum ActiveTelemetryGuard {
+    Global(TelemetryGuard),
+    Scoped(ScopedTelemetryGuard),
+}
+
+impl ActiveTelemetryGuard {
+    fn init(cfg: &TelemetryConfig, mode: TelemetryInitMode) -> anyhow::Result<Self> {
+        match mode {
+            TelemetryInitMode::Global => Ok(Self::Global(
+                init_stage1_global(cfg).map_err(TurtlesError::from)?,
+            )),
+            TelemetryInitMode::Scoped => Ok(Self::Scoped(
+                init_stage1_scoped(cfg).map_err(TurtlesError::from)?,
+            )),
+        }
+    }
+
+    fn instruments(&self) -> &TelemetryInstruments {
+        match self {
+            Self::Global(g) => g.instruments(),
+            Self::Scoped(g) => g.instruments(),
+        }
+    }
+
+    fn shutdown(self) {
+        match self {
+            Self::Global(g) => g.shutdown(),
+            Self::Scoped(g) => g.shutdown(),
+        }
+    }
+}
+
 pub fn run_from_args<I, T>(
     args: I,
     workspace_root: &Path,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    run_from_args_with_mode(
+        args,
+        workspace_root,
+        stdout,
+        stderr,
+        TelemetryInitMode::Scoped,
+        false,
+    )
+}
+
+fn run_from_args_with_mode<I, T>(
+    args: I,
+    workspace_root: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    telemetry_mode: TelemetryInitMode,
+    enable_stderr_telemetry: bool,
 ) -> ExitCode
 where
     I: IntoIterator<Item = T>,
@@ -222,7 +296,7 @@ where
         }
     };
 
-    match execute_command(cli, workspace_root) {
+    match execute_command(cli, workspace_root, telemetry_mode, enable_stderr_telemetry) {
         Ok(code) => code,
         Err(err) => {
             let line = format_sanitized_error(&err, Some(workspace_root));
@@ -237,11 +311,13 @@ pub fn run_from_env() -> ExitCode {
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_from_args(
+    run_from_args_with_mode(
         std::env::args_os(),
         &workspace_root,
         &mut stdout,
         &mut stderr,
+        TelemetryInitMode::Global,
+        true,
     )
 }
 
@@ -251,18 +327,64 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_from_args(args, &workspace_root, &mut stdout, &mut stderr)
+    run_from_args_with_mode(
+        args,
+        &workspace_root,
+        &mut stdout,
+        &mut stderr,
+        TelemetryInitMode::Global,
+        true,
+    )
 }
 
-fn execute_command(cli: Cli, workspace_root: &Path) -> anyhow::Result<ExitCode> {
-    match cli.command {
-        Command::Run(args) => execute_run(args, workspace_root),
-        Command::Equivalent(args) => execute_equivalent(args, workspace_root),
-        Command::Merge(args) => execute_merge(args, workspace_root),
+fn execute_command(
+    cli: Cli,
+    workspace_root: &Path,
+    telemetry_mode: TelemetryInitMode,
+    enable_stderr_telemetry: bool,
+) -> anyhow::Result<ExitCode> {
+    let Cli {
+        verbosity,
+        deployment_env,
+        command,
+    } = cli;
+
+    match command {
+        Command::Run(args) => execute_run(
+            args,
+            workspace_root,
+            verbosity,
+            deployment_env,
+            telemetry_mode,
+            enable_stderr_telemetry,
+        ),
+        Command::Equivalent(args) => execute_equivalent(
+            args,
+            workspace_root,
+            verbosity,
+            deployment_env,
+            telemetry_mode,
+            enable_stderr_telemetry,
+        ),
+        Command::Merge(args) => execute_merge(
+            args,
+            workspace_root,
+            verbosity,
+            deployment_env,
+            telemetry_mode,
+            enable_stderr_telemetry,
+        ),
     }
 }
 
-fn execute_run(args: RunArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+fn execute_run(
+    args: RunArgs,
+    workspace_root: &Path,
+    verbosity: Verbosity<InfoLevel>,
+    deployment_env: DeploymentEnvironment,
+    telemetry_mode: TelemetryInitMode,
+    enable_stderr_telemetry: bool,
+) -> anyhow::Result<ExitCode> {
     let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
     let overrides = CliConfigOverrides {
         exclude_flaky: args.exclude_flaky.then_some(true),
@@ -275,21 +397,60 @@ fn execute_run(args: RunArgs, workspace_root: &Path) -> anyhow::Result<ExitCode>
         shard: args.shard,
     };
 
-    let _resolved =
+    let resolved =
         ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides).map_err(TurtlesError::from)?;
 
-    let cancel = CancellationToken::new();
-    if cancel.is_cancelled() {
-        return Err(ExecError::Cancelled.into());
-    }
+    let telemetry_cfg = TelemetryConfig {
+        workspace_root: workspace_root.to_path_buf(),
+        output_dir: resolved.output_dir.clone(),
+        deployment_env,
+        verbosity,
+        enable_stderr: enable_stderr_telemetry,
+    };
+    let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
 
-    // Validate the rewrite pre-scanner boundary contract before returning fail-closed stub error.
-    prescan_rust_source(b"")?;
+    let result = {
+        let root_span = tracing::info_span!(
+            "cli.run",
+            "otel.kind" = "server",
+            command = "run",
+            output_dir = %resolved.output_dir,
+        );
+        let _entered = root_span.enter();
 
-    Err(ExecError::NotYetImplemented { operation: "run" }.into())
+        guard
+            .instruments()
+            .cli_invocations_total
+            .add(1, &[KeyValue::new("command", "run")]);
+        tracing::info!(
+            command = "run",
+            stage = "stage1_initialized",
+            output_dir = %resolved.output_dir,
+            "stage1 telemetry initialized"
+        );
+
+        let cancel = CancellationToken::new();
+        if cancel.is_cancelled() {
+            Err(ExecError::Cancelled.into())
+        } else {
+            // Validate the rewrite pre-scanner boundary contract before returning fail-closed stub error.
+            prescan_rust_source(b"")?;
+            Err(ExecError::NotYetImplemented { operation: "run" }.into())
+        }
+    };
+
+    guard.shutdown();
+    result
 }
 
-fn execute_equivalent(args: EquivalentArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+fn execute_equivalent(
+    args: EquivalentArgs,
+    workspace_root: &Path,
+    verbosity: Verbosity<InfoLevel>,
+    deployment_env: DeploymentEnvironment,
+    telemetry_mode: TelemetryInitMode,
+    enable_stderr_telemetry: bool,
+) -> anyhow::Result<ExitCode> {
     let default_rel =
         WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
     let default_path = default_rel.to_confined_path(workspace_root);
@@ -303,25 +464,117 @@ fn execute_equivalent(args: EquivalentArgs, workspace_root: &Path) -> anyhow::Re
         }
     }
 
-    match args.command {
-        EquivalentCommand::Mark { .. } => Err(RewriteError::NotYetImplemented {
-            operation: "equivalent mark",
+    let output_dir = WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR).map_err(TurtlesError::from)?;
+    let telemetry_cfg = TelemetryConfig {
+        workspace_root: workspace_root.to_path_buf(),
+        output_dir,
+        deployment_env,
+        verbosity,
+        enable_stderr: enable_stderr_telemetry,
+    };
+    let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
+
+    let result = match args.command {
+        EquivalentCommand::Mark { .. } => {
+            let root_span = tracing::info_span!(
+                "cli.equivalent_mark",
+                "otel.kind" = "server",
+                command = "equivalent",
+                subcommand = "mark",
+            );
+            let _entered = root_span.enter();
+            guard
+                .instruments()
+                .cli_invocations_total
+                .add(1, &[KeyValue::new("command", "equivalent_mark")]);
+            tracing::info!(
+                command = "equivalent",
+                subcommand = "mark",
+                stage = "stage1_initialized",
+                "stage1 telemetry initialized"
+            );
+            Err(RewriteError::NotYetImplemented {
+                operation: "equivalent mark",
+            }
+            .into())
         }
-        .into()),
-        EquivalentCommand::Prune { .. } => Err(RewriteError::NotYetImplemented {
-            operation: "equivalent prune",
+        EquivalentCommand::Prune { .. } => {
+            let root_span = tracing::info_span!(
+                "cli.equivalent_prune",
+                "otel.kind" = "server",
+                command = "equivalent",
+                subcommand = "prune",
+            );
+            let _entered = root_span.enter();
+            guard
+                .instruments()
+                .cli_invocations_total
+                .add(1, &[KeyValue::new("command", "equivalent_prune")]);
+            tracing::info!(
+                command = "equivalent",
+                subcommand = "prune",
+                stage = "stage1_initialized",
+                "stage1 telemetry initialized"
+            );
+            Err(RewriteError::NotYetImplemented {
+                operation: "equivalent prune",
+            }
+            .into())
         }
-        .into()),
-    }
+    };
+
+    guard.shutdown();
+    result
 }
 
-fn execute_merge(args: MergeArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+fn execute_merge(
+    args: MergeArgs,
+    workspace_root: &Path,
+    verbosity: Verbosity<InfoLevel>,
+    deployment_env: DeploymentEnvironment,
+    telemetry_mode: TelemetryInitMode,
+    enable_stderr_telemetry: bool,
+) -> anyhow::Result<ExitCode> {
     for rel in &args.input {
         let file = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
         let _report = read_report_json(file)?;
     }
 
-    Err(ReportError::NotYetImplemented { operation: "merge" }.into())
+    let output_dir = args
+        .output
+        .as_ref()
+        .and_then(WorkspaceRelPath::parent)
+        .unwrap_or_else(|| {
+            WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR)
+                .expect("DEFAULT_OUTPUT_DIR is a valid workspace-relative path")
+        });
+    let telemetry_cfg = TelemetryConfig {
+        workspace_root: workspace_root.to_path_buf(),
+        output_dir,
+        deployment_env,
+        verbosity,
+        enable_stderr: enable_stderr_telemetry,
+    };
+    let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
+
+    let result = {
+        let root_span =
+            tracing::info_span!("cli.merge", "otel.kind" = "server", command = "merge",);
+        let _entered = root_span.enter();
+        guard
+            .instruments()
+            .cli_invocations_total
+            .add(1, &[KeyValue::new("command", "merge")]);
+        tracing::info!(
+            command = "merge",
+            stage = "stage1_initialized",
+            "stage1 telemetry initialized"
+        );
+        Err(ReportError::NotYetImplemented { operation: "merge" }.into())
+    };
+
+    guard.shutdown();
+    result
 }
 
 fn load_optional_project_config(

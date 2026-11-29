@@ -33,6 +33,11 @@ anyhow = "1.0.105"
 assert_cmd = "2.2.2"
 blake3 = "1.8.8"
 clap = { version = "4.6.10", default-features = false }
+clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "with-serde"] }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false, features = ["semconv_experimental"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "experimental_metrics_custom_reader"] }
 predicates = "3.1.4"
 proptest = "1.12.0"
 rstest = "0.29.0"
@@ -42,3 +47,8 @@ serde_json = "1.0.154"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing-appender = { version = "0.2.5", default-features = false }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+tracing-panic = { version = "0.1.4", default-features = false }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "fmt", "std", "smallvec"] }

@@ -1,0 +1,16 @@
+title = "turtles repository secret scanning ruleset"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Exclude build artifacts and explicitly documented synthetic test sentinels"
+paths = [
+    '''^target/''',
+    '''^\.andromeda/''',
+]
+regexes = [
+    '''TURTLES_SECRET_SENTINEL_[0-9]+''',
+    '''TURTLES_PANIC_ENV_SENTINEL_[0-9]+''',
+    '''TURTLES_TELEMETRY_SECRET_SENTINEL_[0-9]+''',
+]

@@ -24,3 +24,5 @@ paths:
 - Perf/disk budgets (from `hdrhistogram` / `criterion` `raw.csv`, never `estimates.json`): rewrite `<= 15/25/35 ms/kloc`, cache compact `<= 10/20/30 ms`, merge `<= 25/40/60 ms`, warm cache `<= 1.5/2.5/3.5 s` (100% hit), scratch disk `<= 1.0x`, break-even `<= 0.75x/0.85x/1.0x`.
 
 ## Session Additions
+- Telemetry pins require default-features = false on opentelemetry-proto (no tokio/tonic), tracing-panic (no default backtraces), and clap-verbosity-flag (tracing); scrub via turtles-model and keep turtles-cli free of direct anstyle-parse.
+- Five-verb harness scripts/agent-run.{sh,ps1} use TURTLES_HARNESS_STATE_DIR with zero daemons/PIDs; CI=true or TURTLES_STRICT_TOOLS=1 fails closed on missing tools, while local runs warn on absent gitleaks/cargo-shear/cargo-vet.

@@ -215,3 +215,409 @@ fn gitignore_actively_ignores_required_credential_patterns() {
         );
     }
 }
+
+#[test]
+fn deny_toml_enforces_supply_chain_licenses_bans_and_sources() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join("deny.toml")).expect("read deny.toml");
+    let doc: toml::Value = toml::from_str(&raw).expect("parse deny.toml");
+
+    let advisories = doc["advisories"].as_table().expect("[advisories] table");
+    assert_eq!(
+        advisories.get("version").and_then(toml::Value::as_integer),
+        Some(2)
+    );
+    assert_eq!(
+        advisories.get("yanked").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        advisories.get("unmaintained").and_then(toml::Value::as_str),
+        Some("workspace")
+    );
+    assert!(
+        !advisories.contains_key("vulnerability"),
+        "cargo-deny v2 must omit deprecated vulnerability key"
+    );
+    assert!(
+        advisories
+            .get("ignore")
+            .and_then(toml::Value::as_array)
+            .is_some_and(Vec::is_empty),
+        "[advisories].ignore must be empty"
+    );
+
+    let licenses = doc["licenses"].as_table().expect("[licenses] table");
+    assert_eq!(
+        licenses.get("version").and_then(toml::Value::as_integer),
+        Some(2)
+    );
+    let allowed: BTreeSet<&str> = licenses["allow"]
+        .as_array()
+        .expect("[licenses].allow array")
+        .iter()
+        .map(|v| v.as_str().expect("SPDX license string"))
+        .collect();
+    for required in [
+        "MIT",
+        "Apache-2.0",
+        "Apache-2.0 WITH LLVM-exception",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "CC0-1.0",
+        "Zlib",
+        "Unicode-3.0",
+    ] {
+        assert!(
+            allowed.contains(required),
+            "deny.toml missing allowed license {required}"
+        );
+    }
+    for lic in &allowed {
+        assert!(
+            !lic.contains("GPL") && !lic.contains("AGPL") && !lic.contains("MPL"),
+            "deny.toml must not allow copyleft license {lic}"
+        );
+    }
+
+    let bans = doc["bans"].as_table().expect("[bans] table");
+    assert_eq!(
+        bans.get("wildcards").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    let denied_crates: BTreeSet<&str> = bans["deny"]
+        .as_array()
+        .expect("[bans].deny array")
+        .iter()
+        .map(|entry| {
+            entry
+                .get("crate")
+                .or_else(|| entry.get("name"))
+                .and_then(toml::Value::as_str)
+                .expect("banned crate name")
+        })
+        .collect();
+    for required_ban in [
+        "cc",
+        "bindgen",
+        "openssl-sys",
+        "libsqlite3-sys",
+        "libgit2-sys",
+        "tokio",
+        "tonic",
+        "sentry",
+        "sentry-tracing",
+        "opentelemetry-otlp",
+        "opentelemetry-appender-tracing",
+        "reqwest",
+        "hyper",
+        "ureq",
+    ] {
+        assert!(
+            denied_crates.contains(required_ban),
+            "deny.toml [bans].deny missing {required_ban}"
+        );
+    }
+
+    let sources = doc["sources"].as_table().expect("[sources] table");
+    assert_eq!(
+        sources
+            .get("unknown-registry")
+            .and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    assert_eq!(
+        sources.get("unknown-git").and_then(toml::Value::as_str),
+        Some("deny")
+    );
+    let allow_reg: Vec<&str> = sources["allow-registry"]
+        .as_array()
+        .expect("allow-registry array")
+        .iter()
+        .map(|v| v.as_str().expect("registry url"))
+        .collect();
+    assert_eq!(
+        allow_reg,
+        vec!["https://github.com/rust-lang/crates.io-index"]
+    );
+    assert!(sources["allow-git"].as_array().is_some_and(Vec::is_empty));
+}
+
+#[test]
+fn gitleaks_toml_extends_default_ruleset_with_valid_toml() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join(".gitleaks.toml")).expect("read .gitleaks.toml");
+    let doc: toml::Value = toml::from_str(&raw).expect("parse .gitleaks.toml");
+
+    assert_eq!(
+        doc.get("extend")
+            .and_then(|v| v.get("useDefault"))
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        ".gitleaks.toml must extend the default gitleaks ruleset"
+    );
+
+    let paths = doc
+        .get("allowlist")
+        .and_then(|v| v.get("paths"))
+        .and_then(toml::Value::as_array)
+        .expect(".gitleaks.toml [allowlist].paths");
+    for entry in paths {
+        let p = entry.as_str().expect("allowlist path string");
+        assert!(
+            !p.contains("crates/") && !p.contains("src/"),
+            ".gitleaks.toml must not broadly allowlist source paths: {p}"
+        );
+    }
+}
+
+#[test]
+fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+
+    assert!(
+        raw.lines().any(|line| line.trim() == "permissions: {}"),
+        "ci.yml must declare top-level permissions: {{}}"
+    );
+    assert!(
+        !raw.contains("id-token: write"),
+        "PR CI workflow must never request id-token: write"
+    );
+    assert!(
+        !raw.contains("CARGO_REGISTRY_TOKEN"),
+        "PR CI workflow must never reference CARGO_REGISTRY_TOKEN"
+    );
+    assert!(
+        raw.contains("fail-fast: false"),
+        "test-matrix must set fail-fast: false"
+    );
+
+    for required in [
+        "ubuntu-24.04",
+        "macos-15",
+        "windows-2025",
+        "1.100.1",
+        "1.89.0",
+        "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+        "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+    ] {
+        assert!(
+            raw.contains(required),
+            "ci.yml missing required pin or digest: {required}"
+        );
+    }
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut uses_count = 0usize;
+    let mut checkout_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("uses:") {
+            uses_count += 1;
+            let action_ref = rest.split('#').next().unwrap_or("").trim();
+            let Some((_, sha)) = action_ref.rsplit_once('@') else {
+                panic!("action missing @<sha> pin: {action_ref}");
+            };
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "action must be pinned to a 40-char hex SHA, found: {action_ref}"
+            );
+
+            if action_ref.starts_with("actions/checkout@") {
+                checkout_count += 1;
+                let window = &lines[idx..lines.len().min(idx + 5)];
+                assert!(
+                    window
+                        .iter()
+                        .any(|l| l.trim() == "persist-credentials: false"),
+                    "every actions/checkout step must set persist-credentials: false"
+                );
+            }
+        }
+    }
+
+    assert!(
+        uses_count >= 16,
+        "expected pinned actions across all 4 CI jobs"
+    );
+    assert_eq!(
+        checkout_count, 4,
+        "expected 4 actions/checkout steps across the 4 jobs"
+    );
+}
+
+#[test]
+fn agent_harness_scripts_have_five_verb_parity_and_zero_daemon_markers() {
+    let root = workspace_root();
+    let sh_path = root.join("scripts/agent-run.sh");
+    let ps1_path = root.join("scripts/agent-run.ps1");
+
+    let sh = fs::read_to_string(&sh_path).expect("read scripts/agent-run.sh");
+    let ps1 = fs::read_to_string(&ps1_path).expect("read scripts/agent-run.ps1");
+
+    for (name, content) in [("agent-run.sh", &sh), ("agent-run.ps1", &ps1)] {
+        for required in [
+            "boot",
+            "run",
+            "status",
+            "cleanup",
+            "logs",
+            "TURTLES_HARNESS_STATE_DIR",
+            "TURTLES_STRICT_TOOLS",
+            "runtime_template",
+            "--static-gates",
+            "--purge-logs",
+            "--filter",
+            "--tail",
+            "--report",
+            "--outcomes",
+            "latest.jsonl",
+        ] {
+            assert!(
+                content.contains(required),
+                "{name} missing required parity token: {required}"
+            );
+        }
+
+        for forbidden in [
+            "{boot_command}",
+            "{run_command}",
+            "{status_command}",
+            "PIDFILE",
+            "daemon.pid",
+            "IPC_PATH",
+            "http://localhost",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "{name} must not contain daemon/template marker: {forbidden}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let mode = fs::metadata(&sh_path).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "scripts/agent-run.sh must be executable");
+
+        // Live strict-mode fail-closed check using stubbed cargo/zizmor so the test is fast
+        // and deterministic regardless of whether gitleaks/cargo-shear are installed on the host.
+        let fake_bin = tempfile::tempdir().unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+
+        let stub_cargo = fake_bin.path().join("cargo");
+        fs::write(
+            &stub_cargo,
+            "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"metadata\" ]; then\n  printf '%s\\n' '{\"packages\":[{\"name\":\"turtles-runtime\",\"dependencies\":[]}]}'\nfi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_zizmor = fake_bin.path().join("zizmor");
+        fs::write(&stub_zizmor, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(&stub_zizmor, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stub_rustc = fake_bin.path().join("rustc");
+        fs::write(
+            &stub_rustc,
+            "#!/usr/bin/env bash\necho 'rustc 1.100.1 (stub)'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub_rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        for tool in [
+            "bash", "chmod", "cp", "date", "dirname", "env", "id", "jq", "mkdir", "mktemp", "mv",
+            "python3", "rm", "tail",
+        ] {
+            let which_out = Command::new("which")
+                .arg(tool)
+                .output()
+                .expect("locate tool");
+            assert!(which_out.status.success(), "missing host tool {tool}");
+            let real_path = PathBuf::from(String::from_utf8(which_out.stdout).unwrap().trim());
+            symlink(real_path, fake_bin.path().join(tool)).unwrap();
+        }
+
+        let strict_out = Command::new("bash")
+            .current_dir(&root)
+            .args(["scripts/agent-run.sh", "run", "--static-gates"])
+            .env("PATH", fake_bin.path())
+            .env("TURTLES_HARNESS_STATE_DIR", state_dir.path())
+            .env("TURTLES_STRICT_TOOLS", "1")
+            .env_remove("CI")
+            .output()
+            .expect("run strict-mode harness check");
+        assert!(
+            !strict_out.status.success(),
+            "TURTLES_STRICT_TOOLS=1 must fail closed when gitleaks/cargo-shear are absent"
+        );
+        let latest_strict = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
+            .expect("read strict latest.jsonl");
+        assert!(
+            latest_strict.contains("\"level\":\"error\"") && latest_strict.contains("gitleaks"),
+            "strict-mode log must record error gate_check for missing gitleaks: {latest_strict}"
+        );
+
+        // Outside strict mode, missing host tools emit warn events and succeed.
+        let local_out = Command::new("bash")
+            .current_dir(&root)
+            .args(["scripts/agent-run.sh", "run", "--static-gates"])
+            .env("PATH", fake_bin.path())
+            .env("TURTLES_HARNESS_STATE_DIR", state_dir.path())
+            .env("TURTLES_STRICT_TOOLS", "0")
+            .env_remove("CI")
+            .output()
+            .expect("run local-mode harness check");
+        assert!(
+            local_out.status.success(),
+            "non-strict mode should warn and succeed when optional host tools are absent: {}",
+            String::from_utf8_lossy(&local_out.stderr)
+        );
+        let latest_local = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
+            .expect("read local latest.jsonl");
+        assert!(
+            latest_local.contains("\"level\":\"warn\"") && latest_local.contains("gitleaks"),
+            "non-strict log must record warn gate_check for missing gitleaks: {latest_local}"
+        );
+    }
+}
+
+#[test]
+fn cargo_lock_forbids_tokio_tonic_sentry_and_network_telemetry_crates() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    let doc: toml::Value = toml::from_str(&raw).expect("parse Cargo.lock");
+    let packages = doc["package"]
+        .as_array()
+        .expect("Cargo.lock [[package]] array");
+
+    let resolved: BTreeSet<&str> = packages
+        .iter()
+        .map(|p| p["name"].as_str().expect("package name"))
+        .collect();
+
+    for banned in [
+        "tokio",
+        "tonic",
+        "sentry",
+        "sentry-tracing",
+        "opentelemetry-otlp",
+        "opentelemetry-appender-tracing",
+        "reqwest",
+        "hyper",
+        "ureq",
+        "openssl-sys",
+        "libsqlite3-sys",
+        "libgit2-sys",
+        "bindgen",
+    ] {
+        assert!(
+            !resolved.contains(banned),
+            "Cargo.lock must never contain banned crate: {banned}"
+        );
+    }
+}

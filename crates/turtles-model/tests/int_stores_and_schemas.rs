@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
@@ -7,8 +7,8 @@ use turtles_model::{
     MAX_EQUIVALENTS_BYTES, MutantId, OutcomeRecord, PathContainmentError, ProjectConfig,
     ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SchemaError, ShardSpec,
     SiteFingerprintInput, SkipsByCategory, TimeoutMultiplier, Verdict, VerdictSummary,
-    WorkspaceRelPath, compute_site_fingerprint, open_confined_dir, open_confined_readonly,
-    validate_no_symlink_components,
+    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_dir,
+    open_confined_readonly, open_confined_truncate_writable, validate_no_symlink_components,
 };
 
 #[test]
@@ -50,7 +50,7 @@ shard = "1/4"
     assert_eq!(defaults.min_timeout_ms, 5_000);
     assert_eq!(defaults.max_prune_iterations, 8);
     assert_eq!(defaults.cache_dir.as_str(), ".turtles/cache");
-    assert_eq!(defaults.output_dir.as_str(), ".turtles/out");
+    assert_eq!(defaults.output_dir.as_str(), "target/turtles");
 }
 
 #[test]
@@ -245,6 +245,78 @@ fn symlink_traversal_traps_are_rejected_without_canonicalize() {
         open_confined_dir(workspace.path(), &linked_dir_rel),
         Err(PathContainmentError::SymlinkDetected { .. })
     ));
+}
+
+#[test]
+fn confined_dir_and_truncate_writable_creates_nested_dirs_and_rejects_symlinks() {
+    let workspace = tempfile::tempdir().unwrap();
+
+    let nested_dir_rel = WorkspaceRelPath::try_from("target/turtles/nested").unwrap();
+    let created = create_confined_dir_all(workspace.path(), &nested_dir_rel).unwrap();
+    assert!(created.is_dir());
+
+    let diag_rel = WorkspaceRelPath::try_from("target/turtles/deep/diagnostics.jsonl").unwrap();
+    let mut first = open_confined_truncate_writable(workspace.path(), &diag_rel).unwrap();
+    first.write_all(b"old-long-content-1234567890\n").unwrap();
+    drop(first);
+
+    // Reopening must truncate prior contents cleanly.
+    let mut second = open_confined_truncate_writable(workspace.path(), &diag_rel).unwrap();
+    second.write_all(b"fresh\n").unwrap();
+    drop(second);
+
+    let actual = fs::read_to_string(diag_rel.to_confined_path(workspace.path())).unwrap();
+    assert_eq!(actual, "fresh\n");
+
+    // Non-directory intermediate component must fail closed.
+    let file_as_dir_rel =
+        WorkspaceRelPath::try_from("target/turtles/deep/diagnostics.jsonl/child").unwrap();
+    assert!(matches!(
+        create_confined_dir_all(workspace.path(), &file_as_dir_rel),
+        Err(PathContainmentError::NotADirectory { .. })
+    ));
+
+    // Directory leaf target for writable file open must fail closed.
+    assert!(matches!(
+        open_confined_truncate_writable(workspace.path(), &nested_dir_rel),
+        Err(PathContainmentError::NotAFile { .. })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.jsonl");
+        fs::write(&outside_file, "preserve-outside").unwrap();
+
+        // Symlink parent directory trap.
+        symlink(outside.path(), workspace.path().join("escaped_dir")).unwrap();
+        let escaped_dir_rel = WorkspaceRelPath::try_from("escaped_dir/sub").unwrap();
+        assert!(matches!(
+            create_confined_dir_all(workspace.path(), &escaped_dir_rel),
+            Err(PathContainmentError::SymlinkDetected { .. })
+        ));
+        let escaped_file_rel = WorkspaceRelPath::try_from("escaped_dir/diagnostics.jsonl").unwrap();
+        assert!(matches!(
+            open_confined_truncate_writable(workspace.path(), &escaped_file_rel),
+            Err(PathContainmentError::SymlinkDetected { .. })
+        ));
+
+        // Symlink leaf file trap must not truncate outside target.
+        let safe_dir = workspace.path().join("safe_out");
+        fs::create_dir(&safe_dir).unwrap();
+        symlink(&outside_file, safe_dir.join("diagnostics.jsonl")).unwrap();
+        let leaf_trap_rel = WorkspaceRelPath::try_from("safe_out/diagnostics.jsonl").unwrap();
+        assert!(matches!(
+            open_confined_truncate_writable(workspace.path(), &leaf_trap_rel),
+            Err(PathContainmentError::SymlinkDetected { .. })
+        ));
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "preserve-outside"
+        );
+    }
 }
 
 #[test]

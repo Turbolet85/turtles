@@ -17,6 +17,17 @@ path = "src/bin/cargo-turtles.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
+clap-verbosity-flag = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-proto = { workspace = true }
+opentelemetry-semantic-conventions = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-appender = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-panic = { workspace = true }
+tracing-subscriber = { workspace = true }
 turtles-exec = { workspace = true }
 turtles-model = { workspace = true }
 turtles-report = { workspace = true }
@@ -25,7 +36,6 @@ turtles-rewrite = { workspace = true }
 [dev-dependencies]
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 

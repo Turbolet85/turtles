@@ -16,7 +16,7 @@ pub const EQUIVALENTS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_JOBS: u32 = 1024;
 pub const MAX_EQUIVALENT_REASON_BYTES: usize = 1024;
 pub const DEFAULT_CACHE_DIR: &str = ".turtles/cache";
-pub const DEFAULT_OUTPUT_DIR: &str = ".turtles/out";
+pub const DEFAULT_OUTPUT_DIR: &str = "target/turtles";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

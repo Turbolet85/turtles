@@ -355,6 +355,126 @@ pub fn open_confined_dir(
     Ok(target)
 }
 
+pub fn create_confined_dir_all(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<PathBuf, PathContainmentError> {
+    validate_workspace_root(workspace_root)?;
+
+    let mut current = workspace_root.to_path_buf();
+    for seg in rel.segments() {
+        current.push(seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PathContainmentError::SymlinkDetected {
+                        path: scrub_host_path(&current, workspace_root),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(PathContainmentError::NotADirectory {
+                        path: scrub_host_path(&current, workspace_root),
+                    });
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&current)
+                    && create_err.kind() != ErrorKind::AlreadyExists
+                {
+                    return Err(PathContainmentError::Io {
+                        path: scrub_host_path(&current, workspace_root),
+                        kind: create_err.kind(),
+                    });
+                }
+                let meta = fs::symlink_metadata(&current).map_err(|meta_err| {
+                    PathContainmentError::Io {
+                        path: scrub_host_path(&current, workspace_root),
+                        kind: meta_err.kind(),
+                    }
+                })?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(PathContainmentError::SymlinkDetected {
+                        path: scrub_host_path(&current, workspace_root),
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(PathContainmentError::NotADirectory {
+                        path: scrub_host_path(&current, workspace_root),
+                    });
+                }
+            }
+            Err(err) => {
+                return Err(PathContainmentError::Io {
+                    path: scrub_host_path(&current, workspace_root),
+                    kind: err.kind(),
+                });
+            }
+        }
+    }
+
+    open_confined_dir(workspace_root, rel)
+}
+
+pub fn open_confined_truncate_writable(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<File, PathContainmentError> {
+    validate_workspace_root(workspace_root)?;
+
+    let parent_dir = match rel.parent() {
+        Some(parent_rel) => create_confined_dir_all(workspace_root, &parent_rel)?,
+        None => workspace_root.to_path_buf(),
+    };
+
+    let target = parent_dir.join(rel.file_name());
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(PathContainmentError::SymlinkDetected {
+                    path: rel.as_str().to_owned(),
+                });
+            }
+            if !meta.file_type().is_file() {
+                return Err(PathContainmentError::NotAFile {
+                    path: rel.as_str().to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(PathContainmentError::Io {
+                path: rel.as_str().to_owned(),
+                kind: err.kind(),
+            });
+        }
+    }
+
+    let file = open_nofollow_truncate_writable(&target, workspace_root)?;
+    let meta = file.metadata().map_err(|err| PathContainmentError::Io {
+        path: rel.as_str().to_owned(),
+        kind: err.kind(),
+    })?;
+
+    if is_symlink_or_reparse(&meta) {
+        return Err(PathContainmentError::SymlinkDetected {
+            path: rel.as_str().to_owned(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(PathContainmentError::NotAFile {
+            path: rel.as_str().to_owned(),
+        });
+    }
+
+    #[cfg(windows)]
+    file.set_len(0).map_err(|err| PathContainmentError::Io {
+        path: rel.as_str().to_owned(),
+        kind: err.kind(),
+    })?;
+
+    Ok(file)
+}
+
 fn validate_workspace_root(workspace_root: &Path) -> Result<(), PathContainmentError> {
     let meta = fs::symlink_metadata(workspace_root).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -398,6 +518,44 @@ fn open_nofollow_readonly(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    opts.open(target).map_err(|err| {
+        if is_symlink_open_error(&err) {
+            PathContainmentError::SymlinkDetected {
+                path: scrub_host_path(target, workspace_root),
+            }
+        } else if err.kind() == ErrorKind::NotFound {
+            PathContainmentError::NotFound {
+                path: scrub_host_path(target, workspace_root),
+            }
+        } else {
+            PathContainmentError::Io {
+                path: scrub_host_path(target, workspace_root),
+                kind: err.kind(),
+            }
+        }
+    })
+}
+
+fn open_nofollow_truncate_writable(
+    target: &Path,
+    workspace_root: &Path,
+) -> Result<File, PathContainmentError> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.truncate(true).custom_flags(O_NOFOLLOW);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Avoid truncate(true) before verifying the opened handle is not a reparse point.
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 

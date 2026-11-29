@@ -27,3 +27,4 @@ paths:
 
 ## Session Additions
 - On stable Rust (<io_error_more), detect O_NOFOLLOW symlink opens in turtles-model/src/path.rs via raw_os_error() == Some(ELOOP) (40 Linux, 62 macOS) with zero unsafe.
+- Root deny.toml uses cargo-deny v2 schema (no vulnerability key, wrappers = ["blake3"] on cc) and runs as cargo deny --locked check; turtles-model provides TOCTOU-safe create_confined_dir_all and open_confined_truncate_writable.
