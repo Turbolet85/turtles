@@ -1,0 +1,11 @@
+name: turtles
+created: 2026-11-28
+description: Fast single-build mutant-schemata mutation-testing CLI runner for stable Rust workspaces
+architecture: architecture.md
+input: input.md
+security_plan: security-plan.md
+design_system: design-system.md
+layout_templates: layout-templates.md
+test_plan: test-plan.md
+obs_plan: obs-plan.md
+a11y_plan: a11y-plan.md

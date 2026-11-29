@@ -5,6 +5,7 @@
 
 # Andromeda v4 managed ignores
 .andromeda/runs/
+.andromeda/telemetry/
 .andromeda/overseer/project-brief.md
 .andromeda/overseer/state.json
 .andromeda/overseer/journal.md

@@ -1,0 +1,33 @@
+# Working Route — turtles-0.1.0
+
+### Epoch 1 — Foundation
+
+Workspace contracts and sanitized errors — six-crate stable Rust workspace, fail-closed boundary validation, upstream diagnostic sanitization, and lint gates
+Security bootstrap, observability, and cross-OS CI — dependency auditing, secret scanning, two-stage local telemetry sink, agent harness, and multi-OS PR matrix
+Target workspace discovery and scratch isolation — Cargo workspace graph analysis, symlink-safe scratch mirroring, and line-preserving source handling
+
+### Epoch 2 — Mutant Schemata & Single Build
+
+Switch-native AST mutant generation — pure-Rust expression rewriting across switchable operators with deterministic structural fingerprints and property checks
+Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
+Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
+Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds
+
+### Epoch 3 — Test Execution, Reach & Isolation
+
+Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph
+Isolated mutant execution engine — process-per-mutant scheduling, reach-filtered fastest-first runs, native no-coverage verdicts, and correlated worker heartbeats
+Baseline-relative timeouts and fault containment — per-test timeout scaling, interrupt cancellation teardown, and abort, memory-exhaustion, or hang reaping
+
+### Epoch 4 — Cache, Sharding & Audit Reporting
+
+Sound verdict cache and recovery — conservative hash-keyed persistent cache with file locking, atomic compaction, corrupt-entry fallback, and chaos resilience
+Parallel sharding and fail-closed merge — deterministic mutant-range shards for multi-host or CI runs and lossless conflict-checked shard merging
+Equivalent ledger and unified-diff scoping — persistent fingerprinted equivalent marking and pruning, pure-Rust unified-diff filtering, and cap or declined handling
+Audit reports, schemas, and dual CLI — native reports, streaming outcomes, offline schema validation, synthetic parity checks, and dual invocation parity
+
+### Epoch 5 — Polish & ship
+
+Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, and zero-failpoint release checks
+Real-workspace stand and parity proof — opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification
+Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation
