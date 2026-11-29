@@ -27,3 +27,4 @@ paths:
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).
+- Workspace discovery (workspace.rs) and scratch mirroring (scratch.rs) live in turtles-exec (not turtles-rewrite); turtles-rewrite owns source.rs line-preserving span splicing (defer syn until Chunk 4 for cargo-shear).

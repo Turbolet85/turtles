@@ -36,9 +36,9 @@ pub use limits::{
     read_bounded_utf8,
 };
 pub use path::{
-    WorkspaceRelPath, create_confined_dir_all, open_confined_dir, open_confined_readonly,
-    open_confined_truncate_writable, validate_no_symlink_components,
-    validate_parent_no_symlink_components,
+    WorkspaceRelPath, create_confined_dir_all, is_symlink_or_reparse, open_confined_dir,
+    open_confined_readonly, open_confined_truncate_writable, validate_confined_dir_root,
+    validate_no_symlink_components, validate_parent_no_symlink_components,
 };
 pub use report::{
     BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, OUTCOME_SCHEMA_VERSION, OutcomeRecord,

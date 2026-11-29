@@ -4,9 +4,36 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use turtles_model::{
-    BaselineFailureError, ExitCode, FlakyBaselineError, MutantId, TimeoutError, TurtlesError,
-    UnviableBuildError, Verdict,
+    BaselineFailureError, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, FlakyBaselineError, MutantId,
+    TimeoutError, TurtlesError, UnviableBuildError, Verdict, sanitize_diagnostic_fragment,
 };
+
+pub mod scratch;
+pub mod workspace;
+
+pub use scratch::{
+    ScratchMetrics, ScratchOptions, ScratchStats, ScratchWorkspace, prepare_scratch,
+};
+pub use workspace::{
+    DiscoverOptions, ExcludedTargets, MutationTarget, SiblingDependency, TargetKind,
+    TargetWorkspace, WorkspaceMember, discover_workspace,
+};
+
+fn clean(raw: &str) -> String {
+    sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
+}
+
+pub(crate) const fn os_type_label() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
@@ -20,6 +47,21 @@ pub enum ExecError {
     UnviableBuild(#[from] UnviableBuildError),
     #[error(transparent)]
     Timeout(#[from] TimeoutError),
+    #[error("workspace discovery failed: {}", clean(.detail))]
+    WorkspaceDiscovery { detail: String },
+    #[error(
+        "sibling path dependency '{}' rejected: {}",
+        clean(.path),
+        clean(.detail)
+    )]
+    SiblingPathRejected { path: String, detail: String },
+    #[error("scratch mirroring failed: {}", clean(.detail))]
+    ScratchMirror { detail: String },
+    #[error("scratch I/O error on '{}': {kind}", clean(.path))]
+    ScratchIo {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
     #[error("execution operation '{operation}' is not implemented in this build")]
     NotYetImplemented { operation: &'static str },
     #[error(transparent)]
@@ -29,7 +71,12 @@ pub enum ExecError {
 impl ExecError {
     pub const fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Cancelled | Self::NotYetImplemented { .. } => ExitCode::InternalOrUsageError,
+            Self::Cancelled
+            | Self::NotYetImplemented { .. }
+            | Self::WorkspaceDiscovery { .. }
+            | Self::SiblingPathRejected { .. }
+            | Self::ScratchMirror { .. }
+            | Self::ScratchIo { .. } => ExitCode::InternalOrUsageError,
             Self::BaselineFailed(_) | Self::FlakyBaseline(_) => ExitCode::BaselineFailure,
             Self::UnviableBuild(_) => ExitCode::UnviableBuild,
             Self::Timeout(_) => ExitCode::Timeout,
@@ -173,6 +220,44 @@ mod tests {
             })
             .exit_code(),
             ExitCode::Timeout
+        );
+    }
+
+    #[test]
+    fn workspace_and_scratch_errors_fail_closed_to_usage_exit_code() {
+        let discovery = ExecError::WorkspaceDiscovery {
+            detail: "\x1b[31mbad manifest\x1b[0m".to_owned(),
+        };
+        assert_eq!(discovery.exit_code(), ExitCode::InternalOrUsageError);
+        assert_eq!(
+            discovery.to_string(),
+            "workspace discovery failed: bad manifest"
+        );
+        assert!(!discovery.to_string().contains('\x1b'));
+
+        let rejected = ExecError::SiblingPathRejected {
+            path: "../outside".to_owned(),
+            detail: "undeclared external path".to_owned(),
+        };
+        assert_eq!(rejected.exit_code(), ExitCode::InternalOrUsageError);
+        assert_eq!(
+            rejected.to_string(),
+            "sibling path dependency '../outside' rejected: undeclared external path"
+        );
+
+        let mirror = ExecError::ScratchMirror {
+            detail: "symlink detected".to_owned(),
+        };
+        assert_eq!(mirror.exit_code(), ExitCode::InternalOrUsageError);
+
+        let io = ExecError::ScratchIo {
+            path: "workspace/src".to_owned(),
+            kind: std::io::ErrorKind::PermissionDenied,
+        };
+        assert_eq!(io.exit_code(), ExitCode::InternalOrUsageError);
+        assert_eq!(
+            io.to_string(),
+            "scratch I/O error on 'workspace/src': permission denied"
         );
     }
 }

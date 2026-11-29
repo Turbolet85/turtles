@@ -7,8 +7,15 @@ license.workspace = true
 publish = true
 
 [dependencies]
+proc-macro2 = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 turtles-model = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

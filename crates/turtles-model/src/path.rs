@@ -475,6 +475,31 @@ pub fn open_confined_truncate_writable(
     Ok(file)
 }
 
+pub fn validate_confined_dir_root(dir: &Path) -> Result<(), PathContainmentError> {
+    validate_workspace_root(dir)?;
+
+    #[cfg(unix)]
+    {
+        let handle = open_nofollow_readonly(dir, dir)?;
+        let meta = handle.metadata().map_err(|err| PathContainmentError::Io {
+            path: ".".to_owned(),
+            kind: err.kind(),
+        })?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(PathContainmentError::SymlinkDetected {
+                path: ".".to_owned(),
+            });
+        }
+        if !meta.file_type().is_dir() {
+            return Err(PathContainmentError::NotADirectory {
+                path: ".".to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
 fn validate_workspace_root(workspace_root: &Path) -> Result<(), PathContainmentError> {
     let meta = fs::symlink_metadata(workspace_root).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -577,7 +602,7 @@ fn open_nofollow_truncate_writable(
     })
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -611,7 +636,10 @@ fn is_symlink_open_error(err: &std::io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::WorkspaceRelPath;
+    use std::fs;
+
+    use super::{WorkspaceRelPath, is_symlink_or_reparse, validate_confined_dir_root};
+    use crate::error::PathContainmentError;
 
     #[test]
     fn normalizes_valid_relative_paths_and_rejects_traversal() {
@@ -648,5 +676,60 @@ mod tests {
                 "expected rejection for {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_confined_dir_root_accepts_real_dirs_only() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(validate_confined_dir_root(root.path()).is_ok());
+
+        let file = root.path().join("plain.txt");
+        fs::write(&file, b"x").unwrap();
+        assert!(matches!(
+            validate_confined_dir_root(&file),
+            Err(PathContainmentError::NotADirectory { .. })
+        ));
+
+        assert!(matches!(
+            validate_confined_dir_root(&root.path().join("missing")),
+            Err(PathContainmentError::NotFound { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.path().join("linked");
+            symlink(root.path(), &link).unwrap();
+            assert!(matches!(
+                validate_confined_dir_root(&link),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_symlink_or_reparse_flags_symlinks_only() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+
+        let file = root.path().join("plain.txt");
+        fs::write(&file, b"x").unwrap();
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(&file).unwrap()
+        ));
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(root.path()).unwrap()
+        ));
+
+        let link = root.path().join("linked");
+        symlink(&file, &link).unwrap();
+        assert!(is_symlink_or_reparse(&fs::symlink_metadata(&link).unwrap()));
+
+        let dangling = root.path().join("dangling");
+        symlink(root.path().join("gone"), &dangling).unwrap();
+        assert!(is_symlink_or_reparse(
+            &fs::symlink_metadata(&dangling).unwrap()
+        ));
     }
 }

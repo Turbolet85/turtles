@@ -32,6 +32,7 @@ anstyle-parse = "1.0.0"
 anyhow = "1.0.105"
 assert_cmd = "2.2.2"
 blake3 = "1.8.8"
+cargo_metadata = "0.23.1"
 clap = { version = "4.6.10", default-features = false }
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
@@ -39,6 +40,7 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false, features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "experimental_metrics_custom_reader"] }
 predicates = "3.1.4"
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 proptest = "1.12.0"
 rstest = "0.29.0"
 schemars = "1.2.3"

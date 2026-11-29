@@ -1,9 +1,20 @@
 #![forbid(unsafe_code)]
 
 use turtles_model::{
-    ExitCode, MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH, MAX_SOURCE_FILE_BYTES,
-    TurtlesError,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH,
+    MAX_SOURCE_FILE_BYTES, TurtlesError, sanitize_diagnostic_fragment,
 };
+
+pub mod source;
+
+pub use source::{
+    LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,
+    splice_line_preserving,
+};
+
+fn clean(raw: &str) -> String {
+    sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum RewriteError {
@@ -19,6 +30,27 @@ pub enum RewriteError {
     UnbalancedDelimiter { delimiter: char },
     #[error("unclosed delimiter '{delimiter}' at end of file")]
     UnclosedDelimiter { delimiter: char },
+    #[error("invalid source span: {}", clean(.detail))]
+    InvalidSpan { detail: String },
+    #[error(
+        "overlapping edits: first edit ends at byte {first_end} but next starts at {second_start}"
+    )]
+    OverlappingEdit {
+        first_end: usize,
+        second_start: usize,
+    },
+    #[error(
+        "edit replacement carries {replacement_newlines} newlines but covers {original_newlines}"
+    )]
+    LineCountMismatch {
+        original_newlines: usize,
+        replacement_newlines: usize,
+    },
+    #[error("source I/O error on '{}': {kind}", clean(.path))]
+    SourceIo {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
     #[error("rewrite operation '{operation}' is not implemented in this build")]
     NotYetImplemented { operation: &'static str },
     #[error(transparent)]
@@ -35,6 +67,10 @@ impl RewriteError {
             | Self::ConsecutiveUnaryOpsExceeded { .. }
             | Self::UnbalancedDelimiter { .. }
             | Self::UnclosedDelimiter { .. }
+            | Self::InvalidSpan { .. }
+            | Self::OverlappingEdit { .. }
+            | Self::LineCountMismatch { .. }
+            | Self::SourceIo { .. }
             | Self::NotYetImplemented { .. } => ExitCode::InternalOrUsageError,
         }
     }
