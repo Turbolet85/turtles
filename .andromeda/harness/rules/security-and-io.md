@@ -1,0 +1,28 @@
+---
+description: Security boundaries, fail-closed parsing, no-follow path containment, process isolation, and CI supply-chain rules.
+paths:
+  - crates/**/*.rs
+  - .github/workflows/**
+---
+# Security, I/O & Supply-Chain Rules
+
+## 1. Local Trust Boundaries & Pre-Parse Caps
+- Apply `Read::take(LIMIT + 1)` fail-closed caps before parsing: `256 KiB` `.turtles.toml`, `4 MiB` `equivalents.toml` / `.rs` / exporter source, `16 MiB` unified diff / reach files, `64 KiB` NDJSON line, `64 MiB` cache shard / `report.json`, `128 MiB` `outcomes.jsonl`.
+- Enforce `#[serde(deny_unknown_fields)]` everywhere without `#[serde(flatten)]`; preserve 128-level JSON nesting limit and AST pre-scan bounds (`128` delimiter depth / consecutive unary ops).
+- Reject `ParentDir`, `RootDir`, and `Prefix` components in untrusted diff paths and exporter file paths; never use bare `PathBuf::join` on untrusted relative paths.
+
+## 2. TOCTOU-Safe Containment & Persistence
+- Never use `Path::canonicalize()` for security checks; walk components with `symlink_metadata()` and open with std-only `O_NOFOLLOW` / Windows reparse-point checks.
+- Create scratch directories with `0700` (user-only ACLs on Windows) and override ambient `CARGO_TARGET_DIR` into scratch; verify `../sibling` path deps are symlink-free.
+- Persist cache compactions, ledgers, and reports atomically via `NamedTempFile::persist()` (close handles first on Windows) under persistent `.lock` sidecars; ban raw `fs::rename` and deprecated `TempPath::from_path`.
+
+## 3. Process Isolation, IPC & Diagnostics
+- Ban raw `Command::spawn`; launch child processes via `process-wrap` with process-group (Unix) / Job Object `KILL_ON_JOB_CLOSE` (Windows) isolation and always kill groups before reaping.
+- Fail closed on malformed/negative/out-of-range `TURTLES_MUTANT_ID`; ignore `TURTLES_REACH_OUT` whenever mutant ID != 0; never emit stdout from `turtles-runtime` or `turtles-exec`.
+- Scrub ANSI/OSC/C0/C1 control sequences, cap diagnostic echoes at 256 bytes, normalize paths to workspace-relative POSIX `/`, and never dump ambient environment variables or secrets.
+
+## 4. CI & Release Supply Chain
+- Every workflow sets top-level `permissions: {}` and pins Actions by full 40-char commit SHA.
+- Zero runtime network I/O, zero remote JSON Schema fetches, zero static `CARGO_REGISTRY_TOKEN`; OIDC `id-token: write` scoped strictly to protected `release` Environment and `vX.Y.Z` tag attestation.
+
+## Session Additions

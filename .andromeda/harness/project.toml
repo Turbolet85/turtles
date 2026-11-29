@@ -1,0 +1,21 @@
+# Andromeda v4 Project Configuration (contracts/setup-contract.md)
+
+[project]
+name = "turtles"
+stack = "rust"
+style = "agent-driven"
+build_dir = "target"
+
+[commands]
+build = "cargo build --workspace"
+test = "cargo test --workspace"
+format = "cargo fmt --all"
+lint = "cargo clippy --workspace --all-targets -- -D warnings"
+typecheck = "cargo check --workspace --all-targets"
+
+[adapters]
+enabled = ["agy", "git-precommit"]
+
+[guard]
+extra_denied_dirs = []
+extra_protected_paths = []

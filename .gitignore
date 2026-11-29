@@ -1,0 +1,14 @@
+.andromeda/cache/
+.andromeda/db/records.duckdb
+.andromeda/db/records.duckdb.wal
+.andromeda/db/*.tmp
+
+# Andromeda v4 managed ignores
+.andromeda/runs/
+.andromeda/overseer/project-brief.md
+.andromeda/overseer/state.json
+.andromeda/overseer/journal.md
+target/
+**/*.rs.bk
+*.iml
+.env
