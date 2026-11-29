@@ -1,0 +1,477 @@
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, ErrorKind as IoErrorKind, Write};
+use std::panic::PanicHookInfo;
+use std::path::{Path, PathBuf};
+
+use clap::error::ErrorKind as ClapErrorKind;
+use clap::{Args, Parser, Subcommand};
+use turtles_exec::{CancellationToken, ExecError};
+use turtles_model::{
+    CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger, ExitCode, Fingerprint,
+    ProjectConfig, ResolvedRunConfig, ShardSpec, TimeoutMultiplier, TurtlesError, WorkspaceRelPath,
+    open_confined_readonly, sanitize_diagnostic_with_paths, scrub_host_path,
+};
+use turtles_report::{ReportError, read_report_json};
+use turtles_rewrite::{RewriteError, prescan_rust_source};
+
+const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
+const DEFAULT_CONFIG_REL_PATH: &str = ".turtles.toml";
+const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
+
+#[derive(Debug, Parser)]
+#[command(name = "turtles", version, about = "Fast Rust mutation testing")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run mutation testing against the current Rust workspace
+    Run(RunArgs),
+    /// Manage the equivalent-mutant ledger
+    Equivalent(EquivalentArgs),
+    /// Merge sharded mutation reports
+    Merge(MergeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Shard specification in '<index>/<total>' form (1-indexed)
+    #[arg(long, value_parser = parse_shard_spec)]
+    pub shard: Option<ShardSpec>,
+
+    /// Positive finite multiplier applied to baseline test duration
+    #[arg(long, value_parser = parse_timeout_multiplier)]
+    pub timeout_multiplier: Option<TimeoutMultiplier>,
+
+    /// Minimum per-mutant timeout in milliseconds
+    #[arg(long)]
+    pub min_timeout_ms: Option<u64>,
+
+    /// Opt in to retrying failing baseline tests once to exclude flaky tests
+    #[arg(long)]
+    pub exclude_flaky: bool,
+
+    /// Maximum parallel worker count
+    #[arg(short, long)]
+    pub jobs: Option<u32>,
+
+    /// Workspace-relative directory for verdict cache shards
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub cache_dir: Option<WorkspaceRelPath>,
+
+    /// Workspace-relative directory for reports and outcomes
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub output_dir: Option<WorkspaceRelPath>,
+
+    /// Workspace-relative path to a turtles configuration file
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub config: Option<WorkspaceRelPath>,
+}
+
+#[derive(Debug, Args)]
+pub struct EquivalentArgs {
+    #[command(subcommand)]
+    pub command: EquivalentCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EquivalentCommand {
+    /// Mark a mutant fingerprint as equivalent
+    Mark {
+        #[arg(long, value_parser = parse_fingerprint)]
+        fingerprint: Fingerprint,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Prune stale entries from the equivalent-mutant ledger
+    Prune {
+        #[arg(long)]
+        max_iterations: Option<u32>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct MergeArgs {
+    /// Workspace-relative report.json input files to merge
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub input: Vec<WorkspaceRelPath>,
+
+    /// Workspace-relative output path for the merged report
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub output: Option<WorkspaceRelPath>,
+}
+
+fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
+    raw.parse::<ShardSpec>().map_err(|err| err.to_string())
+}
+
+fn parse_timeout_multiplier(raw: &str) -> Result<TimeoutMultiplier, String> {
+    raw.parse::<TimeoutMultiplier>()
+        .map_err(|err| err.to_string())
+}
+
+fn parse_workspace_rel_path(raw: &str) -> Result<WorkspaceRelPath, String> {
+    raw.parse::<WorkspaceRelPath>()
+        .map_err(|err| err.to_string())
+}
+
+fn parse_fingerprint(raw: &str) -> Result<Fingerprint, String> {
+    raw.parse::<Fingerprint>().map_err(|err| err.to_string())
+}
+
+pub fn strip_cargo_subcommand_arg(mut args: Vec<OsString>) -> Vec<OsString> {
+    if args.len() >= 2 && args[1] == "turtles" {
+        args.remove(1);
+    }
+    args
+}
+
+pub fn format_sanitized_panic_payload(
+    payload: &str,
+    location_file: Option<&str>,
+    location_line: Option<u32>,
+    workspace_root: Option<&Path>,
+) -> String {
+    let rendered = match (location_file, location_line, workspace_root) {
+        (Some(file), Some(line), Some(root)) => {
+            let scrubbed_file = scrub_host_path(Path::new(file), root);
+            format!("turtles: internal panic at {scrubbed_file}:{line}: {payload}")
+        }
+        _ => format!("turtles: internal panic: {payload}"),
+    };
+
+    sanitize_diagnostic_with_paths(&rendered, workspace_root, MAX_STDERR_LINE_BYTES)
+}
+
+pub fn format_sanitized_panic(info: &PanicHookInfo<'_>, workspace_root: Option<&Path>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    };
+
+    let (file, line) = match info.location() {
+        Some(loc) => (Some(loc.file()), Some(loc.line())),
+        None => (None, None),
+    };
+    format_sanitized_panic_payload(payload, file, line, workspace_root)
+}
+
+pub fn install_sanitizing_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let workspace_root = std::env::current_dir().ok();
+        let line = format_sanitized_panic(info, workspace_root.as_deref());
+        let _ = writeln!(io::stderr(), "{line}");
+    }));
+}
+
+pub fn map_error_to_exit_code(err: &anyhow::Error) -> ExitCode {
+    if let Some(model_err) = err.downcast_ref::<TurtlesError>() {
+        return model_err.exit_code();
+    }
+    if let Some(rewrite_err) = err.downcast_ref::<RewriteError>() {
+        return rewrite_err.exit_code();
+    }
+    if let Some(exec_err) = err.downcast_ref::<ExecError>() {
+        return exec_err.exit_code();
+    }
+    if let Some(report_err) = err.downcast_ref::<ReportError>() {
+        return report_err.exit_code();
+    }
+    ExitCode::InternalOrUsageError
+}
+
+pub fn format_sanitized_error(err: &anyhow::Error, workspace_root: Option<&Path>) -> String {
+    // Format strictly via `{err:#}` (never `{err:?}`) so default backtraces are never emitted.
+    let raw = format!("turtles: error: {err:#}");
+    sanitize_diagnostic_with_paths(&raw, workspace_root, MAX_STDERR_LINE_BYTES)
+}
+
+pub fn run_from_args<I, T>(
+    args: I,
+    workspace_root: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(clap_err) => {
+            if matches!(
+                clap_err.kind(),
+                ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
+            ) {
+                let _ = write!(stdout, "{}", clap_err.render());
+                return ExitCode::Success;
+            }
+            let raw = format!("turtles: error: {clap_err}");
+            let line =
+                sanitize_diagnostic_with_paths(&raw, Some(workspace_root), MAX_STDERR_LINE_BYTES);
+            let _ = writeln!(stderr, "{line}");
+            return ExitCode::InternalOrUsageError;
+        }
+    };
+
+    match execute_command(cli, workspace_root) {
+        Ok(code) => code,
+        Err(err) => {
+            let line = format_sanitized_error(&err, Some(workspace_root));
+            let _ = writeln!(stderr, "{line}");
+            map_error_to_exit_code(&err)
+        }
+    }
+}
+
+pub fn run_from_env() -> ExitCode {
+    install_sanitizing_panic_hook();
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_from_args(
+        std::env::args_os(),
+        &workspace_root,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+pub fn run_cargo_subcommand_from_env() -> ExitCode {
+    install_sanitizing_panic_hook();
+    let args = strip_cargo_subcommand_arg(std::env::args_os().collect());
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_from_args(args, &workspace_root, &mut stdout, &mut stderr)
+}
+
+fn execute_command(cli: Cli, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Command::Run(args) => execute_run(args, workspace_root),
+        Command::Equivalent(args) => execute_equivalent(args, workspace_root),
+        Command::Merge(args) => execute_merge(args, workspace_root),
+    }
+}
+
+fn execute_run(args: RunArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+    let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
+    let overrides = CliConfigOverrides {
+        exclude_flaky: args.exclude_flaky.then_some(true),
+        timeout_multiplier: args.timeout_multiplier,
+        min_timeout_ms: args.min_timeout_ms,
+        max_prune_iterations: None,
+        jobs: args.jobs,
+        cache_dir: args.cache_dir,
+        output_dir: args.output_dir,
+        shard: args.shard,
+    };
+
+    let _resolved =
+        ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides).map_err(TurtlesError::from)?;
+
+    let cancel = CancellationToken::new();
+    if cancel.is_cancelled() {
+        return Err(ExecError::Cancelled.into());
+    }
+
+    // Validate the rewrite pre-scanner boundary contract before returning fail-closed stub error.
+    prescan_rust_source(b"")?;
+
+    Err(ExecError::NotYetImplemented { operation: "run" }.into())
+}
+
+fn execute_equivalent(args: EquivalentArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+    let default_rel =
+        WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
+    let default_path = default_rel.to_confined_path(workspace_root);
+    match fs::symlink_metadata(&default_path) {
+        Ok(_) => {
+            let _ledger = EquivalentsLedger::from_confined_file(workspace_root, &default_rel)?;
+        }
+        Err(err) if err.kind() == IoErrorKind::NotFound => {}
+        Err(_) => {
+            let _ledger = EquivalentsLedger::from_confined_file(workspace_root, &default_rel)?;
+        }
+    }
+
+    match args.command {
+        EquivalentCommand::Mark { .. } => Err(RewriteError::NotYetImplemented {
+            operation: "equivalent mark",
+        }
+        .into()),
+        EquivalentCommand::Prune { .. } => Err(RewriteError::NotYetImplemented {
+            operation: "equivalent prune",
+        }
+        .into()),
+    }
+}
+
+fn execute_merge(args: MergeArgs, workspace_root: &Path) -> anyhow::Result<ExitCode> {
+    for rel in &args.input {
+        let file = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
+        let _report = read_report_json(file)?;
+    }
+
+    Err(ReportError::NotYetImplemented { operation: "merge" }.into())
+}
+
+fn load_optional_project_config(
+    workspace_root: &Path,
+    explicit: Option<&WorkspaceRelPath>,
+) -> anyhow::Result<Option<ProjectConfig>> {
+    if let Some(rel) = explicit {
+        return Ok(Some(ProjectConfig::from_confined_file(
+            workspace_root,
+            rel,
+        )?));
+    }
+
+    let default_rel =
+        WorkspaceRelPath::try_from(DEFAULT_CONFIG_REL_PATH).map_err(TurtlesError::from)?;
+    let default_path = default_rel.to_confined_path(workspace_root);
+    match fs::symlink_metadata(&default_path) {
+        Ok(_) => Ok(Some(ProjectConfig::from_confined_file(
+            workspace_root,
+            &default_rel,
+        )?)),
+        Err(err) if err.kind() == IoErrorKind::NotFound => Ok(None),
+        Err(_) => Ok(Some(ProjectConfig::from_confined_file(
+            workspace_root,
+            &default_rel,
+        )?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::{
+        MAX_STDERR_LINE_BYTES, format_sanitized_error, format_sanitized_panic_payload,
+        map_error_to_exit_code, strip_cargo_subcommand_arg,
+    };
+    use turtles_exec::ExecError;
+    use turtles_model::{
+        BaselineFailureError, ConfigError, ExitCode, FlakyBaselineError, TimeoutError,
+        TurtlesError, UnviableBuildError,
+    };
+    use turtles_report::ReportError;
+    use turtles_rewrite::RewriteError;
+
+    #[test]
+    fn strips_cargo_subcommand_arg_only_when_argv1_is_turtles() {
+        let args = vec![
+            OsString::from("cargo-turtles"),
+            OsString::from("turtles"),
+            OsString::from("--version"),
+        ];
+        assert_eq!(
+            strip_cargo_subcommand_arg(args),
+            vec![OsString::from("cargo-turtles"), OsString::from("--version")]
+        );
+
+        let direct = vec![OsString::from("cargo-turtles"), OsString::from("--version")];
+        assert_eq!(strip_cargo_subcommand_arg(direct.clone()), direct);
+    }
+
+    #[test]
+    fn maps_errors_across_l1_and_all_l2_crates_to_deterministic_exit_codes() {
+        let model_cfg = anyhow::Error::new(TurtlesError::from(ConfigError::InvalidUtf8));
+        assert_eq!(
+            map_error_to_exit_code(&model_cfg),
+            ExitCode::InternalOrUsageError
+        );
+
+        let model_missed = anyhow::Error::new(TurtlesError::MissedMutants {
+            missed: 2,
+            no_coverage: 1,
+        });
+        assert_eq!(
+            map_error_to_exit_code(&model_missed),
+            ExitCode::MissedMutant
+        );
+
+        let rewrite_err =
+            anyhow::Error::new(RewriteError::DelimiterNestingExceeded { max_depth: 128 });
+        assert_eq!(
+            map_error_to_exit_code(&rewrite_err),
+            ExitCode::InternalOrUsageError
+        );
+
+        let exec_baseline = anyhow::Error::new(ExecError::from(BaselineFailureError {
+            detail: "failed".to_owned(),
+        }));
+        assert_eq!(
+            map_error_to_exit_code(&exec_baseline),
+            ExitCode::BaselineFailure
+        );
+
+        let exec_flaky = anyhow::Error::new(ExecError::from(FlakyBaselineError {
+            detail: "flaky".to_owned(),
+        }));
+        assert_eq!(
+            map_error_to_exit_code(&exec_flaky),
+            ExitCode::BaselineFailure
+        );
+
+        let exec_unviable = anyhow::Error::new(ExecError::from(UnviableBuildError {
+            detail: "compile".to_owned(),
+        }));
+        assert_eq!(
+            map_error_to_exit_code(&exec_unviable),
+            ExitCode::UnviableBuild
+        );
+
+        let exec_timeout = anyhow::Error::new(ExecError::from(TimeoutError {
+            detail: "timed out".to_owned(),
+        }));
+        assert_eq!(map_error_to_exit_code(&exec_timeout), ExitCode::Timeout);
+
+        let report_err = anyhow::Error::new(ReportError::InputTooLarge { limit_bytes: 1024 });
+        assert_eq!(
+            map_error_to_exit_code(&report_err),
+            ExitCode::InternalOrUsageError
+        );
+    }
+
+    #[test]
+    fn formats_errors_without_ansi_external_paths_or_overlong_lines() {
+        let root = Path::new("/work/repo");
+        let err = anyhow::anyhow!(
+            "\x1b[31mfailed\x1b[0m reading /home/secret/creds.pem {}",
+            "X".repeat(400)
+        );
+        let formatted = format_sanitized_error(&err, Some(root));
+        assert!(formatted.len() <= MAX_STDERR_LINE_BYTES);
+        assert!(!formatted.contains('\x1b'));
+        assert!(!formatted.contains("/home/secret/creds.pem"));
+        assert!(formatted.contains("<external-path>"));
+    }
+
+    #[test]
+    fn formats_panic_payload_without_ansi_osc_or_external_host_paths() {
+        let root = Path::new("/work/repo");
+        let dirty = "\x1b[31mboom\x1b[0m \x1b]8;;https://evil.test\x07click\x1b]8;;\x07 /home/alice/secret.p12";
+        let formatted = format_sanitized_panic_payload(
+            dirty,
+            Some("/home/alice/outside.rs"),
+            Some(42),
+            Some(root),
+        );
+        assert!(formatted.len() <= MAX_STDERR_LINE_BYTES);
+        assert!(!formatted.contains('\x1b'));
+        assert!(!formatted.contains('\x07'));
+        assert!(!formatted.contains("/home/alice"));
+        assert!(formatted.contains("<external-path>"));
+    }
+}

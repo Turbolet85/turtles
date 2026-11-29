@@ -1,0 +1,3 @@
+[profile.default]
+retries = 0
+leak-timeout = { period = "1s", result = "fail" }

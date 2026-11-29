@@ -2,7 +2,7 @@
 
 ### Epoch 1 — Foundation
 
-Workspace contracts and sanitized errors — six-crate stable Rust workspace, fail-closed boundary validation, upstream diagnostic sanitization, and lint gates
+[2026-11-29-workspace-contracts-and-sanitized-errors] Workspace contracts and sanitized errors — six-crate stable Rust workspace, fail-closed boundary validation, upstream diagnostic sanitization, and lint gates
 Security bootstrap, observability, and cross-OS CI — dependency auditing, secret scanning, two-stage local telemetry sink, agent harness, and multi-OS PR matrix
 Target workspace discovery and scratch isolation — Cargo workspace graph analysis, symlink-safe scratch mirroring, and line-preserving source handling
 

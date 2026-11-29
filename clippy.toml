@@ -1,0 +1,7 @@
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "Use process-wrap for process-group or Job Object isolation instead of raw Command::spawn" },
+    { path = "std::fs::rename", reason = "Use tempfile::NamedTempFile::persist() for atomic durable persistence" },
+    { path = "std::path::Path::canonicalize", reason = "Never use Path::canonicalize() for security containment; use symlink_metadata() walks and O_NOFOLLOW/reparse checks" },
+    { path = "std::fs::canonicalize", reason = "Never use fs::canonicalize() for security containment; use symlink_metadata() walks and O_NOFOLLOW/reparse checks" },
+    { path = "tempfile::TempPath::from_path", reason = "Deprecated and unsafe for atomic containment; use NamedTempFile::persist()" },
+]

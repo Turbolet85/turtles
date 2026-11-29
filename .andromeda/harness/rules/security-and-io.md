@@ -26,3 +26,4 @@ paths:
 - Zero runtime network I/O, zero remote JSON Schema fetches, zero static `CARGO_REGISTRY_TOKEN`; OIDC `id-token: write` scoped strictly to protected `release` Environment and `vX.Y.Z` tag attestation.
 
 ## Session Additions
+- On stable Rust (<io_error_more), detect O_NOFOLLOW symlink opens in turtles-model/src/path.rs via raw_os_error() == Some(ELOOP) (40 Linux, 62 macOS) with zero unsafe.

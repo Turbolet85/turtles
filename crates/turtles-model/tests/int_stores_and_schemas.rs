@@ -1,0 +1,302 @@
+use std::fs;
+use std::io::Read;
+
+use turtles_model::{
+    BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
+    EquivalentsLedger, ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
+    MAX_EQUIVALENTS_BYTES, MutantId, OutcomeRecord, PathContainmentError, ProjectConfig,
+    ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SchemaError, ShardSpec,
+    SiteFingerprintInput, SkipsByCategory, TimeoutMultiplier, Verdict, VerdictSummary,
+    WorkspaceRelPath, compute_site_fingerprint, open_confined_dir, open_confined_readonly,
+    validate_no_symlink_components,
+};
+
+#[test]
+fn project_config_parses_resolves_precedence_and_enforces_bounds() {
+    let raw = r#"
+schema_version = 1
+exclude_flaky = true
+timeout_multiplier = 7.5
+min_timeout_ms = 9000
+max_prune_iterations = 4
+jobs = 4
+cache_dir = ".turtles/custom-cache"
+output_dir = ".turtles/custom-out"
+shard = "1/4"
+"#;
+
+    let file_cfg = ProjectConfig::from_toml_reader(raw.as_bytes()).unwrap();
+    let cli = CliConfigOverrides {
+        exclude_flaky: Some(false),
+        timeout_multiplier: Some(TimeoutMultiplier::try_from(3.0).unwrap()),
+        jobs: Some(8),
+        shard: Some(ShardSpec::new(2, 4).unwrap()),
+        ..CliConfigOverrides::default()
+    };
+
+    let resolved = ResolvedRunConfig::resolve(Some(&file_cfg), &cli).unwrap();
+    assert!(!resolved.exclude_flaky);
+    assert_eq!(resolved.timeout_multiplier.get(), 3.0);
+    assert_eq!(resolved.min_timeout_ms, 9000);
+    assert_eq!(resolved.max_prune_iterations, 4);
+    assert_eq!(resolved.jobs, Some(8));
+    assert_eq!(resolved.cache_dir.as_str(), ".turtles/custom-cache");
+    assert_eq!(resolved.output_dir.as_str(), ".turtles/custom-out");
+    assert_eq!(resolved.shard, Some(ShardSpec::new(2, 4).unwrap()));
+
+    let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
+    assert!(!defaults.exclude_flaky);
+    assert_eq!(defaults.timeout_multiplier.get(), 5.0);
+    assert_eq!(defaults.min_timeout_ms, 5_000);
+    assert_eq!(defaults.max_prune_iterations, 8);
+    assert_eq!(defaults.cache_dir.as_str(), ".turtles/cache");
+    assert_eq!(defaults.output_dir.as_str(), ".turtles/out");
+}
+
+#[test]
+fn config_and_equivalents_reject_unknown_fields_bad_versions_and_oversized_inputs() {
+    let unknown_cfg = "schema_version = 1\nsurprise_key = true\n";
+    let err = ProjectConfig::from_toml_reader(unknown_cfg.as_bytes()).unwrap_err();
+    assert!(matches!(err, ConfigError::ParseFailed { .. }));
+
+    let bad_ver = "schema_version = 2\n";
+    let err = ProjectConfig::from_toml_reader(bad_ver.as_bytes()).unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::UnsupportedSchemaVersion {
+            found: 2,
+            expected: 1
+        }
+    ));
+
+    let traversal_cfg = "schema_version = 1\ncache_dir = \"../escape\"\n";
+    let err = ProjectConfig::from_toml_reader(traversal_cfg.as_bytes()).unwrap_err();
+    assert!(matches!(err, ConfigError::ParseFailed { .. }));
+
+    let oversized_cfg = vec![b' '; MAX_CONFIG_BYTES + 1];
+    let err = ProjectConfig::from_toml_reader(oversized_cfg.as_slice()).unwrap_err();
+    assert!(matches!(
+        err,
+        ConfigError::InputTooLarge {
+            limit_bytes
+        } if limit_bytes == MAX_CONFIG_BYTES
+    ));
+
+    let valid_fp = "a".repeat(64);
+    let valid_ledger = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{valid_fp}\"\nreason = \"dead branch\"\nmarked_at = \"2026-11-29T13:20:57Z\"\nfile = \"src/lib.rs\"\n"
+    );
+    let parsed_ledger = EquivalentsLedger::from_toml_reader(valid_ledger.as_bytes()).unwrap();
+    assert_eq!(parsed_ledger.entries.len(), 1);
+
+    let unknown_ledger = "schema_version = 1\nextra = 1\n";
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(unknown_ledger.as_bytes()),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+
+    let oversized_ledger = vec![b' '; MAX_EQUIVALENTS_BYTES + 1];
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(oversized_ledger.as_slice()),
+        Err(ConfigError::InputTooLarge {
+            limit_bytes
+        }) if limit_bytes == MAX_EQUIVALENTS_BYTES
+    ));
+}
+
+#[test]
+fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_limit() {
+    let fp = Fingerprint::try_from("b".repeat(64)).unwrap();
+    let ck = CacheKey::try_from("c".repeat(64)).unwrap();
+    let ts = Rfc3339Utc::try_from("2026-11-29T13:20:57Z").unwrap();
+
+    let report = RunReport {
+        schema_version: 1,
+        generated_at: ts.clone(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            passed: true,
+            duration_ms: 120,
+            tests_run: 5,
+            flaky_excluded: vec![],
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            packages: vec!["demo".to_owned()],
+            diff_scoped: true,
+        },
+        verdicts: VerdictSummary::default(),
+        skips_by_category: SkipsByCategory::default(),
+    };
+
+    let json = report.to_json_pretty().unwrap();
+    assert!(json.contains("\"shard\": null"));
+    let roundtripped = RunReport::from_json_reader(json.as_bytes()).unwrap();
+    assert_eq!(roundtripped, report);
+
+    let unknown_report = json.replacen(
+        "\"diff_scoped\": true",
+        "\"diff_scoped\": true, \"x\": 1",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_report.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let outcome = OutcomeRecord {
+        schema_version: 1,
+        mutant_id: MutantId::try_from(1).unwrap(),
+        fingerprint: fp.clone(),
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 10,
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 42,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        cached: false,
+    };
+    let line = outcome.to_json_line().unwrap();
+    assert!(line.contains("\"cache_key\":null"));
+    assert_eq!(
+        OutcomeRecord::from_json_line(line.as_bytes()).unwrap(),
+        outcome
+    );
+
+    let uncacheable = CacheEntry {
+        schema_version: 1,
+        cache_key: ck,
+        fingerprint: fp,
+        verdict: Verdict::Timeout,
+        recorded_at: ts,
+        killing_test: None,
+    };
+    assert!(matches!(
+        uncacheable.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // >128 nested JSON arrays must be rejected by serde_json's default recursion limit.
+    let mut deeply_nested = String::new();
+    for _ in 0..140 {
+        deeply_nested.push('[');
+    }
+    for _ in 0..140 {
+        deeply_nested.push(']');
+    }
+    let depth_err = serde_json::from_str::<serde_json::Value>(&deeply_nested).unwrap_err();
+    assert!(depth_err.to_string().contains("recursion limit"));
+    assert!(matches!(
+        RunReport::from_json_reader(deeply_nested.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_traversal_traps_are_rejected_without_canonicalize() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    let outside_secret = outside.path().join("secret.txt");
+    fs::write(&outside_secret, "top-secret").unwrap();
+
+    let legit_dir = workspace.path().join("src");
+    fs::create_dir(&legit_dir).unwrap();
+    fs::write(legit_dir.join("lib.rs"), "pub fn ok() {}").unwrap();
+
+    // Legitimate confined read succeeds.
+    let legit_rel = WorkspaceRelPath::try_from("src/lib.rs").unwrap();
+    let mut file = open_confined_readonly(workspace.path(), &legit_rel).unwrap();
+    let mut buf = String::new();
+    file.read_to_string(&mut buf).unwrap();
+    assert_eq!(buf, "pub fn ok() {}");
+
+    let legit_dir_rel = WorkspaceRelPath::try_from("src").unwrap();
+    assert!(open_confined_dir(workspace.path(), &legit_dir_rel).is_ok());
+
+    // Trap 1: direct symlink file pointing outside workspace.
+    symlink(&outside_secret, legit_dir.join("escape.rs")).unwrap();
+    let file_trap = WorkspaceRelPath::try_from("src/escape.rs").unwrap();
+    assert!(matches!(
+        validate_no_symlink_components(workspace.path(), &file_trap),
+        Err(PathContainmentError::SymlinkDetected { .. })
+    ));
+    assert!(matches!(
+        open_confined_readonly(workspace.path(), &file_trap),
+        Err(PathContainmentError::SymlinkDetected { .. })
+    ));
+
+    // Trap 2: intermediate symlink directory pointing outside workspace.
+    symlink(outside.path(), workspace.path().join("linked_dir")).unwrap();
+    let dir_trap = WorkspaceRelPath::try_from("linked_dir/secret.txt").unwrap();
+    assert!(matches!(
+        open_confined_readonly(workspace.path(), &dir_trap),
+        Err(PathContainmentError::SymlinkDetected { .. })
+    ));
+    let linked_dir_rel = WorkspaceRelPath::try_from("linked_dir").unwrap();
+    assert!(matches!(
+        open_confined_dir(workspace.path(), &linked_dir_rel),
+        Err(PathContainmentError::SymlinkDetected { .. })
+    ));
+}
+
+#[test]
+fn framed_blake3_hashing_resists_concatenation_collisions() {
+    let mut left = FramedHasher::new("turtles.test.v1");
+    left.update_str("foo").update_str("bar");
+
+    let mut right = FramedHasher::new("turtles.test.v1");
+    right.update_str("fo").update_str("obar");
+
+    assert_ne!(left.finalize_fingerprint(), right.finalize_fingerprint());
+
+    let site_a = SiteFingerprintInput {
+        fingerprint_version: 1,
+        package: "pkg",
+        normalized_posix_file: "src/a.rs",
+        enclosing_item_path: "f",
+        operator: "==",
+        replacement: "!=",
+        normalized_ast_context: "x == y",
+        site_occurrence_index: 0,
+    };
+    let site_b = SiteFingerprintInput {
+        site_occurrence_index: 1,
+        ..site_a
+    };
+    assert_ne!(
+        compute_site_fingerprint(&site_a),
+        compute_site_fingerprint(&site_b)
+    );
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn draft_2020_12_json_schemas_generate_cleanly() {
+    let schemas = [
+        serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(RunReport)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap(),
+        serde_json::to_value(schemars::schema_for!(CacheEntry)).unwrap(),
+    ];
+
+    for schema in schemas {
+        let meta_schema = schema
+            .get("$schema")
+            .and_then(|v| v.as_str())
+            .expect("generated schema must declare $schema");
+        assert!(
+            meta_schema.contains("2020-12"),
+            "expected Draft 2020-12 schema URI, got {meta_schema}"
+        );
+        assert!(schema.get("properties").is_some());
+    }
+}

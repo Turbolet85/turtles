@@ -13,3 +13,8 @@ target/
 **/*.rs.bk
 *.iml
 .env
+*.p12
+*.pem
+*.cer
+.env*
+

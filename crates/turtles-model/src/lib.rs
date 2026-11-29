@@ -1,0 +1,50 @@
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod enums;
+pub mod error;
+pub mod hash;
+pub mod ids;
+pub mod limits;
+pub mod path;
+pub mod report;
+pub mod sanitize;
+
+pub use config::{
+    CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_CACHE_DIR, DEFAULT_OUTPUT_DIR,
+    EQUIVALENTS_SCHEMA_VERSION, EquivalentEntry, EquivalentsLedger, ProjectConfig,
+    ResolvedRunConfig,
+};
+pub use enums::{ExecutionMode, ExitCode, SkipCategory, Verdict};
+pub use error::{
+    BaselineFailureError, CacheCorruptError, ConfigError, DeclinedError, FlakyBaselineError,
+    PathContainmentError, SchemaError, TimeoutError, TurtlesError, UnviableBuildError,
+};
+pub use hash::{
+    FramedHasher, SiteFingerprintInput, compute_site_fingerprint, encoded_rustflags_blake3,
+};
+pub use ids::{
+    CacheKey, CanonicalTestKey, Fingerprint, IdValidationError, MutantId, Rfc3339Utc, ShardSpec,
+    TimeoutMultiplier,
+};
+pub use limits::{
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MAX_PRUNE_ITERATIONS, DEFAULT_MIN_TIMEOUT_MS,
+    DEFAULT_TIMEOUT_MULTIPLIER, MAX_CACHE_SHARD_BYTES, MAX_CONFIG_BYTES, MAX_CONSECUTIVE_UNARY_OPS,
+    MAX_DELIMITER_NESTING_DEPTH, MAX_DIFF_BYTES, MAX_EQUIVALENTS_BYTES, MAX_NDJSON_LINE_BYTES,
+    MAX_OUTCOMES_JSONL_BYTES, MAX_REACH_FILE_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_FILE_BYTES,
+    MAX_TIMEOUT_MULTIPLIER, MAX_WORKSPACE_MUTANT_SITES, ReadBoundedError, read_bounded,
+    read_bounded_utf8,
+};
+pub use path::{
+    WorkspaceRelPath, open_confined_dir, open_confined_readonly, validate_no_symlink_components,
+    validate_parent_no_symlink_components,
+};
+pub use report::{
+    BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    OutcomeSink, REPORT_SCHEMA_VERSION, RespliceHook, RunReport, RunScope, SkipsByCategory,
+    VerdictSummary,
+};
+pub use sanitize::{
+    REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,
+    sanitize_diagnostic_with_paths, scrub_host_path, scrub_host_paths_in_text,
+};

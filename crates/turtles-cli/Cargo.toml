@@ -1,0 +1,33 @@
+[package]
+name = "turtles-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = true
+
+[[bin]]
+name = "turtles"
+path = "src/main.rs"
+
+[[bin]]
+name = "cargo-turtles"
+path = "src/bin/cargo-turtles.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
+turtles-exec = { workspace = true }
+turtles-model = { workspace = true }
+turtles-report = { workspace = true }
+turtles-rewrite = { workspace = true }
+
+[dev-dependencies]
+assert_cmd = { workspace = true }
+predicates = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

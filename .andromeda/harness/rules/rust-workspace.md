@@ -26,3 +26,4 @@ paths:
 - Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags).
 
 ## Session Additions
+- Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).
