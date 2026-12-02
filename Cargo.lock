@@ -1422,9 +1422,12 @@ dependencies = [
 name = "turtles-rewrite"
 version = "0.1.0"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
  "proc-macro2",
  "proptest",
  "rstest",
+ "syn 3.0.10",
  "tempfile",
  "thiserror",
  "tracing",

@@ -8,7 +8,7 @@
 
 ### Epoch 2 — Mutant Schemata & Single Build
 
-Switch-native AST mutant generation — pure-Rust expression rewriting across switchable operators with deterministic structural fingerprints and property checks
+[2026-12-02-switch-native-ast-mutant-generation] Switch-native AST mutant generation — pure-Rust expression rewriting across switchable operators with deterministic structural fingerprints and property checks
 Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
 Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
 Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds

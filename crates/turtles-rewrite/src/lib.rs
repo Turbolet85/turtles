@@ -5,8 +5,21 @@ use turtles_model::{
     MAX_SOURCE_FILE_BYTES, TurtlesError, sanitize_diagnostic_fragment,
 };
 
+pub mod fingerprint;
+pub mod operators;
+pub mod schemata;
 pub mod source;
 
+pub use fingerprint::{
+    FINGERPRINT_VERSION, ItemPathTracker, SiteOccurrenceCounter, compute_mutant_fingerprint,
+    normalize_ast_context,
+};
+pub use operators::{OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement};
+pub use schemata::{
+    MutantSite, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS, RewriteConfig,
+    RewriteMetrics, RewriteOutput, RewritePlan, plan_file_mutations, rewrite_file,
+    rewrite_file_with_disabled,
+};
 pub use source::{
     LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,
     splice_line_preserving,
@@ -51,6 +64,10 @@ pub enum RewriteError {
         path: String,
         kind: std::io::ErrorKind,
     },
+    #[error("Rust syntax parse failed: {}", clean(.detail))]
+    SyntaxParse { detail: String },
+    #[error("workspace mutant site limit exceeded (max {max_sites})")]
+    SiteLimitExceeded { max_sites: u32 },
     #[error("rewrite operation '{operation}' is not implemented in this build")]
     NotYetImplemented { operation: &'static str },
     #[error(transparent)]
@@ -71,6 +88,8 @@ impl RewriteError {
             | Self::OverlappingEdit { .. }
             | Self::LineCountMismatch { .. }
             | Self::SourceIo { .. }
+            | Self::SyntaxParse { .. }
+            | Self::SiteLimitExceeded { .. }
             | Self::NotYetImplemented { .. } => ExitCode::InternalOrUsageError,
         }
     }
