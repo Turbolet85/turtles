@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use turtles_model::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH,
@@ -356,10 +357,14 @@ fn try_skip_char_literal(raw: &[u8], start: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::io;
+
     use super::{RewriteError, prescan_rust_source};
     use turtles_model::{
         ExitCode, MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH, MAX_SOURCE_FILE_BYTES,
+        TimeoutError, TurtlesError,
     };
 
     #[test]
@@ -437,5 +442,83 @@ mod tests {
                 max_ops
             } if max_ops == MAX_CONSECUTIVE_UNARY_OPS
         ));
+    }
+
+    #[test]
+    fn prescan_error_and_lexer_edge_branches_and_error_display() {
+        let span_err = RewriteError::InvalidSpan {
+            detail: "\x1b[31mbad span\x1b[0m".to_owned(),
+        };
+        assert_eq!(span_err.to_string(), "invalid source span: bad span");
+        assert_eq!(span_err.exit_code(), ExitCode::InternalOrUsageError);
+
+        let io_err = RewriteError::SourceIo {
+            path: "\x1b[31msrc/lib.rs\x1b[0m".to_owned(),
+            kind: io::ErrorKind::NotFound,
+        };
+        assert!(io_err.to_string().contains("src/lib.rs"));
+
+        let syntax_err = RewriteError::SyntaxParse {
+            detail: "\x1b[31munexpected token\x1b[0m".to_owned(),
+        };
+        assert_eq!(
+            syntax_err.to_string(),
+            "Rust syntax parse failed: unexpected token"
+        );
+
+        let model_err = RewriteError::from(TurtlesError::from(TimeoutError {
+            detail: "slow".to_owned(),
+        }));
+        assert_eq!(model_err.exit_code(), ExitCode::Timeout);
+
+        assert!(matches!(
+            prescan_rust_source(&[0xff, 0xfe]),
+            Err(RewriteError::InvalidUtf8)
+        ));
+        assert!(matches!(
+            prescan_rust_source(b"fn f() { ) }"),
+            Err(RewriteError::UnbalancedDelimiter { delimiter: ')' })
+        ));
+        assert!(matches!(
+            prescan_rust_source(b"fn f() { ] }"),
+            Err(RewriteError::UnbalancedDelimiter { delimiter: ']' })
+        ));
+        assert!(matches!(
+            prescan_rust_source(b"}"),
+            Err(RewriteError::UnbalancedDelimiter { delimiter: '}' })
+        ));
+        assert!(matches!(
+            prescan_rust_source(b"fn f() { ("),
+            Err(RewriteError::UnclosedDelimiter { delimiter: '(' })
+        ));
+
+        let edge_src = br##"
+            // line comment (((
+            fn edges(x: i32) -> bool {
+                let a = b"escaped \"(((";
+                let b_char = b'\'';
+                let c_esc = '\n';
+                let c_uni = '\u{1F980}';
+                let raw_b = br#"[[["#;
+                let ident_r = 1;
+                let _ = (a, b_char, c_esc, c_uni, raw_b, ident_r);
+                let mut v = x;
+                v -= 1;
+                v *= 2;
+                v &= 3;
+                v != 0
+            }
+        "##;
+        assert!(prescan_rust_source(edge_src).is_ok());
+
+        // Edge lexer EOF / non-raw-string / failed-escape cases
+        assert!(prescan_rust_source(b"b").is_ok());
+        assert!(prescan_rust_source(b"r").is_ok());
+        assert!(prescan_rust_source(b"r#ident").is_ok());
+        assert!(prescan_rust_source(b"foo_r\"ok\"").is_ok());
+        assert!(prescan_rust_source(b"let _ = r#\"unterminated").is_ok());
+        assert!(prescan_rust_source(b"let _ = \"unterminated").is_ok());
+        assert!(prescan_rust_source(b"let _ = '\\abcdefghijklmno").is_ok());
+        assert!(prescan_rust_source(b"let _ = 'a").is_ok());
     }
 }

@@ -143,16 +143,16 @@ impl LineIndex {
     }
 
     pub fn span_from_proc_macro2(&self, span: Span) -> Result<SourceSpan, RewriteError> {
-        let start = self
-            .byte_offset_of(span.start())
-            .ok_or_else(|| RewriteError::InvalidSpan {
+        let Some(start) = self.byte_offset_of(span.start()) else {
+            return Err(RewriteError::InvalidSpan {
                 detail: "span start does not map into the source file".to_owned(),
-            })?;
-        let end = self
-            .byte_offset_of(span.end())
-            .ok_or_else(|| RewriteError::InvalidSpan {
+            });
+        };
+        let Some(end) = self.byte_offset_of(span.end()) else {
+            return Err(RewriteError::InvalidSpan {
                 detail: "span end does not map into the source file".to_owned(),
-            })?;
+            });
+        };
         if end < start {
             return Err(RewriteError::InvalidSpan {
                 detail: "span end precedes span start".to_owned(),
@@ -180,8 +180,10 @@ impl SourceFile {
 
     pub fn load_confined(root: &Path, rel_path: WorkspaceRelPath) -> Result<Self, RewriteError> {
         let mut file = open_confined_readonly(root, &rel_path).map_err(containment_err)?;
-        let text = read_bounded_utf8(&mut file, MAX_SOURCE_FILE_BYTES)
-            .map_err(|err| bounded_err(&rel_path, err))?;
+        let text = match read_bounded_utf8(&mut file, MAX_SOURCE_FILE_BYTES) {
+            Ok(text) => text,
+            Err(err) => return Err(bounded_err(&rel_path, err)),
+        };
         prescan_rust_source(text.as_bytes())?;
         Ok(Self {
             rel_path,
@@ -221,11 +223,12 @@ impl SourceFile {
         }
         let mut file = open_confined_truncate_writable(scratch_root, &self.rel_path)
             .map_err(containment_err)?;
-        file.write_all(spliced.as_bytes())
-            .map_err(|err| RewriteError::SourceIo {
+        if let Err(err) = file.write_all(spliced.as_bytes()) {
+            return Err(RewriteError::SourceIo {
                 path: self.rel_path.as_str().to_owned(),
                 kind: err.kind(),
-            })?;
+            });
+        }
         if let Some(hook) = hook {
             let sites = u32::try_from(edits.len()).unwrap_or(u32::MAX);
             hook.after_resplice(&self.rel_path, sites)?;
@@ -344,17 +347,22 @@ fn bounded_err(rel_path: &WorkspaceRelPath, err: ReadBoundedError) -> RewriteErr
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    use std::io;
 
     use proc_macro2::Span;
     use proptest::prelude::*;
     use rstest::rstest;
-    use turtles_model::{MAX_SOURCE_FILE_BYTES, RespliceHook, TurtlesError, WorkspaceRelPath};
+    use turtles_model::{
+        MAX_SOURCE_FILE_BYTES, PathContainmentError, ReadBoundedError, RespliceHook, TurtlesError,
+        WorkspaceRelPath,
+    };
 
     use super::{
-        LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,
-        splice_line_preserving,
+        LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, bounded_err, containment_err,
+        pad_replacement_newlines, splice_line_preserving,
     };
     use crate::RewriteError;
 
@@ -645,6 +653,75 @@ mod tests {
         assert!(matches!(
             err,
             RewriteError::SourceTooLarge { limit_bytes } if limit_bytes == MAX_SOURCE_FILE_BYTES
+        ));
+    }
+
+    #[test]
+    fn line_index_bounds_out_of_range_spans_and_error_helpers() {
+        let short = LineIndex::new("fn a() {}");
+        assert_eq!(short.byte_len(), 9);
+        assert_eq!(short.line_start_byte(0), None);
+        assert_eq!(short.line_start_byte(2), None);
+        assert_eq!(short.byte_offset_of_line_column(0, 1), None);
+
+        // Span from a multi-line file fails to map into `short`
+        let longer: proc_macro2::TokenStream = "\n\n\nfn other() {}".parse().unwrap();
+        let later_span = longer.into_iter().next().unwrap().span();
+        assert!(matches!(
+            short.span_from_proc_macro2(later_span),
+            Err(RewriteError::InvalidSpan { .. })
+        ));
+
+        // Invalid UTF-8 and missing file via load_confined / write_spliced_confined
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("bad.rs"), [0xff_u8, 0xfe]).unwrap();
+        assert!(matches!(
+            SourceFile::load_confined(ws.path(), rel("bad.rs")),
+            Err(RewriteError::InvalidUtf8)
+        ));
+        assert!(matches!(
+            SourceFile::load_confined(ws.path(), rel("missing.rs")),
+            Err(RewriteError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotFound { .. }
+            )))
+        ));
+
+        let src = SourceFile::from_text(rel("src/lib.rs"), "pub fn ok() {}\n".to_owned()).unwrap();
+        let missing_scratch = ws.path().join("no-such-scratch");
+        assert!(matches!(
+            src.write_spliced_confined(&missing_scratch, &[], None),
+            Err(RewriteError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotFound { .. }
+            )))
+        ));
+
+        assert!(matches!(
+            containment_err(PathContainmentError::Io {
+                path: "src/lib.rs".to_owned(),
+                kind: io::ErrorKind::PermissionDenied,
+            }),
+            RewriteError::SourceIo {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(matches!(
+            bounded_err(
+                &rel("src/lib.rs"),
+                ReadBoundedError::Io {
+                    kind: io::ErrorKind::BrokenPipe,
+                }
+            ),
+            RewriteError::SourceIo {
+                kind: io::ErrorKind::BrokenPipe,
+                ..
+            }
+        ));
+
+        let huge_rep = "x".repeat(MAX_SOURCE_FILE_BYTES + 1);
+        assert!(matches!(
+            splice_line_preserving("a", &[edit(0, 1, &huge_rep)]),
+            Err(RewriteError::SourceTooLarge { limit_bytes }) if limit_bytes == MAX_SOURCE_FILE_BYTES
         ));
     }
 

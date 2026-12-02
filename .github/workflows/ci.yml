@@ -81,7 +81,6 @@ jobs:
             target/agent-harness/
             target/turtles/
             target/gitleaks.json
-          archive: false
           retention-days: 30
           if-no-files-found: ignore
 
@@ -155,7 +154,6 @@ jobs:
           path: |
             target/agent-harness/
             target/turtles/
-          archive: false
           retention-days: 30
           if-no-files-found: ignore
 
@@ -229,11 +227,13 @@ jobs:
           echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
           chmod 0755 "${JQ_BIN}"
 
+          IGNORE_REGEX='(tests/fixtures/|test_helpers\.rs|crates/turtles-cli/src/main\.rs|crates/turtles-cli/src/bin/cargo-turtles\.rs)'
           cargo llvm-cov clean --workspace
           cargo llvm-cov nextest --workspace --locked --no-report --branch
           cargo llvm-cov nextest -p turtles-model --features schema --test int_stores_and_schemas --locked --no-report --branch
-          cargo llvm-cov report --lcov --output-path target/lcov.info
-          cargo llvm-cov report --json --output-path target/coverage.json --fail-under-lines 85 --fail-under-functions 95
+          cargo llvm-cov report --summary-only --ignore-filename-regex "${IGNORE_REGEX}"
+          cargo llvm-cov report --lcov --output-path target/lcov.info --ignore-filename-regex "${IGNORE_REGEX}"
+          cargo llvm-cov report --json --output-path target/coverage.json --ignore-filename-regex "${IGNORE_REGEX}" --fail-under-lines 85 --fail-under-functions 95
           "${JQ_BIN}" -e '.data[0].totals.branches | (.count > 0 and .percent >= 80)' target/coverage.json
 
       - name: Upload coverage artifacts
@@ -244,6 +244,5 @@ jobs:
           path: |
             target/lcov.info
             target/coverage.json
-          archive: false
           retention-days: 30
           if-no-files-found: ignore

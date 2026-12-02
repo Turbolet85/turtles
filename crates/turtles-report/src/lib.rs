@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -47,22 +48,34 @@ impl From<ReadBoundedError> for ReportError {
     }
 }
 
+fn map_json_parse_err(err: serde_json::Error) -> ReportError {
+    ReportError::Schema(SchemaError::ParseFailed {
+        detail: err.to_string(),
+    })
+}
+
+fn map_io_err(err: std::io::Error) -> ReportError {
+    ReportError::Io {
+        detail: err.kind().to_string(),
+    }
+}
+
+fn map_persist_err(err: tempfile::PathPersistError) -> ReportError {
+    ReportError::Io {
+        detail: err.error.kind().to_string(),
+    }
+}
+
 pub fn read_report_json<R: Read>(reader: R) -> Result<RunReport, ReportError> {
     let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
-    let report: RunReport =
-        serde_json::from_slice(&bytes).map_err(|err| SchemaError::ParseFailed {
-            detail: err.to_string(),
-        })?;
+    let report: RunReport = serde_json::from_slice(&bytes).map_err(map_json_parse_err)?;
     report.validate()?;
     Ok(report)
 }
 
 pub fn read_cache_entry_json<R: Read>(reader: R) -> Result<CacheEntry, ReportError> {
     let bytes = read_bounded(reader, MAX_CACHE_SHARD_BYTES)?;
-    let entry: CacheEntry =
-        serde_json::from_slice(&bytes).map_err(|err| SchemaError::ParseFailed {
-            detail: err.to_string(),
-        })?;
+    let entry: CacheEntry = serde_json::from_slice(&bytes).map_err(map_json_parse_err)?;
     entry.validate()?;
     Ok(entry)
 }
@@ -81,10 +94,7 @@ pub fn read_outcomes_jsonl<R: Read>(reader: R) -> Result<Vec<OutcomeRecord>, Rep
                 limit_bytes: MAX_NDJSON_LINE_BYTES,
             });
         }
-        let record: OutcomeRecord =
-            serde_json::from_slice(line).map_err(|err| SchemaError::ParseFailed {
-                detail: err.to_string(),
-            })?;
+        let record: OutcomeRecord = serde_json::from_slice(line).map_err(map_json_parse_err)?;
         record.validate()?;
         records.push(record);
     }
@@ -99,42 +109,36 @@ pub fn write_atomic_in_confined_dir(
 ) -> Result<PathBuf, ReportError> {
     let (parent_dir, file_name) = validate_parent_no_symlink_components(workspace_root, rel_path)?;
 
-    let mut temp = NamedTempFile::new_in(&parent_dir).map_err(|err| ReportError::Io {
-        detail: err.kind().to_string(),
-    })?;
-    temp.as_file_mut()
-        .write_all(bytes)
-        .map_err(|err| ReportError::Io {
-            detail: err.kind().to_string(),
-        })?;
-    temp.as_file_mut()
-        .sync_all()
-        .map_err(|err| ReportError::Io {
-            detail: err.kind().to_string(),
-        })?;
+    let mut temp = NamedTempFile::new_in(&parent_dir).map_err(map_io_err)?;
+    temp.as_file_mut().write_all(bytes).map_err(map_io_err)?;
+    temp.as_file_mut().sync_all().map_err(map_io_err)?;
 
     // Explicitly close the file handle before persisting for cross-platform atomic replacement.
     let temp_path = temp.into_temp_path();
     let final_path = parent_dir.join(&file_name);
-    temp_path
-        .persist(&final_path)
-        .map_err(|err| ReportError::Io {
-            detail: err.error.kind().to_string(),
-        })?;
+    temp_path.persist(&final_path).map_err(map_persist_err)?;
 
     Ok(final_path)
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    use std::io;
 
-    use super::{ReportError, read_outcomes_jsonl, read_report_json, write_atomic_in_confined_dir};
+    use tempfile::NamedTempFile;
+
+    use super::{
+        ReportError, map_io_err, map_persist_err, read_cache_entry_json, read_outcomes_jsonl,
+        read_report_json, write_atomic_in_confined_dir,
+    };
     use turtles_model::{
-        BaselineSummary, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
-        MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord, PathContainmentError, Rfc3339Utc,
-        RunReport, RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipCategory,
-        SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath,
+        BaselineSummary, CacheEntry, CacheKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
+        Fingerprint, MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord, PathContainmentError,
+        ReadBoundedError, Rfc3339Utc, RunReport, RunScope, SchemaError, ScoreSeriesBreak,
+        ScoreSeriesBreakReason, SkipCategory, SkipsByCategory, Verdict, VerdictSummary,
+        WorkspaceRelPath,
     };
 
     #[test]
@@ -335,6 +339,104 @@ mod tests {
         assert!(matches!(
             read_report_json(invalid_same_ids_json.as_bytes()),
             Err(ReportError::Schema(SchemaError::InvariantViolation { .. }))
+        ));
+    }
+
+    #[test]
+    fn cache_entry_reader_read_bounded_conversions_and_io_error_paths() {
+        let valid_entry = CacheEntry {
+            schema_version: 1,
+            cache_key: CacheKey::try_from("a".repeat(64)).unwrap(),
+            fingerprint: Fingerprint::try_from("b".repeat(64)).unwrap(),
+            verdict: Verdict::Caught,
+            recorded_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
+            killing_test: None,
+        };
+        let encoded = serde_json::to_string(&valid_entry).unwrap();
+        assert_eq!(
+            read_cache_entry_json(encoded.as_bytes()).unwrap(),
+            valid_entry
+        );
+
+        assert!(matches!(
+            read_cache_entry_json(b"{bad".as_slice()),
+            Err(ReportError::Schema(SchemaError::ParseFailed { .. }))
+        ));
+
+        let bad_ver = serde_json::to_string(&CacheEntry {
+            schema_version: 9,
+            ..valid_entry.clone()
+        })
+        .unwrap();
+        assert!(matches!(
+            read_cache_entry_json(bad_ver.as_bytes()),
+            Err(ReportError::Schema(
+                SchemaError::UnsupportedSchemaVersion { .. }
+            ))
+        ));
+
+        let uncacheable = serde_json::to_string(&CacheEntry {
+            verdict: Verdict::Timeout,
+            ..valid_entry
+        })
+        .unwrap();
+        assert!(matches!(
+            read_cache_entry_json(uncacheable.as_bytes()),
+            Err(ReportError::Schema(SchemaError::InvariantViolation { .. }))
+        ));
+
+        // Malformed NDJSON line + CRLF empty lines
+        assert!(matches!(
+            read_outcomes_jsonl(b"\r\n{malformed}\r\n".as_slice()),
+            Err(ReportError::Schema(SchemaError::ParseFailed { .. }))
+        ));
+
+        // ReportError::from(ReadBoundedError) across all 3 variants + clean() Display + exit_code()
+        let too_large = ReportError::from(ReadBoundedError::LimitExceeded { limit_bytes: 32 });
+        assert!(matches!(
+            too_large,
+            ReportError::InputTooLarge { limit_bytes: 32 }
+        ));
+        assert_eq!(too_large.exit_code(), ExitCode::InternalOrUsageError);
+
+        let bad_utf8 = ReportError::from(ReadBoundedError::InvalidUtf8);
+        assert!(matches!(
+            bad_utf8,
+            ReportError::Schema(SchemaError::InvalidUtf8)
+        ));
+
+        let io_converted = ReportError::from(ReadBoundedError::Io {
+            kind: io::ErrorKind::BrokenPipe,
+        });
+        assert!(matches!(io_converted, ReportError::Io { .. }));
+
+        let dirty_io = ReportError::Io {
+            detail: "\x1b[31mdisk full\x1b[0m".to_owned(),
+        };
+        assert_eq!(dirty_io.to_string(), "report I/O error: disk full");
+        assert!(!dirty_io.to_string().contains('\x1b'));
+
+        let mapped_io = map_io_err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+        assert!(matches!(mapped_io, ReportError::Io { .. }));
+
+        // Persist onto an existing directory triggers PathPersistError cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("target_dir");
+        fs::create_dir(&subdir).unwrap();
+        let temp = NamedTempFile::new_in(dir.path()).unwrap();
+        let persist_err = temp.into_temp_path().persist(&subdir).unwrap_err();
+        assert!(matches!(
+            map_persist_err(persist_err),
+            ReportError::Io { .. }
+        ));
+
+        // Missing parent directory fails closed via PathContainment
+        let missing_rel = WorkspaceRelPath::try_from("no-such-dir/report.json").unwrap();
+        assert!(matches!(
+            write_atomic_in_confined_dir(dir.path(), &missing_rel, b"{}"),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotFound { .. }
+            ))
         ));
     }
 }

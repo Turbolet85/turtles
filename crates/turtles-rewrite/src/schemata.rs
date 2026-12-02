@@ -263,13 +263,18 @@ pub fn plan_file_mutations(
     let owned_config = config.clone();
     let initial_next_id = *next_id;
 
-    let handle = std::thread::Builder::new()
+    let handle = match std::thread::Builder::new()
         .name("turtles-syn-parse".to_owned())
         .stack_size(PARSE_THREAD_STACK_BYTES)
         .spawn(move || -> Result<(RewritePlan, u32), RewriteError> {
-            let file = syn::parse_file(&owned_text).map_err(|err| RewriteError::SyntaxParse {
-                detail: err.to_string(),
-            })?;
+            let file = match syn::parse_file(&owned_text) {
+                Ok(file) => file,
+                Err(err) => {
+                    return Err(RewriteError::SyntaxParse {
+                        detail: err.to_string(),
+                    });
+                }
+            };
             let mut local_next_id = initial_next_id;
             let plan = collect_plan(
                 &file,
@@ -280,14 +285,23 @@ pub fn plan_file_mutations(
                 &mut local_next_id,
             )?;
             Ok((plan, local_next_id))
-        })
-        .map_err(|err| RewriteError::SyntaxParse {
-            detail: format!("failed to spawn parser thread: {}", err.kind()),
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            return Err(RewriteError::SyntaxParse {
+                detail: format!("failed to spawn parser thread: {}", err.kind()),
+            });
+        }
+    };
 
-    let (plan, updated_next_id) = handle.join().map_err(|_| RewriteError::SyntaxParse {
-        detail: "parser worker thread terminated unexpectedly".to_owned(),
-    })??;
+    let (plan, updated_next_id) = match handle.join() {
+        Ok(result) => result?,
+        Err(_) => {
+            return Err(RewriteError::SyntaxParse {
+                detail: "parser worker thread terminated unexpectedly".to_owned(),
+            });
+        }
+    };
     *next_id = updated_next_id;
     Ok(plan)
 }
@@ -897,8 +911,10 @@ fn visit_expr<'a>(
                 skip_breakdown.record(SkipMetricCategory::NonSwitchable);
                 None
             } else {
-                OperatorKind::from_syn_bin_op(&bin.op)
-                    .filter(|kind| !config.registry.replacements(*kind).is_empty())
+                match OperatorKind::from_syn_bin_op(&bin.op) {
+                    Some(kind) if !config.registry.replacements(kind).is_empty() => Some(kind),
+                    _ => None,
+                }
             };
 
             if let Some(kind) = maybe_kind {
@@ -945,8 +961,10 @@ fn visit_expr<'a>(
                 skip_breakdown.record(SkipMetricCategory::NonSwitchable);
                 None
             } else {
-                OperatorKind::from_syn_un_op(&un.op)
-                    .filter(|kind| !config.registry.replacements(*kind).is_empty())
+                match OperatorKind::from_syn_un_op(&un.op) {
+                    Some(kind) if !config.registry.replacements(kind).is_empty() => Some(kind),
+                    _ => None,
+                }
             };
 
             if let Some(kind) = maybe_kind {
@@ -1549,22 +1567,26 @@ fn register_planned_node(
     root_nodes: &mut Vec<usize>,
     parent_stack: &[usize],
 ) -> Result<usize, RewriteError> {
-    let slice = source_text
-        .get(span.start..span.end)
-        .ok_or_else(|| RewriteError::InvalidSpan {
+    let Some(slice) = source_text.get(span.start..span.end) else {
+        return Err(RewriteError::InvalidSpan {
             detail: "expression span is out of bounds".to_owned(),
-        })?;
-    let stream: TokenStream = slice.parse().map_err(|err| RewriteError::SyntaxParse {
-        detail: format!("failed to re-tokenize expression span: {err}"),
-    })?;
+        });
+    };
+    let stream: TokenStream = match slice.parse() {
+        Ok(stream) => stream,
+        Err(err) => {
+            return Err(RewriteError::SyntaxParse {
+                detail: format!("failed to re-tokenize expression span: {err}"),
+            });
+        }
+    };
     let normalized_ast_context = normalize_ast_context(stream);
     let enclosing_item_path = tracker.current_path();
-    let location =
-        line_index
-            .location_of_byte(span.start)
-            .ok_or_else(|| RewriteError::InvalidSpan {
-                detail: "expression start does not map to a valid line/column".to_owned(),
-            })?;
+    let Some(location) = line_index.location_of_byte(span.start) else {
+        return Err(RewriteError::InvalidSpan {
+            detail: "expression start does not map to a valid line/column".to_owned(),
+        });
+    };
 
     let replacements = config.registry.replacements(operator);
     let mut arms = Vec::with_capacity(replacements.len());
@@ -1576,10 +1598,11 @@ fn register_planned_node(
                 max_sites: effective_limit,
             });
         }
-        let id =
-            MutantId::try_from(candidate_raw).map_err(|_| RewriteError::SiteLimitExceeded {
+        let Ok(id) = MutantId::try_from(candidate_raw) else {
+            return Err(RewriteError::SiteLimitExceeded {
                 max_sites: effective_limit,
-            })?;
+            });
+        };
         *next_id = candidate_raw.saturating_add(1);
 
         let site_occurrence_index = occurrences.next_index(
@@ -1838,9 +1861,27 @@ fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(is_test_attr)
 }
 
+fn path_ends_with_test(path: &syn::Path) -> bool {
+    matches!(path.segments.last(), Some(seg) if seg.ident == "test")
+}
+
+fn ignore_nested_meta(_meta: syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
+    Ok(())
+}
+
+fn drain_meta_payload(meta: &syn::meta::ParseNestedMeta<'_>) {
+    if meta.input.peek(syn::Token![=]) {
+        if let Ok(value) = meta.value() {
+            let _ = value.parse::<syn::Expr>();
+        }
+    } else if meta.input.peek(syn::token::Paren) {
+        let _ = meta.parse_nested_meta(ignore_nested_meta);
+    }
+}
+
 fn is_test_attr(attr: &syn::Attribute) -> bool {
     let path = attr.path();
-    if path.segments.last().is_some_and(|seg| seg.ident == "test") {
+    if path_ends_with_test(path) {
         return true;
     }
 
@@ -1859,21 +1900,11 @@ fn is_test_attr(attr: &syn::Attribute) -> bool {
         let mut arg_index = 0usize;
         let mut has_applied_test = false;
         let _ = attr.parse_nested_meta(|meta| {
-            if arg_index > 0
-                && meta
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|seg| seg.ident == "test")
-            {
+            if arg_index > 0 && path_ends_with_test(&meta.path) {
                 has_applied_test = true;
             }
             // Drain any nested list/value so subsequent top-level `cfg_attr` arguments parse cleanly.
-            if meta.input.peek(syn::Token![=]) {
-                let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
-            } else if meta.input.peek(syn::token::Paren) {
-                let _ = meta.parse_nested_meta(|_| Ok(()));
-            }
+            drain_meta_payload(&meta);
             arg_index += 1;
             Ok(())
         });
@@ -1889,7 +1920,7 @@ fn cfg_meta_mentions_test(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
     }
     if meta.path.is_ident("not") {
         // Consume `not(...)` without treating `cfg(not(test))` as a test item.
-        let _ = meta.parse_nested_meta(|_| Ok(()));
+        let _ = meta.parse_nested_meta(ignore_nested_meta);
         return false;
     }
     if meta.path.is_ident("all") || meta.path.is_ident("any") {
@@ -1902,11 +1933,7 @@ fn cfg_meta_mentions_test(meta: &syn::meta::ParseNestedMeta<'_>) -> bool {
         });
         return found;
     }
-    if meta.input.peek(syn::Token![=]) {
-        let _ = meta.value().and_then(|v| v.parse::<syn::Expr>());
-    } else if meta.input.peek(syn::token::Paren) {
-        let _ = meta.parse_nested_meta(|_| Ok(()));
-    }
+    drain_meta_payload(meta);
     false
 }
 
@@ -1957,6 +1984,7 @@ fn expr_has_test_attr(expr: &syn::Expr) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -1971,7 +1999,8 @@ mod tests {
 
     use super::{
         PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS, RewriteConfig, RewriteMetrics,
-        plan_file_mutations, rewrite_file, rewrite_file_with_disabled,
+        const_expr_has_skip_candidate, has_test_attr, plan_file_mutations, rewrite_file,
+        rewrite_file_with_disabled,
     };
     use crate::operators::OperatorKind;
     use crate::{RewriteError, SourceFile};
@@ -2251,6 +2280,268 @@ pub fn repeat_and_let_chain(opt: Option<i32>) -> [i32; 2] {
             }
         }
         assert_eq!(recorded_count, 1);
+    }
+
+    #[test]
+    fn const_expr_has_skip_candidate_covers_all_expr_variants() {
+        let positive_cases = [
+            "1 + 2",
+            "!true",
+            "-1",
+            "true",
+            "mac!()",
+            "0..4",
+            "&raw const X",
+            "const { 1 }",
+            "{ let x = 1 + 2; x }",
+            "{ let Some(x) = y else { panic!() }; x }",
+            "{ mac!(); 1 }",
+            "(1 + 2)",
+            "(1 + 2) as usize",
+            "&(1 + 2)",
+            "s.field_base(1 + 2).x",
+            "arr[1 + 2]",
+            "f(1 + 2)",
+            "[1 + 2]",
+            "[0; 1 + 2]",
+            "(0, 1 + 2)",
+            "if true { 1 } else { 2 }",
+            "if c { 1 + 2 } else { 3 }",
+            "if c { 1 } else { 2 + 3 }",
+            "match x { _ => 1 + 2 }",
+            "S { a: 1 + 2, ..base }",
+            "S { a: 1, ..f(2 + 3) }",
+            "x = 1 + 2",
+            "f(1 + 2)?",
+            "unsafe { 1 + 2 }",
+            "*(&1 + &2)",
+        ];
+        for expr_src in positive_cases {
+            let expr: syn::Expr = syn::parse_str(expr_src).expect(expr_src);
+            assert!(
+                const_expr_has_skip_candidate(&expr),
+                "expected skip candidate for {expr_src}"
+            );
+        }
+
+        let negative_cases = [
+            "42",
+            "N",
+            "{ fn inner() {} let x = 1; x }",
+            "S { a: 1, ..base }",
+            "if c { 1 } else { 2 }",
+            "match x { _ => 1 }",
+            "unsafe { 1 }",
+            "*p",
+        ];
+        for expr_src in negative_cases {
+            let expr: syn::Expr = syn::parse_str(expr_src).expect(expr_src);
+            assert!(
+                !const_expr_has_skip_candidate(&expr),
+                "expected no skip candidate for {expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_attr_detection_handles_cfg_combinators_and_cfg_attr_variants() {
+        let check = |src_item: &str| -> bool {
+            let item: syn::ItemFn = syn::parse_str(src_item).expect(src_item);
+            has_test_attr(&item.attrs)
+        };
+
+        assert!(check("#[test] fn f() {}"));
+        assert!(check("#[core::prelude::v1::test] fn f() {}"));
+        assert!(check("#[cfg(test)] fn f() {}"));
+        assert!(check("#[cfg(all(unix, test))] fn f() {}"));
+        assert!(check("#[cfg(any(feature = \"x\", test))] fn f() {}"));
+        assert!(check("#[cfg_attr(target_os = \"linux\", test)] fn f() {}"));
+        assert!(check("#[cfg_attr(all(unix), test)] fn f() {}"));
+
+        assert!(!check("#[cfg(not(test))] fn f() {}"));
+        assert!(!check("#[cfg(feature = \"x\")] fn f() {}"));
+        assert!(!check("#[cfg(target_os = \"linux\")] fn f() {}"));
+        assert!(!check("#[cfg(custom(nested))] fn f() {}"));
+        assert!(!check("#[cfg_attr(all(unix), allow(dead_code))] fn f() {}"));
+        assert!(!check("#[allow(dead_code)] fn f() {}"));
+    }
+
+    #[test]
+    fn visitor_covers_items_generics_types_patterns_and_control_flow_expressions() {
+        let code = r#"
+#[cfg(test)]
+use std::fmt;
+#[cfg(test)]
+extern crate core as core_test;
+#[cfg(test)]
+extern "C" {}
+
+mod inner_mod {
+    #[cfg(test)]
+    const SKIP_C: i32 = 1;
+    #[cfg(test)]
+    static SKIP_S: i32 = 1;
+    #[cfg(test)]
+    macro_rules_call!();
+    #[cfg(test)]
+    struct SkipStruct;
+    #[cfg(test)]
+    enum SkipEnum { A }
+    #[cfg(test)]
+    union SkipUnion { a: u8 }
+    #[cfg(test)]
+    type SkipTy = u8;
+    #[cfg(test)]
+    trait SkipTr {}
+    #[cfg(test)]
+    impl SkipStruct {}
+
+    pub struct Holder<'a, T: Clone = [u8; 1 + 1], const N: usize = { 2 + 2 }>
+    where
+        T: Iterator<Item = [u8; 1 + 1]>,
+    {
+        pub data: &'a [T; 1 + 1],
+        #[cfg(test)]
+        pub test_only: u8,
+    }
+
+    pub enum Choice {
+        A([u8; 1 + 1]),
+        B = 1 + 2,
+        #[cfg(test)]
+        TestVar,
+        C {
+            #[cfg(test)]
+            ignored: u8,
+            kept: *const [u8; 1 + 1],
+        },
+    }
+
+    pub union RawU {
+        pub a: [u8; 1 + 1],
+        #[cfg(test)]
+        pub b: u8,
+    }
+
+    pub type FnAlias = fn([u8; 1 + 1]) -> ([u8; 2 + 2], (u8,), !, *mut u8, dyn Iterator<Item = u8>);
+    pub type MacTy = my_ty_mac!();
+    pub type AssocBound<T> = <T as TraitWithAssoc<Item: Clone, K = { 1 + 1 }>>::Assoc;
+
+    pub trait SuperTr: Clone + Fn([u8; 1 + 1]) -> [u8; 2 + 2] {
+        #[cfg(test)]
+        fn skipped_method(&self);
+        #[cfg(test)]
+        const SKIP_CONST: u8 = 1;
+        #[cfg(test)]
+        type SkipAssoc;
+        #[cfg(test)]
+        skipped_trait_mac!();
+
+        type Assoc: Clone = [u8; 1 + 1];
+        const DEF: i32 = 1 + 2;
+        fn abstract_sig(self: Box<Self>, x: impl Clone) -> i32;
+        trait_mac!();
+    }
+
+    impl SuperTr for u8 {
+        #[cfg(test)]
+        fn skipped_impl_fn(&self) {}
+        #[cfg(test)]
+        const SKIP_IMPL_CONST: u8 = 1;
+        #[cfg(test)]
+        type SkipImplTy = u8;
+        #[cfg(test)]
+        skipped_impl_mac!();
+
+        type Assoc = [u8; 1 + 1];
+        const DEF: i32 = 1 + 2;
+        fn abstract_sig(self: Box<Self>, _x: impl Clone) -> i32 {
+            1 + 2
+        }
+        impl_mac!();
+    }
+
+    pub fn rich_control_flow(
+        items: &[i32],
+        opt: Option<i32>,
+        mut acc: i32,
+        pair: (i32, i32),
+    ) -> i32 {
+        #[cfg(test)]
+        let _ignored_local = 1 + 2;
+        let Some(seed) = opt else {
+            return acc + 1;
+        };
+        let arr = [seed + 1, 2];
+        let idx_val = arr[0 + 1];
+        acc = idx_val + pair.0;
+        let _tuple = (acc + 1, (acc + 2));
+        let _cast = (acc + 1) as i64;
+        let _ref = &(acc + 1);
+        let _raw = &raw const acc;
+        let _closure = |(a, b): (i32, i32)| -> i32 { a + b };
+        let _m = items.iter().collect::<Vec<&i32>>();
+        let _q = <i32 as Clone>::clone(&acc);
+        let _st = DemoStruct {
+            a: acc + 1,
+            #[cfg(test)]
+            b: 1 + 2,
+            ..base_struct(acc + 2)
+        };
+        for x in 0..(acc + 1) {
+            acc += x;
+        }
+        while acc > 10 {
+            acc -= 1;
+            break;
+        }
+        let looped = loop {
+            if acc == 0 {
+                continue;
+            }
+            break acc + 1;
+        };
+        let _matched = match looped {
+            #[cfg(test)]
+            0 => 99 + 1,
+            true_or_neg @ (-1 | -2..=0) if true_or_neg > 0 => true_or_neg + 1,
+            pat_mac!() => 0,
+            const { 1 + 1 } => 2,
+            other => other + 1,
+        };
+        let _pat_forms = |(&r, [a, ..], DemoStruct { a: sa, #[cfg(test)] b: _sb, .. }, TupleS(ts), (p)): (&i32, [i32; 2], DemoStruct, TupleS, (i32,))| {
+            r + a + sa + ts + p
+        };
+        let _lit_pats = match (true, -1.5_f64) {
+            (true, -1.5) => 1 + 1,
+            _ => 0,
+        };
+        #[cfg(test)]
+        {
+            let _ = 1 + 2;
+        }
+        stmt_mac!();
+        #[cfg(test)]
+        skipped_stmt_mac!();
+        let _fut = async { fallible(acc + 1).await? };
+        _matched
+    }
+}
+"#;
+        let source = src(code);
+        let cfg = RewriteConfig::new("demo");
+        let mut next_id = 0;
+        let out = rewrite_file(&source, &cfg, &mut next_id, None).unwrap();
+        assert_eq!(out.plan.file().as_str(), "src/lib.rs");
+        assert!(!out.sites().is_empty());
+        assert!(out.excluded_test_items() > 0);
+        assert!(out.skips().const_context > 0);
+        assert!(out.skips().array_length > 0);
+        assert!(out.skips().pattern > 0);
+        assert!(out.skips().match_guard > 0);
+        assert!(out.skips().macro_invocation > 0);
+        assert!(out.skips().non_switchable_operator > 0);
+        assert!(next_id > 1);
     }
 
     proptest! {

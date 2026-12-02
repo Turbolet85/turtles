@@ -41,12 +41,16 @@ pub struct ProjectConfig {
     pub shard: Option<ShardSpec>,
 }
 
+fn map_toml_parse_err(err: toml::de::Error) -> ConfigError {
+    ConfigError::ParseFailed {
+        detail: err.to_string(),
+    }
+}
+
 impl ProjectConfig {
     pub fn from_toml_reader<R: Read>(reader: R) -> Result<Self, ConfigError> {
         let text = read_bounded_utf8(reader, MAX_CONFIG_BYTES)?;
-        let config: Self = toml::from_str(&text).map_err(|err| ConfigError::ParseFailed {
-            detail: err.to_string(),
-        })?;
+        let config: Self = toml::from_str(&text).map_err(map_toml_parse_err)?;
         config.validate()?;
         Ok(config)
     }
@@ -195,9 +199,7 @@ pub struct EquivalentEntry {
 impl EquivalentsLedger {
     pub fn from_toml_reader<R: Read>(reader: R) -> Result<Self, ConfigError> {
         let text = read_bounded_utf8(reader, MAX_EQUIVALENTS_BYTES)?;
-        let ledger: Self = toml::from_str(&text).map_err(|err| ConfigError::ParseFailed {
-            detail: err.to_string(),
-        })?;
+        let ledger: Self = toml::from_str(&text).map_err(map_toml_parse_err)?;
         ledger.validate()?;
         Ok(ledger)
     }

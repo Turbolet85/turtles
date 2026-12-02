@@ -157,12 +157,16 @@ impl TurtlesError {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::io;
+
     use super::{
         BaselineFailureError, CacheCorruptError, ConfigError, DeclinedError, FlakyBaselineError,
         PathContainmentError, SchemaError, TimeoutError, TurtlesError, UnviableBuildError,
     };
     use crate::enums::ExitCode;
+    use crate::limits::ReadBoundedError;
 
     #[test]
     fn error_display_sanitizes_ansi_and_maps_exit_codes() {
@@ -233,5 +237,42 @@ mod tests {
             .exit_code(),
             ExitCode::Timeout
         );
+    }
+
+    #[test]
+    fn schema_and_config_errors_convert_all_read_bounded_variants() {
+        assert!(matches!(
+            SchemaError::from(ReadBoundedError::LimitExceeded { limit_bytes: 128 }),
+            SchemaError::InputTooLarge { limit_bytes: 128 }
+        ));
+        assert!(matches!(
+            SchemaError::from(ReadBoundedError::InvalidUtf8),
+            SchemaError::InvalidUtf8
+        ));
+        assert!(matches!(
+            SchemaError::from(ReadBoundedError::Io {
+                kind: io::ErrorKind::BrokenPipe,
+            }),
+            SchemaError::Io {
+                kind: io::ErrorKind::BrokenPipe,
+            }
+        ));
+
+        assert!(matches!(
+            ConfigError::from(ReadBoundedError::LimitExceeded { limit_bytes: 64 }),
+            ConfigError::InputTooLarge { limit_bytes: 64 }
+        ));
+        assert!(matches!(
+            ConfigError::from(ReadBoundedError::InvalidUtf8),
+            ConfigError::InvalidUtf8
+        ));
+        assert!(matches!(
+            ConfigError::from(ReadBoundedError::Io {
+                kind: io::ErrorKind::UnexpectedEof,
+            }),
+            ConfigError::Io {
+                kind: io::ErrorKind::UnexpectedEof,
+            }
+        ));
     }
 }

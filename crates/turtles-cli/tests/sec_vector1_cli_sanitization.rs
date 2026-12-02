@@ -6,9 +6,10 @@ use predicates::prelude::*;
 use turtles_cli::map_error_to_exit_code;
 use turtles_exec::ExecError;
 use turtles_model::{
-    BaselineFailureError, CacheCorruptError, ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES,
-    DeclinedError, ExitCode, FlakyBaselineError, MAX_CONFIG_BYTES, PathContainmentError,
-    SchemaError, TimeoutError, TurtlesError, UnviableBuildError,
+    BaselineFailureError, BaselineSummary, CacheCorruptError, ConfigError,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, DeclinedError, ExcludedTargetsSummary, ExecutionMode, ExitCode,
+    FlakyBaselineError, MAX_CONFIG_BYTES, PathContainmentError, Rfc3339Utc, RunReport, RunScope,
+    SchemaError, SkipsByCategory, TimeoutError, TurtlesError, UnviableBuildError, VerdictSummary,
 };
 use turtles_report::ReportError;
 use turtles_rewrite::RewriteError;
@@ -395,4 +396,146 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
     for (err, expected) in error_cases {
         assert_eq!(map_error_to_exit_code(&err), expected);
     }
+}
+
+#[test]
+fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let valid_fp = "a".repeat(64);
+
+    // 1. `equivalent mark` with valid fingerprint (quiet mode keeps stderr strictly single-line;
+    // default verbosity emits sanitized Stage-1 INFO + error lines)
+    let mark_out = turtles_bin()
+        .current_dir(dir.path())
+        .args([
+            "-q",
+            "equivalent",
+            "mark",
+            "--fingerprint",
+            &valid_fp,
+            "--reason",
+            "provably equivalent",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(mark_out.status.code(), Some(1));
+    assert!(mark_out.stdout.is_empty());
+    assert_clean_sanitized_stderr(&mark_out.stderr);
+    assert!(
+        std::str::from_utf8(&mark_out.stderr)
+            .unwrap()
+            .contains("equivalent mark")
+    );
+
+    // `equivalent mark` with invalid fingerprint
+    let bad_mark = turtles_bin()
+        .current_dir(dir.path())
+        .args([
+            "equivalent",
+            "mark",
+            "--fingerprint",
+            "not-a-valid-hex-digest",
+            "--reason",
+            "bad",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_mark.status.code(), Some(1));
+    assert!(bad_mark.stdout.is_empty());
+    assert_clean_sanitized_stderr(&bad_mark.stderr);
+
+    // 2. `equivalent prune` without ledger and with valid ledger
+    let prune_out = turtles_bin()
+        .current_dir(dir.path())
+        .args(["-q", "equivalent", "prune", "--max-iterations", "4"])
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(prune_out.status.code(), Some(1));
+    assert!(prune_out.stdout.is_empty());
+    assert_clean_sanitized_stderr(&prune_out.stderr);
+    assert!(
+        std::str::from_utf8(&prune_out.stderr)
+            .unwrap()
+            .contains("equivalent prune")
+    );
+
+    fs::create_dir_all(dir.path().join(".turtles")).unwrap();
+    fs::write(
+        dir.path().join(".turtles/equivalents.toml"),
+        format!(
+            "schema_version = 1\n\n[[entries]]\nfingerprint = \"{valid_fp}\"\nreason = \"dead code\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    let prune_with_ledger = turtles_bin()
+        .current_dir(dir.path())
+        .args(["-q", "equivalent", "prune"])
+        .output()
+        .unwrap();
+    assert_eq!(prune_with_ledger.status.code(), Some(1));
+    assert!(prune_with_ledger.stdout.is_empty());
+    assert_clean_sanitized_stderr(&prune_with_ledger.stderr);
+
+    // 3. `merge` with valid report input + explicit output and invalid report input
+    let report = RunReport {
+        schema_version: 1,
+        generated_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            passed: true,
+            duration_ms: 10,
+            tests_run: 2,
+            flaky_excluded: vec![],
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            packages: vec!["demo".to_owned()],
+            diff_scoped: false,
+        },
+        verdicts: VerdictSummary::default(),
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        score_series_break: None,
+    };
+    fs::write(
+        dir.path().join("shard-1.json"),
+        report.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+
+    let merge_out = turtles_bin()
+        .current_dir(dir.path())
+        .args([
+            "-q",
+            "merge",
+            "--input",
+            "shard-1.json",
+            "--output",
+            "out/merged.json",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(merge_out.status.code(), Some(1));
+    assert!(merge_out.stdout.is_empty());
+    assert_clean_sanitized_stderr(&merge_out.stderr);
+    assert!(
+        std::str::from_utf8(&merge_out.stderr)
+            .unwrap()
+            .contains("merge")
+    );
+
+    fs::write(dir.path().join("corrupt.json"), "{not-valid-json").unwrap();
+    let bad_merge = turtles_bin()
+        .current_dir(dir.path())
+        .args(["merge", "--input", "corrupt.json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_merge.status.code(), Some(1));
+    assert!(bad_merge.stdout.is_empty());
+    assert_clean_sanitized_stderr(&bad_merge.stderr);
 }

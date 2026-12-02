@@ -235,6 +235,7 @@ impl TryFrom<u8> for ExitCode {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
         ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,
@@ -387,5 +388,31 @@ mod tests {
         assert!(!Verdict::Declined.is_cacheable());
         assert!(!Verdict::Unviable.is_cacheable());
         assert!(!Verdict::Equivalent.is_cacheable());
+    }
+
+    #[test]
+    fn verdict_exit_code_and_exit_code_conversions_cover_all_variants() {
+        assert_eq!(Verdict::Caught.exit_code(), ExitCode::Success);
+        assert_eq!(Verdict::Unviable.exit_code(), ExitCode::Success);
+        assert_eq!(Verdict::Equivalent.exit_code(), ExitCode::Success);
+        assert_eq!(Verdict::Declined.exit_code(), ExitCode::Success);
+        assert_eq!(Verdict::Missed.exit_code(), ExitCode::MissedMutant);
+        assert_eq!(Verdict::NoCoverage.exit_code(), ExitCode::MissedMutant);
+        assert_eq!(Verdict::Timeout.exit_code(), ExitCode::Timeout);
+
+        for (code, expected_i32) in [
+            (ExitCode::Success, 0),
+            (ExitCode::InternalOrUsageError, 1),
+            (ExitCode::MissedMutant, 2),
+            (ExitCode::Timeout, 3),
+            (ExitCode::BaselineFailure, 4),
+            (ExitCode::UnviableBuild, 5),
+        ] {
+            assert_eq!(code.as_i32(), expected_i32);
+            assert_eq!(u8::from(code), expected_i32 as u8);
+            assert_eq!(ExitCode::try_from(expected_i32 as u8), Ok(code));
+            let _ = code.to_process_exit_code();
+        }
+        assert!(ExitCode::try_from(6).is_err());
     }
 }

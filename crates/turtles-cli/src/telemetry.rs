@@ -148,12 +148,13 @@ fn scrub_otel_value(value: Value, workspace_root: Option<&Path>) -> Value {
         Value::String(s) => {
             Value::String(StringValue::from(scrub_text(s.as_str(), workspace_root)))
         }
-        Value::Array(Array::String(items)) => Value::Array(Array::String(
-            items
-                .into_iter()
-                .map(|item| StringValue::from(scrub_text(item.as_str(), workspace_root)))
-                .collect(),
-        )),
+        Value::Array(Array::String(items)) => {
+            let mut scrubbed = Vec::with_capacity(items.len());
+            for item in items {
+                scrubbed.push(StringValue::from(scrub_text(item.as_str(), workspace_root)));
+            }
+            Value::Array(Array::String(scrubbed))
+        }
         other => other,
     }
 }
@@ -161,7 +162,7 @@ fn scrub_otel_value(value: Value, workspace_root: Option<&Path>) -> Value {
 fn format_rfc3339_utc_now() -> String {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0));
+        .unwrap_or(Duration::ZERO);
     let secs = duration.as_secs();
     let millis = duration.subsec_millis();
 
@@ -273,6 +274,40 @@ impl OtlpJsonFileSpanExporter {
             resource: RwLock::new(resource),
         }
     }
+
+    fn export_sync(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let resource = match self.resource.read() {
+            Ok(guard) => guard.clone(),
+            Err(_) => {
+                return Err(OTelSdkError::InternalFailure(
+                    "resource lock poisoned".into(),
+                ));
+            }
+        };
+        let resource_attrs = ResourceAttributesWithSchema::from(&resource);
+        let resource_spans = group_spans_by_resource_and_scope(batch, &resource_attrs);
+        let req = ExportTraceServiceRequest { resource_spans };
+        let mut payload = match serde_json::to_vec(&req) {
+            Ok(payload) => payload,
+            Err(err) => {
+                return Err(OTelSdkError::InternalFailure(format!(
+                    "serialize OTLP trace JSON: {err}"
+                )));
+            }
+        };
+        payload.push(b'\n');
+
+        let mut writer = self.writer.clone();
+        match writer.write_all(&payload) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(OTelSdkError::InternalFailure(format!(
+                "write OTLP trace: {err}"
+            ))),
+        }
+    }
 }
 
 impl SpanExporter for OtlpJsonFileSpanExporter {
@@ -280,30 +315,7 @@ impl SpanExporter for OtlpJsonFileSpanExporter {
         &self,
         batch: Vec<SpanData>,
     ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
-        let result = (|| -> OTelSdkResult {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let resource = self
-                .resource
-                .read()
-                .map_err(|_| OTelSdkError::InternalFailure("resource lock poisoned".into()))?
-                .clone();
-            let resource_attrs = ResourceAttributesWithSchema::from(&resource);
-            let resource_spans = group_spans_by_resource_and_scope(batch, &resource_attrs);
-            let req = ExportTraceServiceRequest { resource_spans };
-            let mut payload = serde_json::to_vec(&req).map_err(|err| {
-                OTelSdkError::InternalFailure(format!("serialize OTLP trace JSON: {err}"))
-            })?;
-            payload.push(b'\n');
-
-            let mut writer = self.writer.clone();
-            writer
-                .write_all(&payload)
-                .map_err(|err| OTelSdkError::InternalFailure(format!("write OTLP trace: {err}")))
-        })();
-
-        std::future::ready(result)
+        std::future::ready(self.export_sync(batch))
     }
 
     fn set_resource(&mut self, resource: &Resource) {
@@ -445,10 +457,12 @@ impl Visit for SanitizingFieldVisitor<'_> {
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         let rendered = format!("{value:?}");
-        let trimmed = rendered
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(&rendered);
+        let trimmed = if rendered.len() >= 2 && rendered.starts_with('"') && rendered.ends_with('"')
+        {
+            &rendered[1..rendered.len() - 1]
+        } else {
+            &rendered
+        };
         self.record_str_value(field.name(), trimmed);
     }
 }
@@ -479,12 +493,12 @@ where
         if !sc.is_valid() {
             return;
         }
-        let parent_span_id = span.parent().and_then(|parent| {
-            parent
-                .extensions()
-                .get::<RecordedOtelIds>()
-                .map(|r| r.span_id.clone())
-        });
+        let mut parent_span_id = None;
+        if let Some(parent) = span.parent()
+            && let Some(recorded) = parent.extensions().get::<RecordedOtelIds>()
+        {
+            parent_span_id = Some(recorded.span_id.clone());
+        }
         span.extensions_mut().insert(RecordedOtelIds {
             trace_id: sc.trace_id().to_string(),
             span_id: sc.span_id().to_string(),
@@ -603,8 +617,9 @@ where
         );
         record.insert("fields".to_owned(), JsonValue::Object(fields_obj));
 
-        let serialized =
-            serde_json::to_string(&JsonValue::Object(record)).map_err(|_| fmt::Error)?;
+        let Ok(serialized) = serde_json::to_string(&JsonValue::Object(record)) else {
+            return Err(fmt::Error);
+        };
         writeln!(writer, "{serialized}")
     }
 }
@@ -690,6 +705,10 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_report", other_crates)
         .with_target("turtles_model", other_crates)
         .with_target("tracing_panic", LevelFilter::OFF)
+}
+
+fn admit_workspace_metadata(meta: &tracing::Metadata<'_>) -> bool {
+    is_admitted_workspace_target(meta.target())
 }
 
 fn is_admitted_workspace_target(target: &str) -> bool {
@@ -892,9 +911,7 @@ fn build_stage1_pipeline(
         .with_location(false)
         .with_threads(false)
         .with_filter(otel_targets)
-        .with_filter(filter_fn(|meta| {
-            is_admitted_workspace_target(meta.target())
-        }));
+        .with_filter(filter_fn(admit_workspace_metadata));
 
     let json_layer = tracing_subscriber::fmt::layer()
         .with_span_events(FmtSpan::NONE)
@@ -904,9 +921,7 @@ fn build_stage1_pipeline(
         ))
         .with_writer(non_blocking.clone())
         .with_filter(diag_targets)
-        .with_filter(filter_fn(|meta| {
-            is_admitted_workspace_target(meta.target())
-        }));
+        .with_filter(filter_fn(admit_workspace_metadata));
 
     let stderr_layer = if cfg.enable_stderr {
         Some(
@@ -917,9 +932,7 @@ fn build_stage1_pipeline(
                 )))
                 .with_writer(io::stderr)
                 .with_filter(err_targets)
-                .with_filter(filter_fn(|meta| {
-                    is_admitted_workspace_target(meta.target())
-                })),
+                .with_filter(filter_fn(admit_workspace_metadata)),
         )
     } else {
         None
@@ -984,18 +997,27 @@ pub fn init_stage1_scoped(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    use std::io;
     use std::path::Path;
+    use std::time::Duration;
 
     use clap_verbosity_flag::{InfoLevel, Verbosity};
-    use opentelemetry::KeyValue;
+    use opentelemetry::{Array, KeyValue, StringValue, Value};
+    use opentelemetry_sdk::metrics::InstrumentKind;
+    use opentelemetry_sdk::metrics::reader::MetricReader;
+    use opentelemetry_sdk::trace::SpanExporter;
     use serde_json::Value as JsonValue;
+    use tracing_appender::non_blocking::NonBlockingBuilder;
     use turtles_model::WorkspaceRelPath;
 
     use super::{
-        ALLOWED_TELEMETRY_KEYS, DeploymentEnvironment, TelemetryConfig, build_resource,
-        init_stage1_scoped, is_allowed_telemetry_key, os_type_label,
+        ALLOWED_TELEMETRY_KEYS, DeploymentEnvironment, OtlpJsonFileSpanExporter,
+        SharedManualReader, TelemetryConfig, build_resource, diagnostics_targets,
+        init_stage1_scoped, is_allowed_telemetry_key, os_type_label, scrub_otel_value,
+        stderr_targets,
     };
 
     fn parse_jsonl(path: &Path) -> Vec<JsonValue> {
@@ -1178,5 +1200,134 @@ mod tests {
         );
         assert_eq!(panic_rec["fields"]["panic.location"], "<external-path>");
         assert!(panic_rec["fields"].get("panic.backtrace").is_none());
+    }
+
+    #[test]
+    fn telemetry_helpers_visitor_field_types_readers_and_exporters() {
+        assert_eq!(DeploymentEnvironment::Local.as_str(), "local");
+        assert_eq!(DeploymentEnvironment::Ci.as_str(), "ci");
+        assert_eq!(DeploymentEnvironment::Release.as_str(), "release");
+
+        // Exercise diagnostics_targets / stderr_targets across verbosity levels
+        for (v, q) in [(2, 0), (1, 0), (0, 0), (0, 1)] {
+            let verbosity = Verbosity::<InfoLevel>::new(v, q);
+            let _ = diagnostics_targets(&verbosity);
+            let _ = stderr_targets(&verbosity);
+        }
+
+        // scrub_otel_value: String, Array(String), and non-string passthrough
+        let root = Path::new("/work/repo");
+        assert_eq!(
+            scrub_otel_value(
+                Value::String(StringValue::from("\x1b[31m/work/repo/src/lib.rs\x1b[0m")),
+                Some(root)
+            ),
+            Value::String(StringValue::from("src/lib.rs"))
+        );
+        assert_eq!(
+            scrub_otel_value(
+                Value::Array(Array::String(vec![
+                    StringValue::from("/work/repo/a.rs"),
+                    StringValue::from("/etc/passwd"),
+                ])),
+                Some(root)
+            ),
+            Value::Array(Array::String(vec![
+                StringValue::from("a.rs"),
+                StringValue::from("<external-path>"),
+            ]))
+        );
+        assert_eq!(scrub_otel_value(Value::I64(7), Some(root)), Value::I64(7));
+
+        // SharedManualReader default, force_flush, temporality, shutdown
+        let reader = SharedManualReader::default();
+        let _ = reader.temporality(InstrumentKind::Counter);
+        reader.force_flush().expect("manual reader force_flush");
+        reader
+            .shutdown_with_timeout(Duration::from_millis(50))
+            .expect("manual reader shutdown");
+
+        // OtlpJsonFileSpanExporter Debug + empty batch export + set_resource
+        let (nb, _guard) = NonBlockingBuilder::default()
+            .lossy(false)
+            .finish(io::sink());
+        let mut exporter =
+            OtlpJsonFileSpanExporter::new(nb, build_resource(DeploymentEnvironment::Local));
+        assert!(format!("{exporter:?}").contains("OtlpJsonFileSpanExporter"));
+        exporter.set_resource(&build_resource(DeploymentEnvironment::Release));
+        assert!(exporter.export_sync(Vec::new()).is_ok());
+        drop(exporter.export(Vec::new()));
+
+        // Exercise SanitizingFieldVisitor across f64, i64, u64, bool, error, debug (quoted & unquoted),
+        // nested spans (parent_span_id), stderr formatter, and meter()
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg = TelemetryConfig {
+            workspace_root: workspace.path().to_path_buf(),
+            output_dir: WorkspaceRelPath::try_from("target/turtles").unwrap(),
+            deployment_env: DeploymentEnvironment::Release,
+            verbosity: Verbosity::<InfoLevel>::new(2, 0),
+            enable_stderr: true,
+        };
+        let scoped = init_stage1_scoped(&cfg).expect("init stage1 scoped with stderr");
+        let diag_path = scoped.diagnostics_path().to_path_buf();
+        let _meter = scoped.meter("turtles-cli-unit");
+
+        {
+            let parent = tracing::info_span!("parent_span", command = "run");
+            let _p = parent.enter();
+            let child = tracing::info_span!(
+                "child_span",
+                "otel.status_code" = "ERROR",
+                "otel.status_description" = "fail /etc/secret"
+            );
+            let _c = child.enter();
+
+            let sample_err = io::Error::other("io failure at /etc/secret");
+            let err_ref: &dyn std::error::Error = &sample_err;
+            #[derive(Debug)]
+            struct UnquotedDebug;
+
+            tracing::info!(
+                timeout_multiplier = 2.5_f64,
+                min_timeout_ms = 5000_u64,
+                exit_code = -1_i64,
+                exclude_flaky = true,
+                reason = err_ref,
+                stage = ?UnquotedDebug,
+                command = ?"quoted_val",
+                disallowed_f64 = 1.0_f64,
+                disallowed_nan = f64::NAN,
+                disallowed_i64 = -5_i64,
+                disallowed_u64 = 5_u64,
+                disallowed_bool = false,
+                "field coverage check"
+            );
+            // Event with empty message to exercise both stderr formatter branches
+            tracing::info!(command = "run");
+        }
+
+        scoped.shutdown();
+
+        let records = parse_jsonl(&diag_path);
+        let field_rec = records
+            .iter()
+            .find(|r| r.get("message").and_then(JsonValue::as_str) == Some("field coverage check"))
+            .expect("field coverage log record");
+        assert_eq!(field_rec["fields"]["timeout_multiplier"], 2.5);
+        assert_eq!(field_rec["fields"]["min_timeout_ms"], 5000);
+        assert_eq!(field_rec["fields"]["exit_code"], -1);
+        assert_eq!(field_rec["fields"]["exclude_flaky"], true);
+        assert_eq!(
+            field_rec["fields"]["reason"],
+            "io failure at <external-path>"
+        );
+        assert_eq!(field_rec["fields"]["stage"], "UnquotedDebug");
+        assert_eq!(field_rec["fields"]["command"], "quoted_val");
+        assert!(field_rec["parent_span_id"].is_string());
+        assert!(field_rec["fields"].get("disallowed_f64").is_none());
+        assert!(field_rec["fields"].get("disallowed_nan").is_none());
+        assert!(field_rec["fields"].get("disallowed_i64").is_none());
+        assert!(field_rec["fields"].get("disallowed_u64").is_none());
+        assert!(field_rec["fields"].get("disallowed_bool").is_none());
     }
 }

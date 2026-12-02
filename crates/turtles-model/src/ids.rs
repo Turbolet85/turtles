@@ -518,7 +518,10 @@ fn days_in_month(year: u32, month: u32) -> u32 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::str::FromStr;
+
     use proptest::prelude::*;
     use rstest::rstest;
 
@@ -597,6 +600,63 @@ mod tests {
         assert!(CanonicalTestKey::try_from("pkg::tests::happy_path").is_ok());
         assert!(CanonicalTestKey::try_from("").is_err());
         assert!(CanonicalTestKey::try_from("pkg::tests::bad\x1b[31m").is_err());
+    }
+
+    #[test]
+    fn identifier_accessors_from_str_display_and_conversions_round_trip() {
+        let id = MutantId::from_str("42").expect("valid mutant id");
+        assert_eq!(id.get(), 42);
+        assert_eq!(id.as_non_zero().get(), 42);
+        assert_eq!(u32::from(id), 42);
+        assert_eq!(id.to_string(), "42");
+        assert!(MutantId::from_str("0").is_err());
+        assert!(MutantId::from_str("01").is_err());
+        assert!(MutantId::from_str("abc").is_err());
+
+        let shard = ShardSpec::from_str("2/5").expect("valid shard");
+        assert_eq!(String::from(shard), "2/5");
+        assert_eq!(ShardSpec::try_from("2/5".to_owned()).unwrap(), shard);
+
+        let mult = TimeoutMultiplier::from_str("2.5").expect("valid multiplier");
+        assert_eq!(mult.get(), 2.5);
+        assert_eq!(f64::from(mult), 2.5);
+        assert_eq!(mult.to_string(), "2.5");
+        assert_eq!(TimeoutMultiplier::default().get(), 5.0);
+        assert!(TimeoutMultiplier::from_str("").is_err());
+        assert!(TimeoutMultiplier::from_str(" 2.5").is_err());
+        assert!(TimeoutMultiplier::from_str("nope").is_err());
+        assert!(TimeoutMultiplier::from_str("-1.0").is_err());
+
+        let valid_hex = "0123456789abcdef".repeat(4);
+        let fp = Fingerprint::from_str(&valid_hex).expect("valid fingerprint");
+        assert_eq!(fp.as_str(), valid_hex);
+        assert_eq!(fp.to_string(), valid_hex);
+        assert_eq!(String::from(fp.clone()), valid_hex);
+
+        let ck = CacheKey::from_str(&valid_hex).expect("valid cache key");
+        assert_eq!(ck.as_str(), valid_hex);
+        assert_eq!(ck.to_string(), valid_hex);
+        assert_eq!(String::from(ck.clone()), valid_hex);
+
+        let tk = CanonicalTestKey::from_str("crate::mod::test_fn").expect("valid test key");
+        assert_eq!(tk.as_str(), "crate::mod::test_fn");
+        assert_eq!(tk.to_string(), "crate::mod::test_fn");
+        assert_eq!(String::from(tk.clone()), "crate::mod::test_fn");
+
+        let ts = Rfc3339Utc::from_str("2000-02-29T00:00:00Z").expect("leap century valid");
+        assert_eq!(ts.as_str(), "2000-02-29T00:00:00Z");
+        assert_eq!(ts.to_string(), "2000-02-29T00:00:00Z");
+        assert_eq!(String::from(ts.clone()), "2000-02-29T00:00:00Z");
+        assert!(Rfc3339Utc::from_str("1900-02-29T00:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-30T23:59:59Z").is_ok());
+        assert!(Rfc3339Utc::from_str("2026-04-31T00:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-30T00:00:00X123Z").is_err());
+        assert!(Rfc3339Utc::from_str("abcd-04-30T00:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-ab-30T00:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-abT00:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-30Tab:00:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-30T00:ab:00Z").is_err());
+        assert!(Rfc3339Utc::from_str("2026-04-30T00:00:abZ").is_err());
     }
 
     proptest! {

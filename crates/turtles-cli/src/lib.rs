@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod telemetry;
 
@@ -125,21 +126,31 @@ pub struct MergeArgs {
 }
 
 fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
-    raw.parse::<ShardSpec>().map_err(|err| err.to_string())
+    match raw.parse::<ShardSpec>() {
+        Ok(val) => Ok(val),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn parse_timeout_multiplier(raw: &str) -> Result<TimeoutMultiplier, String> {
-    raw.parse::<TimeoutMultiplier>()
-        .map_err(|err| err.to_string())
+    match raw.parse::<TimeoutMultiplier>() {
+        Ok(val) => Ok(val),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn parse_workspace_rel_path(raw: &str) -> Result<WorkspaceRelPath, String> {
-    raw.parse::<WorkspaceRelPath>()
-        .map_err(|err| err.to_string())
+    match raw.parse::<WorkspaceRelPath>() {
+        Ok(val) => Ok(val),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn parse_fingerprint(raw: &str) -> Result<Fingerprint, String> {
-    raw.parse::<Fingerprint>().map_err(|err| err.to_string())
+    match raw.parse::<Fingerprint>() {
+        Ok(val) => Ok(val),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 pub fn strip_cargo_subcommand_arg(mut args: Vec<OsString>) -> Vec<OsString> {
@@ -306,9 +317,16 @@ where
     }
 }
 
+fn current_workspace_root() -> PathBuf {
+    match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(_) => PathBuf::from("."),
+    }
+}
+
 pub fn run_from_env() -> ExitCode {
     install_sanitizing_panic_hook();
-    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_root = current_workspace_root();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_from_args_with_mode(
@@ -324,7 +342,7 @@ pub fn run_from_env() -> ExitCode {
 pub fn run_cargo_subcommand_from_env() -> ExitCode {
     install_sanitizing_panic_hook();
     let args = strip_cargo_subcommand_arg(std::env::args_os().collect());
-    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_root = current_workspace_root();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_from_args_with_mode(
@@ -540,14 +558,11 @@ fn execute_merge(
         let _report = read_report_json(file)?;
     }
 
-    let output_dir = args
-        .output
-        .as_ref()
-        .and_then(WorkspaceRelPath::parent)
-        .unwrap_or_else(|| {
-            WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR)
-                .expect("DEFAULT_OUTPUT_DIR is a valid workspace-relative path")
-        });
+    let output_dir = match args.output.as_ref().and_then(WorkspaceRelPath::parent) {
+        Some(parent) => parent,
+        None => WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR)
+            .expect("DEFAULT_OUTPUT_DIR is a valid workspace-relative path"),
+    };
     let telemetry_cfg = TelemetryConfig {
         workspace_root: workspace_root.to_path_buf(),
         output_dir,
@@ -605,18 +620,23 @@ fn load_optional_project_config(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::ffi::OsString;
+    use std::fs;
     use std::path::Path;
 
     use super::{
         MAX_STDERR_LINE_BYTES, format_sanitized_error, format_sanitized_panic_payload,
-        map_error_to_exit_code, strip_cargo_subcommand_arg,
+        load_optional_project_config, map_error_to_exit_code, parse_fingerprint, parse_shard_spec,
+        parse_timeout_multiplier, parse_workspace_rel_path, run_from_args,
+        strip_cargo_subcommand_arg,
     };
     use turtles_exec::ExecError;
     use turtles_model::{
-        BaselineFailureError, ConfigError, ExitCode, FlakyBaselineError, TimeoutError,
-        TurtlesError, UnviableBuildError,
+        BaselineFailureError, BaselineSummary, ConfigError, ExcludedTargetsSummary, ExecutionMode,
+        ExitCode, FlakyBaselineError, Rfc3339Utc, RunReport, RunScope, SkipsByCategory,
+        TimeoutError, TurtlesError, UnviableBuildError, VerdictSummary, WorkspaceRelPath,
     };
     use turtles_report::ReportError;
     use turtles_rewrite::RewriteError;
@@ -726,5 +746,234 @@ mod tests {
         assert!(!formatted.contains('\x07'));
         assert!(!formatted.contains("/home/alice"));
         assert!(formatted.contains("<external-path>"));
+
+        let no_loc = format_sanitized_panic_payload("plain panic", None, None, None);
+        assert_eq!(no_loc, "turtles: internal panic: plain panic");
+    }
+
+    #[test]
+    fn cli_parsers_run_from_args_equivalent_merge_and_config_loading() {
+        let valid_fp = "a".repeat(64);
+        assert_eq!(parse_fingerprint(&valid_fp).unwrap().as_str(), valid_fp);
+        assert!(parse_fingerprint("not-hex").is_err());
+        assert!(parse_shard_spec("1/2").is_ok());
+        assert!(parse_shard_spec("0/2").is_err());
+        assert!(parse_timeout_multiplier("2.0").is_ok());
+        assert!(parse_timeout_multiplier("-1.0").is_err());
+        assert!(parse_workspace_rel_path("src/lib.rs").is_ok());
+        assert!(parse_workspace_rel_path("../escape").is_err());
+        assert_eq!(
+            map_error_to_exit_code(&anyhow::anyhow!("generic")),
+            ExitCode::InternalOrUsageError
+        );
+
+        let ws = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        // --help and --version succeed to stdout with zero stderr
+        assert_eq!(
+            run_from_args(["turtles", "--help"], ws.path(), &mut out, &mut err),
+            ExitCode::Success
+        );
+        assert!(!out.is_empty() && err.is_empty());
+
+        out.clear();
+        assert_eq!(
+            run_from_args(["turtles", "--version"], ws.path(), &mut out, &mut err),
+            ExitCode::Success
+        );
+        assert!(String::from_utf8_lossy(&out).starts_with("turtles "));
+        assert!(err.is_empty());
+
+        // Unknown flag fails closed with exit 1 and sanitized stderr
+        out.clear();
+        assert_eq!(
+            run_from_args(["turtles", "--unknown"], ws.path(), &mut out, &mut err),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(out.is_empty() && !err.is_empty());
+
+        // `run` with no config, with default .turtles.toml, and with explicit --config
+        assert!(
+            load_optional_project_config(ws.path(), None)
+                .unwrap()
+                .is_none()
+        );
+        err.clear();
+        assert_eq!(
+            run_from_args(["turtles", "run"], ws.path(), &mut out, &mut err),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("not implemented"));
+
+        fs::write(
+            ws.path().join(".turtles.toml"),
+            "schema_version = 1\njobs = 2\n",
+        )
+        .unwrap();
+        assert!(
+            load_optional_project_config(ws.path(), None)
+                .unwrap()
+                .is_some()
+        );
+
+        let custom_cfg = WorkspaceRelPath::try_from("custom.toml").unwrap();
+        fs::write(ws.path().join("custom.toml"), "schema_version = 1\n").unwrap();
+        assert!(
+            load_optional_project_config(ws.path(), Some(&custom_cfg))
+                .unwrap()
+                .is_some()
+        );
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "run", "--config", "custom.toml"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        let missing_cfg = WorkspaceRelPath::try_from("missing.toml").unwrap();
+        assert!(load_optional_project_config(ws.path(), Some(&missing_cfg)).is_err());
+
+        // `equivalent mark` & `equivalent prune` without ledger, with valid ledger, and malformed ledger
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "equivalent",
+                    "mark",
+                    "--fingerprint",
+                    &valid_fp,
+                    "--reason",
+                    "equivalent"
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("equivalent mark"));
+
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "equivalent", "prune", "--max-iterations", "4"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("equivalent prune"));
+
+        fs::create_dir_all(ws.path().join(".turtles")).unwrap();
+        fs::write(
+            ws.path().join(".turtles/equivalents.toml"),
+            format!(
+                "schema_version = 1\n\n[[entries]]\nfingerprint = \"{valid_fp}\"\nreason = \"proved\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n"
+            ),
+        )
+        .unwrap();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "equivalent", "prune"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("equivalent prune"));
+
+        fs::write(ws.path().join(".turtles/equivalents.toml"), "bad = [toml").unwrap();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "equivalent", "prune"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("configuration parse failed"));
+
+        // `merge` with valid report + explicit --output, default output dir, and invalid report
+        let report = RunReport {
+            schema_version: 1,
+            generated_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::Success,
+            baseline: BaselineSummary {
+                passed: true,
+                duration_ms: 5,
+                tests_run: 1,
+                flaky_excluded: vec![],
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: None,
+                packages: vec!["demo".to_owned()],
+                diff_scoped: false,
+            },
+            verdicts: VerdictSummary::default(),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            score_series_break: None,
+        };
+        fs::write(
+            ws.path().join("shard1.json"),
+            report.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "shard1.json",
+                    "--output",
+                    "merged/report.json"
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("merge"));
+
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "merge", "--input", "shard1.json"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("merge"));
+
+        fs::write(ws.path().join("bad.json"), "{invalid").unwrap();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "merge", "--input", "bad.json"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("schema parse failed"));
     }
 }

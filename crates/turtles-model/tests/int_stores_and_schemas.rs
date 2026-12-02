@@ -4,12 +4,12 @@ use std::io::{Read, Write};
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
     EquivalentsLedger, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
-    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MutantId, OutcomeRecord, PathContainmentError,
-    ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SchemaError,
-    ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput, SkipCategory,
-    SkipsByCategory, TimeoutMultiplier, Verdict, VerdictSummary, WorkspaceRelPath,
-    compute_site_fingerprint, create_confined_dir_all, open_confined_dir, open_confined_readonly,
-    open_confined_truncate_writable, validate_no_symlink_components,
+    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord,
+    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput,
+    SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary,
+    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_dir,
+    open_confined_readonly, open_confined_truncate_writable, validate_no_symlink_components,
 };
 
 #[test]
@@ -478,6 +478,277 @@ fn framed_blake3_hashing_resists_concatenation_collisions() {
         compute_site_fingerprint(&site_a),
         compute_site_fingerprint(&site_b)
     );
+}
+
+#[test]
+fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
+    let mut verdicts = VerdictSummary::default();
+    assert_eq!(verdicts.total(), 0);
+    for v in [
+        Verdict::Caught,
+        Verdict::Missed,
+        Verdict::NoCoverage,
+        Verdict::Timeout,
+        Verdict::Unviable,
+        Verdict::Equivalent,
+        Verdict::Declined,
+    ] {
+        verdicts.record(v);
+    }
+    assert_eq!(verdicts.caught, 1);
+    assert_eq!(verdicts.missed, 1);
+    assert_eq!(verdicts.no_coverage, 1);
+    assert_eq!(verdicts.timeout, 1);
+    assert_eq!(verdicts.unviable, 1);
+    assert_eq!(verdicts.equivalent, 1);
+    assert_eq!(verdicts.declined, 1);
+    assert_eq!(verdicts.total(), 7);
+
+    let mut skips_a = SkipsByCategory::default();
+    let mut skips_b = SkipsByCategory::default();
+    for cat in SkipCategory::ALL {
+        skips_b.increment(cat);
+    }
+    skips_a.merge(&skips_b);
+    assert_eq!(skips_a.total(), 7);
+    for cat in SkipCategory::ALL {
+        assert_eq!(skips_a.get(cat), 1);
+    }
+
+    let mut excl_a = ExcludedTargetsSummary::default();
+    assert!(excl_a.is_empty());
+    let excl_b = ExcludedTargetsSummary {
+        proc_macro: 1,
+        custom_build: 2,
+        test: 3,
+        example: 4,
+        bench: 5,
+        inline_test_items: 6,
+    };
+    excl_a.merge(&excl_b);
+    assert_eq!(excl_a, excl_b);
+    assert!(!excl_a.is_empty());
+
+    let fp = Fingerprint::try_from("d".repeat(64)).unwrap();
+    let ck = CacheKey::try_from("e".repeat(64)).unwrap();
+    let ts = Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap();
+
+    let valid_cache = CacheEntry {
+        schema_version: 1,
+        cache_key: ck.clone(),
+        fingerprint: fp.clone(),
+        verdict: Verdict::Caught,
+        recorded_at: ts.clone(),
+        killing_test: Some(CanonicalTestKey::try_from("pkg::tests::hit").unwrap()),
+    };
+    let cache_json = serde_json::to_string(&valid_cache).unwrap();
+    assert_eq!(
+        CacheEntry::from_json_reader(cache_json.as_bytes()).unwrap(),
+        valid_cache
+    );
+    assert!(matches!(
+        CacheEntry::from_json_reader(b"{not-json".as_slice()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let bad_ver_cache = serde_json::to_string(&CacheEntry {
+        schema_version: 9,
+        ..valid_cache.clone()
+    })
+    .unwrap();
+    assert!(matches!(
+        CacheEntry::from_json_reader(bad_ver_cache.as_bytes()),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "cache_entry",
+            found: 9,
+            expected: 1,
+        })
+    ));
+
+    let uncacheable_json = serde_json::to_string(&CacheEntry {
+        verdict: Verdict::Declined,
+        ..valid_cache
+    })
+    .unwrap();
+    assert!(matches!(
+        CacheEntry::from_json_reader(uncacheable_json.as_bytes()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // OutcomeRecord error branches
+    assert!(matches!(
+        OutcomeRecord::from_json_line(&vec![b' '; MAX_NDJSON_LINE_BYTES + 1]),
+        Err(SchemaError::InputTooLarge { .. })
+    ));
+    assert!(matches!(
+        OutcomeRecord::from_json_line(b"{broken"),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    let bad_line_outcome = OutcomeRecord {
+        schema_version: 1,
+        mutant_id: MutantId::try_from(1).unwrap(),
+        fingerprint: fp.clone(),
+        cache_key: Some(ck),
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 0,
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 1,
+        killing_test: None,
+        cached: false,
+    };
+    assert!(matches!(
+        bad_line_outcome.to_json_line(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let bad_line_json = serde_json::to_string(&bad_line_outcome).unwrap();
+    assert!(matches!(
+        OutcomeRecord::from_json_line(bad_line_json.as_bytes()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let bad_ver_outcome = OutcomeRecord {
+        schema_version: 2,
+        line: 1,
+        ..bad_line_outcome
+    };
+    assert!(matches!(
+        bad_ver_outcome.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "outcomes.jsonl",
+            found: 2,
+            expected: 1,
+        })
+    ));
+
+    // RunReport bad schema version
+    let bad_report = RunReport {
+        schema_version: 99,
+        generated_at: ts,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            passed: true,
+            duration_ms: 1,
+            tests_run: 1,
+            flaky_excluded: vec![],
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            packages: vec![],
+            diff_scoped: false,
+        },
+        verdicts,
+        skips_by_category: skips_a,
+        excluded_targets: excl_a,
+        score_series_break: None,
+    };
+    assert!(matches!(
+        bad_report.to_json_pretty(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "report.json",
+            found: 99,
+            expected: 1,
+        })
+    ));
+
+    // ProjectConfig & EquivalentsLedger confined file + field validation paths
+    let ws = tempfile::tempdir().unwrap();
+    let cfg_path = WorkspaceRelPath::try_from(".turtles.toml").unwrap();
+    fs::write(
+        ws.path().join(".turtles.toml"),
+        "schema_version = 1\nmin_timeout_ms = 6000\nmax_prune_iterations = 4\njobs = 2\n",
+    )
+    .unwrap();
+    let loaded_cfg = ProjectConfig::from_confined_file(ws.path(), &cfg_path).unwrap();
+    assert_eq!(loaded_cfg.jobs, Some(2));
+
+    let cli_override = CliConfigOverrides {
+        cache_dir: Some(WorkspaceRelPath::try_from("custom/cache").unwrap()),
+        output_dir: Some(WorkspaceRelPath::try_from("custom/out").unwrap()),
+        ..CliConfigOverrides::default()
+    };
+    let resolved = ResolvedRunConfig::resolve(Some(&loaded_cfg), &cli_override).unwrap();
+    assert_eq!(resolved.cache_dir.as_str(), "custom/cache");
+    assert_eq!(resolved.output_dir.as_str(), "custom/out");
+
+    for bad_cfg in [
+        "schema_version = 1\nmin_timeout_ms = 0\n",
+        "schema_version = 1\nmax_prune_iterations = 0\n",
+        "schema_version = 1\njobs = 0\n",
+        "schema_version = 1\njobs = 9999\n",
+    ] {
+        assert!(matches!(
+            ProjectConfig::from_toml_reader(bad_cfg.as_bytes()),
+            Err(ConfigError::InvalidField { .. })
+        ));
+    }
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                jobs: Some(0),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField { field: "jobs", .. })
+    ));
+
+    let eq_dir = ws.path().join(".turtles");
+    fs::create_dir(&eq_dir).unwrap();
+    let eq_rel = WorkspaceRelPath::try_from(".turtles/equivalents.toml").unwrap();
+    let eq_toml = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{}\"\nreason = \"proved\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n",
+        fp.as_str()
+    );
+    fs::write(eq_dir.join("equivalents.toml"), &eq_toml).unwrap();
+    let ledger = EquivalentsLedger::from_confined_file(ws.path(), &eq_rel).unwrap();
+    assert_eq!(ledger.entries.len(), 1);
+
+    let missing_eq = WorkspaceRelPath::try_from(".turtles/missing.toml").unwrap();
+    assert!(matches!(
+        EquivalentsLedger::from_confined_file(ws.path(), &missing_eq),
+        Err(TurtlesError::PathContainment(
+            PathContainmentError::NotFound { .. }
+        ))
+    ));
+
+    let bad_ver_eq = "schema_version = 3\n";
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(bad_ver_eq.as_bytes()),
+        Err(ConfigError::UnsupportedSchemaVersion {
+            found: 3,
+            expected: 1,
+        })
+    ));
+    let empty_reason_eq = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{}\"\nreason = \"   \"\nmarked_at = \"2026-12-02T12:00:00Z\"\n",
+        fp.as_str()
+    );
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(empty_reason_eq.as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "entries.reason",
+            ..
+        })
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let outside_eq = outside.path().join("eq.toml");
+        fs::write(&outside_eq, &eq_toml).unwrap();
+        symlink(&outside_eq, eq_dir.join("linked.toml")).unwrap();
+        let link_rel = WorkspaceRelPath::try_from(".turtles/linked.toml").unwrap();
+        assert!(matches!(
+            EquivalentsLedger::from_confined_file(ws.path(), &link_rel),
+            Err(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+    }
 }
 
 #[cfg(feature = "schema")]

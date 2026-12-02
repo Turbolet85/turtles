@@ -60,7 +60,10 @@ pub fn read_bounded_utf8<R: Read>(reader: R, limit: usize) -> Result<String, Rea
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::io::{self, Read};
+
     use super::{ReadBoundedError, read_bounded, read_bounded_utf8};
 
     #[test]
@@ -81,5 +84,24 @@ mod tests {
         let invalid = [0xff_u8, 0xfe, 0xfd];
         let err = read_bounded_utf8(invalid.as_slice(), 16).unwrap_err();
         assert!(matches!(err, ReadBoundedError::InvalidUtf8));
+    }
+
+    #[test]
+    fn read_bounded_maps_io_errors() {
+        struct FailingReader;
+
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            }
+        }
+
+        let err = read_bounded(FailingReader, 16).unwrap_err();
+        assert!(matches!(
+            err,
+            ReadBoundedError::Io {
+                kind: io::ErrorKind::PermissionDenied
+            }
+        ));
     }
 }

@@ -229,6 +229,12 @@ pub struct RunReport {
     pub score_series_break: Option<ScoreSeriesBreak>,
 }
 
+fn map_parse_err(err: serde_json::Error) -> SchemaError {
+    SchemaError::ParseFailed {
+        detail: err.to_string(),
+    }
+}
+
 impl RunReport {
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != REPORT_SCHEMA_VERSION {
@@ -246,19 +252,14 @@ impl RunReport {
 
     pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {
         let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
-        let report: Self =
-            serde_json::from_slice(&bytes).map_err(|err| SchemaError::ParseFailed {
-                detail: err.to_string(),
-            })?;
+        let report: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
         report.validate()?;
         Ok(report)
     }
 
     pub fn to_json_pretty(&self) -> Result<String, SchemaError> {
         self.validate()?;
-        serde_json::to_string_pretty(self).map_err(|err| SchemaError::ParseFailed {
-            detail: err.to_string(),
-        })
+        serde_json::to_string_pretty(self).map_err(map_parse_err)
     }
 }
 
@@ -303,19 +304,14 @@ impl OutcomeRecord {
                 limit_bytes: MAX_NDJSON_LINE_BYTES,
             });
         }
-        let record: Self =
-            serde_json::from_slice(line).map_err(|err| SchemaError::ParseFailed {
-                detail: err.to_string(),
-            })?;
+        let record: Self = serde_json::from_slice(line).map_err(map_parse_err)?;
         record.validate()?;
         Ok(record)
     }
 
     pub fn to_json_line(&self) -> Result<String, SchemaError> {
         self.validate()?;
-        serde_json::to_string(self).map_err(|err| SchemaError::ParseFailed {
-            detail: err.to_string(),
-        })
+        serde_json::to_string(self).map_err(map_parse_err)
     }
 }
 
@@ -350,10 +346,7 @@ impl CacheEntry {
 
     pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {
         let bytes = read_bounded(reader, MAX_CACHE_SHARD_BYTES)?;
-        let entry: Self =
-            serde_json::from_slice(&bytes).map_err(|err| SchemaError::ParseFailed {
-                detail: err.to_string(),
-            })?;
+        let entry: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
         entry.validate()?;
         Ok(entry)
     }

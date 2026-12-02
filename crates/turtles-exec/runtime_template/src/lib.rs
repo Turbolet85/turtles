@@ -100,9 +100,9 @@ pub fn parse_mutant_id(raw: Option<&str>) -> Result<u32, &'static str> {
         return Err("invalid TURTLES_MUTANT_ID: expected canonical base-10 integer");
     }
 
-    let parsed = value
-        .parse::<u32>()
-        .map_err(|_| "invalid TURTLES_MUTANT_ID: integer overflow")?;
+    let Ok(parsed) = value.parse::<u32>() else {
+        return Err("invalid TURTLES_MUTANT_ID: integer overflow");
+    };
 
     if parsed > config::MAX_MUTANT_ID {
         return Err("invalid TURTLES_MUTANT_ID: exceeds MAX_MUTANT_ID");
@@ -231,29 +231,27 @@ fn validate_reach_path_str(raw: &str) -> Result<&Path, &'static str> {
     Ok(path)
 }
 
+#[cfg(windows)]
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
     let path = validate_reach_path_str(raw)?;
-    let parent = path
-        .parent()
-        .ok_or("invalid TURTLES_REACH_OUT: missing parent directory")?;
+    let Some(parent) = path.parent() else {
+        return Err("invalid TURTLES_REACH_OUT: missing parent directory");
+    };
 
     // Check immediate parent directory only (never walk OS ancestor symlinks like /var -> /private/var).
-    let parent_meta = fs::symlink_metadata(parent)
-        .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory unavailable")?;
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return Err("invalid TURTLES_REACH_OUT: parent directory unavailable");
+    };
     if is_symlink_or_reparse(&parent_meta) {
         return Err("invalid TURTLES_REACH_OUT: parent directory is a symlink or reparse point");
     }
@@ -264,14 +262,16 @@ fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let parent_handle = OpenOptions::new()
+        let Ok(parent_handle) = OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(parent)
-            .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory open rejected")?;
-        let handle_meta = parent_handle
-            .metadata()
-            .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory metadata unavailable")?;
+        else {
+            return Err("invalid TURTLES_REACH_OUT: parent directory open rejected");
+        };
+        let Ok(handle_meta) = parent_handle.metadata() else {
+            return Err("invalid TURTLES_REACH_OUT: parent directory metadata unavailable");
+        };
         if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_dir() {
             return Err("invalid TURTLES_REACH_OUT: parent directory failed confinement check");
         }
@@ -280,8 +280,9 @@ fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
         }
     }
 
-    let file_meta = fs::symlink_metadata(path)
-        .map_err(|_| "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible")?;
+    let Ok(file_meta) = fs::symlink_metadata(path) else {
+        return Err("invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible");
+    };
     if is_symlink_or_reparse(&file_meta) {
         return Err("invalid TURTLES_REACH_OUT: reach file is a symlink or reparse point");
     }
@@ -312,12 +313,12 @@ fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    let file = opts
-        .open(path)
-        .map_err(|_| "invalid TURTLES_REACH_OUT: confined append open failed")?;
-    let handle_meta = file
-        .metadata()
-        .map_err(|_| "invalid TURTLES_REACH_OUT: reach file handle metadata unavailable")?;
+    let Ok(file) = opts.open(path) else {
+        return Err("invalid TURTLES_REACH_OUT: confined append open failed");
+    };
+    let Ok(handle_meta) = file.metadata() else {
+        return Err("invalid TURTLES_REACH_OUT: reach file handle metadata unavailable");
+    };
     if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
         return Err("invalid TURTLES_REACH_OUT: reach file failed handle confinement check");
     }
@@ -344,13 +345,47 @@ fn fail_closed(msg: &'static str) -> ! {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
 
     use super::{
-        MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, ReachBitset, format_u32_line, parse_mutant_id,
-        record_reach, validate_reach_path_str,
+        MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, ReachBitset, format_u32_line,
+        is_symlink_or_reparse, open_confined_reach_sink, parse_mutant_id, record_reach,
+        validate_reach_path_str,
     };
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "turtles-runtime-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    .expect("set temp dir mode 0700");
+            }
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn valid_wire_values_parse_correctly() {
@@ -491,5 +526,106 @@ mod tests {
             all_winners, expected,
             "every mutant ID in 1..=256 must be claimed by exactly one thread"
         );
+    }
+
+    #[test]
+    fn reach_bitset_default_starts_empty() {
+        let bits = ReachBitset::<2>::default();
+        assert!(bits.mark_reached(1));
+        assert!(!bits.mark_reached(1));
+    }
+
+    #[test]
+    fn is_symlink_or_reparse_distinguishes_regular_dir_and_symlink() {
+        let dir = TempDirGuard::new("symlink-check");
+        let regular = dir.path.join("regular.txt");
+        fs::write(&regular, b"ok").expect("write regular file");
+
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(&dir.path).expect("dir metadata")
+        ));
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(&regular).expect("file metadata")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path.join("link.txt");
+            std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+            assert!(is_symlink_or_reparse(
+                &fs::symlink_metadata(&link).expect("symlink metadata")
+            ));
+        }
+    }
+
+    #[test]
+    fn open_confined_reach_sink_accepts_valid_file_and_rejects_violations() {
+        let dir = TempDirGuard::new("reach-sink");
+        let reach_file = dir.path.join("worker-0.txt");
+        fs::write(&reach_file, b"").expect("create reach file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reach_file, fs::Permissions::from_mode(0o600))
+                .expect("set reach file mode 0600");
+        }
+
+        let mut sink =
+            open_confined_reach_sink(reach_file.to_str().expect("utf8 path")).expect("valid sink");
+        sink.write_all(b"42\n").expect("append to sink");
+        sink.flush().expect("flush sink");
+        drop(sink);
+        assert_eq!(fs::read_to_string(&reach_file).expect("read reach"), "42\n");
+
+        // Missing parent directory
+        let missing_parent = dir.path.join("no-such-dir").join("worker.txt");
+        assert!(open_confined_reach_sink(missing_parent.to_str().expect("utf8")).is_err());
+
+        // Non-directory parent
+        let not_a_dir_child = reach_file.join("child.txt");
+        assert!(open_confined_reach_sink(not_a_dir_child.to_str().expect("utf8")).is_err());
+
+        // Missing reach file
+        let missing_file = dir.path.join("missing.txt");
+        assert!(open_confined_reach_sink(missing_file.to_str().expect("utf8")).is_err());
+
+        // Reach path is a directory, not a regular file
+        let sub_dir = dir.path.join("subdir");
+        fs::create_dir(&sub_dir).expect("create subdir");
+        assert!(open_confined_reach_sink(sub_dir.to_str().expect("utf8")).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Symlink reach file
+            let file_link = dir.path.join("reach-link.txt");
+            std::os::unix::fs::symlink(&reach_file, &file_link).expect("create file symlink");
+            assert!(open_confined_reach_sink(file_link.to_str().expect("utf8")).is_err());
+
+            // Symlink parent directory
+            let dir_link = dir.path.join("dir-link");
+            std::os::unix::fs::symlink(&dir.path, &dir_link).expect("create dir symlink");
+            let via_dir_link = dir_link.join("worker-0.txt");
+            assert!(open_confined_reach_sink(via_dir_link.to_str().expect("utf8")).is_err());
+
+            // Wrong reach file permissions (0644 instead of 0600)
+            let loose_file = dir.path.join("loose.txt");
+            fs::write(&loose_file, b"").expect("write loose file");
+            fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o644))
+                .expect("set 0644 mode");
+            assert!(open_confined_reach_sink(loose_file.to_str().expect("utf8")).is_err());
+
+            // Wrong parent directory permissions (0755 instead of 0700)
+            let loose_dir = dir.path.join("loose-dir");
+            fs::create_dir(&loose_dir).expect("create loose dir");
+            fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755))
+                .expect("set 0755 mode");
+            let file_in_loose_dir = loose_dir.join("worker.txt");
+            fs::write(&file_in_loose_dir, b"").expect("write file in loose dir");
+            fs::set_permissions(&file_in_loose_dir, fs::Permissions::from_mode(0o600))
+                .expect("set 0600 mode");
+            assert!(open_confined_reach_sink(file_in_loose_dir.to_str().expect("utf8")).is_err());
+        }
     }
 }

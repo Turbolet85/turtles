@@ -74,22 +74,20 @@ impl ReachDir {
     pub fn create_reach_file(&self, file_name: &str) -> Result<ReachFileHandle, ExecError> {
         let _span = info_span!("exec.ipc.create_reach_file", "os.type" = os_type_label()).entered();
 
-        let single_seg =
-            WorkspaceRelPath::try_from(file_name).map_err(|err| ExecError::IpcContract {
-                detail: format!("invalid reach file name: {err}"),
-            })?;
+        let single_seg = match WorkspaceRelPath::try_from(file_name) {
+            Ok(seg) => seg,
+            Err(err) => return Err(ipc_err(format!("invalid reach file name: {err}"))),
+        };
         if single_seg.parent().is_some() {
-            return Err(ExecError::IpcContract {
-                detail: "reach file name must be a single path segment".to_owned(),
-            });
+            return Err(ipc_err("reach file name must be a single path segment"));
         }
 
         verify_reach_dir_confined(&self.path)?;
 
-        let rel_path = WorkspaceRelPath::try_from(format!("{REACH_DIR_REL}/{single_seg}"))
-            .map_err(|err| ExecError::IpcContract {
-                detail: format!("invalid confined reach file path: {err}"),
-            })?;
+        let rel_path = match WorkspaceRelPath::try_from(format!("{REACH_DIR_REL}/{single_seg}")) {
+            Ok(rel) => rel,
+            Err(err) => return Err(ipc_err(format!("invalid confined reach file path: {err}"))),
+        };
         let target = rel_path.to_confined_path(&self.scratch_root);
 
         let mut opts = OpenOptions::new();
@@ -107,19 +105,19 @@ impl ReachDir {
             opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
-        let file = opts.open(&target).map_err(|err| ExecError::ScratchIo {
-            path: rel_path.as_str().to_owned(),
-            kind: err.kind(),
-        })?;
+        let file = match opts.open(&target) {
+            Ok(file) => file,
+            Err(err) => return Err(scratch_io_err(rel_path.as_str(), &err)),
+        };
 
-        let meta = file.metadata().map_err(|err| ExecError::ScratchIo {
-            path: rel_path.as_str().to_owned(),
-            kind: err.kind(),
-        })?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => return Err(scratch_io_err(rel_path.as_str(), &err)),
+        };
         if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-            return Err(ExecError::IpcContract {
-                detail: "created reach file failed regular-file confinement check".to_owned(),
-            });
+            return Err(ipc_err(
+                "created reach file failed regular-file confinement check",
+            ));
         }
 
         #[cfg(unix)]
@@ -127,9 +125,9 @@ impl ReachDir {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o600 {
-                return Err(ExecError::IpcContract {
-                    detail: format!("created reach file permissions were {mode:#o}, expected 0600"),
-                });
+                return Err(ipc_err(format!(
+                    "created reach file permissions were {mode:#o}, expected 0600"
+                )));
             }
         }
 
@@ -176,12 +174,9 @@ pub fn ensure_reach_dir(scratch: &ScratchWorkspace) -> Result<ReachDir, ExecErro
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            ExecError::ScratchIo {
-                path: rel.as_str().to_owned(),
-                kind: err.kind(),
-            }
-        })?;
+        if let Err(err) = fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o700)) {
+            return Err(scratch_io_err(rel.as_str(), &err));
+        }
     }
 
     verify_reach_dir_confined(&dir_path)?;
@@ -209,9 +204,9 @@ pub fn read_reach_file(
         });
     }
 
-    let parent_rel = rel_path.parent().ok_or_else(|| ExecError::IpcContract {
-        detail: "reach file must reside in a confined subdirectory".to_owned(),
-    })?;
+    let Some(parent_rel) = rel_path.parent() else {
+        return Err(ipc_err("reach file must reside in a confined subdirectory"));
+    };
     let parent_path = parent_rel.to_confined_path(scratch_root);
     verify_reach_dir_confined(&parent_path)?;
 
@@ -220,30 +215,22 @@ pub fn read_reach_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = file.metadata().map_err(|err| ExecError::ScratchIo {
-            path: rel_path.as_str().to_owned(),
-            kind: err.kind(),
-        })?;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => return Err(scratch_io_err(rel_path.as_str(), &err)),
+        };
         let mode = meta.permissions().mode() & 0o777;
         if mode != 0o600 {
-            return Err(ExecError::IpcContract {
-                detail: format!("reach file permissions were {mode:#o}, expected 0600"),
-            });
+            return Err(ipc_err(format!(
+                "reach file permissions were {mode:#o}, expected 0600"
+            )));
         }
     }
 
-    let text = read_bounded_utf8(&mut file, MAX_REACH_FILE_BYTES).map_err(|err| match err {
-        ReadBoundedError::LimitExceeded { limit_bytes } => ExecError::IpcContract {
-            detail: format!("reach file exceeded maximum allowed size of {limit_bytes} bytes"),
-        },
-        ReadBoundedError::InvalidUtf8 => ExecError::IpcContract {
-            detail: "reach file is not valid UTF-8".to_owned(),
-        },
-        ReadBoundedError::Io { kind } => ExecError::ScratchIo {
-            path: rel_path.as_str().to_owned(),
-            kind,
-        },
-    })?;
+    let text = match read_bounded_utf8(&mut file, MAX_REACH_FILE_BYTES) {
+        Ok(text) => text,
+        Err(err) => return Err(map_reach_bounded_err(rel_path, err)),
+    };
 
     parse_reach_contents(&text, max_mutant_id)
 }
@@ -254,34 +241,29 @@ fn parse_reach_contents(text: &str, max_mutant_id: u32) -> Result<BTreeSet<Mutan
     }
 
     let Some(body) = text.strip_suffix('\n') else {
-        return Err(ExecError::IpcContract {
-            detail: "reach file missing trailing newline".to_owned(),
-        });
+        return Err(ipc_err("reach file missing trailing newline"));
     };
 
     let mut reached = BTreeSet::new();
     for line in body.split('\n') {
         if line.is_empty() {
-            return Err(ExecError::IpcContract {
-                detail: "reach file contains an empty line".to_owned(),
-            });
+            return Err(ipc_err("reach file contains an empty line"));
         }
         if line.starts_with('0') || !line.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(ExecError::IpcContract {
-                detail: "reach file contains non-canonical mutant id line".to_owned(),
-            });
+            return Err(ipc_err("reach file contains non-canonical mutant id line"));
         }
-        let parsed = line.parse::<u32>().map_err(|_| ExecError::IpcContract {
-            detail: "reach file mutant id overflowed u32".to_owned(),
-        })?;
+        let Ok(parsed) = line.parse::<u32>() else {
+            return Err(ipc_err("reach file mutant id overflowed u32"));
+        };
         if parsed == 0 || parsed > max_mutant_id {
-            return Err(ExecError::IpcContract {
-                detail: format!("reach file mutant id {parsed} out of range 1..={max_mutant_id}"),
-            });
+            return Err(ipc_err(format!(
+                "reach file mutant id {parsed} out of range 1..={max_mutant_id}"
+            )));
         }
-        let mutant_id = MutantId::try_from(parsed).map_err(|err| ExecError::IpcContract {
-            detail: err.to_string(),
-        })?;
+        let mutant_id = match MutantId::try_from(parsed) {
+            Ok(id) => id,
+            Err(err) => return Err(ipc_err(err.to_string())),
+        };
         reached.insert(mutant_id);
     }
 
@@ -289,52 +271,75 @@ fn parse_reach_contents(text: &str, max_mutant_id: u32) -> Result<BTreeSet<Mutan
 }
 
 fn verify_reach_dir_confined(dir_path: &Path) -> Result<(), ExecError> {
-    let meta = fs::symlink_metadata(dir_path).map_err(|err| ExecError::ScratchIo {
-        path: REACH_DIR_REL.to_owned(),
-        kind: err.kind(),
-    })?;
+    let meta = match fs::symlink_metadata(dir_path) {
+        Ok(meta) => meta,
+        Err(err) => return Err(scratch_io_err(REACH_DIR_REL, &err)),
+    };
     if is_symlink_or_reparse(&meta) {
-        return Err(ExecError::IpcContract {
-            detail: "reach directory is a symlink or reparse point".to_owned(),
-        });
+        return Err(ipc_err("reach directory is a symlink or reparse point"));
     }
     if !meta.file_type().is_dir() {
-        return Err(ExecError::IpcContract {
-            detail: "reach path is not a directory".to_owned(),
-        });
+        return Err(ipc_err("reach path is not a directory"));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let handle = OpenOptions::new()
+        let handle = match OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(dir_path)
-            .map_err(|err| ExecError::IpcContract {
-                detail: format!(
+        {
+            Ok(handle) => handle,
+            Err(err) => {
+                return Err(ipc_err(format!(
                     "failed to open reach directory with O_NOFOLLOW: {}",
                     err.kind()
-                ),
-            })?;
-        let handle_meta = handle.metadata().map_err(|err| ExecError::ScratchIo {
-            path: REACH_DIR_REL.to_owned(),
-            kind: err.kind(),
-        })?;
+                )));
+            }
+        };
+        let handle_meta = match handle.metadata() {
+            Ok(meta) => meta,
+            Err(err) => return Err(scratch_io_err(REACH_DIR_REL, &err)),
+        };
         if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_dir() {
-            return Err(ExecError::IpcContract {
-                detail: "reach directory handle failed confinement check".to_owned(),
-            });
+            return Err(ipc_err("reach directory handle failed confinement check"));
         }
         let mode = handle_meta.permissions().mode() & 0o777;
         if mode != 0o700 {
-            return Err(ExecError::IpcContract {
-                detail: format!("reach directory permissions were {mode:#o}, expected 0700"),
-            });
+            return Err(ipc_err(format!(
+                "reach directory permissions were {mode:#o}, expected 0700"
+            )));
         }
     }
 
     Ok(())
+}
+
+fn ipc_err(detail: impl Into<String>) -> ExecError {
+    ExecError::IpcContract {
+        detail: detail.into(),
+    }
+}
+
+fn scratch_io_err(path: impl Into<String>, err: &std::io::Error) -> ExecError {
+    ExecError::ScratchIo {
+        path: path.into(),
+        kind: err.kind(),
+    }
+}
+
+fn map_reach_bounded_err(rel_path: &WorkspaceRelPath, err: ReadBoundedError) -> ExecError {
+    match err {
+        ReadBoundedError::LimitExceeded { limit_bytes } => ipc_err(format!(
+            "reach file exceeded maximum allowed size of {limit_bytes} bytes"
+        )),
+        ReadBoundedError::InvalidUtf8 => ipc_err("reach file is not valid UTF-8"),
+        ReadBoundedError::Io { kind } => ExecError::ScratchIo {
+            path: rel_path.as_str().to_owned(),
+            kind,
+        },
+    }
 }
 
 fn ipc_containment(err: PathContainmentError) -> ExecError {
@@ -469,16 +474,24 @@ pub fn hash_ambient_rustflags() -> Result<CacheKey, ExecError> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
+    use std::fs;
+    use std::io;
 
-    use turtles_model::MutantId;
+    use turtles_model::{
+        MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError, ReadBoundedError,
+        WorkspaceRelPath,
+    };
 
     use super::{
-        ChildIpcEnv, MUTANT_ID_ENV, REACH_OUT_ENV, STRIPPED_OTEL_ENV_VARS, hash_rustflags_pair,
-        parse_reach_contents,
+        ChildIpcEnv, MUTANT_ID_ENV, REACH_OUT_ENV, ReachDir, STRIPPED_OTEL_ENV_VARS,
+        hash_rustflags_pair, ipc_containment, map_reach_bounded_err, parse_reach_contents,
+        read_reach_file, verify_reach_dir_confined,
     };
+    use crate::ExecError;
 
     #[test]
     fn child_ipc_env_strips_otel_and_withholds_reach_out_for_mutants() {
@@ -561,5 +574,138 @@ mod tests {
                 "expected fail-closed error for reach payload {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn reach_dir_confinement_rel_path_and_read_error_branches() {
+        let scratch = tempfile::tempdir().unwrap();
+        let reach_path = scratch.path().join("reach");
+        assert!(matches!(
+            verify_reach_dir_confined(&reach_path),
+            Err(ExecError::ScratchIo {
+                kind: io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+
+        // Non-directory path rejected
+        let not_dir = scratch.path().join("plain");
+        fs::write(&not_dir, b"x").unwrap();
+        assert!(matches!(
+            verify_reach_dir_confined(&not_dir),
+            Err(ExecError::IpcContract { .. })
+        ));
+
+        fs::create_dir(&reach_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reach_path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(
+                verify_reach_dir_confined(&reach_path),
+                Err(ExecError::IpcContract { .. })
+            ));
+            fs::set_permissions(&reach_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let link = scratch.path().join("reach-link");
+            std::os::unix::fs::symlink(&reach_path, &link).unwrap();
+            assert!(matches!(
+                verify_reach_dir_confined(&link),
+                Err(ExecError::IpcContract { .. })
+            ));
+        }
+
+        let reach_dir = ReachDir {
+            scratch_root: scratch.path().to_path_buf(),
+            path: reach_path.clone(),
+        };
+        assert_eq!(reach_dir.path(), reach_path.as_path());
+        assert!(matches!(
+            reach_dir.create_reach_file("../escape.txt"),
+            Err(ExecError::IpcContract { .. })
+        ));
+        assert!(matches!(
+            reach_dir.create_reach_file("nested/worker.txt"),
+            Err(ExecError::IpcContract { .. })
+        ));
+
+        let handle = reach_dir.create_reach_file("worker-0.txt").unwrap();
+        assert_eq!(handle.rel_path().as_str(), "reach/worker-0.txt");
+        // Duplicate create_new fails with ScratchIo(AlreadyExists)
+        assert!(matches!(
+            reach_dir.create_reach_file("worker-0.txt"),
+            Err(ExecError::ScratchIo {
+                kind: io::ErrorKind::AlreadyExists,
+                ..
+            })
+        ));
+
+        // Exceeding MAX_WORKSPACE_MUTANT_SITES and top-level file fail closed
+        assert!(matches!(
+            read_reach_file(
+                scratch.path(),
+                handle.rel_path(),
+                MAX_WORKSPACE_MUTANT_SITES + 1
+            ),
+            Err(ExecError::IpcContract { .. })
+        ));
+        let top_rel = WorkspaceRelPath::try_from("top.txt").unwrap();
+        assert!(matches!(
+            read_reach_file(scratch.path(), &top_rel, 10),
+            Err(ExecError::IpcContract { .. })
+        ));
+
+        // Invalid UTF-8 reach file fails closed
+        fs::write(handle.path(), [0xff_u8, 0xfe]).unwrap();
+        assert!(matches!(
+            handle.read_reached(10),
+            Err(ExecError::IpcContract { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(handle.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                handle.read_reached(10),
+                Err(ExecError::IpcContract { .. })
+            ));
+        }
+
+        assert!(matches!(
+            map_reach_bounded_err(
+                handle.rel_path(),
+                ReadBoundedError::LimitExceeded { limit_bytes: 16 }
+            ),
+            ExecError::IpcContract { .. }
+        ));
+        assert!(matches!(
+            map_reach_bounded_err(
+                handle.rel_path(),
+                ReadBoundedError::Io {
+                    kind: io::ErrorKind::BrokenPipe,
+                }
+            ),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::BrokenPipe,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ipc_containment(PathContainmentError::Io {
+                path: "reach/x".to_owned(),
+                kind: io::ErrorKind::PermissionDenied,
+            }),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(matches!(
+            ipc_containment(PathContainmentError::NotFound {
+                path: "reach/x".to_owned(),
+            }),
+            ExecError::IpcContract { .. }
+        ));
     }
 }

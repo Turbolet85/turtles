@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,6 +140,7 @@ pub trait ExecutionBackend {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
         CancellationToken, ExecError, ExecutionBackend, ExecutionOutcome, ExecutionRequest,
@@ -231,6 +233,20 @@ mod tests {
             })
             .exit_code(),
             ExitCode::Timeout
+        );
+        assert_eq!(
+            ExecError::from(turtles_model::TurtlesError::from(TimeoutError {
+                detail: "model timeout".to_owned()
+            }))
+            .exit_code(),
+            ExitCode::Timeout
+        );
+        assert_eq!(
+            ExecError::IpcContract {
+                detail: "bad".to_owned()
+            }
+            .exit_code(),
+            ExitCode::InternalOrUsageError
         );
     }
 

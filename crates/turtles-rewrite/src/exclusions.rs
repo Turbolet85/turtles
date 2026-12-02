@@ -270,6 +270,7 @@ pub fn detect_score_series_breaks(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::collections::BTreeSet;
 
@@ -368,6 +369,11 @@ mod tests {
             from_parts.operator_set_digest()
         );
         assert_eq!(from_registry.series_id(), from_parts.series_id());
+        assert_eq!(from_registry.schema_version(), REPORT_SCHEMA_VERSION);
+        assert_eq!(from_registry.skip_rule_version(), SKIP_RULE_VERSION);
+        assert!(!from_registry.allow_unsafe());
+        assert_eq!(from_registry.operator_pairs(), from_parts.operator_pairs());
+        assert!(!from_registry.operator_pairs().is_empty());
         assert_eq!(from_registry, from_parts);
         assert_eq!(
             detect_score_series_breaks(&from_registry, &from_parts),

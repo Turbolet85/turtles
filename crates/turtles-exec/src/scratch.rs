@@ -186,11 +186,9 @@ impl ScratchWorkspace {
             let rel = WorkspaceRelPath::try_from(rel_str.as_str()).map_err(containment)?;
             let mut out =
                 open_confined_truncate_writable(scratch_root, &rel).map_err(containment)?;
-            out.write_all(content.as_bytes())
-                .map_err(|err| ExecError::ScratchIo {
-                    path: rel.as_str().to_owned(),
-                    kind: err.kind(),
-                })?;
+            if let Err(err) = out.write_all(content.as_bytes()) {
+                return Err(scratch_io(rel.as_str(), &err));
+            }
         }
 
         let mutated_members: Vec<&crate::WorkspaceMember> = workspace
@@ -215,27 +213,27 @@ impl ScratchWorkspace {
         if let Some(root_table) = root_doc.as_table_mut()
             && let Some(ws_val) = root_table.get_mut("workspace")
         {
-            let ws_table = ws_val
-                .as_table_mut()
-                .ok_or_else(|| ExecError::ScratchMirror {
-                    detail: "scratch root [workspace] entry is not a TOML table".to_owned(),
-                })?;
-            let exclude_rel =
-                lexical_relative(&workspace_dir, &runtime_crate_dir).ok_or_else(|| {
-                    ExecError::ScratchMirror {
-                        detail: "scratch runtime crate shares no common root with workspace"
-                            .to_owned(),
-                    }
-                })?;
-            let exclude_val = ws_table
-                .entry("exclude".to_owned())
-                .or_insert_with(|| toml::Value::Array(Vec::new()));
-            let exclude_arr =
-                exclude_val
-                    .as_array_mut()
-                    .ok_or_else(|| ExecError::ScratchMirror {
-                        detail: "scratch root [workspace].exclude is not a TOML array".to_owned(),
-                    })?;
+            let Some(ws_table) = ws_val.as_table_mut() else {
+                return Err(scratch_mirror(
+                    "scratch root [workspace] entry is not a TOML table",
+                ));
+            };
+            let Some(exclude_rel) = lexical_relative(&workspace_dir, &runtime_crate_dir) else {
+                return Err(scratch_mirror(
+                    "scratch runtime crate shares no common root with workspace",
+                ));
+            };
+            if !ws_table.contains_key("exclude") {
+                ws_table.insert("exclude".to_owned(), toml::Value::Array(Vec::new()));
+            }
+            let Some(exclude_arr) = ws_table
+                .get_mut("exclude")
+                .and_then(toml::Value::as_array_mut)
+            else {
+                return Err(scratch_mirror(
+                    "scratch root [workspace].exclude is not a TOML array",
+                ));
+            };
             let already_excluded = exclude_arr
                 .iter()
                 .any(|entry| entry.as_str() == Some(exclude_rel.as_str()));
@@ -247,13 +245,11 @@ impl ScratchWorkspace {
         }
 
         if root_is_mutated_member {
-            let rel_to_runtime =
-                lexical_relative(&workspace_dir, &runtime_crate_dir).ok_or_else(|| {
-                    ExecError::ScratchMirror {
-                        detail: "scratch runtime crate shares no common root with workspace"
-                            .to_owned(),
-                    }
-                })?;
+            let Some(rel_to_runtime) = lexical_relative(&workspace_dir, &runtime_crate_dir) else {
+                return Err(scratch_mirror(
+                    "scratch runtime crate shares no common root with workspace",
+                ));
+            };
             if insert_runtime_dependency(&mut root_doc, &rel_to_runtime)? {
                 root_changed = true;
             }
@@ -275,13 +271,11 @@ impl ScratchWorkspace {
                 Some(parent) => parent.to_confined_path(&workspace_dir),
                 None => workspace_dir.clone(),
             };
-            let rel_to_runtime =
-                lexical_relative(&member_dir, &runtime_crate_dir).ok_or_else(|| {
-                    ExecError::ScratchMirror {
-                        detail: "scratch runtime crate shares no common root with member"
-                            .to_owned(),
-                    }
-                })?;
+            let Some(rel_to_runtime) = lexical_relative(&member_dir, &runtime_crate_dir) else {
+                return Err(scratch_mirror(
+                    "scratch runtime crate shares no common root with member",
+                ));
+            };
             let mut doc = read_scratch_manifest_toml(scratch_root, &member_scratch_rel)?;
             if insert_runtime_dependency(&mut doc, &rel_to_runtime)? {
                 write_scratch_manifest_toml(scratch_root, &member_scratch_rel, &doc)?;
@@ -308,25 +302,49 @@ fn render_runtime_config(max_mutant_id: u32) -> String {
     )
 }
 
+fn scratch_io(path: impl Into<String>, err: &io::Error) -> ExecError {
+    ExecError::ScratchIo {
+        path: path.into(),
+        kind: err.kind(),
+    }
+}
+
+fn scratch_mirror(detail: impl Into<String>) -> ExecError {
+    ExecError::ScratchMirror {
+        detail: detail.into(),
+    }
+}
+
+fn map_manifest_bounded_err(
+    rel: &WorkspaceRelPath,
+    err: turtles_model::ReadBoundedError,
+) -> ExecError {
+    ExecError::ScratchIo {
+        path: rel.as_str().to_owned(),
+        kind: match err {
+            turtles_model::ReadBoundedError::LimitExceeded { .. } => io::ErrorKind::FileTooLarge,
+            turtles_model::ReadBoundedError::InvalidUtf8 => io::ErrorKind::InvalidData,
+            turtles_model::ReadBoundedError::Io { kind } => kind,
+        },
+    }
+}
+
 fn read_scratch_manifest_toml(
     scratch_root: &Path,
     rel: &WorkspaceRelPath,
 ) -> Result<toml::Value, ExecError> {
     let mut file = open_confined_readonly(scratch_root, rel).map_err(containment)?;
-    let text =
-        read_bounded_utf8(&mut file, MAX_CONFIG_BYTES).map_err(|err| ExecError::ScratchIo {
-            path: rel.as_str().to_owned(),
-            kind: match err {
-                turtles_model::ReadBoundedError::LimitExceeded { .. } => {
-                    io::ErrorKind::FileTooLarge
-                }
-                turtles_model::ReadBoundedError::InvalidUtf8 => io::ErrorKind::InvalidData,
-                turtles_model::ReadBoundedError::Io { kind } => kind,
-            },
-        })?;
-    toml::from_str(&text).map_err(|err| ExecError::ScratchMirror {
-        detail: format!("scratch manifest '{}' parse failed: {err}", rel.as_str()),
-    })
+    let text = match read_bounded_utf8(&mut file, MAX_CONFIG_BYTES) {
+        Ok(text) => text,
+        Err(err) => return Err(map_manifest_bounded_err(rel, err)),
+    };
+    match toml::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(err) => Err(scratch_mirror(format!(
+            "scratch manifest '{}' parse failed: {err}",
+            rel.as_str()
+        ))),
+    }
 }
 
 fn write_scratch_manifest_toml(
@@ -334,37 +352,50 @@ fn write_scratch_manifest_toml(
     rel: &WorkspaceRelPath,
     value: &toml::Value,
 ) -> Result<(), ExecError> {
-    let serialized = toml::to_string(value).map_err(|err| ExecError::ScratchMirror {
-        detail: format!("scratch manifest serialization failed: {err}"),
-    })?;
+    let serialized = match toml::to_string(value) {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(scratch_mirror(format!(
+                "scratch manifest serialization failed: {err}"
+            )));
+        }
+    };
     let mut out = open_confined_truncate_writable(scratch_root, rel).map_err(containment)?;
-    out.write_all(serialized.as_bytes())
-        .map_err(|err| ExecError::ScratchIo {
-            path: rel.as_str().to_owned(),
-            kind: err.kind(),
-        })
+    match out.write_all(serialized.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(scratch_io(rel.as_str(), &err)),
+    }
 }
 
 fn insert_runtime_dependency(
     doc: &mut toml::Value,
     rel_to_runtime: &str,
 ) -> Result<bool, ExecError> {
-    let root_table = doc.as_table_mut().ok_or_else(|| ExecError::ScratchMirror {
-        detail: "scratch manifest root is not a TOML table".to_owned(),
-    })?;
-    let deps_val = root_table
-        .entry("dependencies".to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-    let deps_table = deps_val
-        .as_table_mut()
-        .ok_or_else(|| ExecError::ScratchMirror {
-            detail: "scratch manifest [dependencies] is not a TOML table".to_owned(),
-        })?;
+    let Some(root_table) = doc.as_table_mut() else {
+        return Err(scratch_mirror("scratch manifest root is not a TOML table"));
+    };
+    if !root_table.contains_key("dependencies") {
+        root_table.insert(
+            "dependencies".to_owned(),
+            toml::Value::Table(toml::map::Map::new()),
+        );
+    }
+    let Some(deps_table) = root_table
+        .get_mut("dependencies")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Err(scratch_mirror(
+            "scratch manifest [dependencies] is not a TOML table",
+        ));
+    };
 
     if let Some(existing) = deps_table.get(RUNTIME_CRATE_NAME) {
-        let matches = existing.as_table().is_some_and(|t| {
-            t.len() == 1 && t.get("path").and_then(toml::Value::as_str) == Some(rel_to_runtime)
-        });
+        let matches = match existing.as_table() {
+            Some(t) => {
+                t.len() == 1 && t.get("path").and_then(toml::Value::as_str) == Some(rel_to_runtime)
+            }
+            None => false,
+        };
         if matches {
             return Ok(false);
         }
@@ -404,14 +435,14 @@ pub fn prepare_scratch(
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let temp = match &options.parent_dir {
+    let temp_res = match &options.parent_dir {
         Some(parent) => builder.tempdir_in(parent),
         None => builder.tempdir(),
-    }
-    .map_err(|err| ExecError::ScratchIo {
-        path: parent_label(options),
-        kind: err.kind(),
-    })?;
+    };
+    let temp = match temp_res {
+        Ok(temp) => temp,
+        Err(err) => return Err(scratch_io(parent_label(options), &err)),
+    };
     let scratch_root = temp.path().to_path_buf();
 
     verify_scratch_root_permissions(&scratch_root)?;
@@ -472,20 +503,16 @@ fn verify_scratch_root_permissions(scratch_root: &Path) -> Result<(), ExecError>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(scratch_root)
-            .map_err(|err| ExecError::ScratchIo {
-                path: ".".to_owned(),
-                kind: err.kind(),
-            })?
-            .permissions()
-            .mode();
+        let meta = match fs::metadata(scratch_root) {
+            Ok(meta) => meta,
+            Err(err) => return Err(scratch_io(".", &err)),
+        };
+        let mode = meta.permissions().mode();
         if mode & 0o777 != 0o700 {
-            return Err(ExecError::ScratchMirror {
-                detail: format!(
-                    "scratch root permissions were {:#o} but 0700 is required",
-                    mode & 0o777
-                ),
-            });
+            return Err(scratch_mirror(format!(
+                "scratch root permissions were {:#o} but 0700 is required",
+                mode & 0o777
+            )));
         }
     }
     #[cfg(not(unix))]
@@ -502,14 +529,12 @@ fn containment(err: PathContainmentError) -> ExecError {
             kind: io::ErrorKind::NotFound,
         },
         PathContainmentError::Io { path, kind } => ExecError::ScratchIo { path, kind },
-        other => ExecError::ScratchMirror {
-            detail: other.to_string(),
-        },
+        other => scratch_mirror(other.to_string()),
     }
 }
 
 fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(), ExecError> {
-    validate_confined_dir_root(root).map_err(|err| {
+    if let Err(err) = validate_confined_dir_root(root) {
         if matches!(err, PathContainmentError::SymlinkDetected { .. }) {
             if let Some(metrics) = ctx.metrics {
                 metrics.note_confinement_rejected();
@@ -519,8 +544,9 @@ fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(), ExecError>
                 "scratch mirroring rejected symlinked source root"
             );
         }
-        containment(err)
-    })
+        return Err(containment(err));
+    }
+    Ok(())
 }
 
 /// Iteratively mirrors `source_root` into `dest_root` with a no-follow
@@ -530,16 +556,16 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
     let mut queue: Vec<(PathBuf, String)> = vec![(source_root.to_path_buf(), String::new())];
 
     while let Some((dir, rel)) = queue.pop() {
-        let entries = fs::read_dir(&dir).map_err(|err| ExecError::ScratchIo {
-            path: scrub_host_path(&dir, source_root),
-            kind: err.kind(),
-        })?;
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => return Err(scratch_io(scrub_host_path(&dir, source_root), &err)),
+        };
 
         for entry in entries {
-            let entry = entry.map_err(|err| ExecError::ScratchIo {
-                path: scrub_host_path(&dir, source_root),
-                kind: err.kind(),
-            })?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => return Err(scratch_io(scrub_host_path(&dir, source_root), &err)),
+            };
             let name = entry.file_name();
             let Some(name) = name.to_str().map(str::to_owned) else {
                 reject_confinement(ctx, "<non-UTF-8 path entry>")?;
@@ -547,10 +573,10 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
             };
 
             let full = dir.join(&name);
-            let meta = fs::symlink_metadata(&full).map_err(|err| ExecError::ScratchIo {
-                path: scrub_host_path(&full, source_root),
-                kind: err.kind(),
-            })?;
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(meta) => meta,
+                Err(err) => return Err(scratch_io(scrub_host_path(&full, source_root), &err)),
+            };
             if is_symlink_or_reparse(&meta) {
                 let scrubbed = scrub_host_path(&full, source_root);
                 if let Some(metrics) = ctx.metrics {
@@ -560,9 +586,9 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
                     target: "turtles_exec",
                     "scratch mirroring rejected symlink or reparse point at {}", scrubbed
                 );
-                return Err(ExecError::ScratchMirror {
-                    detail: format!("symlink or reparse point rejected at '{scrubbed}'"),
-                });
+                return Err(scratch_mirror(format!(
+                    "symlink or reparse point rejected at '{scrubbed}'"
+                )));
             }
 
             let child_rel = if rel.is_empty() {
@@ -581,12 +607,10 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
                 }
                 let depth = child_rel.split('/').count();
                 if depth > ctx.options.max_dir_depth {
-                    return Err(ExecError::ScratchMirror {
-                        detail: format!(
-                            "mirrored directory depth exceeded {}",
-                            ctx.options.max_dir_depth
-                        ),
-                    });
+                    return Err(scratch_mirror(format!(
+                        "mirrored directory depth exceeded {}",
+                        ctx.options.max_dir_depth
+                    )));
                 }
                 let child_rel =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
@@ -596,14 +620,16 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
             } else if meta.file_type().is_file() {
                 let file_rel =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
-                let mut src = open_confined_readonly(source_root, &file_rel)
-                    .map_err(|err| source_containment(source_root, &file_rel, ctx, err))?;
+                let mut src = match open_confined_readonly(source_root, &file_rel) {
+                    Ok(src) => src,
+                    Err(err) => return Err(source_containment(source_root, &file_rel, ctx, err)),
+                };
                 let mut dst =
                     open_confined_truncate_writable(dest_root, &file_rel).map_err(containment)?;
-                let copied = io::copy(&mut src, &mut dst).map_err(|err| ExecError::ScratchIo {
-                    path: file_rel.as_str().to_owned(),
-                    kind: err.kind(),
-                })?;
+                let copied = match io::copy(&mut src, &mut dst) {
+                    Ok(copied) => copied,
+                    Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
+                };
                 ctx.stats.files_copied += 1;
                 ctx.stats.source_bytes += meta.len();
                 ctx.stats.scratch_bytes += copied;
@@ -712,33 +738,27 @@ fn rewrite_scratch_manifests(
         let rel =
             WorkspaceRelPath::try_from(manifest.rel_to_scratch.as_str()).map_err(containment)?;
         let mut file = open_confined_readonly(scratch_root, &rel).map_err(containment)?;
-        let text =
-            read_bounded_utf8(&mut file, MAX_CONFIG_BYTES).map_err(|err| ExecError::ScratchIo {
-                path: rel.as_str().to_owned(),
-                kind: match err {
-                    turtles_model::ReadBoundedError::LimitExceeded { .. } => {
-                        io::ErrorKind::FileTooLarge
-                    }
-                    turtles_model::ReadBoundedError::InvalidUtf8 => io::ErrorKind::InvalidData,
-                    turtles_model::ReadBoundedError::Io { kind } => kind,
-                },
-            })?;
+        let text = match read_bounded_utf8(&mut file, MAX_CONFIG_BYTES) {
+            Ok(text) => text,
+            Err(err) => return Err(map_manifest_bounded_err(&rel, err)),
+        };
         drop(file);
 
-        let mut value: toml::Value =
-            toml::from_str(&text).map_err(|err| ExecError::ScratchMirror {
-                detail: sanitize_diagnostic_with_paths(
+        let mut value: toml::Value = match toml::from_str(&text) {
+            Ok(value) => value,
+            Err(err) => {
+                return Err(scratch_mirror(sanitize_diagnostic_with_paths(
                     &format!("scratch manifest parse failed: {err}"),
                     Some(&manifest.source_dir),
                     DEFAULT_MAX_DIAGNOSTIC_BYTES,
-                ),
-            })?;
+                )));
+            }
+        };
 
-        let mirror_dir = manifest
-            .file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace_dir.to_path_buf());
+        let mirror_dir = match manifest.file.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => workspace_dir.to_path_buf(),
+        };
         let mut changed = false;
         rewrite_manifest_paths(
             &mut value,
@@ -751,16 +771,7 @@ fn rewrite_scratch_manifests(
         )?;
 
         if changed {
-            let serialized = toml::to_string(&value).map_err(|err| ExecError::ScratchMirror {
-                detail: format!("scratch manifest serialization failed: {err}"),
-            })?;
-            let mut out =
-                open_confined_truncate_writable(scratch_root, &rel).map_err(containment)?;
-            out.write_all(serialized.as_bytes())
-                .map_err(|err| ExecError::ScratchIo {
-                    path: rel.as_str().to_owned(),
-                    kind: err.kind(),
-                })?;
+            write_scratch_manifest_toml(scratch_root, &rel, &value)?;
         }
     }
 
@@ -860,12 +871,12 @@ fn rewrite_dep_table(
             source_manifest_dir,
             &raw_path,
         )?;
-        let new_path = lexical_relative(mirror_manifest_dir, &target_dir).ok_or_else(|| {
-            ExecError::SiblingPathRejected {
-                path: raw_path.clone(),
+        let Some(new_path) = lexical_relative(mirror_manifest_dir, &target_dir) else {
+            return Err(ExecError::SiblingPathRejected {
+                path: raw_path,
                 detail: "mirrored dependency shares no common scratch root".to_owned(),
-            }
-        })?;
+            });
+        };
         if new_path != raw_path {
             spec_table.insert("path".to_owned(), toml::Value::String(new_path));
             *changed = true;
@@ -881,12 +892,12 @@ fn resolve_dep_scratch_dir(
     source_manifest_dir: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, ExecError> {
-    let abs = lexical_resolve(source_manifest_dir, raw_path).ok_or_else(|| {
-        ExecError::SiblingPathRejected {
+    let Some(abs) = lexical_resolve(source_manifest_dir, raw_path) else {
+        return Err(ExecError::SiblingPathRejected {
             path: raw_path.to_owned(),
             detail: "path escapes the filesystem root".to_owned(),
-        }
-    })?;
+        });
+    };
 
     if lexical_is_under(&workspace.root, &abs) {
         let rel = lexical_relative(&workspace.root, &abs).expect("checked under workspace root");
@@ -917,11 +928,28 @@ fn resolve_dep_scratch_dir(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    use std::io;
+    use std::path::PathBuf;
 
-    use super::{ScratchOptions, ScratchStats, prepare_scratch};
-    use crate::{DiscoverOptions, ExecError, TargetWorkspace, discover_workspace};
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+    use turtles_model::{
+        MAX_WORKSPACE_MUTANT_SITES, PathContainmentError, ReadBoundedError, WorkspaceRelPath,
+    };
+
+    use super::{
+        CopyCtx, ScratchMetrics, ScratchOptions, ScratchStats, containment,
+        insert_runtime_dependency, map_manifest_bounded_err, parent_label, prepare_scratch,
+        read_scratch_manifest_toml, reject_confinement, render_runtime_config,
+        resolve_dep_scratch_dir, source_containment, validate_source_root,
+        verify_scratch_root_permissions,
+    };
+    use crate::{
+        DiscoverOptions, ExecError, SiblingDependency, TargetWorkspace, discover_workspace,
+    };
 
     #[test]
     fn disk_ratio_handles_zero_and_nonzero_source_bytes() {
@@ -992,6 +1020,249 @@ mod tests {
         assert!(matches!(
             err,
             ExecError::SiblingPathRejected { path, .. } if path == "../ghost"
+        ));
+    }
+
+    #[test]
+    fn scratch_helpers_cover_confinement_manifest_permissions_and_error_paths() {
+        assert_eq!(parent_label(&ScratchOptions::default()), "<temp-dir>");
+        assert_eq!(
+            parent_label(&ScratchOptions {
+                parent_dir: Some(PathBuf::from("/tmp/example")),
+                max_dir_depth: 8,
+            }),
+            "."
+        );
+
+        assert!(matches!(
+            containment(PathContainmentError::NotFound {
+                path: "a".to_owned()
+            }),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            containment(PathContainmentError::Io {
+                path: "a".to_owned(),
+                kind: io::ErrorKind::PermissionDenied,
+            }),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(matches!(
+            containment(PathContainmentError::SymlinkDetected {
+                path: "a".to_owned()
+            }),
+            ExecError::ScratchMirror { .. }
+        ));
+
+        let rel = WorkspaceRelPath::try_from("workspace/Cargo.toml").unwrap();
+        assert!(matches!(
+            map_manifest_bounded_err(&rel, ReadBoundedError::LimitExceeded { limit_bytes: 10 }),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::FileTooLarge,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_manifest_bounded_err(&rel, ReadBoundedError::InvalidUtf8),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::InvalidData,
+                ..
+            }
+        ));
+        assert!(matches!(
+            map_manifest_bounded_err(
+                &rel,
+                ReadBoundedError::Io {
+                    kind: io::ErrorKind::BrokenPipe,
+                }
+            ),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::BrokenPipe,
+                ..
+            }
+        ));
+
+        let provider = SdkMeterProvider::builder().build();
+        let meter = provider.meter("scratch-test");
+        let metrics = ScratchMetrics::new(&meter);
+        let opts = ScratchOptions::default();
+        let mut stats = ScratchStats::default();
+        let ctx = CopyCtx {
+            options: &opts,
+            stats: &mut stats,
+            metrics: Some(&metrics),
+        };
+        assert!(matches!(
+            reject_confinement(&ctx, "fifo"),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let file_rel = WorkspaceRelPath::try_from("src/lib.rs").unwrap();
+        assert!(matches!(
+            source_containment(
+                root.path(),
+                &file_rel,
+                &ctx,
+                PathContainmentError::NotFound {
+                    path: "src/lib.rs".to_owned(),
+                }
+            ),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            source_containment(
+                root.path(),
+                &file_rel,
+                &ctx,
+                PathContainmentError::Io {
+                    path: "src/lib.rs".to_owned(),
+                    kind: io::ErrorKind::PermissionDenied,
+                }
+            ),
+            ExecError::ScratchIo {
+                kind: io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+        assert!(matches!(
+            source_containment(
+                root.path(),
+                &file_rel,
+                &ctx,
+                PathContainmentError::SymlinkDetected {
+                    path: "src/lib.rs".to_owned(),
+                }
+            ),
+            ExecError::ScratchMirror { .. }
+        ));
+        assert!(matches!(
+            source_containment(
+                root.path(),
+                &file_rel,
+                &ctx,
+                PathContainmentError::NotAFile {
+                    path: "src/lib.rs".to_owned(),
+                }
+            ),
+            ExecError::ScratchMirror { .. }
+        ));
+
+        // render_runtime_config both branches
+        assert!(render_runtime_config(MAX_WORKSPACE_MUTANT_SITES).contains("1_000_000"));
+        assert!(render_runtime_config(128).contains("MAX_MUTANT_ID: u32 = 128"));
+
+        // insert_runtime_dependency: new, idempotent, conflict, non-table
+        let mut doc: toml::Value = toml::from_str("[package]\nname = \"a\"\n").unwrap();
+        assert!(insert_runtime_dependency(&mut doc, "../__turtles_runtime").unwrap());
+        assert!(!insert_runtime_dependency(&mut doc, "../__turtles_runtime").unwrap());
+        assert!(matches!(
+            insert_runtime_dependency(&mut doc, "../../other"),
+            Err(ExecError::IpcContract { .. })
+        ));
+        let mut non_table_doc = toml::Value::Integer(1);
+        assert!(matches!(
+            insert_runtime_dependency(&mut non_table_doc, "../__turtles_runtime"),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        let mut bad_deps: toml::Value = toml::from_str("dependencies = 123\n").unwrap();
+        assert!(matches!(
+            insert_runtime_dependency(&mut bad_deps, "../__turtles_runtime"),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+
+        // read_scratch_manifest_toml malformed TOML
+        fs::create_dir_all(root.path().join("workspace")).unwrap();
+        fs::write(root.path().join("workspace/Cargo.toml"), "invalid = [toml").unwrap();
+        assert!(matches!(
+            read_scratch_manifest_toml(root.path(), &rel),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+
+        // verify_scratch_root_permissions + validate_source_root on missing/symlink/bad-mode
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            let missing = root.path().join("missing-dir");
+            assert!(matches!(
+                verify_scratch_root_permissions(&missing),
+                Err(ExecError::ScratchIo {
+                    kind: io::ErrorKind::NotFound,
+                    ..
+                })
+            ));
+
+            let loose = root.path().join("loose");
+            fs::create_dir(&loose).unwrap();
+            fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(matches!(
+                verify_scratch_root_permissions(&loose),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+
+            let linked = root.path().join("linked-root");
+            symlink(&loose, &linked).unwrap();
+            assert!(matches!(
+                validate_source_root(&linked, &ctx),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+        }
+
+        // resolve_dep_scratch_dir edge cases
+        let ws = TargetWorkspace {
+            root: root.path().join("ws"),
+            has_lockfile: false,
+            members: vec![],
+            siblings: vec![SiblingDependency {
+                slug: "00-sib".to_owned(),
+                name: "sib".to_owned(),
+                source_root: root.path().join("sib"),
+            }],
+        };
+        let ws_dir = root.path().join("scratch/workspace");
+        let sib_dir = root.path().join("scratch/siblings");
+        assert_eq!(
+            resolve_dep_scratch_dir(&ws, &ws_dir, &sib_dir, &ws.root, ".").unwrap(),
+            ws_dir
+        );
+        assert_eq!(
+            resolve_dep_scratch_dir(&ws, &ws_dir, &sib_dir, &ws.root, "../sib/sub").unwrap(),
+            sib_dir.join("00-sib/sub")
+        );
+        assert!(matches!(
+            resolve_dep_scratch_dir(
+                &ws,
+                &ws_dir,
+                &sib_dir,
+                &ws.root,
+                "../../../../../../../../../../../../../../escape"
+            ),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+
+        // prepare_scratch failing tempdir_in on nonexistent parent_dir
+        assert!(matches!(
+            prepare_scratch(
+                &ws,
+                &ScratchOptions {
+                    parent_dir: Some(root.path().join("no-such-parent")),
+                    max_dir_depth: 16,
+                },
+                None,
+            ),
+            Err(ExecError::ScratchIo {
+                kind: io::ErrorKind::NotFound,
+                ..
+            })
         ));
     }
 }

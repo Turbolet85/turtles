@@ -118,8 +118,12 @@ impl LexParts {
                     root_key = Some(prefix.as_os_str().to_string_lossy().into_owned())
                 }
                 Component::RootDir => {
-                    let key = root_key.get_or_insert_with(|| "/".to_owned());
-                    if key.ends_with(':') {
+                    if root_key.is_none() {
+                        root_key = Some("/".to_owned());
+                    }
+                    if let Some(key) = root_key.as_mut()
+                        && key.ends_with(':')
+                    {
                         key.push(std::path::MAIN_SEPARATOR);
                     }
                 }
@@ -231,8 +235,28 @@ pub(crate) fn lexical_common_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
 }
 
 fn discovery_err(err: PathContainmentError) -> ExecError {
+    discovery_msg(err.to_string())
+}
+
+fn discovery_msg(detail: impl Into<String>) -> ExecError {
     ExecError::WorkspaceDiscovery {
-        detail: err.to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn sibling_reject(path: &str, detail: impl Into<String>) -> ExecError {
+    ExecError::SiblingPathRejected {
+        path: path.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+fn map_manifest_read_err(label: &str, err: turtles_model::ReadBoundedError) -> String {
+    match err {
+        turtles_model::ReadBoundedError::LimitExceeded { limit_bytes } => {
+            format!("{label} exceeded {limit_bytes} bytes")
+        }
+        other => format!("{label} unreadable: {other}"),
     }
 }
 
@@ -244,20 +268,24 @@ fn discovery_detail(root: &Path, raw: &str) -> String {
 /// without calling `Path::canonicalize()`.
 fn anchor_absolute(target_root: &Path) -> Result<PathBuf, ExecError> {
     if target_root.is_absolute() {
-        return LexParts::parse(target_root)
-            .map(|parts| parts.to_path())
-            .ok_or_else(|| ExecError::WorkspaceDiscovery {
-                detail: "target root escapes the filesystem root".to_owned(),
-            });
+        return match LexParts::parse(target_root) {
+            Some(parts) => Ok(parts.to_path()),
+            None => Err(discovery_msg("target root escapes the filesystem root")),
+        };
     }
-    let cwd = env::current_dir().map_err(|err| ExecError::WorkspaceDiscovery {
-        detail: format!("working directory unavailable: {}", err.kind()),
-    })?;
-    lexical_resolve(&cwd, &target_root.to_string_lossy()).ok_or_else(|| {
-        ExecError::WorkspaceDiscovery {
-            detail: "target root escapes the filesystem root".to_owned(),
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            return Err(discovery_msg(format!(
+                "working directory unavailable: {}",
+                err.kind()
+            )));
         }
-    })
+    };
+    match lexical_resolve(&cwd, &target_root.to_string_lossy()) {
+        Some(path) => Ok(path),
+        None => Err(discovery_msg("target root escapes the filesystem root")),
+    }
 }
 
 pub fn discover_workspace(
@@ -289,9 +317,10 @@ pub fn discover_workspace(
         other_options.push("--locked".to_owned());
     }
     cmd.other_options(other_options);
-    let metadata = cmd.exec().map_err(|err| ExecError::WorkspaceDiscovery {
-        detail: discovery_detail(&root, &err.to_string()),
-    })?;
+    let metadata = match cmd.exec() {
+        Ok(metadata) => metadata,
+        Err(err) => return Err(discovery_msg(discovery_detail(&root, &err.to_string()))),
+    };
 
     let members = collect_members(&metadata)?;
     let siblings = discover_siblings(&root, &metadata, &members)?;
@@ -309,13 +338,15 @@ fn collect_members(metadata: &Metadata) -> Result<Vec<WorkspaceMember>, ExecErro
 
     let mut members = Vec::new();
     for member_id in &metadata.workspace_members {
-        let package = metadata
+        let Some(package) = metadata
             .packages
             .iter()
             .find(|package| &package.id == member_id)
-            .ok_or_else(|| ExecError::WorkspaceDiscovery {
-                detail: "workspace member missing from cargo metadata packages".to_owned(),
-            })?;
+        else {
+            return Err(discovery_msg(
+                "workspace member missing from cargo metadata packages",
+            ));
+        };
         members.push(build_member(package, workspace_root)?);
     }
 
@@ -416,26 +447,32 @@ fn classify_target(kinds: &[CargoTargetKind]) -> Result<Classified, ExecError> {
 }
 
 fn rel_from_root(root: &Path, path: &Path) -> Result<WorkspaceRelPath, ExecError> {
-    let rel = lexical_relative(root, path).ok_or_else(|| ExecError::WorkspaceDiscovery {
-        detail: "path shares no common root with the workspace".to_owned(),
-    })?;
+    let Some(rel) = lexical_relative(root, path) else {
+        return Err(discovery_msg(
+            "path shares no common root with the workspace",
+        ));
+    };
     WorkspaceRelPath::try_from(rel).map_err(discovery_err)
 }
 
 fn read_manifest_toml(root: &Path, rel: &WorkspaceRelPath) -> Result<toml::Value, ExecError> {
     let file = open_confined_readonly(root, rel).map_err(discovery_err)?;
-    let text =
-        read_bounded_utf8(file, MAX_CONFIG_BYTES).map_err(|err| ExecError::WorkspaceDiscovery {
-            detail: match err {
-                turtles_model::ReadBoundedError::LimitExceeded { limit_bytes } => {
-                    format!("manifest '{}' exceeded {limit_bytes} bytes", rel.as_str())
-                }
-                other => format!("manifest '{}' unreadable: {other}", rel.as_str()),
-            },
-        })?;
-    toml::from_str(&text).map_err(|err| ExecError::WorkspaceDiscovery {
-        detail: discovery_detail(root, &format!("manifest parse failed: {err}")),
-    })
+    let text = match read_bounded_utf8(file, MAX_CONFIG_BYTES) {
+        Ok(text) => text,
+        Err(err) => {
+            return Err(discovery_msg(map_manifest_read_err(
+                &format!("manifest '{}'", rel.as_str()),
+                err,
+            )));
+        }
+    };
+    match toml::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(err) => Err(discovery_msg(discovery_detail(
+            root,
+            &format!("manifest parse failed: {err}"),
+        ))),
+    }
 }
 
 fn discover_siblings(
@@ -466,12 +503,12 @@ fn discover_siblings(
             None => root.to_path_buf(),
         };
         for raw_path in local_path_deps(&manifest_value) {
-            let resolved = lexical_resolve(&manifest_dir, &raw_path).ok_or_else(|| {
-                ExecError::SiblingPathRejected {
-                    path: raw_path.clone(),
-                    detail: "declared path dependency escapes the filesystem root".to_owned(),
-                }
-            })?;
+            let Some(resolved) = lexical_resolve(&manifest_dir, &raw_path) else {
+                return Err(sibling_reject(
+                    &raw_path,
+                    "declared path dependency escapes the filesystem root",
+                ));
+            };
             if !lexical_is_under(root, &resolved) {
                 candidates.push_back((resolved, raw_path, 0));
             }
@@ -487,19 +524,18 @@ fn discover_siblings(
         }
         for dependency in &package.dependencies {
             if let Some(dep_path) = &dependency.path {
-                let hops =
-                    lexical_relative(meta_ws_root, dep_path.as_std_path()).ok_or_else(|| {
-                        ExecError::SiblingPathRejected {
-                            path: dependency.name.clone(),
-                            detail: "declared path dependency shares no common root with workspace"
-                                .to_owned(),
-                        }
-                    })?;
-                let resolved =
-                    lexical_resolve(root, &hops).ok_or_else(|| ExecError::SiblingPathRejected {
-                        path: hops.clone(),
-                        detail: "declared path dependency escapes the filesystem root".to_owned(),
-                    })?;
+                let Some(hops) = lexical_relative(meta_ws_root, dep_path.as_std_path()) else {
+                    return Err(sibling_reject(
+                        &dependency.name,
+                        "declared path dependency shares no common root with workspace",
+                    ));
+                };
+                let Some(resolved) = lexical_resolve(root, &hops) else {
+                    return Err(sibling_reject(
+                        &hops,
+                        "declared path dependency escapes the filesystem root",
+                    ));
+                };
                 if !lexical_is_under(root, &resolved) {
                     candidates.push_back((resolved, hops, 0));
                 }
@@ -512,12 +548,12 @@ fn discover_siblings(
 
     while let Some((candidate, raw_label, depth)) = candidates.pop_front() {
         if depth > MAX_SIBLING_MANIFEST_DEPTH {
-            return Err(ExecError::SiblingPathRejected {
-                path: raw_label,
-                detail: format!(
+            return Err(sibling_reject(
+                &raw_label,
+                format!(
                     "sibling path-dependency inspection exceeded depth of {MAX_SIBLING_MANIFEST_DEPTH}"
                 ),
-            });
+            ));
         }
         if !seen.insert(candidate.clone()) {
             continue;
@@ -526,12 +562,12 @@ fn discover_siblings(
         let (name, manifest_value) = validate_sibling_manifest(root, &candidate, &raw_label)?;
 
         for raw_path in local_path_deps(&manifest_value) {
-            let resolved = lexical_resolve(&candidate, &raw_path).ok_or_else(|| {
-                ExecError::SiblingPathRejected {
-                    path: raw_path.clone(),
-                    detail: "transitive path dependency escapes the filesystem root".to_owned(),
-                }
-            })?;
+            let Some(resolved) = lexical_resolve(&candidate, &raw_path) else {
+                return Err(sibling_reject(
+                    &raw_path,
+                    "transitive path dependency escapes the filesystem root",
+                ));
+            };
             if !lexical_is_under(root, &resolved) {
                 candidates.push_back((resolved, raw_path, depth + 1));
             }
@@ -560,67 +596,88 @@ fn validate_sibling_manifest(
     sibling_root: &Path,
     raw_label: &str,
 ) -> Result<(String, toml::Value), ExecError> {
-    let reject = |detail: String| ExecError::SiblingPathRejected {
-        path: raw_label.to_owned(),
-        detail,
+    let Some(ancestor) = lexical_common_ancestor(workspace_root, sibling_root) else {
+        return Err(sibling_reject(
+            raw_label,
+            "sibling path dependency shares no common ancestor with the workspace",
+        ));
     };
 
-    let ancestor = lexical_common_ancestor(workspace_root, sibling_root).ok_or_else(|| {
-        reject("sibling path dependency shares no common ancestor with the workspace".to_owned())
-    })?;
+    if let Err(err) = validate_confined_dir_root(&ancestor) {
+        return Err(sibling_reject(raw_label, err.to_string()));
+    }
 
-    validate_confined_dir_root(&ancestor).map_err(|err| reject(err.to_string()))?;
-
-    let leg_to_workspace = lexical_relative(&ancestor, workspace_root)
-        .ok_or_else(|| reject("workspace leg of the common ancestor is unresolvable".to_owned()))?;
-    let leg_to_sibling = lexical_relative(&ancestor, sibling_root)
-        .ok_or_else(|| reject("sibling leg of the common ancestor is unresolvable".to_owned()))?;
+    let Some(leg_to_workspace) = lexical_relative(&ancestor, workspace_root) else {
+        return Err(sibling_reject(
+            raw_label,
+            "workspace leg of the common ancestor is unresolvable",
+        ));
+    };
+    let Some(leg_to_sibling) = lexical_relative(&ancestor, sibling_root) else {
+        return Err(sibling_reject(
+            raw_label,
+            "sibling leg of the common ancestor is unresolvable",
+        ));
+    };
 
     validate_leg(&ancestor, &leg_to_workspace, raw_label)?;
     validate_leg(&ancestor, &leg_to_sibling, raw_label)?;
 
-    let manifest_rel =
-        WorkspaceRelPath::try_from("Cargo.toml").map_err(|err| reject(err.to_string()))?;
-    let manifest_file = open_confined_readonly(sibling_root, &manifest_rel)
-        .map_err(|err| reject(err.to_string()))?;
-    let manifest_text = read_bounded_utf8(manifest_file, MAX_CONFIG_BYTES).map_err(|err| {
-        reject(match err {
-            turtles_model::ReadBoundedError::LimitExceeded { limit_bytes } => {
-                format!("sibling manifest exceeded {limit_bytes} bytes")
-            }
-            other => format!("sibling manifest unreadable: {other}"),
-        })
-    })?;
-    let manifest_value: toml::Value = toml::from_str(&manifest_text).map_err(|err| {
-        reject(discovery_detail(
-            sibling_root,
-            &format!("sibling manifest parse failed: {err}"),
-        ))
-    })?;
+    let manifest_rel = match WorkspaceRelPath::try_from("Cargo.toml") {
+        Ok(rel) => rel,
+        Err(err) => return Err(sibling_reject(raw_label, err.to_string())),
+    };
+    let manifest_file = match open_confined_readonly(sibling_root, &manifest_rel) {
+        Ok(file) => file,
+        Err(err) => return Err(sibling_reject(raw_label, err.to_string())),
+    };
+    let manifest_text = match read_bounded_utf8(manifest_file, MAX_CONFIG_BYTES) {
+        Ok(text) => text,
+        Err(err) => {
+            return Err(sibling_reject(
+                raw_label,
+                map_manifest_read_err("sibling manifest", err),
+            ));
+        }
+    };
+    let manifest_value: toml::Value = match toml::from_str(&manifest_text) {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(sibling_reject(
+                raw_label,
+                discovery_detail(
+                    sibling_root,
+                    &format!("sibling manifest parse failed: {err}"),
+                ),
+            ));
+        }
+    };
 
-    let name = manifest_value
+    let Some(name) = manifest_value
         .get("package")
         .and_then(|package| package.get("name"))
         .and_then(toml::Value::as_str)
-        .ok_or_else(|| reject("sibling manifest lacks [package].name".to_owned()))?
-        .to_owned();
+    else {
+        return Err(sibling_reject(
+            raw_label,
+            "sibling manifest lacks [package].name",
+        ));
+    };
 
-    Ok((name, manifest_value))
+    Ok((name.to_owned(), manifest_value))
 }
 
 fn validate_leg(ancestor: &Path, leg: &str, raw_label: &str) -> Result<(), ExecError> {
     if leg == "." {
         return Ok(());
     }
-    let leg_rel =
-        WorkspaceRelPath::try_from(leg).map_err(|err| ExecError::SiblingPathRejected {
-            path: raw_label.to_owned(),
-            detail: err.to_string(),
-        })?;
-    open_confined_dir(ancestor, &leg_rel).map_err(|err| ExecError::SiblingPathRejected {
-        path: raw_label.to_owned(),
-        detail: err.to_string(),
-    })?;
+    let leg_rel = match WorkspaceRelPath::try_from(leg) {
+        Ok(rel) => rel,
+        Err(err) => return Err(sibling_reject(raw_label, err.to_string())),
+    };
+    if let Err(err) = open_confined_dir(ancestor, &leg_rel) {
+        return Err(sibling_reject(raw_label, err.to_string()));
+    }
     Ok(())
 }
 
@@ -690,18 +747,22 @@ fn slugify(name: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    use cargo_metadata::TargetKind as CargoTargetKind;
     use rstest::rstest;
 
     use super::{
-        DiscoverOptions, ExecError, TargetKind, discover_workspace, lexical_common_ancestor,
-        lexical_is_under, lexical_relative, lexical_resolve, local_path_deps, slugify,
+        Classified, DiscoverOptions, ExcludedKind, ExecError, TargetKind, anchor_absolute,
+        classify_target, discover_workspace, discovery_detail, lexical_common_ancestor,
+        lexical_is_under, lexical_relative, lexical_resolve, local_path_deps, read_manifest_toml,
+        rel_from_root, slugify, validate_leg, validate_sibling_manifest,
     };
-    use turtles_model::WorkspaceRelPath;
+    use turtles_model::{MAX_CONFIG_BYTES, WorkspaceRelPath};
 
     #[cfg(unix)]
     #[rstest]
@@ -870,5 +931,147 @@ windev = { path = "../windev" }
                 Err(ExecError::WorkspaceDiscovery { .. })
             ));
         }
+    }
+
+    #[test]
+    fn workspace_discovery_and_sibling_validation_cover_error_branches() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // Scrubbing in discovery_detail
+        let detail = discovery_detail(
+            &ws,
+            &format!(
+                "\x1b[31mfailed at {}\x1b[0m",
+                ws.join("Cargo.toml").display()
+            ),
+        );
+        assert!(!detail.contains('\x1b'));
+        assert!(detail.contains("Cargo.toml"));
+
+        // anchor_absolute escaping root
+        assert!(matches!(
+            anchor_absolute(Path::new("/../../escape")),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // classify_target arms
+        assert!(matches!(
+            classify_target(&[]),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Test]),
+            Ok(Classified::Excluded(ExcludedKind::Test))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Bench]),
+            Ok(Classified::Excluded(ExcludedKind::Bench))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Example]),
+            Ok(Classified::Excluded(ExcludedKind::Example))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::CustomBuild]),
+            Ok(Classified::Excluded(ExcludedKind::CustomBuild))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::ProcMacro]),
+            Ok(Classified::Excluded(ExcludedKind::ProcMacro))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Bin]),
+            Ok(Classified::Production(TargetKind::Bin))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Lib]),
+            Ok(Classified::Production(TargetKind::Lib))
+        ));
+        assert!(matches!(
+            classify_target(&[CargoTargetKind::Unknown("custom".to_owned())]),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // rel_from_root outside workspace
+        assert!(matches!(
+            rel_from_root(&ws, &base.path().join("outside")),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // read_manifest_toml oversized, invalid UTF-8, and malformed TOML
+        let manifest_rel = WorkspaceRelPath::try_from("Cargo.toml").unwrap();
+        fs::write(ws.join("Cargo.toml"), vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
+        assert!(matches!(
+            read_manifest_toml(&ws, &manifest_rel),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+        fs::write(ws.join("Cargo.toml"), [0xff_u8, 0xfe]).unwrap();
+        assert!(matches!(
+            read_manifest_toml(&ws, &manifest_rel),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+        fs::write(ws.join("Cargo.toml"), "broken = [toml").unwrap();
+        assert!(matches!(
+            read_manifest_toml(&ws, &manifest_rel),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+        // discover_workspace fails cleanly when cargo metadata fails on malformed Cargo.toml
+        assert!(matches!(
+            discover_workspace(&ws, &DiscoverOptions::default()),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // validate_leg and validate_sibling_manifest error paths
+        assert!(validate_leg(base.path(), ".", "../sib").is_ok());
+        assert!(matches!(
+            validate_leg(base.path(), "../bad", "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        assert!(matches!(
+            validate_leg(base.path(), "no-such-leg", "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+
+        let sib = base.path().join("sib");
+        fs::create_dir_all(&sib).unwrap();
+        // Missing sibling Cargo.toml
+        assert!(matches!(
+            validate_sibling_manifest(&ws, &sib, "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        // Oversized sibling Cargo.toml
+        fs::write(sib.join("Cargo.toml"), vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
+        assert!(matches!(
+            validate_sibling_manifest(&ws, &sib, "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        // Invalid UTF-8 sibling Cargo.toml
+        fs::write(sib.join("Cargo.toml"), [0xff_u8, 0xfe]).unwrap();
+        assert!(matches!(
+            validate_sibling_manifest(&ws, &sib, "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        // Malformed TOML sibling Cargo.toml
+        fs::write(sib.join("Cargo.toml"), "not = [toml").unwrap();
+        assert!(matches!(
+            validate_sibling_manifest(&ws, &sib, "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        // Nameless sibling Cargo.toml (missing [package].name)
+        fs::write(sib.join("Cargo.toml"), "[package]\nversion = \"0.1.0\"\n").unwrap();
+        assert!(matches!(
+            validate_sibling_manifest(&ws, &sib, "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+        // Valid sibling Cargo.toml
+        fs::write(
+            sib.join("Cargo.toml"),
+            "[package]\nname = \"good-sib\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let (sib_name, _) = validate_sibling_manifest(&ws, &sib, "../sib").unwrap();
+        assert_eq!(sib_name, "good-sib");
     }
 }

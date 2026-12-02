@@ -106,6 +106,7 @@ pub fn encoded_rustflags_blake3<S: AsRef<str>>(flags: &[S]) -> CacheKey {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
         FramedHasher, SiteFingerprintInput, compute_site_fingerprint, encoded_rustflags_blake3,
@@ -157,5 +158,24 @@ mod tests {
         let f1 = encoded_rustflags_blake3(&["-C", "opt-level=2"]);
         let f2 = encoded_rustflags_blake3(&["-Copt-level=2"]);
         assert_ne!(f1, f2);
+    }
+
+    #[test]
+    fn framed_hasher_update_bytes_and_opt_str_frame_distinctly() {
+        let mut b1 = FramedHasher::new("test.bytes");
+        b1.update_bytes(b"ab").update_bytes(b"c");
+        let mut b2 = FramedHasher::new("test.bytes");
+        b2.update_bytes(b"a").update_bytes(b"bc");
+        assert_ne!(b1.finalize_hex(), b2.finalize_hex());
+
+        let mut opt_some = FramedHasher::new("test.opt");
+        opt_some.update_opt_str(Some(""));
+        let mut opt_none = FramedHasher::new("test.opt");
+        opt_none.update_opt_str(None);
+        assert_ne!(opt_some.finalize_hex(), opt_none.finalize_hex());
+
+        let mut opt_val = FramedHasher::new("test.opt");
+        opt_val.update_opt_str(Some("present"));
+        assert_ne!(opt_some.finalize_hex(), opt_val.finalize_hex());
     }
 }

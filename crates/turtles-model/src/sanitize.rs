@@ -298,12 +298,13 @@ fn is_forbidden_unicode_control(c: char) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::path::Path;
 
     use super::{
-        REDACTED_EXTERNAL_PATH, sanitize_diagnostic_fragment, scrub_host_path,
-        scrub_host_paths_in_text,
+        REDACTED_EXTERNAL_PATH, sanitize_diagnostic_fragment, sanitize_diagnostic_with_paths,
+        scrub_host_path, scrub_host_paths_in_text,
     };
 
     #[test]
@@ -352,5 +353,40 @@ mod tests {
         let msg = "failed at /work/repo/src/main.rs:12:3 and /home/alice/secret.pem";
         let scrubbed = scrub_host_paths_in_text(msg, Some(root));
         assert_eq!(scrubbed, "failed at src/main.rs:12:3 and <external-path>");
+    }
+
+    #[test]
+    fn scrubs_host_path_edge_cases_and_zero_byte_cap() {
+        assert_eq!(sanitize_diagnostic_fragment("hello", 0), "");
+
+        let root = Path::new("/work/repo");
+        assert_eq!(scrub_host_path(root, root), ".");
+        assert_eq!(scrub_host_path(Path::new("src/lib.rs"), root), "src/lib.rs");
+        assert_eq!(
+            scrub_host_path(Path::new("src\\nested\\lib.rs"), root),
+            "src/nested/lib.rs"
+        );
+        assert_eq!(
+            scrub_host_path(Path::new("src\\..\\escape.rs"), root),
+            REDACTED_EXTERNAL_PATH
+        );
+        assert_eq!(
+            scrub_host_path(Path::new("\\\\server\\share\\file.rs"), root),
+            REDACTED_EXTERNAL_PATH
+        );
+        assert_eq!(
+            scrub_host_paths_in_text("at /work/repo/src/lib.rs:9.", Some(root)),
+            "at src/lib.rs:9."
+        );
+        assert_eq!(
+            scrub_host_paths_in_text("at /work/repo/src/lib.rs", None),
+            "at <external-path>"
+        );
+        let with_ansi = sanitize_diagnostic_with_paths(
+            "  \x1b[31m/work/repo/src/lib.rs\x1b[0m  ",
+            Some(root),
+            64,
+        );
+        assert_eq!(with_ansi, "src/lib.rs");
     }
 }

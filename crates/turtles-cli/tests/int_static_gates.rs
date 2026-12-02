@@ -130,6 +130,21 @@ fn workspace_manifests_and_clippy_toml_enforce_lints_and_disallowed_methods() {
         root_toml["workspace"]["lints"]["rust"]["unsafe_code"].as_str(),
         Some("forbid")
     );
+    let unexpected_cfgs = root_toml["workspace"]["lints"]["rust"]["unexpected_cfgs"]
+        .as_table()
+        .expect("workspace.lints.rust.unexpected_cfgs table");
+    let check_cfgs: Vec<&str> = unexpected_cfgs["check-cfg"]
+        .as_array()
+        .expect("unexpected_cfgs check-cfg array")
+        .iter()
+        .map(|v| v.as_str().expect("check-cfg string"))
+        .collect();
+    assert!(
+        check_cfgs
+            .iter()
+            .any(|cfg| cfg.contains("coverage") && cfg.contains("coverage_nightly")),
+        "workspace.lints.rust.unexpected_cfgs must declare cfg(coverage, coverage_nightly)"
+    );
     assert_eq!(
         root_toml["workspace"]["lints"]["clippy"]["disallowed_methods"].as_str(),
         Some("deny")
@@ -158,6 +173,16 @@ fn workspace_manifests_and_clippy_toml_enforce_lints_and_disallowed_methods() {
             doc["package"]["publish"].as_bool(),
             Some(expected_publish),
             "{member} publish flag mismatch"
+        );
+        assert_eq!(
+            doc["package"]["repository"]["workspace"].as_bool(),
+            Some(true),
+            "{member} must inherit repository.workspace = true"
+        );
+        assert_eq!(
+            doc["package"]["readme"]["workspace"].as_bool(),
+            Some(true),
+            "{member} must inherit readme.workspace = true"
         );
     }
 
@@ -393,6 +418,10 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
         raw.contains("fail-fast: false"),
         "test-matrix must set fail-fast: false"
     );
+    assert!(
+        !raw.contains("archive: false"),
+        "ci.yml must not set archive: false on multi-file actions/upload-artifact@v7.0.2 steps"
+    );
 
     for required in [
         "ubuntu-24.04",
@@ -402,6 +431,11 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
         "1.89.0",
         "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
         "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+        "--ignore-filename-regex",
+        "--summary-only",
+        "--fail-under-lines 85",
+        "--fail-under-functions 95",
+        "branches | (.count > 0 and .percent >= 80)",
     ] {
         assert!(
             raw.contains(required),

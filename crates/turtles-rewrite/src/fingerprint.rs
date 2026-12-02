@@ -300,13 +300,14 @@ pub fn compute_mutant_fingerprint(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use proc_macro2::TokenStream;
+    use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
     use proptest::prelude::*;
 
     use super::{
         FINGERPRINT_VERSION, ItemPathTracker, SiteOccurrenceCounter, compute_mutant_fingerprint,
-        normalize_ast_context,
+        format_impl_path_segment, format_syn_path, format_syn_type, normalize_ast_context,
     };
 
     #[test]
@@ -457,6 +458,50 @@ mod tests {
         assert_ne!(fp0, fp1);
         assert_ne!(fp0, fp_other);
         assert_ne!(fp1, fp_other);
+    }
+
+    #[test]
+    fn format_syn_path_and_type_cover_all_supported_rust_type_forms() {
+        let p_leading: syn::Path = syn::parse_str("::core::iter::Iterator<Item = u32>").unwrap();
+        assert_eq!(
+            format_syn_path(&p_leading),
+            "::core::iter::Iterator<Item=u32>"
+        );
+
+        let p_args: syn::Path = syn::parse_str("Matrix<'a, i32, 4, Output: Clone>").unwrap();
+        assert_eq!(format_syn_path(&p_args), "Matrix<'a,i32,_,_>");
+
+        let cases = [
+            ("<Foo as Bar>::Assoc", "<Foo>::Bar::Assoc"),
+            ("&'a str", "&str"),
+            ("&'a mut [u8]", "&mut [u8]"),
+            ("*const u8", "*const u8"),
+            ("*mut [i32; 4]", "*mut [i32;_]"),
+            ("(u8, u16, u32)", "(u8,u16,u32)"),
+            ("(bool)", "bool"),
+            ("!", "!"),
+            ("fn(i32) -> i32", "_"),
+        ];
+        for (ty_src, expected) in cases {
+            let ty: syn::Type = syn::parse_str(ty_src).expect("valid type");
+            assert_eq!(format_syn_type(&ty), expected, "for type {ty_src}");
+        }
+
+        let impl_item: syn::ItemImpl =
+            syn::parse_str("impl<'a> ::core::fmt::Display for &'a mut (i32, [u8; 2]) {}").unwrap();
+        assert_eq!(
+            format_impl_path_segment(&impl_item),
+            "<&mut (i32,[u8;_]) as ::core::fmt::Display>"
+        );
+
+        // Exercise Bracket, Brace, and None group delimiters in normalize_ast_context
+        let bracket_brace: TokenStream = "arr[0] { x }".parse().unwrap();
+        assert_eq!(normalize_ast_context(bracket_brace), "arr [ 0 ] { x }");
+        let none_group = TokenStream::from(TokenTree::Group(Group::new(
+            Delimiter::None,
+            "a + b".parse().unwrap(),
+        )));
+        assert_eq!(normalize_ast_context(none_group), "a + b");
     }
 
     proptest! {
