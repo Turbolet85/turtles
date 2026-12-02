@@ -7,7 +7,11 @@ use clap_verbosity_flag::{InfoLevel, Verbosity};
 use predicates::prelude::*;
 use serde_json::Value as JsonValue;
 use turtles_cli::{DeploymentEnvironment, TelemetryConfig, init_stage1_global, init_stage1_scoped};
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, WorkspaceRelPath};
+use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, REPORT_SCHEMA_VERSION, WorkspaceRelPath};
+use turtles_rewrite::{
+    OperatorKind, OperatorRegistry, RewriteConfig, RewriteMetrics, SKIP_RULE_VERSION,
+    ScoreSeriesDescriptor, SourceFile, detect_and_record_score_series_breaks, rewrite_file,
+};
 
 fn turtles_bin() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
@@ -317,4 +321,124 @@ fn telemetry_stage1_quiet_mode_preserves_tracing_panic_and_flushes_subprocess_pa
         metrics_rec.to_string().contains("turtles.panics_total"),
         "expected turtles.panics_total in flushed metrics: {metrics_rec}"
     );
+}
+
+#[test]
+fn telemetry_stage1_flushes_rewrite_skip_and_score_series_break_metrics_and_attrs() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cfg = TelemetryConfig {
+        workspace_root: workspace.path().to_path_buf(),
+        output_dir: WorkspaceRelPath::try_from("target/turtles/rewrite-obs").unwrap(),
+        deployment_env: DeploymentEnvironment::Ci,
+        verbosity: Verbosity::<InfoLevel>::new(0, 0),
+        enable_stderr: false,
+    };
+
+    let scoped = init_stage1_scoped(&cfg).expect("init stage1 scoped");
+    let diag_path = scoped.diagnostics_path().to_path_buf();
+
+    let rewrite_meter = scoped.meter("turtles-rewrite");
+    let rewrite_metrics = RewriteMetrics::new(&rewrite_meter);
+
+    let sample_code = r#"
+const K: i32 = 1 + 2;
+unsafe fn danger(x: i32) -> i32 { x + 1 }
+pub fn safe_add(a: i32, b: i32) -> i32 { a + b }
+"#;
+    let source = SourceFile::from_text(
+        WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        sample_code.to_owned(),
+    )
+    .expect("valid sample source");
+    let rewrite_cfg = RewriteConfig::new("obs_pkg");
+    let mut next_id = 1;
+    let out = rewrite_file(&source, &rewrite_cfg, &mut next_id, Some(&rewrite_metrics))
+        .expect("rewrite sample file");
+    assert_eq!(out.skips().const_context, 1);
+    assert_eq!(out.skips().unsafe_block, 1);
+
+    let previous = rewrite_cfg.score_series_descriptor(REPORT_SCHEMA_VERSION);
+    let next_registry =
+        OperatorRegistry::default_v1().with_replacements(OperatorKind::BoolTrue, vec![]);
+    let current = ScoreSeriesDescriptor::new(
+        REPORT_SCHEMA_VERSION + 1,
+        SKIP_RULE_VERSION + 1,
+        true,
+        &next_registry,
+    );
+    let series_break =
+        detect_and_record_score_series_breaks(&previous, &current, Some(&rewrite_metrics))
+            .expect("expected score series break");
+
+    tracing::info!(
+        target: "turtles_rewrite",
+        category = "unsafe",
+        skips_by_category = "const_context=1,unsafe_block=1",
+        score_series_break = series_break.current_series_id.as_str(),
+        score_series_break_reason = "skip_rule_changed \x1b[31m/srv/outside/secret.pem\x1b[0m",
+        unrecognized_rewrite_key = "MUST_BE_DROPPED_REWRITE_ATTR",
+        "rewrite skip summary flushed"
+    );
+
+    scoped.shutdown();
+
+    let raw = fs::read_to_string(&diag_path).expect("read diagnostics.jsonl");
+    assert!(!raw.contains('\x1b'));
+    assert!(!raw.contains("/srv/outside/"));
+    assert!(!raw.contains("MUST_BE_DROPPED_REWRITE_ATTR"));
+
+    let records = parse_diagnostics_stream(&diag_path);
+    let rewrite_log = records
+        .iter()
+        .find(|r| {
+            r.get("message").and_then(JsonValue::as_str) == Some("rewrite skip summary flushed")
+        })
+        .expect("expected scrubbed turtles_rewrite log entry");
+    assert_eq!(rewrite_log["fields"]["category"], "unsafe");
+    assert_eq!(
+        rewrite_log["fields"]["skips_by_category"],
+        "const_context=1,unsafe_block=1"
+    );
+    assert_eq!(
+        rewrite_log["fields"]["score_series_break"],
+        series_break.current_series_id.as_str()
+    );
+    assert_eq!(
+        rewrite_log["fields"]["score_series_break_reason"],
+        "skip_rule_changed <external-path>"
+    );
+    assert!(
+        rewrite_log["fields"]
+            .get("unrecognized_rewrite_key")
+            .is_none()
+    );
+
+    let trace_rec = records
+        .iter()
+        .find(|r| r.get("resourceSpans").is_some())
+        .expect("expected OTLP resourceSpans record");
+    let trace_text = trace_rec.to_string();
+    assert!(trace_text.contains("\"rewrite.file\""));
+    assert!(trace_text.contains("\"skips_by_category\""));
+
+    let metrics_rec = records
+        .iter()
+        .find(|r| r.get("resourceMetrics").is_some())
+        .expect("expected OTLP resourceMetrics record");
+    let metrics_text = metrics_rec.to_string();
+    assert!(
+        metrics_text.contains("turtles.rewrite.skips_total"),
+        "expected turtles.rewrite.skips_total in diagnostics.jsonl metrics: {metrics_text}"
+    );
+    assert!(
+        metrics_text.contains("turtles.rewrite.score_series_break_total"),
+        "expected turtles.rewrite.score_series_break_total in diagnostics.jsonl metrics: {metrics_text}"
+    );
+    assert!(metrics_text.contains("\"category\""));
+    assert!(metrics_text.contains("\"const\""));
+    assert!(metrics_text.contains("\"unsafe\""));
+    assert!(metrics_text.contains("\"reason\""));
+    assert!(metrics_text.contains("\"operator_removed\""));
+    assert!(metrics_text.contains("\"skip_rule_changed\""));
+    assert!(metrics_text.contains("\"schema_version_changed\""));
 }

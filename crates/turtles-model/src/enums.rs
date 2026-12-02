@@ -27,17 +27,124 @@ impl Verdict {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SkipCategory {
+    ConstContext,
+    ArrayLength,
+    Pattern,
+    MatchGuard,
     UnsafeBlock,
-    ConstOrStatic,
-    PatternOrGuard,
     MacroInvocation,
-    TestCode,
-    ProcMacroOrBuildScript,
-    AstBoundExceeded,
+    NonSwitchableOperator,
+}
+
+impl SkipCategory {
+    pub const ALL: [Self; 7] = [
+        Self::ConstContext,
+        Self::ArrayLength,
+        Self::Pattern,
+        Self::MatchGuard,
+        Self::UnsafeBlock,
+        Self::MacroInvocation,
+        Self::NonSwitchableOperator,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConstContext => "const_context",
+            Self::ArrayLength => "array_length",
+            Self::Pattern => "pattern",
+            Self::MatchGuard => "match_guard",
+            Self::UnsafeBlock => "unsafe_block",
+            Self::MacroInvocation => "macro_invocation",
+            Self::NonSwitchableOperator => "non_switchable_operator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum SkipMetricCategory {
+    Const,
+    Static,
+    ConstFn,
+    ArrayLen,
+    Pattern,
+    MatchGuard,
+    Unsafe,
+    Macro,
+    NonSwitchable,
+}
+
+impl SkipMetricCategory {
+    pub const ALL: [Self; 9] = [
+        Self::Const,
+        Self::Static,
+        Self::ConstFn,
+        Self::ArrayLen,
+        Self::Pattern,
+        Self::MatchGuard,
+        Self::Unsafe,
+        Self::Macro,
+        Self::NonSwitchable,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Const => "const",
+            Self::Static => "static",
+            Self::ConstFn => "const_fn",
+            Self::ArrayLen => "array_len",
+            Self::Pattern => "pattern",
+            Self::MatchGuard => "match_guard",
+            Self::Unsafe => "unsafe",
+            Self::Macro => "macro",
+            Self::NonSwitchable => "non_switchable",
+        }
+    }
+
+    pub const fn to_skip_category(self) -> SkipCategory {
+        match self {
+            Self::Const | Self::Static | Self::ConstFn => SkipCategory::ConstContext,
+            Self::ArrayLen => SkipCategory::ArrayLength,
+            Self::Pattern => SkipCategory::Pattern,
+            Self::MatchGuard => SkipCategory::MatchGuard,
+            Self::Unsafe => SkipCategory::UnsafeBlock,
+            Self::Macro => SkipCategory::MacroInvocation,
+            Self::NonSwitchable => SkipCategory::NonSwitchableOperator,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ScoreSeriesBreakReason {
+    OperatorAdded,
+    OperatorRemoved,
+    SkipRuleChanged,
+    SchemaVersionChanged,
+}
+
+impl ScoreSeriesBreakReason {
+    pub const ALL: [Self; 4] = [
+        Self::OperatorAdded,
+        Self::OperatorRemoved,
+        Self::SkipRuleChanged,
+        Self::SchemaVersionChanged,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OperatorAdded => "operator_added",
+            Self::OperatorRemoved => "operator_removed",
+            Self::SkipRuleChanged => "skip_rule_changed",
+            Self::SchemaVersionChanged => "schema_version_changed",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -129,7 +236,9 @@ impl TryFrom<u8> for ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutionMode, ExitCode, SkipCategory, Verdict};
+    use super::{
+        ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,
+    };
 
     #[test]
     fn exit_code_precedence_is_strictly_1_4_5_2_3_0() {
@@ -157,13 +266,116 @@ mod tests {
             "\"no_coverage\""
         );
         assert_eq!(
-            serde_json::to_string(&SkipCategory::UnsafeBlock).unwrap(),
-            "\"unsafe_block\""
-        );
-        assert_eq!(
             serde_json::to_string(&ExecutionMode::SingleBuildSchemata).unwrap(),
             "\"single_build_schemata\""
         );
+
+        let expected_skip_categories = [
+            (SkipCategory::ConstContext, "const_context"),
+            (SkipCategory::ArrayLength, "array_length"),
+            (SkipCategory::Pattern, "pattern"),
+            (SkipCategory::MatchGuard, "match_guard"),
+            (SkipCategory::UnsafeBlock, "unsafe_block"),
+            (SkipCategory::MacroInvocation, "macro_invocation"),
+            (
+                SkipCategory::NonSwitchableOperator,
+                "non_switchable_operator",
+            ),
+        ];
+        assert_eq!(SkipCategory::ALL.len(), expected_skip_categories.len());
+        for (variant, expected) in expected_skip_categories {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: SkipCategory = serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
+
+        let expected_metric_categories = [
+            (
+                SkipMetricCategory::Const,
+                "const",
+                SkipCategory::ConstContext,
+            ),
+            (
+                SkipMetricCategory::Static,
+                "static",
+                SkipCategory::ConstContext,
+            ),
+            (
+                SkipMetricCategory::ConstFn,
+                "const_fn",
+                SkipCategory::ConstContext,
+            ),
+            (
+                SkipMetricCategory::ArrayLen,
+                "array_len",
+                SkipCategory::ArrayLength,
+            ),
+            (
+                SkipMetricCategory::Pattern,
+                "pattern",
+                SkipCategory::Pattern,
+            ),
+            (
+                SkipMetricCategory::MatchGuard,
+                "match_guard",
+                SkipCategory::MatchGuard,
+            ),
+            (
+                SkipMetricCategory::Unsafe,
+                "unsafe",
+                SkipCategory::UnsafeBlock,
+            ),
+            (
+                SkipMetricCategory::Macro,
+                "macro",
+                SkipCategory::MacroInvocation,
+            ),
+            (
+                SkipMetricCategory::NonSwitchable,
+                "non_switchable",
+                SkipCategory::NonSwitchableOperator,
+            ),
+        ];
+        assert_eq!(
+            SkipMetricCategory::ALL.len(),
+            expected_metric_categories.len()
+        );
+        for (variant, expected, folded) in expected_metric_categories {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_skip_category(), folded);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: SkipMetricCategory =
+                serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
+
+        let expected_reasons = [
+            (ScoreSeriesBreakReason::OperatorAdded, "operator_added"),
+            (ScoreSeriesBreakReason::OperatorRemoved, "operator_removed"),
+            (ScoreSeriesBreakReason::SkipRuleChanged, "skip_rule_changed"),
+            (
+                ScoreSeriesBreakReason::SchemaVersionChanged,
+                "schema_version_changed",
+            ),
+        ];
+        assert_eq!(ScoreSeriesBreakReason::ALL.len(), expected_reasons.len());
+        for (variant, expected) in expected_reasons {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: ScoreSeriesBreakReason =
+                serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
     }
 
     #[test]

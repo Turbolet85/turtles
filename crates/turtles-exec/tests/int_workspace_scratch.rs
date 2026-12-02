@@ -14,8 +14,8 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 use turtles_exec::{
-    DiscoverOptions, ExcludedTargets, ScratchMetrics, ScratchOptions, TargetKind,
-    discover_workspace, prepare_scratch,
+    DiscoverOptions, ExcludedTargets, ExcludedTargetsSummary, ScratchMetrics, ScratchOptions,
+    TargetKind, discover_workspace, prepare_scratch,
 };
 
 #[derive(Debug, Clone)]
@@ -163,6 +163,10 @@ publish = false
             .any(|t| t.kind == TargetKind::Bin && t.rel_path.as_str() == "src/main.rs")
     );
     assert_eq!(member.excluded, ExcludedTargets::default());
+    let single_excluded = discovered.excluded_targets_summary();
+    assert_eq!(single_excluded, ExcludedTargetsSummary::default());
+    assert!(single_excluded.is_empty());
+    assert_eq!(single_excluded.total_targets(), 0);
     assert!(discovered.siblings.is_empty());
 
     let reader = SharedManualReader::new();
@@ -459,6 +463,22 @@ proc-macro = true
     assert_eq!(macros.manifest_rel.as_str(), "crates/macros/Cargo.toml");
     assert!(macros.targets.is_empty());
     assert_eq!(macros.excluded.proc_macro, 1);
+
+    let ws_excluded = discovered.excluded_targets_summary();
+    assert_eq!(
+        ws_excluded,
+        ExcludedTargetsSummary {
+            proc_macro: 1,
+            custom_build: 1,
+            test: 1,
+            example: 1,
+            bench: 1,
+            inline_test_items: 0,
+        }
+    );
+    assert_eq!(ws_excluded.total_targets(), 5);
+    assert_eq!(ws_excluded.total(), 5);
+    assert!(!ws_excluded.is_empty());
 
     let sib_names: Vec<&str> = discovered
         .siblings

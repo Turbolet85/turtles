@@ -2,7 +2,7 @@ use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
-use crate::enums::{ExecutionMode, ExitCode, SkipCategory, Verdict};
+use crate::enums::{ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, Verdict};
 use crate::error::{SchemaError, TurtlesError};
 use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
 use crate::limits::{
@@ -75,36 +75,141 @@ impl VerdictSummary {
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SkipsByCategory {
+    pub const_context: u64,
+    pub array_length: u64,
+    pub pattern: u64,
+    pub match_guard: u64,
     pub unsafe_block: u64,
-    pub const_or_static: u64,
-    pub pattern_or_guard: u64,
     pub macro_invocation: u64,
-    pub test_code: u64,
-    pub proc_macro_or_build_script: u64,
-    pub ast_bound_exceeded: u64,
+    pub non_switchable_operator: u64,
 }
 
 impl SkipsByCategory {
     pub fn increment(&mut self, category: SkipCategory) {
+        self.add_count(category, 1);
+    }
+
+    pub fn add_count(&mut self, category: SkipCategory, delta: u64) {
+        let slot = match category {
+            SkipCategory::ConstContext => &mut self.const_context,
+            SkipCategory::ArrayLength => &mut self.array_length,
+            SkipCategory::Pattern => &mut self.pattern,
+            SkipCategory::MatchGuard => &mut self.match_guard,
+            SkipCategory::UnsafeBlock => &mut self.unsafe_block,
+            SkipCategory::MacroInvocation => &mut self.macro_invocation,
+            SkipCategory::NonSwitchableOperator => &mut self.non_switchable_operator,
+        };
+        *slot = slot.saturating_add(delta);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.const_context = self.const_context.saturating_add(other.const_context);
+        self.array_length = self.array_length.saturating_add(other.array_length);
+        self.pattern = self.pattern.saturating_add(other.pattern);
+        self.match_guard = self.match_guard.saturating_add(other.match_guard);
+        self.unsafe_block = self.unsafe_block.saturating_add(other.unsafe_block);
+        self.macro_invocation = self.macro_invocation.saturating_add(other.macro_invocation);
+        self.non_switchable_operator = self
+            .non_switchable_operator
+            .saturating_add(other.non_switchable_operator);
+    }
+
+    pub const fn get(&self, category: SkipCategory) -> u64 {
         match category {
-            SkipCategory::UnsafeBlock => self.unsafe_block += 1,
-            SkipCategory::ConstOrStatic => self.const_or_static += 1,
-            SkipCategory::PatternOrGuard => self.pattern_or_guard += 1,
-            SkipCategory::MacroInvocation => self.macro_invocation += 1,
-            SkipCategory::TestCode => self.test_code += 1,
-            SkipCategory::ProcMacroOrBuildScript => self.proc_macro_or_build_script += 1,
-            SkipCategory::AstBoundExceeded => self.ast_bound_exceeded += 1,
+            SkipCategory::ConstContext => self.const_context,
+            SkipCategory::ArrayLength => self.array_length,
+            SkipCategory::Pattern => self.pattern,
+            SkipCategory::MatchGuard => self.match_guard,
+            SkipCategory::UnsafeBlock => self.unsafe_block,
+            SkipCategory::MacroInvocation => self.macro_invocation,
+            SkipCategory::NonSwitchableOperator => self.non_switchable_operator,
         }
     }
 
     pub const fn total(&self) -> u64 {
-        self.unsafe_block
-            + self.const_or_static
-            + self.pattern_or_guard
-            + self.macro_invocation
-            + self.test_code
-            + self.proc_macro_or_build_script
-            + self.ast_bound_exceeded
+        self.const_context
+            .saturating_add(self.array_length)
+            .saturating_add(self.pattern)
+            .saturating_add(self.match_guard)
+            .saturating_add(self.unsafe_block)
+            .saturating_add(self.macro_invocation)
+            .saturating_add(self.non_switchable_operator)
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ExcludedTargetsSummary {
+    pub proc_macro: u64,
+    pub custom_build: u64,
+    pub test: u64,
+    pub example: u64,
+    pub bench: u64,
+    pub inline_test_items: u64,
+}
+
+impl ExcludedTargetsSummary {
+    pub fn merge(&mut self, other: &Self) {
+        self.proc_macro = self.proc_macro.saturating_add(other.proc_macro);
+        self.custom_build = self.custom_build.saturating_add(other.custom_build);
+        self.test = self.test.saturating_add(other.test);
+        self.example = self.example.saturating_add(other.example);
+        self.bench = self.bench.saturating_add(other.bench);
+        self.inline_test_items = self
+            .inline_test_items
+            .saturating_add(other.inline_test_items);
+    }
+
+    pub const fn total_targets(&self) -> u64 {
+        self.proc_macro
+            .saturating_add(self.custom_build)
+            .saturating_add(self.test)
+            .saturating_add(self.example)
+            .saturating_add(self.bench)
+    }
+
+    pub const fn total(&self) -> u64 {
+        self.total_targets().saturating_add(self.inline_test_items)
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScoreSeriesBreak {
+    pub previous_series_id: Fingerprint,
+    pub current_series_id: Fingerprint,
+    pub reasons: Vec<ScoreSeriesBreakReason>,
+}
+
+impl ScoreSeriesBreak {
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.reasons.is_empty() {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_break.reasons must not be empty".to_owned(),
+            });
+        }
+        if self.reasons.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_break.reasons must be strictly sorted and unique".to_owned(),
+            });
+        }
+        if self.previous_series_id == self.current_series_id {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_break previous_series_id and current_series_id must differ"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -120,6 +225,8 @@ pub struct RunReport {
     pub scope: RunScope,
     pub verdicts: VerdictSummary,
     pub skips_by_category: SkipsByCategory,
+    pub excluded_targets: ExcludedTargetsSummary,
+    pub score_series_break: Option<ScoreSeriesBreak>,
 }
 
 impl RunReport {
@@ -130,6 +237,9 @@ impl RunReport {
                 found: self.schema_version,
                 expected: REPORT_SCHEMA_VERSION,
             });
+        }
+        if let Some(series_break) = &self.score_series_break {
+            series_break.validate()?;
         }
         Ok(())
     }

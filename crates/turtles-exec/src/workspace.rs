@@ -8,9 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use cargo_metadata::{Metadata, MetadataCommand, Package, TargetKind as CargoTargetKind};
 use tracing::info_span;
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_CONFIG_BYTES, PathContainmentError, WorkspaceRelPath,
-    open_confined_dir, open_confined_readonly, read_bounded_utf8, sanitize_diagnostic_with_paths,
-    validate_confined_dir_root,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, ExcludedTargetsSummary, MAX_CONFIG_BYTES, PathContainmentError,
+    WorkspaceRelPath, open_confined_dir, open_confined_readonly, read_bounded_utf8,
+    sanitize_diagnostic_with_paths, validate_confined_dir_root,
 };
 
 use crate::{ExecError, os_type_label};
@@ -48,6 +48,19 @@ pub struct ExcludedTargets {
     pub bench: u32,
 }
 
+impl ExcludedTargets {
+    pub const fn to_summary(&self) -> ExcludedTargetsSummary {
+        ExcludedTargetsSummary {
+            proc_macro: self.proc_macro as u64,
+            custom_build: self.custom_build as u64,
+            test: self.test as u64,
+            example: self.example as u64,
+            bench: self.bench as u64,
+            inline_test_items: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceMember {
     pub name: String,
@@ -73,6 +86,19 @@ pub struct TargetWorkspace {
     pub has_lockfile: bool,
     pub members: Vec<WorkspaceMember>,
     pub siblings: Vec<SiblingDependency>,
+}
+
+impl TargetWorkspace {
+    /// Aggregates non-production Cargo target exclusions across all workspace members
+    /// into the shared `turtles-model` report DTO (`inline_test_items` starts at `0`
+    /// for merging with rewrite-level inline test exclusions).
+    pub fn excluded_targets_summary(&self) -> ExcludedTargetsSummary {
+        let mut summary = ExcludedTargetsSummary::default();
+        for member in &self.members {
+            summary.merge(&member.excluded.to_summary());
+        }
+        summary
+    }
 }
 
 /// Lexical prefix parts of a normalized absolute path: root key plus segments.

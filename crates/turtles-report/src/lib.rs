@@ -131,8 +131,9 @@ mod tests {
 
     use super::{ReportError, read_outcomes_jsonl, read_report_json, write_atomic_in_confined_dir};
     use turtles_model::{
-        BaselineSummary, ExecutionMode, ExitCode, Fingerprint, MAX_NDJSON_LINE_BYTES, MutantId,
-        OutcomeRecord, PathContainmentError, Rfc3339Utc, RunReport, RunScope, SchemaError,
+        BaselineSummary, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
+        MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord, PathContainmentError, Rfc3339Utc,
+        RunReport, RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipCategory,
         SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath,
     };
 
@@ -158,6 +159,8 @@ mod tests {
             },
             verdicts: VerdictSummary::default(),
             skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            score_series_break: None,
         };
         let encoded = report.to_json_pretty().unwrap();
         assert_eq!(read_report_json(encoded.as_bytes()).unwrap(), report);
@@ -224,6 +227,114 @@ mod tests {
             Err(ReportError::PathContainment(
                 PathContainmentError::SymlinkDetected { .. }
             ))
+        ));
+    }
+
+    #[test]
+    fn report_json_round_trips_skips_excluded_targets_and_score_series_break() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join("out")).unwrap();
+        let rel = WorkspaceRelPath::try_from("out/report.json").unwrap();
+
+        let mut skips = SkipsByCategory::default();
+        skips.add_count(SkipCategory::ConstContext, 4);
+        skips.add_count(SkipCategory::ArrayLength, 1);
+        skips.add_count(SkipCategory::Pattern, 3);
+        skips.add_count(SkipCategory::MatchGuard, 2);
+        skips.add_count(SkipCategory::UnsafeBlock, 5);
+        skips.add_count(SkipCategory::MacroInvocation, 6);
+        skips.add_count(SkipCategory::NonSwitchableOperator, 2);
+
+        let excluded = ExcludedTargetsSummary {
+            proc_macro: 1,
+            custom_build: 1,
+            test: 2,
+            example: 1,
+            bench: 1,
+            inline_test_items: 3,
+        };
+
+        let base_report = RunReport {
+            schema_version: 1,
+            generated_at: Rfc3339Utc::try_from("2026-12-02T10:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::Success,
+            baseline: BaselineSummary {
+                passed: true,
+                duration_ms: 25,
+                tests_run: 4,
+                flaky_excluded: vec![],
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: None,
+                packages: vec!["demo".to_owned()],
+                diff_scoped: false,
+            },
+            verdicts: VerdictSummary::default(),
+            skips_by_category: skips,
+            excluded_targets: excluded,
+            score_series_break: None,
+        };
+
+        // 1. Atomic persist + bounded read with explicit `"score_series_break": null`.
+        let null_json = base_report.to_json_pretty().unwrap();
+        assert!(null_json.contains("\"score_series_break\": null"));
+        let path = write_atomic_in_confined_dir(workspace.path(), &rel, null_json.as_bytes())
+            .expect("atomic write null-break report");
+        let parsed_null = read_report_json(fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(parsed_null, base_report);
+
+        // 2. Atomic replace + bounded read with populated `Some(ScoreSeriesBreak { ... })`.
+        let prev_id = Fingerprint::try_from("a".repeat(64)).unwrap();
+        let curr_id = Fingerprint::try_from("b".repeat(64)).unwrap();
+        let populated_report = RunReport {
+            score_series_break: Some(ScoreSeriesBreak {
+                previous_series_id: prev_id.clone(),
+                current_series_id: curr_id.clone(),
+                reasons: vec![
+                    ScoreSeriesBreakReason::OperatorAdded,
+                    ScoreSeriesBreakReason::OperatorRemoved,
+                    ScoreSeriesBreakReason::SkipRuleChanged,
+                    ScoreSeriesBreakReason::SchemaVersionChanged,
+                ],
+            }),
+            ..base_report.clone()
+        };
+        let populated_json = populated_report.to_json_pretty().unwrap();
+        let path2 = write_atomic_in_confined_dir(workspace.path(), &rel, populated_json.as_bytes())
+            .expect("atomic write populated-break report");
+        assert_eq!(path, path2);
+        let parsed_populated = read_report_json(fs::File::open(&path2).unwrap()).unwrap();
+        assert_eq!(parsed_populated, populated_report);
+
+        // 3. Fail-closed rejection of invalid `ScoreSeriesBreak` payloads on bounded read.
+        let invalid_empty = RunReport {
+            score_series_break: Some(ScoreSeriesBreak {
+                previous_series_id: prev_id.clone(),
+                current_series_id: curr_id,
+                reasons: vec![],
+            }),
+            ..base_report.clone()
+        };
+        let invalid_empty_json = serde_json::to_string(&invalid_empty).unwrap();
+        assert!(matches!(
+            read_report_json(invalid_empty_json.as_bytes()),
+            Err(ReportError::Schema(SchemaError::InvariantViolation { .. }))
+        ));
+
+        let invalid_same_ids = RunReport {
+            score_series_break: Some(ScoreSeriesBreak {
+                previous_series_id: prev_id.clone(),
+                current_series_id: prev_id,
+                reasons: vec![ScoreSeriesBreakReason::SkipRuleChanged],
+            }),
+            ..base_report
+        };
+        let invalid_same_ids_json = serde_json::to_string(&invalid_same_ids).unwrap();
+        assert!(matches!(
+            read_report_json(invalid_same_ids_json.as_bytes()),
+            Err(ReportError::Schema(SchemaError::InvariantViolation { .. }))
         ));
     }
 }

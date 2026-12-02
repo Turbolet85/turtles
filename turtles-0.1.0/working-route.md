@@ -9,7 +9,7 @@
 ### Epoch 2 — Mutant Schemata & Single Build
 
 [2026-12-02-switch-native-ast-mutant-generation] Switch-native AST mutant generation — pure-Rust expression rewriting across switchable operators with deterministic structural fingerprints and property checks
-Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
+[2026-12-02-safety-exclusions-and-skip-accounting] Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
 Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
 Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds
 
@@ -24,7 +24,7 @@ Baseline-relative timeouts and fault containment — per-test timeout scaling, i
 Sound verdict cache and recovery — conservative hash-keyed persistent cache with file locking, atomic compaction, corrupt-entry fallback, and chaos resilience
 Parallel sharding and fail-closed merge — deterministic mutant-range shards for multi-host or CI runs and lossless conflict-checked shard merging
 Equivalent ledger and unified-diff scoping — persistent fingerprinted equivalent marking and pruning, pure-Rust unified-diff filtering, and cap or declined handling
-Audit reports, schemas, and dual CLI — native reports, streaming outcomes, offline schema validation, synthetic parity checks, and dual invocation parity
+Audit reports, schemas, and dual CLI — native reports, streaming outcomes, offline schema validation, synthetic parity checks, and dual invocation parity  CARRY: Wire end-to-end CLI RunReport assembly merging TargetWorkspace::excluded_targets_summary() with RewritePlan::excluded_test_items() into RunReport.excluded_targets and loading prior report.json/cache metadata as previous: Option<&ScoreSeriesDescriptor> for detect_and_record_score_series_breaks() (deferred from 2026-12-02-safety-exclusions-and-skip-accounting; v1-07 verified at library/API level).  CARRY: Expose user-facing allow_unsafe opt-in in .turtles.toml and CLI flags forwarding to RewriteConfig::with_allow_unsafe() (default false; deferred from 2026-12-02-safety-exclusions-and-skip-accounting).
 
 ### Epoch 5 — Polish & ship
 

@@ -1,6 +1,8 @@
 //! Extensible switch-native mutation operator registry aligned with `cargo-mutants` v27.1.0.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use turtles_model::{Fingerprint, FramedHasher};
 
 /// Evaluation strategy controlling how a mutated expression renders its switch template
 /// while preserving operand evaluation order, borrow soundness, and short-circuiting.
@@ -429,6 +431,39 @@ impl OperatorRegistry {
     pub fn replacements(&self, kind: OperatorKind) -> &[OperatorReplacement] {
         self.table.get(&kind).map_or(&[], Vec::as_slice)
     }
+
+    /// Returns sorted, deduplicated `(source_token, replacement_label)` pairs across all
+    /// registered operators.
+    pub fn ordered_operator_pairs(&self) -> Vec<(&'static str, &'static str)> {
+        let mut pairs: BTreeSet<(&'static str, &'static str)> = BTreeSet::new();
+        for (&kind, replacements) in &self.table {
+            let token = kind.source_token();
+            for replacement in replacements {
+                pairs.insert((token, replacement.label));
+            }
+        }
+        pairs.into_iter().collect()
+    }
+
+    /// Computes a deterministic framed-BLAKE3 digest of all registered operator pairs.
+    pub fn operator_set_digest(&self) -> Fingerprint {
+        operator_pairs_digest(self.ordered_operator_pairs())
+    }
+}
+
+/// Computes the canonical framed-BLAKE3 digest over `(source_token, replacement_label)` pairs.
+pub fn operator_pairs_digest<'a, I>(pairs: I) -> Fingerprint
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let canonical: BTreeSet<(&'a str, &'a str)> = pairs.into_iter().collect();
+    let mut hasher = FramedHasher::new("turtles.operator_registry.v1");
+    let count = u64::try_from(canonical.len()).unwrap_or(u64::MAX);
+    hasher.update_u64(count);
+    for (token, label) in canonical {
+        hasher.update_str(token).update_str(label);
+    }
+    hasher.finalize_fingerprint()
 }
 
 impl Default for OperatorRegistry {
@@ -441,7 +476,10 @@ impl Default for OperatorRegistry {
 mod tests {
     use rstest::rstest;
 
-    use super::{OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement};
+    use super::{
+        OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement,
+        operator_pairs_digest,
+    };
 
     #[rstest]
     #[case::add(OperatorKind::Add, "+", OperandEvalStrategy::ValueBinary, &["-", "*"])]
@@ -590,5 +628,40 @@ mod tests {
         );
         assert!(custom.replacements(OperatorKind::Sub).is_empty());
         assert!(custom.replacements(OperatorKind::Mul).is_empty());
+    }
+
+    #[test]
+    fn operator_set_digest_is_deterministic_sensitive_and_collision_resistant() {
+        let default_a = OperatorRegistry::default_v1();
+        let default_b = OperatorRegistry::default_v1();
+        let pairs_a = default_a.ordered_operator_pairs();
+        assert!(!pairs_a.is_empty());
+        assert!(pairs_a.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(
+            default_a.operator_set_digest(),
+            default_b.operator_set_digest()
+        );
+
+        let removed = OperatorRegistry::default_v1().with_replacements(OperatorKind::Add, vec![]);
+        assert_ne!(
+            default_a.operator_set_digest(),
+            removed.operator_set_digest()
+        );
+
+        let added = OperatorRegistry::default_v1().with_replacements(
+            OperatorKind::Eq,
+            vec![OperatorReplacement::op("!="), OperatorReplacement::op("<")],
+        );
+        assert_ne!(default_a.operator_set_digest(), added.operator_set_digest());
+
+        // Order and duplicate invariance.
+        let d1 = operator_pairs_digest([("+", "-"), ("+", "*"), ("+", "-")]);
+        let d2 = operator_pairs_digest([("+", "*"), ("+", "-")]);
+        assert_eq!(d1, d2);
+
+        // Framing collision resistance: ("+", "-*") vs ("+-", "*").
+        let left = operator_pairs_digest([("+", "-*")]);
+        let right = operator_pairs_digest([("+-", "*")]);
+        assert_ne!(left, right);
     }
 }

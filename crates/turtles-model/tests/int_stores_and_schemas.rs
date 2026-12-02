@@ -3,12 +3,13 @@ use std::io::{Read, Write};
 
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
-    EquivalentsLedger, ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
-    MAX_EQUIVALENTS_BYTES, MutantId, OutcomeRecord, PathContainmentError, ProjectConfig,
-    ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SchemaError, ShardSpec,
-    SiteFingerprintInput, SkipsByCategory, TimeoutMultiplier, Verdict, VerdictSummary,
-    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_dir,
-    open_confined_readonly, open_confined_truncate_writable, validate_no_symlink_components,
+    EquivalentsLedger, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
+    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MutantId, OutcomeRecord, PathContainmentError,
+    ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SchemaError,
+    ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput, SkipCategory,
+    SkipsByCategory, TimeoutMultiplier, Verdict, VerdictSummary, WorkspaceRelPath,
+    compute_site_fingerprint, create_confined_dir_all, open_confined_dir, open_confined_readonly,
+    open_confined_truncate_writable, validate_no_symlink_components,
 };
 
 #[test]
@@ -110,6 +111,27 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     let ck = CacheKey::try_from("c".repeat(64)).unwrap();
     let ts = Rfc3339Utc::try_from("2026-11-29T13:20:57Z").unwrap();
 
+    let mut skips = SkipsByCategory::default();
+    assert!(skips.is_empty());
+    skips.increment(SkipCategory::ConstContext);
+    skips.add_count(SkipCategory::UnsafeBlock, 2);
+    assert_eq!(skips.get(SkipCategory::ConstContext), 1);
+    assert_eq!(skips.get(SkipCategory::UnsafeBlock), 2);
+    assert_eq!(skips.total(), 3);
+    assert!(!skips.is_empty());
+
+    let excluded = ExcludedTargetsSummary {
+        proc_macro: 1,
+        custom_build: 1,
+        test: 2,
+        example: 0,
+        bench: 1,
+        inline_test_items: 4,
+    };
+    assert_eq!(excluded.total_targets(), 5);
+    assert_eq!(excluded.total(), 9);
+    assert!(!excluded.is_empty());
+
     let report = RunReport {
         schema_version: 1,
         generated_at: ts.clone(),
@@ -128,13 +150,40 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
             diff_scoped: true,
         },
         verdicts: VerdictSummary::default(),
-        skips_by_category: SkipsByCategory::default(),
+        skips_by_category: skips,
+        excluded_targets: excluded,
+        score_series_break: None,
     };
 
     let json = report.to_json_pretty().unwrap();
     assert!(json.contains("\"shard\": null"));
+    assert!(json.contains("\"score_series_break\": null"));
+    assert!(json.contains("\"const_context\": 1"));
+    assert!(json.contains("\"non_switchable_operator\": 0"));
+    assert!(json.contains("\"inline_test_items\": 4"));
     let roundtripped = RunReport::from_json_reader(json.as_bytes()).unwrap();
     assert_eq!(roundtripped, report);
+
+    let prev_series = Fingerprint::try_from("1".repeat(64)).unwrap();
+    let curr_series = Fingerprint::try_from("2".repeat(64)).unwrap();
+    let with_break = RunReport {
+        score_series_break: Some(ScoreSeriesBreak {
+            previous_series_id: prev_series.clone(),
+            current_series_id: curr_series.clone(),
+            reasons: vec![
+                ScoreSeriesBreakReason::OperatorAdded,
+                ScoreSeriesBreakReason::SkipRuleChanged,
+            ],
+        }),
+        ..report.clone()
+    };
+    let break_json = with_break.to_json_pretty().unwrap();
+    assert!(break_json.contains("\"operator_added\""));
+    assert!(break_json.contains("\"skip_rule_changed\""));
+    assert_eq!(
+        RunReport::from_json_reader(break_json.as_bytes()).unwrap(),
+        with_break
+    );
 
     let unknown_report = json.replacen(
         "\"diff_scoped\": true",
@@ -144,6 +193,88 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(matches!(
         RunReport::from_json_reader(unknown_report.as_bytes()),
         Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let unknown_skips = json.replacen(
+        "\"const_context\": 1",
+        "\"const_context\": 1, \"legacy_field\": 0",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_skips.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let unknown_excluded = json.replacen(
+        "\"proc_macro\": 1",
+        "\"proc_macro\": 1, \"extra_target\": 0",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_excluded.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let unknown_break =
+        break_json.replacen("\"reasons\": [", "\"extra_break\": true, \"reasons\": [", 1);
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_break.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    // Invalid ScoreSeriesBreak invariants must fail closed on both validate and deserialize.
+    let empty_reasons = RunReport {
+        score_series_break: Some(ScoreSeriesBreak {
+            previous_series_id: prev_series.clone(),
+            current_series_id: curr_series.clone(),
+            reasons: vec![],
+        }),
+        ..report.clone()
+    };
+    assert!(matches!(
+        empty_reasons.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let empty_reasons_json = serde_json::to_string(&empty_reasons).unwrap();
+    assert!(matches!(
+        RunReport::from_json_reader(empty_reasons_json.as_bytes()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let unsorted_reasons = ScoreSeriesBreak {
+        previous_series_id: prev_series.clone(),
+        current_series_id: curr_series.clone(),
+        reasons: vec![
+            ScoreSeriesBreakReason::SkipRuleChanged,
+            ScoreSeriesBreakReason::OperatorAdded,
+        ],
+    };
+    assert!(matches!(
+        unsorted_reasons.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let duplicate_reasons = ScoreSeriesBreak {
+        previous_series_id: prev_series.clone(),
+        current_series_id: curr_series.clone(),
+        reasons: vec![
+            ScoreSeriesBreakReason::OperatorAdded,
+            ScoreSeriesBreakReason::OperatorAdded,
+        ],
+    };
+    assert!(matches!(
+        duplicate_reasons.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let identical_ids = ScoreSeriesBreak {
+        previous_series_id: prev_series.clone(),
+        current_series_id: prev_series,
+        reasons: vec![ScoreSeriesBreakReason::SchemaVersionChanged],
+    };
+    assert!(matches!(
+        identical_ids.validate(),
+        Err(SchemaError::InvariantViolation { .. })
     ));
 
     let outcome = OutcomeRecord {
@@ -352,10 +483,51 @@ fn framed_blake3_hashing_resists_concatenation_collisions() {
 #[cfg(feature = "schema")]
 #[test]
 fn draft_2020_12_json_schemas_generate_cleanly() {
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let report_props = report_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("RunReport schema must declare properties");
+    for required_prop in [
+        "skips_by_category",
+        "excluded_targets",
+        "score_series_break",
+    ] {
+        assert!(
+            report_props.contains_key(required_prop),
+            "RunReport schema missing property {required_prop}"
+        );
+    }
+
+    let report_schema_text = serde_json::to_string(&report_schema).unwrap();
+    for expected_key in [
+        "const_context",
+        "array_length",
+        "pattern",
+        "match_guard",
+        "unsafe_block",
+        "macro_invocation",
+        "non_switchable_operator",
+        "proc_macro",
+        "custom_build",
+        "inline_test_items",
+        "previous_series_id",
+        "current_series_id",
+        "operator_added",
+        "operator_removed",
+        "skip_rule_changed",
+        "schema_version_changed",
+    ] {
+        assert!(
+            report_schema_text.contains(expected_key),
+            "RunReport schema missing expected definition key {expected_key}"
+        );
+    }
+
     let schemas = [
         serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap(),
         serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(RunReport)).unwrap(),
+        report_schema,
         serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap(),
         serde_json::to_value(schemars::schema_for!(CacheEntry)).unwrap(),
     ];

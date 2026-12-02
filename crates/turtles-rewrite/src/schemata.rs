@@ -5,13 +5,20 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use opentelemetry::metrics::{Histogram, Meter};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram, Meter};
 use proc_macro2::TokenStream;
 use syn::spanned::Spanned;
 use tracing::info_span;
-use turtles_model::{Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, WorkspaceRelPath};
+use turtles_model::{
+    Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, ScoreSeriesBreak, ScoreSeriesBreakReason,
+    SkipMetricCategory, SkipsByCategory, WorkspaceRelPath,
+};
 
 use crate::RewriteError;
+use crate::exclusions::{
+    SKIP_RULE_VERSION, ScoreSeriesDescriptor, SkipBreakdown, detect_score_series_breaks,
+};
 use crate::fingerprint::{
     ItemPathTracker, SiteOccurrenceCounter, compute_mutant_fingerprint, normalize_ast_context,
 };
@@ -33,6 +40,8 @@ pub struct RewriteConfig {
     pub package_name: String,
     pub registry: OperatorRegistry,
     pub max_workspace_sites: u32,
+    pub allow_unsafe: bool,
+    pub skip_rule_version: u32,
 }
 
 impl RewriteConfig {
@@ -41,7 +50,23 @@ impl RewriteConfig {
             package_name: package_name.into(),
             registry: OperatorRegistry::default_v1(),
             max_workspace_sites: MAX_WORKSPACE_MUTANT_SITES,
+            allow_unsafe: false,
+            skip_rule_version: SKIP_RULE_VERSION,
         }
+    }
+
+    pub fn with_allow_unsafe(mut self, allow_unsafe: bool) -> Self {
+        self.allow_unsafe = allow_unsafe;
+        self
+    }
+
+    pub fn score_series_descriptor(&self, schema_version: u32) -> ScoreSeriesDescriptor {
+        ScoreSeriesDescriptor::new(
+            schema_version,
+            self.skip_rule_version,
+            self.allow_unsafe,
+            &self.registry,
+        )
     }
 }
 
@@ -49,6 +74,8 @@ impl RewriteConfig {
 #[derive(Debug, Clone)]
 pub struct RewriteMetrics {
     per_kloc_ms: Histogram<f64>,
+    skips_total: Counter<u64>,
+    score_series_break_total: Counter<u64>,
 }
 
 impl RewriteMetrics {
@@ -59,12 +86,58 @@ impl RewriteMetrics {
             .with_unit("ms/kloc")
             .with_boundaries(REWRITE_PER_KLOC_MS_BUCKETS.to_vec())
             .build();
-        Self { per_kloc_ms }
+        let skips_total = meter
+            .u64_counter("turtles.rewrite.skips_total")
+            .with_description("Count of AST sites excluded from mutant generation by skip category")
+            .build();
+        let score_series_break_total = meter
+            .u64_counter("turtles.rewrite.score_series_break_total")
+            .with_description("Count of detected mutation score-series breaks by reason")
+            .build();
+        Self {
+            per_kloc_ms,
+            skips_total,
+            score_series_break_total,
+        }
     }
 
     pub fn record_per_kloc_ms(&self, value_ms_per_kloc: f64) {
         self.per_kloc_ms.record(value_ms_per_kloc, &[]);
     }
+
+    pub fn record_skips(&self, breakdown: &SkipBreakdown) {
+        for (category, count) in breakdown.entries() {
+            if count > 0 {
+                self.skips_total
+                    .add(count, &[KeyValue::new("category", category.as_str())]);
+            }
+        }
+    }
+
+    pub fn record_score_series_break(&self, series_break: &ScoreSeriesBreak) {
+        for &reason in &series_break.reasons {
+            self.record_score_series_break_reason(reason);
+        }
+    }
+
+    pub fn record_score_series_break_reason(&self, reason: ScoreSeriesBreakReason) {
+        self.score_series_break_total
+            .add(1, &[KeyValue::new("reason", reason.as_str())]);
+    }
+}
+
+/// Detects score-series breaks between `previous` and `current` and emits one
+/// `turtles.rewrite.score_series_break_total` increment per break reason when `metrics` is present.
+pub fn detect_and_record_score_series_breaks(
+    previous: &ScoreSeriesDescriptor,
+    current: &ScoreSeriesDescriptor,
+    metrics: Option<&RewriteMetrics>,
+) -> Option<ScoreSeriesBreak> {
+    let series_break = detect_score_series_breaks(previous, current)?;
+    if let Some(metrics) = metrics {
+        metrics.record_score_series_break(&series_break);
+    }
+    Some(series_break)
 }
 
 /// Metadata describing one generated mutant arm inside a Rust source file.
@@ -117,6 +190,9 @@ pub struct RewritePlan {
     sites: Vec<MutantSite>,
     nodes: Vec<PlannedNode>,
     root_nodes: Vec<usize>,
+    skip_breakdown: SkipBreakdown,
+    skips: SkipsByCategory,
+    excluded_test_items: u64,
 }
 
 impl RewritePlan {
@@ -130,6 +206,18 @@ impl RewritePlan {
 
     pub fn site_count(&self) -> usize {
         self.sites.len()
+    }
+
+    pub fn skips(&self) -> &SkipsByCategory {
+        &self.skips
+    }
+
+    pub fn skip_breakdown(&self) -> &SkipBreakdown {
+        &self.skip_breakdown
+    }
+
+    pub const fn excluded_test_items(&self) -> u64 {
+        self.excluded_test_items
     }
 }
 
@@ -145,6 +233,18 @@ pub struct RewriteOutput {
 impl RewriteOutput {
     pub fn sites(&self) -> &[MutantSite] {
         &self.active_sites
+    }
+
+    pub fn skips(&self) -> &SkipsByCategory {
+        self.plan.skips()
+    }
+
+    pub fn skip_breakdown(&self) -> &SkipBreakdown {
+        self.plan.skip_breakdown()
+    }
+
+    pub const fn excluded_test_items(&self) -> u64 {
+        self.plan.excluded_test_items()
     }
 }
 
@@ -193,7 +293,7 @@ pub fn plan_file_mutations(
 }
 
 /// Plans and renders switch-native mutant schemata for `source`, recording a single coarse
-/// `rewrite.file` tracing span and optional `turtles.rewrite.per_kloc_ms` metric sample.
+/// `rewrite.file` tracing span and optional rewrite latency + skip metric samples.
 pub fn rewrite_file(
     source: &SourceFile,
     config: &RewriteConfig,
@@ -204,7 +304,8 @@ pub fn rewrite_file(
     let span = info_span!(
         "rewrite.file",
         "otel.kind" = "internal",
-        count = tracing::field::Empty
+        count = tracing::field::Empty,
+        skips_by_category = tracing::field::Empty
     );
     let _entered = span.enter();
 
@@ -212,14 +313,32 @@ pub fn rewrite_file(
     let empty_disabled = BTreeSet::new();
     let output = rewrite_file_with_disabled(source, &plan, &empty_disabled)?;
     span.record("count", output.active_sites.len() as u64);
+    if !plan.skips().is_empty() {
+        let skips_summary = format_skips_by_category(plan.skips());
+        span.record("skips_by_category", skips_summary.as_str());
+    }
 
     if let Some(metrics) = metrics {
         let kloc = (source.line_index().line_count().max(1) as f64) / 1000.0;
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         metrics.record_per_kloc_ms(elapsed_ms / kloc);
+        metrics.record_skips(plan.skip_breakdown());
     }
 
     Ok(output)
+}
+
+fn format_skips_by_category(skips: &SkipsByCategory) -> String {
+    format!(
+        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={}",
+        skips.const_context,
+        skips.array_length,
+        skips.pattern,
+        skips.match_guard,
+        skips.unsafe_block,
+        skips.macro_invocation,
+        skips.non_switchable_operator,
+    )
 }
 
 /// Re-renders `source` from an existing `RewritePlan` while omitting every mutant arm whose
@@ -296,8 +415,33 @@ enum WorkItem<'a> {
     Block(&'a syn::Block),
     Stmt(&'a syn::Stmt),
     Expr(&'a syn::Expr),
+    Pat(&'a syn::Pat),
+    Type(&'a syn::Type),
+    Generics(&'a syn::Generics),
+    PathArgs(&'a syn::Path),
+    AngleArgs(&'a syn::AngleBracketedGenericArguments),
     PopItemPath,
     PopParentNode,
+}
+
+fn push_fn_sig<'a>(sig: &'a syn::Signature, worklist: &mut Vec<WorkItem<'a>>) {
+    worklist.push(WorkItem::Generics(&sig.generics));
+    if let syn::ReturnType::Type(_, out_ty) = &sig.output {
+        worklist.push(WorkItem::Type(out_ty));
+    }
+    for arg in sig.inputs.iter().rev() {
+        match arg {
+            syn::FnArg::Receiver(recv) => {
+                if let syn::ReceiverKind::Typed(_, ty) = &recv.kind {
+                    worklist.push(WorkItem::Type(ty));
+                }
+            }
+            syn::FnArg::Typed(pat_type) => {
+                worklist.push(WorkItem::Type(&pat_type.ty));
+                worklist.push(WorkItem::Pat(&pat_type.pat));
+            }
+        }
+    }
 }
 
 fn collect_plan(
@@ -315,6 +459,8 @@ fn collect_plan(
     let mut nodes: Vec<PlannedNode> = Vec::new();
     let mut root_nodes: Vec<usize> = Vec::new();
     let mut parent_stack: Vec<usize> = Vec::new();
+    let mut skip_breakdown = SkipBreakdown::default();
+    let mut excluded_test_items = 0u64;
     let mut worklist: Vec<WorkItem<'_>> = Vec::new();
 
     for item in file.items.iter().rev() {
@@ -332,6 +478,7 @@ fn collect_plan(
             WorkItem::Item(item) => match item {
                 syn::Item::Mod(item_mod) => {
                     if has_test_attr(&item_mod.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
                     if let Some((_, items)) = &item_mod.content {
@@ -343,16 +490,116 @@ fn collect_plan(
                     }
                 }
                 syn::Item::Fn(item_fn) => {
-                    if has_test_attr(&item_fn.attrs) || item_fn.sig.constness.is_some() {
+                    if has_test_attr(&item_fn.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
+                    if item_fn.sig.constness.is_some() {
+                        skip_breakdown.record(SkipMetricCategory::ConstFn);
+                        continue;
+                    }
+                    if matches!(item_fn.sig.safety, syn::Safety::Unsafe(_)) && !config.allow_unsafe
+                    {
+                        skip_breakdown.record(SkipMetricCategory::Unsafe);
+                        continue;
+                    }
+                    push_fn_sig(&item_fn.sig, &mut worklist);
                     tracker.push_fn(item_fn);
                     worklist.push(WorkItem::PopItemPath);
                     worklist.push(WorkItem::Block(&item_fn.block));
                 }
+                syn::Item::Const(item_const) => {
+                    if has_test_attr(&item_const.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Const);
+                    worklist.push(WorkItem::Generics(&item_const.generics));
+                    worklist.push(WorkItem::Type(&item_const.ty));
+                }
+                syn::Item::Static(item_static) => {
+                    if has_test_attr(&item_static.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Static);
+                    worklist.push(WorkItem::Type(&item_static.ty));
+                }
+                syn::Item::Macro(item_macro) => {
+                    if has_test_attr(&item_macro.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Macro);
+                }
+                syn::Item::Enum(item_enum) => {
+                    if has_test_attr(&item_enum.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_enum.generics));
+                    for variant in item_enum.variants.iter().rev() {
+                        if has_test_attr(&variant.attrs) {
+                            excluded_test_items = excluded_test_items.saturating_add(1);
+                            continue;
+                        }
+                        if variant.discriminant.is_some() {
+                            skip_breakdown.record(SkipMetricCategory::Const);
+                        }
+                        for field in variant.fields.iter().rev() {
+                            if has_test_attr(&field.attrs) {
+                                excluded_test_items = excluded_test_items.saturating_add(1);
+                                continue;
+                            }
+                            worklist.push(WorkItem::Type(&field.ty));
+                        }
+                    }
+                }
+                syn::Item::Struct(item_struct) => {
+                    if has_test_attr(&item_struct.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_struct.generics));
+                    for field in item_struct.fields.iter().rev() {
+                        if has_test_attr(&field.attrs) {
+                            excluded_test_items = excluded_test_items.saturating_add(1);
+                            continue;
+                        }
+                        worklist.push(WorkItem::Type(&field.ty));
+                    }
+                }
+                syn::Item::Union(item_union) => {
+                    if has_test_attr(&item_union.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_union.generics));
+                    for field in item_union.fields.named.iter().rev() {
+                        if has_test_attr(&field.attrs) {
+                            excluded_test_items = excluded_test_items.saturating_add(1);
+                            continue;
+                        }
+                        worklist.push(WorkItem::Type(&field.ty));
+                    }
+                }
+                syn::Item::Type(item_type) => {
+                    if has_test_attr(&item_type.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_type.generics));
+                    worklist.push(WorkItem::Type(&item_type.ty));
+                }
                 syn::Item::Impl(item_impl) => {
                     if has_test_attr(&item_impl.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_impl.generics));
+                    worklist.push(WorkItem::Type(&item_impl.self_ty));
+                    if let Some((trait_path, _)) = &item_impl.trait_ {
+                        worklist.push(WorkItem::PathArgs(trait_path));
                     }
                     tracker.push_impl(item_impl);
                     worklist.push(WorkItem::PopItemPath);
@@ -362,7 +609,14 @@ fn collect_plan(
                 }
                 syn::Item::Trait(item_trait) => {
                     if has_test_attr(&item_trait.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
+                    }
+                    worklist.push(WorkItem::Generics(&item_trait.generics));
+                    for bound in item_trait.supertraits.iter().rev() {
+                        if let syn::TypeParamBound::Trait(tb) = bound {
+                            worklist.push(WorkItem::PathArgs(&tb.path));
+                        }
                     }
                     tracker.push_trait(item_trait);
                     worklist.push(WorkItem::PopItemPath);
@@ -370,35 +624,135 @@ fn collect_plan(
                         worklist.push(WorkItem::TraitItem(trait_item));
                     }
                 }
-                // Guarded / non-runtime items: Item::Const, Item::Static, Item::Macro,
-                // Item::Enum (Variant.discriminant), Item::Struct / Item::Union / Item::Type
-                // (ConstParam.default, Type::Array lengths, GenericArgument::Const), etc.
-                _ => {}
-            },
-            WorkItem::ImplItem(impl_item) => {
-                // Guard ImplItem::Const, ImplItem::Macro, ImplItem::Type, etc.
-                if let syn::ImplItem::Fn(impl_fn) = impl_item {
-                    if has_test_attr(&impl_fn.attrs) || impl_fn.sig.constness.is_some() {
+                syn::Item::TraitAlias(item_alias) => {
+                    if has_test_attr(&item_alias.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
+                    worklist.push(WorkItem::Generics(&item_alias.generics));
+                    for bound in item_alias.bounds.iter().rev() {
+                        if let syn::TypeParamBound::Trait(tb) = bound {
+                            worklist.push(WorkItem::PathArgs(&tb.path));
+                        }
+                    }
+                }
+                syn::Item::Use(item_use) if has_test_attr(&item_use.attrs) => {
+                    excluded_test_items = excluded_test_items.saturating_add(1);
+                }
+                syn::Item::ExternCrate(item_extern) if has_test_attr(&item_extern.attrs) => {
+                    excluded_test_items = excluded_test_items.saturating_add(1);
+                }
+                syn::Item::ForeignMod(item_foreign) if has_test_attr(&item_foreign.attrs) => {
+                    excluded_test_items = excluded_test_items.saturating_add(1);
+                }
+                _ => {}
+            },
+            WorkItem::ImplItem(impl_item) => match impl_item {
+                syn::ImplItem::Fn(impl_fn) => {
+                    if has_test_attr(&impl_fn.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    if impl_fn.sig.constness.is_some() {
+                        skip_breakdown.record(SkipMetricCategory::ConstFn);
+                        continue;
+                    }
+                    if matches!(impl_fn.sig.safety, syn::Safety::Unsafe(_)) && !config.allow_unsafe
+                    {
+                        skip_breakdown.record(SkipMetricCategory::Unsafe);
+                        continue;
+                    }
+                    push_fn_sig(&impl_fn.sig, &mut worklist);
                     tracker.push_impl_fn(impl_fn);
                     worklist.push(WorkItem::PopItemPath);
                     worklist.push(WorkItem::Block(&impl_fn.block));
                 }
-            }
-            WorkItem::TraitItem(trait_item) => {
-                // Guard TraitItem::Const defaults, TraitItem::Macro, TraitItem::Type, etc.
-                if let syn::TraitItem::Fn(trait_fn) = trait_item {
-                    if has_test_attr(&trait_fn.attrs) || trait_fn.sig.constness.is_some() {
+                syn::ImplItem::Const(impl_const) => {
+                    if has_test_attr(&impl_const.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Const);
+                    worklist.push(WorkItem::Generics(&impl_const.generics));
+                    worklist.push(WorkItem::Type(&impl_const.ty));
+                }
+                syn::ImplItem::Type(impl_type) => {
+                    if has_test_attr(&impl_type.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&impl_type.generics));
+                    worklist.push(WorkItem::Type(&impl_type.ty));
+                }
+                syn::ImplItem::Macro(impl_macro) => {
+                    if has_test_attr(&impl_macro.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Macro);
+                }
+                _ => {}
+            },
+            WorkItem::TraitItem(trait_item) => match trait_item {
+                syn::TraitItem::Fn(trait_fn) => {
+                    if has_test_attr(&trait_fn.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
                     if let Some(default_block) = &trait_fn.default {
+                        if trait_fn.sig.constness.is_some() {
+                            skip_breakdown.record(SkipMetricCategory::ConstFn);
+                            continue;
+                        }
+                        if matches!(trait_fn.sig.safety, syn::Safety::Unsafe(_))
+                            && !config.allow_unsafe
+                        {
+                            skip_breakdown.record(SkipMetricCategory::Unsafe);
+                            continue;
+                        }
+                        push_fn_sig(&trait_fn.sig, &mut worklist);
                         tracker.push_trait_fn(trait_fn);
                         worklist.push(WorkItem::PopItemPath);
                         worklist.push(WorkItem::Block(default_block));
+                    } else {
+                        push_fn_sig(&trait_fn.sig, &mut worklist);
                     }
                 }
-            }
+                syn::TraitItem::Const(trait_const) => {
+                    if has_test_attr(&trait_const.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    if trait_const.default.is_some() {
+                        skip_breakdown.record(SkipMetricCategory::Const);
+                    }
+                    worklist.push(WorkItem::Generics(&trait_const.generics));
+                    worklist.push(WorkItem::Type(&trait_const.ty));
+                }
+                syn::TraitItem::Type(trait_type) => {
+                    if has_test_attr(&trait_type.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    worklist.push(WorkItem::Generics(&trait_type.generics));
+                    for bound in trait_type.bounds.iter().rev() {
+                        if let syn::TypeParamBound::Trait(tb) = bound {
+                            worklist.push(WorkItem::PathArgs(&tb.path));
+                        }
+                    }
+                    if let Some((_, default_ty)) = &trait_type.default {
+                        worklist.push(WorkItem::Type(default_ty));
+                    }
+                }
+                syn::TraitItem::Macro(trait_macro) => {
+                    if has_test_attr(&trait_macro.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Macro);
+                }
+                _ => {}
+            },
             WorkItem::Block(block) => {
                 for stmt in block.stmts.iter().rev() {
                     worklist.push(WorkItem::Stmt(stmt));
@@ -407,6 +761,7 @@ fn collect_plan(
             WorkItem::Stmt(stmt) => match stmt {
                 syn::Stmt::Local(local) => {
                     if has_test_attr(&local.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
                     if let Some(init) = &local.init {
@@ -415,6 +770,7 @@ fn collect_plan(
                         }
                         worklist.push(WorkItem::Expr(&init.expr));
                     }
+                    worklist.push(WorkItem::Pat(&local.pat));
                 }
                 syn::Stmt::Item(item) => {
                     worklist.push(WorkItem::Item(item));
@@ -422,10 +778,17 @@ fn collect_plan(
                 syn::Stmt::Expr(expr, _) => {
                     worklist.push(WorkItem::Expr(expr));
                 }
-                syn::Stmt::Macro(_) => {}
+                syn::Stmt::Macro(stmt_macro) => {
+                    if has_test_attr(&stmt_macro.attrs) {
+                        excluded_test_items = excluded_test_items.saturating_add(1);
+                        continue;
+                    }
+                    skip_breakdown.record(SkipMetricCategory::Macro);
+                }
             },
             WorkItem::Expr(expr) => {
                 if expr_has_test_attr(expr) {
+                    excluded_test_items = excluded_test_items.saturating_add(1);
                     continue;
                 }
                 visit_expr(
@@ -442,17 +805,43 @@ fn collect_plan(
                     &mut nodes,
                     &mut root_nodes,
                     &mut parent_stack,
+                    &mut skip_breakdown,
+                    &mut excluded_test_items,
                     &mut worklist,
                 )?;
+            }
+            WorkItem::Pat(pat) => {
+                visit_pat(
+                    pat,
+                    &mut skip_breakdown,
+                    &mut excluded_test_items,
+                    &mut worklist,
+                );
+            }
+            WorkItem::Type(ty) => {
+                visit_type(ty, &mut skip_breakdown, &mut worklist);
+            }
+            WorkItem::Generics(generics) => {
+                visit_generics(generics, &mut skip_breakdown, &mut worklist);
+            }
+            WorkItem::PathArgs(path) => {
+                visit_path_args(path, &mut worklist);
+            }
+            WorkItem::AngleArgs(args) => {
+                visit_angle_args(args, &mut skip_breakdown, &mut worklist);
             }
         }
     }
 
+    let skips = skip_breakdown.to_skips_by_category();
     Ok(RewritePlan {
         file: rel_path.clone(),
         sites,
         nodes,
         root_nodes,
+        skip_breakdown,
+        skips,
+        excluded_test_items,
     })
 }
 
@@ -471,24 +860,41 @@ fn visit_expr<'a>(
     nodes: &mut Vec<PlannedNode>,
     root_nodes: &mut Vec<usize>,
     parent_stack: &mut Vec<usize>,
+    skip_breakdown: &mut SkipBreakdown,
+    excluded_test_items: &mut u64,
     worklist: &mut Vec<WorkItem<'a>>,
 ) -> Result<(), RewriteError> {
     match expr {
-        // Explicitly guarded expressions: const blocks, unsafe blocks, macros, raw addresses.
-        syn::Expr::Const(_)
-        | syn::Expr::Unsafe(_)
-        | syn::Expr::Macro(_)
-        | syn::Expr::RawAddr(_)
-        | syn::Expr::Verbatim(_)
-        | syn::Expr::Infer(_)
-        | syn::Expr::Path(_)
-        | syn::Expr::Continue(_) => {}
+        syn::Expr::Const(_) => {
+            skip_breakdown.record(SkipMetricCategory::Const);
+        }
+        syn::Expr::Unsafe(e) => {
+            if config.allow_unsafe {
+                worklist.push(WorkItem::Block(&e.block));
+            } else {
+                skip_breakdown.record(SkipMetricCategory::Unsafe);
+            }
+        }
+        syn::Expr::Macro(_) => {
+            skip_breakdown.record(SkipMetricCategory::Macro);
+        }
+        syn::Expr::RawAddr(_) => {
+            skip_breakdown.record(SkipMetricCategory::NonSwitchable);
+        }
+        syn::Expr::Path(e) => {
+            if let Some(qself) = &e.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&e.path));
+        }
+        syn::Expr::Verbatim(_) | syn::Expr::Infer(_) | syn::Expr::Continue(_) => {}
 
         syn::Expr::Binary(bin) => {
             let is_let_chain_and = matches!(bin.op, syn::BinOp::And(_))
                 && (is_let_chain_operand(&bin.left) || is_let_chain_operand(&bin.right));
 
             let maybe_kind = if is_let_chain_and {
+                skip_breakdown.record(SkipMetricCategory::NonSwitchable);
                 None
             } else {
                 OperatorKind::from_syn_bin_op(&bin.op)
@@ -536,6 +942,7 @@ fn visit_expr<'a>(
             let guarded_signed_min =
                 matches!(un.op, syn::UnOp::Neg(_)) && is_signed_min_int_literal(&un.expr);
             let maybe_kind = if guarded_signed_min {
+                skip_breakdown.record(SkipMetricCategory::NonSwitchable);
                 None
             } else {
                 OperatorKind::from_syn_un_op(&un.op)
@@ -627,15 +1034,24 @@ fn visit_expr<'a>(
             }
             worklist.push(WorkItem::Expr(&e.func));
         }
-        // Guard `e.ty` (Type::Array length, GenericArgument::Const).
-        syn::Expr::Cast(e) => worklist.push(WorkItem::Expr(&e.expr)),
-        // Guard closure parameter patterns and return type.
-        syn::Expr::Closure(e) => worklist.push(WorkItem::Expr(&e.body)),
+        syn::Expr::Cast(e) => {
+            worklist.push(WorkItem::Type(&e.ty));
+            worklist.push(WorkItem::Expr(&e.expr));
+        }
+        syn::Expr::Closure(e) => {
+            worklist.push(WorkItem::Expr(&e.body));
+            if let syn::ReturnType::Type(_, out_ty) = &e.output {
+                worklist.push(WorkItem::Type(out_ty));
+            }
+            for input_pat in e.inputs.iter().rev() {
+                worklist.push(WorkItem::Pat(input_pat));
+            }
+        }
         syn::Expr::Field(e) => worklist.push(WorkItem::Expr(&e.base)),
-        // Guard `e.pat` (patterns).
         syn::Expr::ForLoop(e) => {
             worklist.push(WorkItem::Block(&e.body));
             worklist.push(WorkItem::Expr(&e.expr));
+            worklist.push(WorkItem::Pat(&e.pat));
         }
         syn::Expr::Group(e) => worklist.push(WorkItem::Expr(&e.expr)),
         syn::Expr::If(e) => {
@@ -649,20 +1065,27 @@ fn visit_expr<'a>(
             worklist.push(WorkItem::Expr(&e.index));
             worklist.push(WorkItem::Expr(&e.expr));
         }
-        // Guard `e.pat`, still traverse `e.expr`.
-        syn::Expr::Let(e) => worklist.push(WorkItem::Expr(&e.expr)),
+        syn::Expr::Let(e) => {
+            worklist.push(WorkItem::Expr(&e.expr));
+            worklist.push(WorkItem::Pat(&e.pat));
+        }
         syn::Expr::Loop(e) => worklist.push(WorkItem::Block(&e.body)),
-        // Guard `arm.pat` AND `arm.guard`; visit scrutinee and arm bodies.
+        // In `syn 3.0`, match arm guards are wrapped inside `arm.pat` as `Pat::Guard`.
         syn::Expr::Match(e) => {
             for arm in e.arms.iter().rev() {
-                if !has_test_attr(&arm.attrs) {
+                if has_test_attr(&arm.attrs) {
+                    *excluded_test_items = excluded_test_items.saturating_add(1);
+                } else {
                     worklist.push(WorkItem::Expr(&arm.body));
+                    worklist.push(WorkItem::Pat(&arm.pat));
                 }
             }
             worklist.push(WorkItem::Expr(&e.expr));
         }
-        // Guard `e.turbofish` (GenericArgument::Const).
         syn::Expr::MethodCall(e) => {
+            if let Some(turbofish) = &e.turbofish {
+                worklist.push(WorkItem::AngleArgs(turbofish));
+            }
             for arg in e.args.iter().rev() {
                 worklist.push(WorkItem::Expr(arg));
             }
@@ -670,6 +1093,7 @@ fn visit_expr<'a>(
         }
         syn::Expr::Paren(e) => worklist.push(WorkItem::Expr(&e.expr)),
         syn::Expr::Range(e) => {
+            skip_breakdown.record(SkipMetricCategory::NonSwitchable);
             if let Some(end) = &e.end {
                 worklist.push(WorkItem::Expr(end));
             }
@@ -678,20 +1102,29 @@ fn visit_expr<'a>(
             }
         }
         syn::Expr::Reference(e) => worklist.push(WorkItem::Expr(&e.expr)),
-        // Guard `e.len` (const array repeat length), still traverse `e.expr`.
-        syn::Expr::Repeat(e) => worklist.push(WorkItem::Expr(&e.expr)),
+        syn::Expr::Repeat(e) => {
+            if const_expr_has_skip_candidate(&e.len) {
+                skip_breakdown.record(SkipMetricCategory::ArrayLen);
+            }
+            worklist.push(WorkItem::Expr(&e.expr));
+        }
         syn::Expr::Return(e) => {
             if let Some(expr) = &e.expr {
                 worklist.push(WorkItem::Expr(expr));
             }
         }
-        // Guard `e.path` (GenericArgument::Const).
         syn::Expr::Struct(e) => {
+            if let Some(qself) = &e.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&e.path));
             if let Some(rest) = &e.rest {
                 worklist.push(WorkItem::Expr(rest));
             }
             for field in e.fields.iter().rev() {
-                if !has_test_attr(&field.attrs) {
+                if has_test_attr(&field.attrs) {
+                    *excluded_test_items = excluded_test_items.saturating_add(1);
+                } else {
                     worklist.push(WorkItem::Expr(&field.expr));
                 }
             }
@@ -716,6 +1149,386 @@ fn visit_expr<'a>(
     }
 
     Ok(())
+}
+
+fn visit_pat<'a>(
+    pat: &'a syn::Pat,
+    skip_breakdown: &mut SkipBreakdown,
+    excluded_test_items: &mut u64,
+    worklist: &mut Vec<WorkItem<'a>>,
+) {
+    match pat {
+        // Record match guard once on `Pat::Guard` and descend into the guarded pattern only.
+        syn::Pat::Guard(pat_guard) => {
+            skip_breakdown.record(SkipMetricCategory::MatchGuard);
+            worklist.push(WorkItem::Pat(&pat_guard.pat));
+        }
+        syn::Pat::Lit(pat_lit) => {
+            if is_non_switchable_pat_lit(pat_lit) {
+                skip_breakdown.record(SkipMetricCategory::Pattern);
+            }
+        }
+        syn::Pat::Range(_) | syn::Pat::Const(_) => {
+            skip_breakdown.record(SkipMetricCategory::Pattern);
+        }
+        syn::Pat::Macro(_) => {
+            skip_breakdown.record(SkipMetricCategory::Macro);
+        }
+        syn::Pat::Type(pat_type) => {
+            worklist.push(WorkItem::Type(&pat_type.ty));
+            worklist.push(WorkItem::Pat(&pat_type.pat));
+        }
+        syn::Pat::Ident(pat_ident) => {
+            if let Some((_, subpat)) = &pat_ident.subpat {
+                worklist.push(WorkItem::Pat(subpat));
+            }
+        }
+        syn::Pat::Or(pat_or) => {
+            for case in pat_or.cases.iter().rev() {
+                worklist.push(WorkItem::Pat(case));
+            }
+        }
+        syn::Pat::Paren(pat_paren) => {
+            worklist.push(WorkItem::Pat(&pat_paren.pat));
+        }
+        syn::Pat::Reference(pat_ref) => {
+            worklist.push(WorkItem::Pat(&pat_ref.pat));
+        }
+        syn::Pat::Slice(pat_slice) => {
+            for elem in pat_slice.elems.iter().rev() {
+                worklist.push(WorkItem::Pat(elem));
+            }
+        }
+        syn::Pat::Struct(pat_struct) => {
+            if let Some(qself) = &pat_struct.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&pat_struct.path));
+            for field in pat_struct.fields.iter().rev() {
+                if has_test_attr(&field.attrs) {
+                    *excluded_test_items = excluded_test_items.saturating_add(1);
+                } else {
+                    worklist.push(WorkItem::Pat(&field.pat));
+                }
+            }
+        }
+        syn::Pat::Tuple(pat_tuple) => {
+            for elem in pat_tuple.elems.iter().rev() {
+                worklist.push(WorkItem::Pat(elem));
+            }
+        }
+        syn::Pat::TupleStruct(pat_ts) => {
+            if let Some(qself) = &pat_ts.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&pat_ts.path));
+            for elem in pat_ts.elems.iter().rev() {
+                worklist.push(WorkItem::Pat(elem));
+            }
+        }
+        syn::Pat::Path(pat_path) => {
+            if let Some(qself) = &pat_path.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&pat_path.path));
+        }
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) | syn::Pat::Verbatim(_) | _ => {}
+    }
+}
+
+fn is_non_switchable_pat_lit(pat_lit: &syn::PatLit) -> bool {
+    match &pat_lit.lit {
+        syn::Lit::Bool(_) => true,
+        syn::Lit::Int(lit_int) => lit_int.base10_digits().starts_with('-'),
+        syn::Lit::Float(lit_float) => lit_float.base10_digits().starts_with('-'),
+        _ => false,
+    }
+}
+
+fn visit_type<'a>(
+    ty: &'a syn::Type,
+    skip_breakdown: &mut SkipBreakdown,
+    worklist: &mut Vec<WorkItem<'a>>,
+) {
+    match ty {
+        syn::Type::Array(arr) => {
+            if const_expr_has_skip_candidate(&arr.len) {
+                skip_breakdown.record(SkipMetricCategory::ArrayLen);
+            }
+            worklist.push(WorkItem::Type(&arr.elem));
+        }
+        syn::Type::Macro(_) => {
+            skip_breakdown.record(SkipMetricCategory::Macro);
+        }
+        syn::Type::Path(tp) => {
+            if let Some(qself) = &tp.qself {
+                worklist.push(WorkItem::Type(&qself.ty));
+            }
+            worklist.push(WorkItem::PathArgs(&tp.path));
+        }
+        syn::Type::Reference(tr) => worklist.push(WorkItem::Type(&tr.elem)),
+        syn::Type::Ptr(tp) => worklist.push(WorkItem::Type(&tp.elem)),
+        syn::Type::Slice(ts) => worklist.push(WorkItem::Type(&ts.elem)),
+        syn::Type::Paren(tp) => worklist.push(WorkItem::Type(&tp.elem)),
+        syn::Type::Group(tg) => worklist.push(WorkItem::Type(&tg.elem)),
+        syn::Type::Tuple(tt) => {
+            for elem in tt.elems.iter().rev() {
+                worklist.push(WorkItem::Type(elem));
+            }
+        }
+        syn::Type::FnPtr(tf) => {
+            if let syn::ReturnType::Type(_, out) = &tf.output {
+                worklist.push(WorkItem::Type(out));
+            }
+            for arg in tf.inputs.iter().rev() {
+                worklist.push(WorkItem::Type(&arg.ty));
+            }
+        }
+        syn::Type::ImplTrait(tit) => {
+            for bound in tit.bounds.iter().rev() {
+                if let syn::TypeParamBound::Trait(tb) = bound {
+                    worklist.push(WorkItem::PathArgs(&tb.path));
+                }
+            }
+        }
+        syn::Type::TraitObject(tto) => {
+            for bound in tto.bounds.iter().rev() {
+                if let syn::TypeParamBound::Trait(tb) = bound {
+                    worklist.push(WorkItem::PathArgs(&tb.path));
+                }
+            }
+        }
+        syn::Type::Infer(_) | syn::Type::Never(_) | syn::Type::Verbatim(_) | _ => {}
+    }
+}
+
+fn visit_generics<'a>(
+    generics: &'a syn::Generics,
+    skip_breakdown: &mut SkipBreakdown,
+    worklist: &mut Vec<WorkItem<'a>>,
+) {
+    if let Some(where_clause) = &generics.where_clause {
+        for pred in where_clause.predicates.iter().rev() {
+            if let syn::WherePredicate::Type(pt) = pred {
+                worklist.push(WorkItem::Type(&pt.bounded_ty));
+                for bound in pt.bounds.iter().rev() {
+                    if let syn::TypeParamBound::Trait(tb) = bound {
+                        worklist.push(WorkItem::PathArgs(&tb.path));
+                    }
+                }
+            }
+        }
+    }
+
+    for param in generics.params.iter().rev() {
+        match param {
+            syn::GenericParam::Const(cp) => {
+                if let Some((_, default_expr)) = &cp.default
+                    && const_expr_has_skip_candidate(default_expr)
+                {
+                    skip_breakdown.record(SkipMetricCategory::Const);
+                }
+                worklist.push(WorkItem::Type(&cp.ty));
+            }
+            syn::GenericParam::Type(tp) => {
+                if let Some((_, default_ty)) = &tp.default {
+                    worklist.push(WorkItem::Type(default_ty));
+                }
+                for bound in tp.bounds.iter().rev() {
+                    if let syn::TypeParamBound::Trait(tb) = bound {
+                        worklist.push(WorkItem::PathArgs(&tb.path));
+                    }
+                }
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+}
+
+fn visit_path_args<'a>(path: &'a syn::Path, worklist: &mut Vec<WorkItem<'a>>) {
+    for seg in path.segments.iter().rev() {
+        match &seg.arguments {
+            syn::PathArguments::AngleBracketed(ab) => {
+                worklist.push(WorkItem::AngleArgs(ab));
+            }
+            syn::PathArguments::Parenthesized(p) => {
+                if let syn::ReturnType::Type(_, out) = &p.output {
+                    worklist.push(WorkItem::Type(out));
+                }
+                for input_arg in p.inputs.iter().rev() {
+                    worklist.push(WorkItem::Type(&input_arg.ty));
+                }
+            }
+            syn::PathArguments::None => {}
+        }
+    }
+}
+
+fn visit_angle_args<'a>(
+    args: &'a syn::AngleBracketedGenericArguments,
+    skip_breakdown: &mut SkipBreakdown,
+    worklist: &mut Vec<WorkItem<'a>>,
+) {
+    for arg in args.args.iter().rev() {
+        match arg {
+            syn::GenericArgument::Type(ty) => {
+                worklist.push(WorkItem::Type(ty));
+            }
+            syn::GenericArgument::Const(expr) => {
+                if const_expr_has_skip_candidate(expr) {
+                    skip_breakdown.record(SkipMetricCategory::Const);
+                }
+            }
+            syn::GenericArgument::AssocType(assoc) => {
+                worklist.push(WorkItem::Type(&assoc.ty));
+                if let Some(generics) = &assoc.generics {
+                    worklist.push(WorkItem::AngleArgs(generics));
+                }
+            }
+            syn::GenericArgument::AssocConst(assoc) => {
+                if const_expr_has_skip_candidate(&assoc.value) {
+                    skip_breakdown.record(SkipMetricCategory::Const);
+                }
+                if let Some(generics) = &assoc.generics {
+                    worklist.push(WorkItem::AngleArgs(generics));
+                }
+            }
+            syn::GenericArgument::Constraint(constraint) => {
+                for bound in constraint.bounds.iter().rev() {
+                    if let syn::TypeParamBound::Trait(tb) = bound {
+                        worklist.push(WorkItem::PathArgs(&tb.path));
+                    }
+                }
+                if let Some(generics) = &constraint.generics {
+                    worklist.push(WorkItem::AngleArgs(generics));
+                }
+            }
+            syn::GenericArgument::Lifetime(_) | _ => {}
+        }
+    }
+}
+
+/// Iteratively checks whether a const expression contains any operator, boolean literal,
+/// or non-switchable construct that would otherwise be a mutation candidate.
+fn const_expr_has_skip_candidate(root: &syn::Expr) -> bool {
+    let mut stack: Vec<&syn::Expr> = vec![root];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            syn::Expr::Binary(bin) => {
+                if OperatorKind::from_syn_bin_op(&bin.op).is_some() {
+                    return true;
+                }
+                stack.push(&bin.left);
+                stack.push(&bin.right);
+            }
+            syn::Expr::Unary(un) => {
+                if OperatorKind::from_syn_un_op(&un.op).is_some() {
+                    return true;
+                }
+                stack.push(&un.expr);
+            }
+            syn::Expr::Lit(expr_lit) => {
+                if matches!(expr_lit.lit, syn::Lit::Bool(_)) {
+                    return true;
+                }
+            }
+            syn::Expr::Macro(_)
+            | syn::Expr::Range(_)
+            | syn::Expr::RawAddr(_)
+            | syn::Expr::Const(_) => return true,
+            syn::Expr::Block(b) => {
+                for stmt in &b.block.stmts {
+                    match stmt {
+                        syn::Stmt::Expr(e, _) => stack.push(e),
+                        syn::Stmt::Local(local) => {
+                            if let Some(init) = &local.init {
+                                stack.push(&init.expr);
+                                if let Some((_, diverge)) = &init.diverge {
+                                    stack.push(diverge);
+                                }
+                            }
+                        }
+                        syn::Stmt::Macro(_) => return true,
+                        syn::Stmt::Item(_) => {}
+                    }
+                }
+            }
+            syn::Expr::Paren(e) => stack.push(&e.expr),
+            syn::Expr::Group(e) => stack.push(&e.expr),
+            syn::Expr::Cast(e) => stack.push(&e.expr),
+            syn::Expr::Reference(e) => stack.push(&e.expr),
+            syn::Expr::Field(e) => stack.push(&e.base),
+            syn::Expr::Index(e) => {
+                stack.push(&e.expr);
+                stack.push(&e.index);
+            }
+            syn::Expr::Call(e) => {
+                stack.push(&e.func);
+                for arg in &e.args {
+                    stack.push(arg);
+                }
+            }
+            syn::Expr::MethodCall(e) => {
+                stack.push(&e.receiver);
+                for arg in &e.args {
+                    stack.push(arg);
+                }
+            }
+            syn::Expr::Array(e) => {
+                for elem in &e.elems {
+                    stack.push(elem);
+                }
+            }
+            syn::Expr::Repeat(e) => {
+                stack.push(&e.expr);
+                stack.push(&e.len);
+            }
+            syn::Expr::Tuple(e) => {
+                for elem in &e.elems {
+                    stack.push(elem);
+                }
+            }
+            syn::Expr::If(e) => {
+                stack.push(&e.cond);
+                for stmt in &e.then_branch.stmts {
+                    if let syn::Stmt::Expr(se, _) = stmt {
+                        stack.push(se);
+                    }
+                }
+                if let Some((_, else_branch)) = &e.else_branch {
+                    stack.push(else_branch);
+                }
+            }
+            syn::Expr::Match(e) => {
+                stack.push(&e.expr);
+                for arm in &e.arms {
+                    stack.push(&arm.body);
+                }
+            }
+            syn::Expr::Struct(e) => {
+                for field in &e.fields {
+                    stack.push(&field.expr);
+                }
+                if let Some(rest) = &e.rest {
+                    stack.push(rest);
+                }
+            }
+            syn::Expr::Assign(e) => {
+                stack.push(&e.left);
+                stack.push(&e.right);
+            }
+            syn::Expr::Try(e) => stack.push(&e.expr),
+            syn::Expr::Unsafe(e) => {
+                for stmt in &e.block.stmts {
+                    if let syn::Stmt::Expr(se, _) = stmt {
+                        stack.push(se);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,6 +1999,10 @@ mod tests {
     #[case::expr_repeat_len("pub fn f() -> [u8; 4] { [0u8; 2 + 2] }\n")]
     #[case::generic_arg_const("pub struct G<const N: usize>;\npub fn f() -> G<{ 1 + 1 }> { G }\n")]
     #[case::unsafe_block("pub fn f(x: i32) -> i32 { unsafe { x + 1 } }\n")]
+    #[case::unsafe_fn("pub unsafe fn f(x: i32) -> i32 { x + 1 }\n")]
+    #[case::impl_unsafe_fn("pub struct A;\nimpl A { pub unsafe fn f(x: i32) -> i32 { x + 1 } }\n")]
+    #[case::trait_unsafe_fn("pub trait T { unsafe fn f(x: i32) -> i32 { x + 1 } }\n")]
+    #[case::const_unsafe_fn("pub const unsafe fn f(x: i32) -> i32 { x + 1 }\n")]
     #[case::macro_expr("pub fn f(x: i32) { println!(\"{}\", x + 1); }\n")]
     #[case::match_guard("pub fn f(x: i32) -> i32 { match x { n if n > 0 => n, _ => 0 } }\n")]
     #[case::test_attr("#[test]\nfn my_test() { let _ = 1 + 2; }\n")]
@@ -1209,6 +2026,37 @@ mod tests {
         );
         assert_eq!(out.rewritten_source, code);
         assert_eq!(next_id, 1);
+    }
+
+    #[test]
+    fn allow_unsafe_opt_in_mutates_unsafe_sites_while_const_unsafe_fn_stays_skipped() {
+        let code = r#"
+pub const unsafe fn always_const(x: i32) -> i32 { x + 1 }
+pub unsafe fn danger(x: i32) -> i32 { x + 1 }
+pub fn wrapper(x: i32) -> i32 { unsafe { x + 2 } }
+"#;
+        let source = src(code);
+        let default_cfg = RewriteConfig::new("demo");
+        let mut next_id = 1;
+        let default_out = rewrite_file(&source, &default_cfg, &mut next_id, None).unwrap();
+        assert!(default_out.active_sites.is_empty());
+        assert_eq!(default_out.skips().const_context, 1);
+        assert_eq!(default_out.skips().unsafe_block, 2);
+        assert_eq!(default_out.skip_breakdown().const_fns, 1);
+        assert_eq!(default_out.skip_breakdown().unsafe_sites, 2);
+
+        let opt_in_cfg = RewriteConfig::new("demo").with_allow_unsafe(true);
+        let mut opt_id = 1;
+        let opt_in_out = rewrite_file(&source, &opt_in_cfg, &mut opt_id, None).unwrap();
+        assert_eq!(opt_in_out.active_sites.len(), 4);
+        assert_eq!(opt_in_out.skips().const_context, 1);
+        assert_eq!(opt_in_out.skips().unsafe_block, 0);
+        assert!(
+            opt_in_out
+                .active_sites
+                .iter()
+                .all(|s| s.enclosing_item_path == "danger" || s.enclosing_item_path == "wrapper")
+        );
     }
 
     #[test]

@@ -827,6 +827,10 @@ const fn const_add(a: i32, b: i32) -> i32 {
     a + b
 }
 
+unsafe fn unsafe_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
 fn only_guarded(x: i32) -> i32 {
     let c = const { 1 + 2 };
     let arr: [u8; 2 + 2] = [0u8; 2 + 2];
@@ -836,7 +840,7 @@ fn only_guarded(x: i32) -> i32 {
     };
     let u = unsafe {
         let p: *const i32 = &x;
-        *p + 1
+        unsafe_add(*p, 1)
     };
     let _s = format!("{}", x + 1);
     let _mins = (
@@ -896,6 +900,22 @@ fn main() {
             .any(|s| s.operator == OperatorKind::Gt || s.operator == OperatorKind::UnaryNeg),
         "match guard `>` and signed-minimum unary `-` must be guarded"
     );
+
+    let skips = out.skips();
+    let breakdown = out.skip_breakdown();
+    assert_eq!(breakdown.const_items, 7);
+    assert_eq!(breakdown.static_items, 1);
+    assert_eq!(breakdown.const_fns, 2);
+    assert_eq!(skips.const_context, 10);
+    assert_eq!(skips.array_length, 2);
+    assert_eq!(skips.pattern, 0);
+    assert_eq!(skips.match_guard, 1);
+    assert_eq!(skips.unsafe_block, 2);
+    assert_eq!(skips.macro_invocation, 2);
+    assert_eq!(skips.non_switchable_operator, 5);
+    assert_eq!(out.excluded_test_items(), 1);
+    assert_eq!(breakdown.total(), skips.total());
+    assert_eq!(skips.total(), 22);
 
     let bin = tc.compile("guarded_contexts", &out.rewritten_source);
     let baseline = tc.run_ok(&bin, 0, "guarded_base");

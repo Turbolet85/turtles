@@ -5,20 +5,26 @@ use turtles_model::{
     MAX_SOURCE_FILE_BYTES, TurtlesError, sanitize_diagnostic_fragment,
 };
 
+pub mod exclusions;
 pub mod fingerprint;
 pub mod operators;
 pub mod schemata;
 pub mod source;
 
+pub use exclusions::{
+    SKIP_RULE_VERSION, ScoreSeriesDescriptor, SkipBreakdown, detect_score_series_breaks,
+};
 pub use fingerprint::{
     FINGERPRINT_VERSION, ItemPathTracker, SiteOccurrenceCounter, compute_mutant_fingerprint,
     normalize_ast_context,
 };
-pub use operators::{OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement};
+pub use operators::{
+    OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement, operator_pairs_digest,
+};
 pub use schemata::{
     MutantSite, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS, RewriteConfig,
-    RewriteMetrics, RewriteOutput, RewritePlan, plan_file_mutations, rewrite_file,
-    rewrite_file_with_disabled,
+    RewriteMetrics, RewriteOutput, RewritePlan, detect_and_record_score_series_breaks,
+    plan_file_mutations, rewrite_file, rewrite_file_with_disabled,
 };
 pub use source::{
     LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,

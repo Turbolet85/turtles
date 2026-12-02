@@ -49,6 +49,7 @@ const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 
 const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "cache_dir",
+    "category",
     "command",
     "count",
     "deployment.environment.name",
@@ -73,9 +74,12 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "panic.payload",
     "reason",
     "run_id",
+    "score_series_break",
+    "score_series_break_reason",
     "service.name",
     "service.version",
     "shard",
+    "skips_by_category",
     "stage",
     "subcommand",
     "test_key",
@@ -751,6 +755,17 @@ impl TelemetryGuard {
         &self.diagnostics_path
     }
 
+    pub fn meter(&self, name: &'static str) -> opentelemetry::metrics::Meter {
+        let guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.as_ref() {
+            Some(active) => active.meter_provider.meter(name),
+            None => opentelemetry::global::meter(name),
+        }
+    }
+
     pub fn shutdown(&self) {
         let active = match self.state.lock() {
             Ok(mut guard) => guard.take(),
@@ -785,6 +800,10 @@ impl ScopedTelemetryGuard {
 
     pub fn diagnostics_path(&self) -> &Path {
         self.guard.diagnostics_path()
+    }
+
+    pub fn meter(&self, name: &'static str) -> opentelemetry::metrics::Meter {
+        self.guard.meter(name)
     }
 
     pub fn shutdown(self) {
@@ -975,8 +994,8 @@ mod tests {
     use turtles_model::WorkspaceRelPath;
 
     use super::{
-        DeploymentEnvironment, TelemetryConfig, build_resource, init_stage1_scoped,
-        is_allowed_telemetry_key, os_type_label,
+        ALLOWED_TELEMETRY_KEYS, DeploymentEnvironment, TelemetryConfig, build_resource,
+        init_stage1_scoped, is_allowed_telemetry_key, os_type_label,
     };
 
     fn parse_jsonl(path: &Path) -> Vec<JsonValue> {
@@ -1016,7 +1035,17 @@ mod tests {
 
     #[test]
     fn telemetry_allowlist_drops_forbidden_and_unrecognized_keys() {
+        assert!(
+            ALLOWED_TELEMETRY_KEYS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1]),
+            "ALLOWED_TELEMETRY_KEYS must stay strictly sorted in ascending ASCII order for binary_search"
+        );
         assert!(is_allowed_telemetry_key("command"));
+        assert!(is_allowed_telemetry_key("category"));
+        assert!(is_allowed_telemetry_key("score_series_break"));
+        assert!(is_allowed_telemetry_key("score_series_break_reason"));
+        assert!(is_allowed_telemetry_key("skips_by_category"));
         assert!(is_allowed_telemetry_key("panic.payload"));
         assert!(is_allowed_telemetry_key("panic.location"));
         assert!(!is_allowed_telemetry_key("panic.backtrace"));

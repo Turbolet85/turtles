@@ -14,6 +14,7 @@ pub mod workspace;
 pub use scratch::{
     ScratchMetrics, ScratchOptions, ScratchStats, ScratchWorkspace, prepare_scratch,
 };
+pub use turtles_model::ExcludedTargetsSummary;
 pub use workspace::{
     DiscoverOptions, ExcludedTargets, MutationTarget, SiblingDependency, TargetKind,
     TargetWorkspace, WorkspaceMember, discover_workspace,

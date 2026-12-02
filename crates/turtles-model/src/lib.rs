@@ -15,7 +15,9 @@ pub use config::{
     EQUIVALENTS_SCHEMA_VERSION, EquivalentEntry, EquivalentsLedger, ProjectConfig,
     ResolvedRunConfig,
 };
-pub use enums::{ExecutionMode, ExitCode, SkipCategory, Verdict};
+pub use enums::{
+    ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,
+};
 pub use error::{
     BaselineFailureError, CacheCorruptError, ConfigError, DeclinedError, FlakyBaselineError,
     PathContainmentError, SchemaError, TimeoutError, TurtlesError, UnviableBuildError,
@@ -41,9 +43,9 @@ pub use path::{
     validate_no_symlink_components, validate_parent_no_symlink_components,
 };
 pub use report::{
-    BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    OutcomeSink, REPORT_SCHEMA_VERSION, RespliceHook, RunReport, RunScope, SkipsByCategory,
-    VerdictSummary,
+    BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, ExcludedTargetsSummary,
+    OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, REPORT_SCHEMA_VERSION, RespliceHook,
+    RunReport, RunScope, ScoreSeriesBreak, SkipsByCategory, VerdictSummary,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,
