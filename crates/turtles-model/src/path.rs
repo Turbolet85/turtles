@@ -285,18 +285,11 @@ pub fn validate_parent_no_symlink_components(
     Ok((parent_dir, file_name))
 }
 
-pub fn open_confined_readonly(
-    workspace_root: &Path,
+fn check_regular_file_meta(
     rel: &WorkspaceRelPath,
-) -> Result<File, PathContainmentError> {
-    let target = validate_no_symlink_components(workspace_root, rel)?;
-    let file = open_nofollow_readonly(&target, workspace_root)?;
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(err) => return Err(map_io_err(rel.as_str(), &err)),
-    };
-
-    if is_symlink_or_reparse(&meta) {
+    meta: &fs::Metadata,
+) -> Result<(), PathContainmentError> {
+    if is_symlink_or_reparse(meta) {
         return Err(PathContainmentError::SymlinkDetected {
             path: rel.as_str().to_owned(),
         });
@@ -306,6 +299,26 @@ pub fn open_confined_readonly(
             path: rel.as_str().to_owned(),
         });
     }
+    Ok(())
+}
+
+pub fn open_confined_readonly(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<File, PathContainmentError> {
+    let target = validate_no_symlink_components(workspace_root, rel)?;
+    let pre_meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) => return Err(map_io_err(rel.as_str(), &err)),
+    };
+    check_regular_file_meta(rel, &pre_meta)?;
+
+    let file = open_nofollow_readonly(&target, workspace_root)?;
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return Err(map_io_err(rel.as_str(), &err)),
+    };
+    check_regular_file_meta(rel, &meta)?;
 
     Ok(file)
 }
@@ -426,18 +439,7 @@ pub fn open_confined_truncate_writable(
 
     let target = parent_dir.join(rel.file_name());
     match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
-                return Err(PathContainmentError::SymlinkDetected {
-                    path: rel.as_str().to_owned(),
-                });
-            }
-            if !meta.file_type().is_file() {
-                return Err(PathContainmentError::NotAFile {
-                    path: rel.as_str().to_owned(),
-                });
-            }
-        }
+        Ok(meta) => check_regular_file_meta(rel, &meta)?,
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
             return Err(map_io_err(rel.as_str(), &err));
@@ -449,17 +451,7 @@ pub fn open_confined_truncate_writable(
         Ok(meta) => meta,
         Err(err) => return Err(map_io_err(rel.as_str(), &err)),
     };
-
-    if is_symlink_or_reparse(&meta) {
-        return Err(PathContainmentError::SymlinkDetected {
-            path: rel.as_str().to_owned(),
-        });
-    }
-    if !meta.file_type().is_file() {
-        return Err(PathContainmentError::NotAFile {
-            path: rel.as_str().to_owned(),
-        });
-    }
+    check_regular_file_meta(rel, &meta)?;
 
     #[cfg(windows)]
     if let Err(err) = file.set_len(0) {
@@ -750,6 +742,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file_path = root.path().join("plain.txt");
         fs::write(&file_path, b"hello").unwrap();
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(&file_path).unwrap()
+        ));
+        assert!(!is_symlink_or_reparse(
+            &fs::symlink_metadata(root.path()).unwrap()
+        ));
 
         let plain_rel = WorkspaceRelPath::try_from("plain.txt").unwrap();
         assert!(matches!(

@@ -1,5 +1,7 @@
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
 
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
@@ -8,9 +10,11 @@ use turtles_model::{
     PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput,
     SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary,
-    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_dir,
-    open_confined_readonly, open_confined_truncate_writable, validate_no_symlink_components,
+    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all,
+    open_confined_truncate_writable,
 };
+#[cfg(unix)]
+use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
 
 #[test]
 fn project_config_parses_resolves_precedence_and_enforces_bounds() {
