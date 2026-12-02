@@ -12,7 +12,7 @@
 [2026-12-02-safety-exclusions-and-skip-accounting] Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
 [2026-12-02-minimal-runtime-switch-and-reach-recorder] Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
 [2026-12-02-github-actions-ci-artifact-static-gate-and-c] GitHub Actions CI artifact, static-gate, and coverage remediation — remediate live GitHub Actions CI failures from initial push (run 46897291001): fix multi-file `actions/upload-artifact` `archive: false` failures across Test Matrix, Static & Security, and Coverage jobs in `.github/workflows/ci.yml` (preserving `zizmor` and `int_static_gates`), resolve `unused_workspace_package_fields` warnings (`repository`/`readme`) and the post-`gitleaks` exit-1 in `scripts/agent-run.sh run --static-gates`, and remediate the Coverage (Lines >= 85%, Branches >= 80%, Functions >= 95%) gate failure so all CI jobs turn green
-Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds
+[2026-12-02-iterative-single-build-pruning] Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds
 
 ### Epoch 3 — Test Execution, Reach & Isolation
 

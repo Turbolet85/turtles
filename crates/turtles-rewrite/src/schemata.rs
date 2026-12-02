@@ -11,8 +11,9 @@ use proc_macro2::TokenStream;
 use syn::spanned::Spanned;
 use tracing::info_span;
 use turtles_model::{
-    Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, ScoreSeriesBreak, ScoreSeriesBreakReason,
-    SkipMetricCategory, SkipsByCategory, WorkspaceRelPath,
+    AttributionSpan, Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, MutantSpanKind,
+    ScoreSeriesBreak, ScoreSeriesBreakReason, SkipMetricCategory, SkipsByCategory,
+    WorkspaceRelPath,
 };
 
 use crate::RewriteError;
@@ -24,7 +25,8 @@ use crate::fingerprint::{
 };
 use crate::operators::{OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement};
 use crate::source::{
-    LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, splice_line_preserving,
+    LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,
+    splice_line_preserving,
 };
 
 /// Stack size (8 MiB) for the dedicated `syn::parse_file` worker thread.
@@ -183,6 +185,14 @@ struct PlannedNode {
     children: Vec<usize>,
 }
 
+/// Non-test out-of-line `mod <ident>;` declaration discovered while planning a Rust source file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutOfLineModDecl {
+    pub ident: String,
+    pub inline_mod_path: Vec<String>,
+    pub path_attr: Option<String>,
+}
+
 /// Pre-planned mutation schemata for a single file, supporting selective pruning without re-parsing.
 #[derive(Debug, Clone)]
 pub struct RewritePlan {
@@ -190,6 +200,7 @@ pub struct RewritePlan {
     sites: Vec<MutantSite>,
     nodes: Vec<PlannedNode>,
     root_nodes: Vec<usize>,
+    out_of_line_mods: Vec<OutOfLineModDecl>,
     skip_breakdown: SkipBreakdown,
     skips: SkipsByCategory,
     excluded_test_items: u64,
@@ -206,6 +217,10 @@ impl RewritePlan {
 
     pub fn site_count(&self) -> usize {
         self.sites.len()
+    }
+
+    pub fn out_of_line_mods(&self) -> &[OutOfLineModDecl] {
+        &self.out_of_line_mods
     }
 
     pub fn skips(&self) -> &SkipsByCategory {
@@ -227,6 +242,7 @@ pub struct RewriteOutput {
     pub plan: RewritePlan,
     pub active_sites: Vec<MutantSite>,
     pub edits: Vec<TextEdit>,
+    pub attribution_spans: Vec<AttributionSpan>,
     pub rewritten_source: String,
 }
 
@@ -364,7 +380,7 @@ pub fn rewrite_file_with_disabled(
     disabled_ids: &BTreeSet<MutantId>,
 ) -> Result<RewriteOutput, RewriteError> {
     let text = source.text();
-    let mut rendered: Vec<Option<String>> = vec![None; plan.nodes.len()];
+    let mut rendered: Vec<Option<RenderedSegment>> = vec![None; plan.nodes.len()];
 
     // Nodes are recorded in pre-order (parent index < child index), so reverse index order
     // is a guaranteed topological post-order with zero recursion.
@@ -377,10 +393,10 @@ pub fn rewrite_file_with_disabled(
             .copied()
             .collect();
 
-        let mut child_edits: Vec<(SourceSpan, String)> = Vec::new();
+        let mut child_edits: Vec<(SourceSpan, RenderedSegment)> = Vec::new();
         for &child_idx in &node.children {
-            if let Some(child_text) = rendered[child_idx].take() {
-                child_edits.push((plan.nodes[child_idx].span, child_text));
+            if let Some(child_seg) = rendered[child_idx].take() {
+                child_edits.push((plan.nodes[child_idx].span, child_seg));
             }
         }
 
@@ -392,21 +408,38 @@ pub fn rewrite_file_with_disabled(
             continue;
         }
 
-        let switch_text = render_node(text, node, &active_arms, &child_edits)?;
-        rendered[idx] = Some(switch_text);
+        let switch_seg = render_node(text, node, &active_arms, &child_edits)?;
+        rendered[idx] = Some(switch_seg);
     }
 
-    let mut edits: Vec<TextEdit> = Vec::new();
+    let mut root_segments: Vec<(SourceSpan, RenderedSegment)> = Vec::new();
     for &root_idx in &plan.root_nodes {
-        if let Some(replacement) = rendered[root_idx].take() {
-            edits.push(TextEdit {
-                span: plan.nodes[root_idx].span,
-                replacement,
-            });
+        if let Some(segment) = rendered[root_idx].take() {
+            root_segments.push((plan.nodes[root_idx].span, segment));
         }
     }
+    root_segments.sort_by_key(|(span, _)| (span.start, span.end));
+
+    let edits: Vec<TextEdit> = root_segments
+        .iter()
+        .map(|(span, seg)| TextEdit {
+            span: *span,
+            replacement: seg.text.clone(),
+        })
+        .collect();
 
     let rewritten_source = splice_line_preserving(text, &edits)?;
+    let mut attribution_spans = Vec::new();
+    let mut orig_pos = 0usize;
+    let mut out_pos = 0usize;
+    for (span, seg) in &root_segments {
+        out_pos += span.start - orig_pos;
+        attribution_spans.extend(shift_spans(&seg.spans, out_pos));
+        let padded = pad_replacement_newlines(&text[span.start..span.end], &seg.text)?;
+        out_pos += padded.len();
+        orig_pos = span.end;
+    }
+
     let active_sites = plan
         .sites
         .iter()
@@ -418,6 +451,7 @@ pub fn rewrite_file_with_disabled(
         plan: plan.clone(),
         active_sites,
         edits,
+        attribution_spans,
         rewritten_source,
     })
 }
@@ -435,6 +469,7 @@ enum WorkItem<'a> {
     PathArgs(&'a syn::Path),
     AngleArgs(&'a syn::AngleBracketedGenericArguments),
     PopItemPath,
+    PopInlineMod,
     PopParentNode,
 }
 
@@ -472,6 +507,8 @@ fn collect_plan(
     let mut sites: Vec<MutantSite> = Vec::new();
     let mut nodes: Vec<PlannedNode> = Vec::new();
     let mut root_nodes: Vec<usize> = Vec::new();
+    let mut out_of_line_mods: Vec<OutOfLineModDecl> = Vec::new();
+    let mut inline_mod_stack: Vec<String> = Vec::new();
     let mut parent_stack: Vec<usize> = Vec::new();
     let mut skip_breakdown = SkipBreakdown::default();
     let mut excluded_test_items = 0u64;
@@ -486,6 +523,9 @@ fn collect_plan(
             WorkItem::PopItemPath => {
                 tracker.pop();
             }
+            WorkItem::PopInlineMod => {
+                inline_mod_stack.pop();
+            }
             WorkItem::PopParentNode => {
                 parent_stack.pop();
             }
@@ -495,12 +535,22 @@ fn collect_plan(
                         excluded_test_items = excluded_test_items.saturating_add(1);
                         continue;
                     }
+                    let path_attr = extract_path_attr(&item_mod.attrs);
                     if let Some((_, items)) = &item_mod.content {
                         tracker.push_mod(item_mod);
+                        let dir_segment = path_attr.unwrap_or_else(|| item_mod.ident.to_string());
+                        inline_mod_stack.push(dir_segment);
+                        worklist.push(WorkItem::PopInlineMod);
                         worklist.push(WorkItem::PopItemPath);
                         for child in items.iter().rev() {
                             worklist.push(WorkItem::Item(child));
                         }
+                    } else {
+                        out_of_line_mods.push(OutOfLineModDecl {
+                            ident: item_mod.ident.to_string(),
+                            inline_mod_path: inline_mod_stack.clone(),
+                            path_attr,
+                        });
                     }
                 }
                 syn::Item::Fn(item_fn) => {
@@ -853,6 +903,7 @@ fn collect_plan(
         sites,
         nodes,
         root_nodes,
+        out_of_line_mods,
         skip_breakdown,
         skips,
         excluded_test_items,
@@ -1654,144 +1705,311 @@ fn register_planned_node(
     Ok(node_idx)
 }
 
+#[derive(Debug, Clone)]
+struct RenderedSegment {
+    text: String,
+    spans: Vec<AttributionSpan>,
+}
+
+fn shift_spans(spans: &[AttributionSpan], delta: usize) -> Vec<AttributionSpan> {
+    spans
+        .iter()
+        .map(|span| AttributionSpan {
+            start_byte: span.start_byte + delta,
+            end_byte: span.end_byte + delta,
+            kind: span.kind.clone(),
+        })
+        .collect()
+}
+
+fn extract_path_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    for attr in attrs {
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(nv) = &attr.meta
+            && let syn::Expr::Lit(expr_lit) = &nv.value
+            && let syn::Lit::Str(lit_str) = &expr_lit.lit
+        {
+            return Some(lit_str.value());
+        }
+    }
+    None
+}
+
 fn render_node(
     source: &str,
     node: &PlannedNode,
     active_arms: &[PlannedArm],
-    child_edits: &[(SourceSpan, String)],
-) -> Result<String, RewriteError> {
+    child_edits: &[(SourceSpan, RenderedSegment)],
+) -> Result<RenderedSegment, RewriteError> {
     let site_id = active_arms[0].id.get();
     let strategy = node.operator.eval_strategy();
     let orig_op = node.operator.source_token();
+    let active_ids: Vec<MutantId> = active_arms.iter().map(|arm| arm.id).collect();
+
+    let mut out = String::new();
+    let mut spans = Vec::new();
 
     match (&node.kind, strategy) {
         (PlannedNodeKind::Binary { lhs_span, rhs_span }, OperandEvalStrategy::ValueBinary) => {
-            let (lhs_text, gap_nl, rhs_text) =
+            let (lhs, gap_nl, rhs) =
                 render_binary_parts(source, *lhs_span, *rhs_span, child_edits)?;
-            let mut arms_str = String::new();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l = "
+            );
+            let lhs_offset = out.len();
+            out.push_str(&lhs.text);
+            spans.extend(shift_spans(&lhs.spans, lhs_offset));
+            let _ = write!(
+                out,
+                ";{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_r = "
+            );
+            let rhs_offset = out.len();
+            out.push_str(&rhs.text);
+            spans.extend(shift_spans(&rhs.spans, rhs_offset));
+            out.push_str(
+                "; #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() { ",
+            );
             for arm in active_arms {
                 let op = arm.replacement.emitted_op.unwrap_or(arm.replacement.label);
-                let _ = write!(
-                    arms_str,
-                    "{} => __turtles_l {op} __turtles_r, ",
-                    arm.id.get()
-                );
+                let arm_start = out.len();
+                let _ = write!(out, "{} => __turtles_l {op} __turtles_r", arm.id.get());
+                let arm_end = out.len();
+                spans.push(AttributionSpan {
+                    start_byte: arm_start,
+                    end_byte: arm_end,
+                    kind: MutantSpanKind::Arm(arm.id),
+                });
+                out.push_str(", ");
             }
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l = {lhs_text};{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_r = {rhs_text}; #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() {{ {arms_str}_ => __turtles_l {orig_op} __turtles_r }} }}"
-            ))
+            let _ = write!(out, "_ => __turtles_l {orig_op} __turtles_r }} }}");
         }
 
         (PlannedNodeKind::Binary { lhs_span, rhs_span }, OperandEvalStrategy::BorrowCompare) => {
-            let (lhs_text, gap_nl, rhs_text) =
+            let (lhs, gap_nl, rhs) =
                 render_binary_parts(source, *lhs_span, *rhs_span, child_edits)?;
-            let mut arms_str = String::new();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l = &("
+            );
+            let lhs_offset = out.len();
+            out.push_str(&lhs.text);
+            spans.extend(shift_spans(&lhs.spans, lhs_offset));
+            let _ = write!(
+                out,
+                ");{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_r = &("
+            );
+            let rhs_offset = out.len();
+            out.push_str(&rhs.text);
+            spans.extend(shift_spans(&rhs.spans, rhs_offset));
+            out.push_str("); match ::__turtles_runtime::active_mutant() { ");
             for arm in active_arms {
                 let op = arm.replacement.emitted_op.unwrap_or(arm.replacement.label);
-                let _ = write!(
-                    arms_str,
-                    "{} => __turtles_l {op} __turtles_r, ",
-                    arm.id.get()
-                );
+                let arm_start = out.len();
+                let _ = write!(out, "{} => __turtles_l {op} __turtles_r", arm.id.get());
+                let arm_end = out.len();
+                spans.push(AttributionSpan {
+                    start_byte: arm_start,
+                    end_byte: arm_end,
+                    kind: MutantSpanKind::Arm(arm.id),
+                });
+                out.push_str(", ");
             }
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l = &({lhs_text});{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_r = &({rhs_text}); match ::__turtles_runtime::active_mutant() {{ {arms_str}_ => __turtles_l {orig_op} __turtles_r }} }}"
-            ))
+            let _ = write!(out, "_ => __turtles_l {orig_op} __turtles_r }} }}");
         }
 
         (PlannedNodeKind::Binary { lhs_span, rhs_span }, OperandEvalStrategy::CompoundAssign) => {
-            let (lhs_text, gap_nl, rhs_text) =
+            let (lhs, gap_nl, rhs) =
                 render_binary_parts(source, *lhs_span, *rhs_span, child_edits)?;
-            let mut arms_str = String::new();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_r = "
+            );
+            let rhs_offset = out.len();
+            out.push_str(&rhs.text);
+            spans.extend(shift_spans(&rhs.spans, rhs_offset));
+            let _ = write!(
+                out,
+                ";{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_l = &mut ("
+            );
+            let lhs_offset = out.len();
+            out.push_str(&lhs.text);
+            spans.extend(shift_spans(&lhs.spans, lhs_offset));
+            out.push_str(
+                "); #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() { ",
+            );
             for arm in active_arms {
                 let op = arm.replacement.emitted_op.unwrap_or(arm.replacement.label);
-                let _ = write!(
-                    arms_str,
-                    "{} => *__turtles_l {op} __turtles_r, ",
-                    arm.id.get()
-                );
+                let arm_start = out.len();
+                let _ = write!(out, "{} => *__turtles_l {op} __turtles_r", arm.id.get());
+                let arm_end = out.len();
+                spans.push(AttributionSpan {
+                    start_byte: arm_start,
+                    end_byte: arm_end,
+                    kind: MutantSpanKind::Arm(arm.id),
+                });
+                out.push_str(", ");
             }
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_r = {rhs_text};{gap_nl} #[allow(unused_parens, unused_braces)] let __turtles_l = &mut ({lhs_text}); #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() {{ {arms_str}_ => *__turtles_l {orig_op} __turtles_r }} }}"
-            ))
+            let _ = write!(out, "_ => *__turtles_l {orig_op} __turtles_r }} }}");
         }
 
         (PlannedNodeKind::Binary { lhs_span, rhs_span }, OperandEvalStrategy::ShortCircuitAnd) => {
-            let (lhs_text, gap_nl, rhs_text) =
+            let (lhs, gap_nl, rhs) =
                 render_binary_parts(source, *lhs_span, *rhs_span, child_edits)?;
-            let mut_id = active_arms[0].id.get();
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l: bool = {lhs_text};{gap_nl} #[allow(unused_parens, unused_braces)] if __turtles_l == (::__turtles_runtime::active_mutant() == {mut_id}) {{ __turtles_l }} else {{ {rhs_text} }} }}"
-            ))
+            let arm_id = active_arms[0].id;
+            let mut_id = arm_id.get();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l: bool = "
+            );
+            let lhs_offset = out.len();
+            out.push_str(&lhs.text);
+            spans.extend(shift_spans(&lhs.spans, lhs_offset));
+            let _ = write!(out, ";{gap_nl} #[allow(unused_parens, unused_braces)] ");
+            let arm_start = out.len();
+            let _ = write!(
+                out,
+                "if __turtles_l == (::__turtles_runtime::active_mutant() == {mut_id}) {{ __turtles_l }}"
+            );
+            let arm_end = out.len();
+            spans.push(AttributionSpan {
+                start_byte: arm_start,
+                end_byte: arm_end,
+                kind: MutantSpanKind::Arm(arm_id),
+            });
+            out.push_str(" else { ");
+            let rhs_offset = out.len();
+            out.push_str(&rhs.text);
+            spans.extend(shift_spans(&rhs.spans, rhs_offset));
+            out.push_str(" } }");
         }
 
         (PlannedNodeKind::Binary { lhs_span, rhs_span }, OperandEvalStrategy::ShortCircuitOr) => {
-            let (lhs_text, gap_nl, rhs_text) =
+            let (lhs, gap_nl, rhs) =
                 render_binary_parts(source, *lhs_span, *rhs_span, child_edits)?;
-            let mut_id = active_arms[0].id.get();
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l: bool = {lhs_text};{gap_nl} #[allow(unused_parens, unused_braces)] if __turtles_l != (::__turtles_runtime::active_mutant() == {mut_id}) {{ __turtles_l }} else {{ {rhs_text} }} }}"
-            ))
+            let arm_id = active_arms[0].id;
+            let mut_id = arm_id.get();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_l: bool = "
+            );
+            let lhs_offset = out.len();
+            out.push_str(&lhs.text);
+            spans.extend(shift_spans(&lhs.spans, lhs_offset));
+            let _ = write!(out, ";{gap_nl} #[allow(unused_parens, unused_braces)] ");
+            let arm_start = out.len();
+            let _ = write!(
+                out,
+                "if __turtles_l != (::__turtles_runtime::active_mutant() == {mut_id}) {{ __turtles_l }}"
+            );
+            let arm_end = out.len();
+            spans.push(AttributionSpan {
+                start_byte: arm_start,
+                end_byte: arm_end,
+                kind: MutantSpanKind::Arm(arm_id),
+            });
+            out.push_str(" else { ");
+            let rhs_offset = out.len();
+            out.push_str(&rhs.text);
+            spans.extend(shift_spans(&rhs.spans, rhs_offset));
+            out.push_str(" } }");
         }
 
         (PlannedNodeKind::Unary { operand_span }, OperandEvalStrategy::UnaryDelete) => {
-            let mut operand_edits: Vec<(SourceSpan, String)> = child_edits.to_vec();
+            let mut operand_edits: Vec<(SourceSpan, RenderedSegment)> = child_edits.to_vec();
             operand_edits.sort_by_key(|(span, _)| span.start);
-            let operand_text = render_subslice(source, *operand_span, &operand_edits)?;
+            let operand = render_subslice(source, *operand_span, &operand_edits)?;
             let gap_nl = "\n".repeat(count_newlines(&source[node.span.start..operand_span.start]));
-            let mut_id = active_arms[0].id.get();
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_v = {gap_nl}{operand_text}; #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() {{ {mut_id} => __turtles_v, _ => {orig_op}__turtles_v }} }}"
-            ))
+            let arm_id = active_arms[0].id;
+            let mut_id = arm_id.get();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); #[allow(unused_parens, unused_braces)] let __turtles_v = {gap_nl}"
+            );
+            let op_offset = out.len();
+            out.push_str(&operand.text);
+            spans.extend(shift_spans(&operand.spans, op_offset));
+            out.push_str(
+                "; #[allow(arithmetic_overflow, unconditional_panic)] match ::__turtles_runtime::active_mutant() { ",
+            );
+            let arm_start = out.len();
+            let _ = write!(out, "{mut_id} => __turtles_v");
+            let arm_end = out.len();
+            spans.push(AttributionSpan {
+                start_byte: arm_start,
+                end_byte: arm_end,
+                kind: MutantSpanKind::Arm(arm_id),
+            });
+            let _ = write!(out, ", _ => {orig_op}__turtles_v }} }}");
         }
 
         (PlannedNodeKind::BoolLit, OperandEvalStrategy::BoolLiteralFlip) => {
-            let mut arms_str = String::new();
+            let _ = write!(
+                out,
+                "{{ ::__turtles_runtime::record_reach({site_id}); match ::__turtles_runtime::active_mutant() {{ "
+            );
             for arm in active_arms {
                 let lit = arm.replacement.emitted_op.unwrap_or(arm.replacement.label);
-                let _ = write!(arms_str, "{} => {lit}, ", arm.id.get());
+                let arm_start = out.len();
+                let _ = write!(out, "{} => {lit}", arm.id.get());
+                let arm_end = out.len();
+                spans.push(AttributionSpan {
+                    start_byte: arm_start,
+                    end_byte: arm_end,
+                    kind: MutantSpanKind::Arm(arm.id),
+                });
+                out.push_str(", ");
             }
-            Ok(format!(
-                "{{ ::__turtles_runtime::record_reach({site_id}); match ::__turtles_runtime::active_mutant() {{ {arms_str}_ => {orig_op} }} }}"
-            ))
+            let _ = write!(out, "_ => {orig_op} }} }}");
         }
 
-        _ => Err(RewriteError::InvalidSpan {
-            detail: "mismatched planned node kind and operator strategy".to_owned(),
-        }),
+        _ => {
+            return Err(RewriteError::InvalidSpan {
+                detail: "mismatched planned node kind and operator strategy".to_owned(),
+            });
+        }
     }
+
+    spans.push(AttributionSpan {
+        start_byte: 0,
+        end_byte: out.len(),
+        kind: MutantSpanKind::NodeWrapper(active_ids),
+    });
+
+    Ok(RenderedSegment { text: out, spans })
 }
 
 fn render_binary_parts(
     source: &str,
     lhs_span: SourceSpan,
     rhs_span: SourceSpan,
-    child_edits: &[(SourceSpan, String)],
-) -> Result<(String, String, String), RewriteError> {
-    let mut lhs_edits: Vec<(SourceSpan, String)> = Vec::new();
-    let mut rhs_edits: Vec<(SourceSpan, String)> = Vec::new();
-    for (span, text) in child_edits {
+    child_edits: &[(SourceSpan, RenderedSegment)],
+) -> Result<(RenderedSegment, String, RenderedSegment), RewriteError> {
+    let mut lhs_edits: Vec<(SourceSpan, RenderedSegment)> = Vec::new();
+    let mut rhs_edits: Vec<(SourceSpan, RenderedSegment)> = Vec::new();
+    for (span, seg) in child_edits {
         if span.start >= lhs_span.start && span.end <= lhs_span.end {
-            lhs_edits.push((*span, text.clone()));
+            lhs_edits.push((*span, seg.clone()));
         } else if span.start >= rhs_span.start && span.end <= rhs_span.end {
-            rhs_edits.push((*span, text.clone()));
+            rhs_edits.push((*span, seg.clone()));
         }
     }
     lhs_edits.sort_by_key(|(span, _)| span.start);
     rhs_edits.sort_by_key(|(span, _)| span.start);
 
-    let lhs_text = render_subslice(source, lhs_span, &lhs_edits)?;
-    let rhs_text = render_subslice(source, rhs_span, &rhs_edits)?;
+    let lhs = render_subslice(source, lhs_span, &lhs_edits)?;
+    let rhs = render_subslice(source, rhs_span, &rhs_edits)?;
     let gap_nl = "\n".repeat(count_newlines(&source[lhs_span.end..rhs_span.start]));
-    Ok((lhs_text, gap_nl, rhs_text))
+    Ok((lhs, gap_nl, rhs))
 }
 
 fn render_subslice(
     source: &str,
     target_span: SourceSpan,
-    sorted_edits: &[(SourceSpan, String)],
-) -> Result<String, RewriteError> {
+    sorted_edits: &[(SourceSpan, RenderedSegment)],
+) -> Result<RenderedSegment, RewriteError> {
     let mut out = String::with_capacity(target_span.end.saturating_sub(target_span.start));
+    let mut spans = Vec::new();
     let mut pos = target_span.start;
     for (span, replacement) in sorted_edits {
         if span.start < pos || span.end > target_span.end {
@@ -1801,11 +2019,13 @@ fn render_subslice(
             });
         }
         out.push_str(&source[pos..span.start]);
-        out.push_str(replacement);
+        let seg_offset = out.len();
+        out.push_str(&replacement.text);
+        spans.extend(shift_spans(&replacement.spans, seg_offset));
         pos = span.end;
     }
     out.push_str(&source[pos..target_span.end]);
-    Ok(out)
+    Ok(RenderedSegment { text: out, spans })
 }
 
 fn count_newlines(text: &str) -> usize {
@@ -2625,6 +2845,103 @@ mod inner_mod {
             let all_disabled: BTreeSet<MutantId> = out.plan.sites().iter().map(|s| s.id).collect();
             let pruned = rewrite_file_with_disabled(&source, &out.plan, &all_disabled).unwrap();
             prop_assert_eq!(pruned.rewritten_source, code);
+            prop_assert!(pruned.attribution_spans.is_empty());
         }
+    }
+
+    #[test]
+    fn attribution_spans_map_exact_emitted_arms_and_wrappers_across_strategies_and_pruning() {
+        let code = r#"
+pub fn all_strategies(mut x: i32, y: i32, a: bool, b: bool) -> bool {
+    let sum = (x + y) * 2;
+    let cmp = sum < 10;
+    x += y;
+    let sc = (a && b) || !a;
+    cmp && (sc || true)
+}
+"#;
+        let source = src(code);
+        let cfg = RewriteConfig::new("demo");
+        let mut next_id = 1;
+        let out = rewrite_file(&source, &cfg, &mut next_id, None).unwrap();
+        assert!(!out.attribution_spans.is_empty());
+
+        let mut arm_ids = BTreeSet::new();
+        let mut wrapper_count = 0usize;
+        for span in &out.attribution_spans {
+            let slice = &out.rewritten_source[span.start_byte..span.end_byte];
+            match &span.kind {
+                turtles_model::MutantSpanKind::Arm(id) => {
+                    arm_ids.insert(*id);
+                    assert!(
+                        slice.contains(&id.get().to_string()),
+                        "arm slice {slice:?} must contain mutant id {}",
+                        id.get()
+                    );
+                }
+                turtles_model::MutantSpanKind::NodeWrapper(ids) => {
+                    wrapper_count += 1;
+                    assert!(!ids.is_empty());
+                    assert!(
+                        slice.starts_with("{ ::__turtles_runtime::record_reach(")
+                            && slice.ends_with('}'),
+                        "wrapper slice must cover exact switch block, got {slice:?}"
+                    );
+                }
+            }
+        }
+        let expected_ids: BTreeSet<MutantId> = out.active_sites.iter().map(|s| s.id).collect();
+        assert_eq!(arm_ids, expected_ids);
+        assert!(wrapper_count >= 7);
+
+        // Partial prune disables one arm and shifts all downstream attribution spans accurately.
+        let disabled: BTreeSet<MutantId> = [out.active_sites[0].id].into_iter().collect();
+        let partial = rewrite_file_with_disabled(&source, &out.plan, &disabled).unwrap();
+        for span in &partial.attribution_spans {
+            let slice = &partial.rewritten_source[span.start_byte..span.end_byte];
+            match &span.kind {
+                turtles_model::MutantSpanKind::Arm(id) => {
+                    assert!(!disabled.contains(id));
+                    assert!(slice.contains(&id.get().to_string()));
+                }
+                turtles_model::MutantSpanKind::NodeWrapper(ids) => {
+                    assert!(ids.iter().all(|id| !disabled.contains(id)));
+                    assert!(slice.starts_with("{ ::__turtles_runtime::record_reach("));
+                    assert!(slice.ends_with('}'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collect_plan_records_non_test_out_of_line_mods_and_skips_cfg_test_mods() {
+        let code = r#"
+mod alpha;
+#[path = "custom/beta_impl.rs"]
+mod beta;
+mod outer {
+    mod inner;
+}
+#[cfg(test)]
+mod unit_tests;
+"#;
+        let source = src(code);
+        let cfg = RewriteConfig::new("demo");
+        let mut next_id = 1;
+        let plan = plan_file_mutations(&source, &cfg, &mut next_id).unwrap();
+        let mods = plan.out_of_line_mods();
+        assert_eq!(mods.len(), 3);
+        assert_eq!(mods[0].ident, "alpha");
+        assert!(mods[0].inline_mod_path.is_empty());
+        assert_eq!(mods[0].path_attr, None);
+
+        assert_eq!(mods[1].ident, "beta");
+        assert!(mods[1].inline_mod_path.is_empty());
+        assert_eq!(mods[1].path_attr.as_deref(), Some("custom/beta_impl.rs"));
+
+        assert_eq!(mods[2].ident, "inner");
+        assert_eq!(mods[2].inline_mod_path, vec!["outer".to_owned()]);
+        assert_eq!(mods[2].path_attr, None);
+        assert_eq!(plan.excluded_test_items(), 1);
     }
 }

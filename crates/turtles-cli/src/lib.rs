@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod pipeline;
 pub mod telemetry;
 
 use std::ffi::OsString;
@@ -13,7 +14,7 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
-use turtles_exec::{CancellationToken, ExecError};
+use turtles_exec::{CancellationToken, ExecError, PruneMetrics, ScratchMetrics};
 use turtles_model::{
     CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
     ExitCode, Fingerprint, ProjectConfig, ResolvedRunConfig, ShardSpec, TimeoutMultiplier,
@@ -21,7 +22,7 @@ use turtles_model::{
     scrub_host_path,
 };
 use turtles_report::{ReportError, read_report_json};
-use turtles_rewrite::{RewriteError, prescan_rust_source};
+use turtles_rewrite::{RewriteError, RewriteMetrics};
 
 pub use telemetry::{
     DIAGNOSTICS_FILENAME, DeploymentEnvironment, ScopedTelemetryGuard, TelemetryConfig,
@@ -70,6 +71,10 @@ pub struct RunArgs {
     /// Minimum per-mutant timeout in milliseconds
     #[arg(long)]
     pub min_timeout_ms: Option<u64>,
+
+    /// Maximum single-build pruning iterations (1..=128)
+    #[arg(long)]
+    pub max_prune_iterations: Option<u32>,
 
     /// Opt in to retrying failing baseline tests once to exclude flaky tests
     #[arg(long)]
@@ -249,6 +254,13 @@ impl ActiveTelemetryGuard {
         }
     }
 
+    fn meter(&self, name: &'static str) -> opentelemetry::metrics::Meter {
+        match self {
+            Self::Global(g) => g.meter(name),
+            Self::Scoped(g) => g.meter(name),
+        }
+    }
+
     fn shutdown(self) {
         match self {
             Self::Global(g) => g.shutdown(),
@@ -408,7 +420,7 @@ fn execute_run(
         exclude_flaky: args.exclude_flaky.then_some(true),
         timeout_multiplier: args.timeout_multiplier,
         min_timeout_ms: args.min_timeout_ms,
-        max_prune_iterations: None,
+        max_prune_iterations: args.max_prune_iterations,
         jobs: args.jobs,
         cache_dir: args.cache_dir,
         output_dir: args.output_dir,
@@ -448,12 +460,34 @@ fn execute_run(
         );
 
         let cancel = CancellationToken::new();
-        if cancel.is_cancelled() {
-            Err(ExecError::Cancelled.into())
-        } else {
-            // Validate the rewrite pre-scanner boundary contract before returning fail-closed stub error.
-            prescan_rust_source(b"")?;
-            Err(ExecError::NotYetImplemented { operation: "run" }.into())
+        let rewrite_metrics = RewriteMetrics::new(&guard.meter("turtles-rewrite"));
+        let exec_meter = guard.meter("turtles-exec");
+        let scratch_metrics = ScratchMetrics::new(&exec_meter);
+        let prune_metrics = PruneMetrics::new(&exec_meter);
+
+        match pipeline::prepare_and_prune_workspace(
+            workspace_root,
+            &resolved,
+            &pipeline::PipelineOptions::default(),
+            &cancel,
+            Some(&rewrite_metrics),
+            Some(&scratch_metrics),
+            Some(&prune_metrics),
+        ) {
+            Ok(pruned) => {
+                tracing::info!(
+                    command = "run",
+                    stage = "prune_converged",
+                    prune_iteration = pruned.prune.iterations,
+                    count = pruned.prune.compiled_test_binaries.len() as u64,
+                    "single-build pruning converged"
+                );
+                Err(ExecError::NotYetImplemented {
+                    operation: "baseline and mutant execution",
+                }
+                .into())
+            }
+            Err(err) => Err(err),
         }
     };
 
@@ -634,9 +668,10 @@ mod tests {
     };
     use turtles_exec::ExecError;
     use turtles_model::{
-        BaselineFailureError, BaselineSummary, ConfigError, ExcludedTargetsSummary, ExecutionMode,
-        ExitCode, FlakyBaselineError, Rfc3339Utc, RunReport, RunScope, SkipsByCategory,
-        TimeoutError, TurtlesError, UnviableBuildError, VerdictSummary, WorkspaceRelPath,
+        BaselineFailureError, BaselineSummary, ConfigError, DeclinedError, ExcludedTargetsSummary,
+        ExecutionMode, ExitCode, FlakyBaselineError, Rfc3339Utc, RunReport, RunScope,
+        SkipsByCategory, TimeoutError, TurtlesError, UnviableBuildError, VerdictSummary,
+        WorkspaceRelPath,
     };
     use turtles_report::ReportError;
     use turtles_rewrite::RewriteError;
@@ -702,8 +737,13 @@ mod tests {
         }));
         assert_eq!(
             map_error_to_exit_code(&exec_unviable),
-            ExitCode::UnviableBuild
+            ExitCode::InternalOrUsageError
         );
+
+        let model_declined = anyhow::Error::new(TurtlesError::from(DeclinedError {
+            detail: "policy".to_owned(),
+        }));
+        assert_eq!(map_error_to_exit_code(&model_declined), ExitCode::Declined);
 
         let exec_timeout = anyhow::Error::new(ExecError::from(TimeoutError {
             detail: "timed out".to_owned(),
@@ -805,7 +845,22 @@ mod tests {
             run_from_args(["turtles", "run"], ws.path(), &mut out, &mut err),
             ExitCode::InternalOrUsageError
         );
-        assert!(String::from_utf8_lossy(&err).contains("not implemented"));
+        assert!(String::from_utf8_lossy(&err).contains("workspace discovery failed"));
+
+        // Invalid --max-prune-iterations bounds fail closed in Stage 0 before workspace discovery.
+        for bad in ["0", "129"] {
+            err.clear();
+            assert_eq!(
+                run_from_args(
+                    ["turtles", "run", "--max-prune-iterations", bad],
+                    ws.path(),
+                    &mut out,
+                    &mut err
+                ),
+                ExitCode::InternalOrUsageError
+            );
+            assert!(String::from_utf8_lossy(&err).contains("max_prune_iterations"));
+        }
 
         fs::write(
             ws.path().join(".turtles.toml"),

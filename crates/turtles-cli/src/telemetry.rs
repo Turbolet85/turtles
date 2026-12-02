@@ -23,9 +23,7 @@ use opentelemetry_sdk::metrics::reader::MetricReader;
 use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
-use opentelemetry_sdk::trace::{
-    SdkTracerProvider, SimpleSpanProcessor, Span, SpanData, SpanExporter, SpanProcessor,
-};
+use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData, SpanExporter, SpanProcessor};
 use opentelemetry_semantic_conventions as semconv;
 use serde_json::{Map, Value as JsonValue};
 use tracing::field::{Field, Visit};
@@ -54,6 +52,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "count",
     "deployment.environment.name",
     "duration_ms",
+    "error",
     "error.category",
     "error.type",
     "exclude_flaky",
@@ -61,6 +60,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "exit_code",
     "fingerprint",
     "jobs",
+    "max_prune_iterations",
     "min_timeout_ms",
     "mutant_id",
     "os.type",
@@ -72,6 +72,8 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "output_dir",
     "panic.location",
     "panic.payload",
+    "prune_iteration",
+    "pruned_mutant_ids",
     "reason",
     "run_id",
     "score_series_break",
@@ -81,9 +83,11 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "shard",
     "skips_by_category",
     "stage",
+    "status",
     "subcommand",
     "test_key",
     "timeout_multiplier",
+    "unattributable_error",
     "worker_id",
 ];
 
@@ -325,16 +329,20 @@ impl SpanExporter for OtlpJsonFileSpanExporter {
     }
 }
 
+const SPAN_BATCH_FLUSH_THRESHOLD: usize = 256;
+
 #[derive(Debug)]
 pub struct SanitizingSpanProcessor {
-    inner: SimpleSpanProcessor<OtlpJsonFileSpanExporter>,
+    exporter: Mutex<OtlpJsonFileSpanExporter>,
+    pending: Mutex<Vec<SpanData>>,
     workspace_root: Option<PathBuf>,
 }
 
 impl SanitizingSpanProcessor {
     fn new(exporter: OtlpJsonFileSpanExporter, workspace_root: Option<PathBuf>) -> Self {
         Self {
-            inner: SimpleSpanProcessor::new(exporter),
+            exporter: Mutex::new(exporter),
+            pending: Mutex::new(Vec::new()),
             workspace_root,
         }
     }
@@ -347,12 +355,21 @@ impl SanitizingSpanProcessor {
             .map(|kv| KeyValue::new(kv.key, scrub_otel_value(kv.value, root)))
             .collect()
     }
+
+    fn flush_batch(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let guard = match self.exporter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.export_sync(batch)
+    }
 }
 
 impl SpanProcessor for SanitizingSpanProcessor {
-    fn on_start(&self, span: &mut Span, cx: &Context) {
-        self.inner.on_start(span, cx);
-    }
+    fn on_start(&self, _span: &mut Span, _cx: &Context) {}
 
     fn on_end(&self, mut span: SpanData) {
         let root = self.workspace_root.as_deref();
@@ -369,19 +386,44 @@ impl SpanProcessor for SanitizingSpanProcessor {
             *description = Cow::Owned(scrub_text(description, root));
         }
 
-        self.inner.on_end(span);
+        let maybe_batch = {
+            let mut guard = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.push(span);
+            if guard.len() >= SPAN_BATCH_FLUSH_THRESHOLD {
+                Some(std::mem::take(&mut *guard))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = maybe_batch {
+            let _ = self.flush_batch(batch);
+        }
     }
 
     fn force_flush(&self) -> OTelSdkResult {
-        self.inner.force_flush()
+        let batch = {
+            let mut guard = match self.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            std::mem::take(&mut *guard)
+        };
+        self.flush_batch(batch)
     }
 
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
+    fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+        self.force_flush()
     }
 
     fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
+        let mut guard = match self.exporter.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.set_resource(resource);
     }
 }
 
@@ -695,11 +737,12 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         other => other,
     };
 
-    // tracing_panic events are written to stderr directly by the Stage-1 panic hook
-    // so stderr stays strictly single-line while diagnostics.jsonl always records tracing_panic.
+    // tracing_panic and turtles_exec::prune fatal errors are rendered directly as a single
+    // sanitized stderr line by the CLI boundary while diagnostics.jsonl records full structured logs.
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
+        .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
         .with_target("turtles_report", other_crates)
@@ -1068,6 +1111,12 @@ mod tests {
         assert!(is_allowed_telemetry_key("score_series_break"));
         assert!(is_allowed_telemetry_key("score_series_break_reason"));
         assert!(is_allowed_telemetry_key("skips_by_category"));
+        assert!(is_allowed_telemetry_key("error"));
+        assert!(is_allowed_telemetry_key("max_prune_iterations"));
+        assert!(is_allowed_telemetry_key("prune_iteration"));
+        assert!(is_allowed_telemetry_key("pruned_mutant_ids"));
+        assert!(is_allowed_telemetry_key("status"));
+        assert!(is_allowed_telemetry_key("unattributable_error"));
         assert!(is_allowed_telemetry_key("panic.payload"));
         assert!(is_allowed_telemetry_key("panic.location"));
         assert!(!is_allowed_telemetry_key("panic.backtrace"));

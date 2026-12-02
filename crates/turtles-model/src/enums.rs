@@ -166,7 +166,7 @@ pub enum ExitCode {
     MissedMutant = 2,
     Timeout = 3,
     BaselineFailure = 4,
-    UnviableBuild = 5,
+    Declined = 5,
 }
 
 impl ExitCode {
@@ -176,7 +176,7 @@ impl ExitCode {
         Self::MissedMutant,
         Self::Timeout,
         Self::BaselineFailure,
-        Self::UnviableBuild,
+        Self::Declined,
     ];
 
     pub const fn as_u8(self) -> u8 {
@@ -196,7 +196,7 @@ impl ExitCode {
         match self {
             Self::InternalOrUsageError => 5,
             Self::BaselineFailure => 4,
-            Self::UnviableBuild => 3,
+            Self::Declined => 3,
             Self::MissedMutant => 2,
             Self::Timeout => 1,
             Self::Success => 0,
@@ -228,7 +228,7 @@ impl TryFrom<u8> for ExitCode {
             2 => Ok(Self::MissedMutant),
             3 => Ok(Self::Timeout),
             4 => Ok(Self::BaselineFailure),
-            5 => Ok(Self::UnviableBuild),
+            5 => Ok(Self::Declined),
             _ => Err("exit code must be in 0..=5"),
         }
     }
@@ -246,7 +246,7 @@ mod tests {
         let ordered = [
             ExitCode::InternalOrUsageError,
             ExitCode::BaselineFailure,
-            ExitCode::UnviableBuild,
+            ExitCode::Declined,
             ExitCode::MissedMutant,
             ExitCode::Timeout,
             ExitCode::Success,
@@ -406,7 +406,7 @@ mod tests {
             (ExitCode::MissedMutant, 2),
             (ExitCode::Timeout, 3),
             (ExitCode::BaselineFailure, 4),
-            (ExitCode::UnviableBuild, 5),
+            (ExitCode::Declined, 5),
         ] {
             assert_eq!(code.as_i32(), expected_i32);
             assert_eq!(u8::from(code), expected_i32 as u8);

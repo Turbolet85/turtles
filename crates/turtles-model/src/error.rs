@@ -146,10 +146,10 @@ impl TurtlesError {
             Self::Config(_)
             | Self::Schema(_)
             | Self::PathContainment(_)
-            | Self::Declined(_)
+            | Self::UnviableBuild(_)
             | Self::CacheCorrupt(_) => ExitCode::InternalOrUsageError,
             Self::BaselineFailure(_) | Self::FlakyBaseline(_) => ExitCode::BaselineFailure,
-            Self::UnviableBuild(_) => ExitCode::UnviableBuild,
+            Self::Declined(_) => ExitCode::Declined,
             Self::MissedMutants { .. } => ExitCode::MissedMutant,
             Self::Timeout(_) => ExitCode::Timeout,
         }
@@ -199,7 +199,7 @@ mod tests {
                 detail: "policy".to_owned()
             })
             .exit_code(),
-            ExitCode::InternalOrUsageError
+            ExitCode::Declined
         );
         assert_eq!(
             TurtlesError::from(BaselineFailureError {
@@ -220,7 +220,7 @@ mod tests {
                 detail: "compile".to_owned()
             })
             .exit_code(),
-            ExitCode::UnviableBuild
+            ExitCode::InternalOrUsageError
         );
         assert_eq!(
             TurtlesError::MissedMutants {

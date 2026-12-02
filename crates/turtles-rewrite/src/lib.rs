@@ -9,6 +9,7 @@ use turtles_model::{
 pub mod exclusions;
 pub mod fingerprint;
 pub mod operators;
+pub mod prune;
 pub mod schemata;
 pub mod source;
 
@@ -22,10 +23,14 @@ pub use fingerprint::{
 pub use operators::{
     OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement, operator_pairs_digest,
 };
+pub use prune::{
+    RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteSummary,
+};
 pub use schemata::{
-    MutantSite, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS, RewriteConfig,
-    RewriteMetrics, RewriteOutput, RewritePlan, detect_and_record_score_series_breaks,
-    plan_file_mutations, rewrite_file, rewrite_file_with_disabled,
+    MutantSite, OutOfLineModDecl, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS,
+    RewriteConfig, RewriteMetrics, RewriteOutput, RewritePlan,
+    detect_and_record_score_series_breaks, plan_file_mutations, rewrite_file,
+    rewrite_file_with_disabled,
 };
 pub use source::{
     LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,

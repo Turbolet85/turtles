@@ -276,7 +276,7 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
     let rank_order = [
         ExitCode::InternalOrUsageError, // 1
         ExitCode::BaselineFailure,      // 4
-        ExitCode::UnviableBuild,        // 5
+        ExitCode::Declined,             // 5
         ExitCode::MissedMutant,         // 2
         ExitCode::Timeout,              // 3
         ExitCode::Success,              // 0
@@ -328,7 +328,7 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
             anyhow::Error::new(TurtlesError::from(DeclinedError {
                 detail: "declined".to_owned(),
             })),
-            ExitCode::InternalOrUsageError,
+            ExitCode::Declined,
         ),
         (
             anyhow::Error::new(TurtlesError::from(BaselineFailureError {
@@ -346,7 +346,7 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
             anyhow::Error::new(TurtlesError::from(UnviableBuildError {
                 detail: "unviable".to_owned(),
             })),
-            ExitCode::UnviableBuild,
+            ExitCode::InternalOrUsageError,
         ),
         (
             anyhow::Error::new(TurtlesError::MissedMutants {
@@ -379,7 +379,7 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
             anyhow::Error::new(ExecError::from(UnviableBuildError {
                 detail: "exec unviable".to_owned(),
             })),
-            ExitCode::UnviableBuild,
+            ExitCode::InternalOrUsageError,
         ),
         (
             anyhow::Error::new(ExecError::from(TimeoutError {

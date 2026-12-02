@@ -10,6 +10,8 @@ use turtles_model::{
 };
 
 pub mod ipc;
+pub mod process;
+pub mod prune;
 pub mod scratch;
 pub mod workspace;
 
@@ -17,6 +19,12 @@ pub use ipc::{
     CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,
     RUSTFLAGS_ENV, ReachDir, ReachFileHandle, STRIPPED_OTEL_ENV_VARS, ensure_reach_dir,
     hash_ambient_rustflags, hash_rustflags_pair, read_reach_file,
+};
+pub use process::{IsolatedCommandOutput, IsolatedCommandSpec, run_isolated_command};
+pub use prune::{
+    AttributionOutcome, CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
+    ParsedCargoBuildMessages, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
+    PruneMetrics, attribute_compile_errors, parse_cargo_build_messages, prune_and_build_workspace,
 };
 pub use scratch::{
     InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
@@ -83,6 +91,7 @@ impl ExecError {
     pub const fn exit_code(&self) -> ExitCode {
         match self {
             Self::Cancelled
+            | Self::UnviableBuild(_)
             | Self::NotYetImplemented { .. }
             | Self::WorkspaceDiscovery { .. }
             | Self::SiblingPathRejected { .. }
@@ -90,7 +99,6 @@ impl ExecError {
             | Self::ScratchIo { .. }
             | Self::IpcContract { .. } => ExitCode::InternalOrUsageError,
             Self::BaselineFailed(_) | Self::FlakyBaseline(_) => ExitCode::BaselineFailure,
-            Self::UnviableBuild(_) => ExitCode::UnviableBuild,
             Self::Timeout(_) => ExitCode::Timeout,
             Self::Model(err) => err.exit_code(),
         }
@@ -225,7 +233,7 @@ mod tests {
                 detail: "build".to_owned()
             })
             .exit_code(),
-            ExitCode::UnviableBuild
+            ExitCode::InternalOrUsageError
         );
         assert_eq!(
             ExecError::from(TimeoutError {

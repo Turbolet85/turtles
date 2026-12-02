@@ -30,3 +30,4 @@ paths:
 - Root deny.toml uses cargo-deny v2 schema (no vulnerability key, wrappers = ["blake3"] on cc) and runs as cargo deny --locked check; turtles-model provides TOCTOU-safe create_confined_dir_all and open_confined_truncate_writable.
 - Inspect raw root/member Cargo.toml before cargo_metadata, mirror ../sibling path deps into <scratch>/siblings/<slug>/ via confined no-follow copy (zero canonicalize()), and exclude .turtles/cache specifically (not all .turtles/).
 - turtles-runtime fail_closed flushes a fixed non-echoing turtles-runtime: stderr line and calls std::process::exit(101) (uncatchable, zero SIGABRT); runner MUST classify turtles-runtime: + exit 101 as IPC error (exit 1), never a mutant kill.
+- Pass --offline (never --locked) to scratch cargo test --no-run after inject_runtime so Cargo updates the scratch lockfile offline without mutating target repos; fail closed exit 1 on zero-diagnostic non-zero builds or unattributable errors.

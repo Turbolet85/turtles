@@ -26,3 +26,4 @@ paths:
 ## Session Additions
 - Telemetry pins require default-features = false on opentelemetry-proto (no tokio/tonic), tracing-panic (no default backtraces), and clap-verbosity-flag (tracing); scrub via turtles-model and keep turtles-cli free of direct anstyle-parse.
 - Five-verb harness scripts/agent-run.{sh,ps1} use TURTLES_HARNESS_STATE_DIR with zero daemons/PIDs; CI=true or TURTLES_STRICT_TOOLS=1 fails closed on missing tools, while local runs warn on absent gitleaks/cargo-shear/cargo-vet.
+- Define mockall::mock! strictly inside #[cfg(test)] #[cfg_attr(coverage_nightly, coverage(off))] mod tests (never mockall::automock on public traits) so production APIs stay unpolluted and llvm-cov production function floors stay accurate.
