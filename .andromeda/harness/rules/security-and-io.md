@@ -29,3 +29,4 @@ paths:
 - On stable Rust (<io_error_more), detect O_NOFOLLOW symlink opens in turtles-model/src/path.rs via raw_os_error() == Some(ELOOP) (40 Linux, 62 macOS) with zero unsafe.
 - Root deny.toml uses cargo-deny v2 schema (no vulnerability key, wrappers = ["blake3"] on cc) and runs as cargo deny --locked check; turtles-model provides TOCTOU-safe create_confined_dir_all and open_confined_truncate_writable.
 - Inspect raw root/member Cargo.toml before cargo_metadata, mirror ../sibling path deps into <scratch>/siblings/<slug>/ via confined no-follow copy (zero canonicalize()), and exclude .turtles/cache specifically (not all .turtles/).
+- turtles-runtime fail_closed flushes a fixed non-echoing turtles-runtime: stderr line and calls std::process::exit(101) (uncatchable, zero SIGABRT); runner MUST classify turtles-runtime: + exit 101 as IPC error (exit 1), never a mutant kill.

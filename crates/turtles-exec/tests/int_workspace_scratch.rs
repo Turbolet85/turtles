@@ -14,9 +14,10 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 use turtles_exec::{
-    DiscoverOptions, ExcludedTargets, ExcludedTargetsSummary, ScratchMetrics, ScratchOptions,
-    TargetKind, discover_workspace, prepare_scratch,
+    DiscoverOptions, ExcludedTargets, ExcludedTargetsSummary, ExecError, RUNTIME_CRATE_NAME,
+    ScratchMetrics, ScratchOptions, TargetKind, discover_workspace, prepare_scratch,
 };
+use turtles_model::MAX_WORKSPACE_MUTANT_SITES;
 
 #[derive(Debug, Clone)]
 struct SharedManualReader(Arc<ManualReader>);
@@ -568,4 +569,260 @@ proc-macro = true
     assert_eq!(before_ws, hash_tree_blake3(&ws));
     assert_eq!(before_sib_a, hash_tree_blake3(&sib_a));
     assert_eq!(before_sib_b, hash_tree_blake3(&sib_b));
+}
+
+#[test]
+fn inject_runtime_materializes_confined_crate_wires_manifests_and_preserves_target_repo() {
+    let base = tempfile::tempdir().unwrap();
+    let scratch_parent = base.path().join("scratch_parent");
+    fs::create_dir_all(&scratch_parent).unwrap();
+
+    // 1. Multi-crate workspace-shaped target (root [workspace] + production lib + excluded proc-macro).
+    let ws = base.path().join("multi_ws");
+    write_file(
+        &ws.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/app", "crates/macros"]
+resolver = "2"
+"#,
+    );
+    write_file(
+        &ws.join("crates/app/Cargo.toml"),
+        r#"[package]
+name = "ws-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws.join("crates/app/src/lib.rs"),
+        r#"pub fn doubled(x: i32) -> i32 { x + x }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn doubles_value() {
+        assert_eq!(super::doubled(21), 42);
+    }
+}
+"#,
+    );
+    write_file(
+        &ws.join("crates/macros/Cargo.toml"),
+        r#"[package]
+name = "ws-macros"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+proc-macro = true
+"#,
+    );
+    write_file(&ws.join("crates/macros/src/lib.rs"), "");
+
+    let before_ws = hash_tree_blake3(&ws);
+    let discovered_ws = discover_workspace(
+        &ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch_ws = prepare_scratch(
+        &discovered_ws,
+        &ScratchOptions {
+            parent_dir: Some(scratch_parent.clone()),
+            ..ScratchOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // Over-limit max_mutant_id fails closed.
+    let over_err = scratch_ws
+        .inject_runtime(&discovered_ws, MAX_WORKSPACE_MUTANT_SITES + 1)
+        .unwrap_err();
+    assert!(matches!(over_err, ExecError::IpcContract { .. }));
+
+    let injected_ws = scratch_ws.inject_runtime(&discovered_ws, 128).unwrap();
+    assert_eq!(injected_ws.crate_dir, scratch_ws.runtime_crate_root());
+    assert_eq!(injected_ws.max_mutant_id, 128);
+    assert_eq!(injected_ws.bitset_words, 3);
+    assert!(injected_ws.workspace_exclude_updated);
+    assert_eq!(injected_ws.updated_manifests.len(), 1);
+    assert_eq!(
+        injected_ws.updated_manifests[0].as_str(),
+        "crates/app/Cargo.toml"
+    );
+
+    // Generated config.rs reflects max_mutant_id = 128 and WORDS formula.
+    let gen_cfg = fs::read_to_string(injected_ws.crate_dir.join("src/config.rs")).unwrap();
+    assert!(gen_cfg.contains("MAX_MUTANT_ID: u32 = 128;"), "{gen_cfg}");
+    assert!(
+        gen_cfg.contains("WORDS: usize = (MAX_MUTANT_ID as usize / 64) + 1;"),
+        "{gen_cfg}"
+    );
+
+    // Root [workspace].exclude contains "../__turtles_runtime" (and re-running inject_runtime is idempotent).
+    let root_manifest_str =
+        fs::read_to_string(scratch_ws.workspace_root().join("Cargo.toml")).unwrap();
+    let root_manifest: toml::Value = toml::from_str(&root_manifest_str).unwrap();
+    let exclude_entries: Vec<&str> = root_manifest["workspace"]["exclude"]
+        .as_array()
+        .expect("[workspace].exclude array")
+        .iter()
+        .map(|v| v.as_str().expect("exclude string"))
+        .collect();
+    assert_eq!(exclude_entries, vec!["../__turtles_runtime"]);
+
+    let injected_again = scratch_ws.inject_runtime(&discovered_ws, 128).unwrap();
+    assert_eq!(injected_again, injected_ws);
+
+    // Production member manifest is wired to relative "../../../__turtles_runtime"; proc-macro member is untouched.
+    let app_manifest_str =
+        fs::read_to_string(scratch_ws.workspace_root().join("crates/app/Cargo.toml")).unwrap();
+    let app_manifest: toml::Value = toml::from_str(&app_manifest_str).unwrap();
+    assert_eq!(
+        app_manifest["dependencies"][RUNTIME_CRATE_NAME]["path"].as_str(),
+        Some("../../../__turtles_runtime")
+    );
+    let macros_manifest_str =
+        fs::read_to_string(scratch_ws.workspace_root().join("crates/macros/Cargo.toml")).unwrap();
+    assert!(!macros_manifest_str.contains(RUNTIME_CRATE_NAME));
+
+    // Offline cargo check and cargo test succeed cleanly and do not run __turtles_runtime's own unit tests.
+    let check_ws = Command::new(cargo_bin())
+        .current_dir(scratch_ws.workspace_root())
+        .args(["check", "--workspace", "--all-targets", "--offline"])
+        .env("CARGO_TARGET_DIR", scratch_ws.cargo_target_dir())
+        .output()
+        .expect("run cargo check on injected workspace");
+    assert!(
+        check_ws.status.success(),
+        "cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_ws.stdout),
+        String::from_utf8_lossy(&check_ws.stderr),
+    );
+
+    let test_ws = Command::new(cargo_bin())
+        .current_dir(scratch_ws.workspace_root())
+        .args(["test", "--workspace", "--offline"])
+        .env("CARGO_TARGET_DIR", scratch_ws.cargo_target_dir())
+        .output()
+        .expect("run cargo test on injected workspace");
+    assert!(
+        test_ws.status.success(),
+        "cargo test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_ws.stdout),
+        String::from_utf8_lossy(&test_ws.stderr),
+    );
+    let test_ws_stdout = String::from_utf8_lossy(&test_ws.stdout);
+    assert!(test_ws_stdout.contains("doubles_value"));
+    assert!(!test_ws_stdout.contains("valid_wire_values_parse_correctly"));
+    assert!(!test_ws_stdout.contains("reach_bitset_bounds_and_idempotency"));
+
+    drop(scratch_ws);
+    assert_eq!(
+        before_ws,
+        hash_tree_blake3(&ws),
+        "target multi-crate repo must stay byte-for-byte immutable"
+    );
+
+    // 2. Single-package target (no [workspace] table, wired to "../__turtles_runtime").
+    let single = base.path().join("single_pkg");
+    write_file(
+        &single.join("Cargo.toml"),
+        r#"[package]
+name = "single-injected"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &single.join("src/lib.rs"),
+        r#"pub fn ping() -> u32 { __turtles_runtime::active_mutant() }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn baseline_is_zero() {
+        assert_eq!(super::ping(), 0);
+    }
+}
+"#,
+    );
+
+    let before_single = hash_tree_blake3(&single);
+    let discovered_single = discover_workspace(
+        &single,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch_single = prepare_scratch(
+        &discovered_single,
+        &ScratchOptions {
+            parent_dir: Some(scratch_parent.clone()),
+            ..ScratchOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let injected_single = scratch_single
+        .inject_runtime(&discovered_single, MAX_WORKSPACE_MUTANT_SITES)
+        .unwrap();
+    assert!(!injected_single.workspace_exclude_updated);
+    assert_eq!(injected_single.bitset_words, 15_626);
+    assert_eq!(injected_single.updated_manifests.len(), 1);
+    assert_eq!(injected_single.updated_manifests[0].as_str(), "Cargo.toml");
+
+    let single_manifest_str =
+        fs::read_to_string(scratch_single.workspace_root().join("Cargo.toml")).unwrap();
+    let single_manifest: toml::Value = toml::from_str(&single_manifest_str).unwrap();
+    assert!(single_manifest.get("workspace").is_none());
+    assert_eq!(
+        single_manifest["dependencies"][RUNTIME_CRATE_NAME]["path"].as_str(),
+        Some("../__turtles_runtime")
+    );
+
+    let check_single = Command::new(cargo_bin())
+        .current_dir(scratch_single.workspace_root())
+        .args(["check", "--all-targets", "--offline"])
+        .env("CARGO_TARGET_DIR", scratch_single.cargo_target_dir())
+        .output()
+        .expect("run cargo check on single-package injected scratch");
+    assert!(
+        check_single.status.success(),
+        "single-package cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_single.stdout),
+        String::from_utf8_lossy(&check_single.stderr),
+    );
+
+    let test_single = Command::new(cargo_bin())
+        .current_dir(scratch_single.workspace_root())
+        .args(["test", "--offline"])
+        .env("CARGO_TARGET_DIR", scratch_single.cargo_target_dir())
+        .output()
+        .expect("run cargo test on single-package injected scratch");
+    assert!(
+        test_single.status.success(),
+        "single-package cargo test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_single.stdout),
+        String::from_utf8_lossy(&test_single.stderr),
+    );
+    let test_single_stdout = String::from_utf8_lossy(&test_single.stdout);
+    assert!(test_single_stdout.contains("baseline_is_zero"));
+    assert!(!test_single_stdout.contains("valid_wire_values_parse_correctly"));
+
+    drop(scratch_single);
+    assert_eq!(
+        before_single,
+        hash_tree_blake3(&single),
+        "target single-package repo must stay byte-for-byte immutable"
+    );
 }

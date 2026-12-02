@@ -1,0 +1,363 @@
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TestTempDir {
+    path: PathBuf,
+}
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        fs::create_dir_all(&base).expect("create CARGO_TARGET_TMPDIR");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!(
+            "turtles-rt-sec4-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create per-test temp dir");
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn rustc_bin() -> PathBuf {
+    std::env::var_os("RUSTC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("rustc"))
+}
+
+fn compile_harness(dir: &Path, main_src: &str) -> PathBuf {
+    let runtime_lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let rlib = dir.join("lib__turtles_runtime.rlib");
+
+    let rt_out = Command::new(rustc_bin())
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--crate-name=__turtles_runtime",
+            "-F",
+            "unsafe-code",
+            "-D",
+            "warnings",
+        ])
+        .arg(&runtime_lib)
+        .arg("-o")
+        .arg(&rlib)
+        .output()
+        .expect("compile standalone __turtles_runtime");
+    assert!(
+        rt_out.status.success(),
+        "standalone runtime rustc failed:\n{}",
+        String::from_utf8_lossy(&rt_out.stderr)
+    );
+
+    let main_rs = dir.join("sec_harness.rs");
+    fs::write(&main_rs, main_src).expect("write security harness");
+    let bin = dir.join(if cfg!(windows) {
+        "sec_harness.exe"
+    } else {
+        "sec_harness"
+    });
+
+    let mut extern_arg = std::ffi::OsString::from("__turtles_runtime=");
+    extern_arg.push(&rlib);
+
+    let bin_out = Command::new(rustc_bin())
+        .args(["--edition=2024", "-F", "unsafe-code", "-D", "warnings"])
+        .arg("--extern")
+        .arg(&extern_arg)
+        .arg(&main_rs)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("compile security harness");
+    assert!(
+        bin_out.status.success(),
+        "security harness rustc failed:\n{}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+
+    bin
+}
+
+fn assert_fail_closed_exit_101(output: &std::process::Output, forbidden_leaks: &[&str]) {
+    assert_eq!(
+        output.status.code(),
+        Some(101),
+        "expected deterministic exit 101, got status {:?}, stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "fail-closed runtime must emit zero stdout (and never continue past failure), got {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("turtles-runtime: "),
+        "stderr must start with fixed 'turtles-runtime: ' prefix, got {stderr:?}"
+    );
+    assert!(
+        !stderr.contains('\x1b'),
+        "stderr must never contain ANSI escape sequences: {stderr:?}"
+    );
+    for leak in forbidden_leaks {
+        assert!(
+            !stderr.contains(leak),
+            "stderr leaked forbidden fragment {leak:?}: {stderr:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_and_non_utf8_mutant_id_fails_closed_uncatchably() {
+    let tmp = TestTempDir::new("mutant-id");
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+fn main() {
+    let _ = std::panic::catch_unwind(|| {
+        let id = __turtles_runtime::active_mutant();
+        println!("UNEXPECTED_CONTINUE:{id}");
+    });
+    println!("UNEXPECTED_CAUGHT_PANIC");
+}
+"#,
+    );
+
+    let invalid_cases = [
+        ("", "EMPTY_MARKER"),
+        ("-1", "-1\n"),
+        ("-42", "-42"),
+        ("-0", "-0"),
+        ("+1", "+1"),
+        (" 1", " 1"),
+        ("1 ", "1 "),
+        ("1\n", "1\n"),
+        ("00", "00"),
+        ("01", "01"),
+        ("secret_payload_123", "secret_payload_123"),
+        ("\x1b[31m999\x1b[0m", "999"),
+        ("1000001", "1000001"),
+        ("4294967296", "4294967296"),
+        ("99999999999999999999999999", "99999999999999999999999999"),
+    ];
+
+    for (raw, leak_probe) in invalid_cases {
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", raw)
+            .env_remove("TURTLES_REACH_OUT")
+            .output()
+            .expect("spawn child");
+        assert_fail_closed_exit_101(&out, &[leak_probe, "UNEXPECTED"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            matches!(
+                stderr.as_ref(),
+                "turtles-runtime: invalid TURTLES_MUTANT_ID: empty value\n"
+                    | "turtles-runtime: invalid TURTLES_MUTANT_ID: expected canonical base-10 integer\n"
+                    | "turtles-runtime: invalid TURTLES_MUTANT_ID: integer overflow\n"
+                    | "turtles-runtime: invalid TURTLES_MUTANT_ID: exceeds MAX_MUTANT_ID\n"
+            ),
+            "unexpected non-fixed diagnostic for {raw:?}: {stderr:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_utf8 = OsString::from_vec(vec![b'1', 0xff, 0xfe]);
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", &bad_utf8)
+            .env_remove("TURTLES_REACH_OUT")
+            .output()
+            .expect("spawn child with non-UTF-8 TURTLES_MUTANT_ID");
+        assert_fail_closed_exit_101(&out, &["UNEXPECTED"]);
+    }
+}
+
+#[test]
+fn invalid_reach_out_paths_fail_closed_before_returning() {
+    let tmp = TestTempDir::new("reach-paths");
+    let reach_dir = tmp.path().join("reach");
+    fs::create_dir_all(&reach_dir).expect("create reach dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reach_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+fn main() {
+    let _ = std::panic::catch_unwind(|| {
+        __turtles_runtime::record_reach(1);
+        println!("UNEXPECTED_AFTER_RECORD");
+    });
+    println!("UNEXPECTED_CAUGHT");
+}
+"#,
+    );
+
+    let missing_file = reach_dir.join("missing-secret-name.reach");
+    let invalid_paths = [
+        String::new(),
+        "relative-secret.reach".to_owned(),
+        "./relative-secret.reach".to_owned(),
+        format!("{}/../escape-secret.reach", reach_dir.display()),
+        format!("{}/./dot-secret.reach", reach_dir.display()),
+        format!("{}/\x1b[31mctrl-secret.reach", reach_dir.display()),
+        format!("{}/", reach_dir.display()),
+        missing_file.display().to_string(),
+        reach_dir.display().to_string(),
+    ];
+
+    let tmp_marker = tmp
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp dir name");
+
+    for raw in &invalid_paths {
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", raw)
+            .output()
+            .expect("spawn child with invalid TURTLES_REACH_OUT");
+        assert_fail_closed_exit_101(&out, &["secret", tmp_marker, "UNEXPECTED"]);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_utf8 = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &bad_utf8)
+            .output()
+            .expect("spawn child with non-UTF-8 TURTLES_REACH_OUT");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "UNEXPECTED"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlink_and_permission_violations_on_reach_out_fail_closed_without_writing() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    let tmp = TestTempDir::new("unix-confinement");
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+fn main() {
+    __turtles_runtime::record_reach(1);
+    println!("UNEXPECTED_WRITE");
+}
+"#,
+    );
+
+    let reach_dir = tmp.path().join("reach_0700");
+    fs::create_dir_all(&reach_dir).expect("create reach_0700");
+    fs::set_permissions(&reach_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let target_file = reach_dir.join("real_target.reach");
+    {
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target_file)
+            .expect("create target file");
+        drop(f);
+    }
+
+    let tmp_marker = tmp
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp dir name");
+
+    // 1. Symlinked reach file inside 0700 parent dir.
+    let file_link = reach_dir.join("linked_file.reach");
+    symlink(&target_file, &file_link).expect("symlink reach file");
+    let out = Command::new(&bin)
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &file_link)
+        .output()
+        .expect("run symlinked reach file");
+    assert_fail_closed_exit_101(&out, &[tmp_marker, "linked_file", "UNEXPECTED"]);
+    assert_eq!(
+        fs::read(&target_file).expect("read target").len(),
+        0,
+        "symlinked reach file must never be written"
+    );
+
+    // 2. Symlinked parent directory pointing to valid 0700 dir.
+    let dir_link = tmp.path().join("linked_parent");
+    symlink(&reach_dir, &dir_link).expect("symlink parent dir");
+    let via_dir_link = dir_link.join("real_target.reach");
+    let out = Command::new(&bin)
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &via_dir_link)
+        .output()
+        .expect("run symlinked parent dir");
+    assert_fail_closed_exit_101(&out, &[tmp_marker, "linked_parent", "UNEXPECTED"]);
+    assert_eq!(fs::read(&target_file).expect("read target").len(), 0);
+
+    // 3. Non-0600 reach file permissions (0644, 0640, 0666).
+    for bad_mode in [0o644, 0o640, 0o666] {
+        let bad_file = reach_dir.join(format!("bad_mode_{bad_mode:o}.reach"));
+        fs::write(&bad_file, b"").expect("create bad-mode file");
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(bad_mode)).expect("chmod");
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &bad_file)
+            .output()
+            .expect("run non-0600 reach file");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "bad_mode", "UNEXPECTED"]);
+        assert_eq!(fs::read(&bad_file).expect("read bad-mode file").len(), 0);
+    }
+
+    // 4. Non-0700 parent directory permissions (0755, 0750).
+    for bad_dir_mode in [0o755, 0o750] {
+        let bad_dir = tmp.path().join(format!("bad_dir_{bad_dir_mode:o}"));
+        fs::create_dir_all(&bad_dir).expect("create bad dir");
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(bad_dir_mode)).expect("chmod dir");
+        let file = bad_dir.join("ok_mode.reach");
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file)
+                .expect("create 0600 file in bad dir");
+            drop(f);
+        }
+        let out = Command::new(&bin)
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &file)
+            .output()
+            .expect("run non-0700 parent dir");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "bad_dir", "UNEXPECTED"]);
+        assert_eq!(fs::read(&file).expect("read file in bad dir").len(), 0);
+    }
+}

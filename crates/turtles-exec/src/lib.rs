@@ -8,11 +8,18 @@ use turtles_model::{
     TimeoutError, TurtlesError, UnviableBuildError, Verdict, sanitize_diagnostic_fragment,
 };
 
+pub mod ipc;
 pub mod scratch;
 pub mod workspace;
 
+pub use ipc::{
+    CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,
+    RUSTFLAGS_ENV, ReachDir, ReachFileHandle, STRIPPED_OTEL_ENV_VARS, ensure_reach_dir,
+    hash_ambient_rustflags, hash_rustflags_pair, read_reach_file,
+};
 pub use scratch::{
-    ScratchMetrics, ScratchOptions, ScratchStats, ScratchWorkspace, prepare_scratch,
+    InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
+    ScratchWorkspace, prepare_scratch,
 };
 pub use turtles_model::ExcludedTargetsSummary;
 pub use workspace::{
@@ -63,6 +70,8 @@ pub enum ExecError {
         path: String,
         kind: std::io::ErrorKind,
     },
+    #[error("IPC contract violation: {}", clean(.detail))]
+    IpcContract { detail: String },
     #[error("execution operation '{operation}' is not implemented in this build")]
     NotYetImplemented { operation: &'static str },
     #[error(transparent)]
@@ -77,7 +86,8 @@ impl ExecError {
             | Self::WorkspaceDiscovery { .. }
             | Self::SiblingPathRejected { .. }
             | Self::ScratchMirror { .. }
-            | Self::ScratchIo { .. } => ExitCode::InternalOrUsageError,
+            | Self::ScratchIo { .. }
+            | Self::IpcContract { .. } => ExitCode::InternalOrUsageError,
             Self::BaselineFailed(_) | Self::FlakyBaseline(_) => ExitCode::BaselineFailure,
             Self::UnviableBuild(_) => ExitCode::UnviableBuild,
             Self::Timeout(_) => ExitCode::Timeout,

@@ -621,3 +621,77 @@ fn cargo_lock_forbids_tokio_tonic_sentry_and_network_telemetry_crates() {
         );
     }
 }
+
+fn collect_tree_bytes(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let full = dir.join(&name);
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let meta = fs::symlink_metadata(&full).expect("symlink_metadata");
+            if meta.file_type().is_dir() {
+                stack.push((full, child_rel));
+            } else if meta.file_type().is_file() {
+                map.insert(child_rel, fs::read(&full).expect("read file bytes"));
+            }
+        }
+    }
+    map
+}
+
+#[test]
+fn bundled_runtime_template_matches_runtime_src_and_forbids_literal_cargo_toml() {
+    let root = workspace_root();
+    let template_dir = root.join("crates/turtles-exec/runtime_template");
+
+    assert!(
+        !template_dir.join("Cargo.toml").exists(),
+        "literal crates/turtles-exec/runtime_template/Cargo.toml is forbidden (breaks cargo package)"
+    );
+
+    let tmpl_path = template_dir.join("Cargo.toml.tmpl");
+    let tmpl_raw = fs::read_to_string(&tmpl_path).expect("read runtime_template/Cargo.toml.tmpl");
+    let tmpl_doc: toml::Value =
+        toml::from_str(&tmpl_raw).expect("parse runtime_template/Cargo.toml.tmpl");
+    assert_eq!(
+        tmpl_doc["package"]["name"].as_str(),
+        Some("__turtles_runtime")
+    );
+    assert_eq!(tmpl_doc["package"]["publish"].as_bool(), Some(false));
+    assert!(
+        tmpl_doc
+            .get("workspace")
+            .and_then(toml::Value::as_table)
+            .is_some(),
+        "Cargo.toml.tmpl must declare an empty [workspace] table"
+    );
+    assert!(
+        tmpl_doc
+            .get("dependencies")
+            .and_then(toml::Value::as_table)
+            .is_some_and(toml::map::Map::is_empty),
+        "Cargo.toml.tmpl must declare zero dependencies"
+    );
+
+    let runtime_src = collect_tree_bytes(&root.join("crates/turtles-runtime/src"));
+    let template_src = collect_tree_bytes(&template_dir.join("src"));
+    assert!(
+        runtime_src.contains_key("lib.rs") && runtime_src.contains_key("config.rs"),
+        "expected lib.rs and config.rs in crates/turtles-runtime/src"
+    );
+    assert_eq!(
+        runtime_src, template_src,
+        "crates/turtles-exec/runtime_template/src must match crates/turtles-runtime/src byte-for-byte"
+    );
+}

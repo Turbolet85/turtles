@@ -11,16 +11,21 @@ use opentelemetry::metrics::{Counter, Gauge, Meter};
 use tempfile::{Builder, TempDir};
 use tracing::{info_span, warn};
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_CONFIG_BYTES, PathContainmentError, WorkspaceRelPath,
-    create_confined_dir_all, is_symlink_or_reparse, open_confined_readonly,
-    open_confined_truncate_writable, read_bounded_utf8, sanitize_diagnostic_with_paths,
-    scrub_host_path, validate_confined_dir_root,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_CONFIG_BYTES, MAX_WORKSPACE_MUTANT_SITES,
+    PathContainmentError, WorkspaceRelPath, create_confined_dir_all, is_symlink_or_reparse,
+    open_confined_readonly, open_confined_truncate_writable, read_bounded_utf8,
+    sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
 };
 
 use crate::workspace::{lexical_is_under, lexical_relative, lexical_resolve};
 use crate::{ExecError, TargetWorkspace, os_type_label};
 
 pub const DEFAULT_MAX_DIR_DEPTH: usize = 128;
+pub const RUNTIME_CRATE_NAME: &str = "__turtles_runtime";
+
+const RUNTIME_CARGO_TOML_TEMPLATE: &str = include_str!("../runtime_template/Cargo.toml.tmpl");
+const RUNTIME_LIB_RS_TEMPLATE: &str = include_str!("../runtime_template/src/lib.rs");
+const RUNTIME_CONFIG_RS_TEMPLATE: &str = include_str!("../runtime_template/src/config.rs");
 
 #[derive(Debug, Clone)]
 pub struct ScratchOptions {
@@ -92,6 +97,16 @@ impl ScratchStats {
     }
 }
 
+/// Metadata describing a runtime crate materialized into a scratch workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectedRuntime {
+    pub crate_dir: PathBuf,
+    pub max_mutant_id: u32,
+    pub bitset_words: usize,
+    pub updated_manifests: Vec<WorkspaceRelPath>,
+    pub workspace_exclude_updated: bool,
+}
+
 /// RAII scratch mirror: dropping it removes the whole `turtles-scratch-*` tree.
 #[derive(Debug)]
 pub struct ScratchWorkspace {
@@ -117,9 +132,256 @@ impl ScratchWorkspace {
         self.temp.path().join("siblings").join(slug)
     }
 
+    pub fn runtime_crate_root(&self) -> PathBuf {
+        self.temp.path().join(RUNTIME_CRATE_NAME)
+    }
+
     pub fn stats(&self) -> &ScratchStats {
         &self.stats
     }
+
+    /// Materializes `<scratch_root>/__turtles_runtime/` from the compile-time
+    /// bundled template with `config.rs` sized for `max_mutant_id`, updates
+    /// `[workspace].exclude` if present, and wires local path dependencies into
+    /// each mutated scratch member manifest via confined no-follow writes.
+    pub fn inject_runtime(
+        &self,
+        workspace: &TargetWorkspace,
+        max_mutant_id: u32,
+    ) -> Result<InjectedRuntime, ExecError> {
+        let _span = info_span!("exec.inject_runtime", "os.type" = os_type_label()).entered();
+
+        if max_mutant_id > MAX_WORKSPACE_MUTANT_SITES {
+            return Err(ExecError::IpcContract {
+                detail: format!(
+                    "max_mutant_id {max_mutant_id} exceeds MAX_WORKSPACE_MUTANT_SITES ({MAX_WORKSPACE_MUTANT_SITES})"
+                ),
+            });
+        }
+
+        let bitset_words = (max_mutant_id as usize / 64) + 1;
+        let scratch_root = self.scratch_root();
+        let workspace_dir = self.workspace_root();
+        let runtime_crate_dir = self.runtime_crate_root();
+
+        let runtime_src_rel =
+            WorkspaceRelPath::try_from(format!("{RUNTIME_CRATE_NAME}/src")).map_err(containment)?;
+        create_confined_dir_all(scratch_root, &runtime_src_rel).map_err(containment)?;
+
+        let config_src = render_runtime_config(max_mutant_id);
+        for (rel_str, content) in [
+            (
+                format!("{RUNTIME_CRATE_NAME}/Cargo.toml"),
+                RUNTIME_CARGO_TOML_TEMPLATE,
+            ),
+            (
+                format!("{RUNTIME_CRATE_NAME}/src/lib.rs"),
+                RUNTIME_LIB_RS_TEMPLATE,
+            ),
+            (
+                format!("{RUNTIME_CRATE_NAME}/src/config.rs"),
+                config_src.as_str(),
+            ),
+        ] {
+            let rel = WorkspaceRelPath::try_from(rel_str.as_str()).map_err(containment)?;
+            let mut out =
+                open_confined_truncate_writable(scratch_root, &rel).map_err(containment)?;
+            out.write_all(content.as_bytes())
+                .map_err(|err| ExecError::ScratchIo {
+                    path: rel.as_str().to_owned(),
+                    kind: err.kind(),
+                })?;
+        }
+
+        let mutated_members: Vec<&crate::WorkspaceMember> = workspace
+            .members
+            .iter()
+            .filter(|m| !m.targets.is_empty())
+            .collect();
+        let root_is_mutated_member = mutated_members
+            .iter()
+            .any(|m| m.manifest_rel.as_str() == "Cargo.toml");
+
+        let mut updated_manifests = Vec::new();
+        let mut workspace_exclude_updated = false;
+
+        // Update root `workspace/Cargo.toml` once (handling both `[workspace].exclude`
+        // and root-package `[dependencies]` in a single consistent write).
+        let root_scratch_rel =
+            WorkspaceRelPath::try_from("workspace/Cargo.toml").map_err(containment)?;
+        let mut root_doc = read_scratch_manifest_toml(scratch_root, &root_scratch_rel)?;
+        let mut root_changed = false;
+
+        if let Some(root_table) = root_doc.as_table_mut()
+            && let Some(ws_val) = root_table.get_mut("workspace")
+        {
+            let ws_table = ws_val
+                .as_table_mut()
+                .ok_or_else(|| ExecError::ScratchMirror {
+                    detail: "scratch root [workspace] entry is not a TOML table".to_owned(),
+                })?;
+            let exclude_rel =
+                lexical_relative(&workspace_dir, &runtime_crate_dir).ok_or_else(|| {
+                    ExecError::ScratchMirror {
+                        detail: "scratch runtime crate shares no common root with workspace"
+                            .to_owned(),
+                    }
+                })?;
+            let exclude_val = ws_table
+                .entry("exclude".to_owned())
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            let exclude_arr =
+                exclude_val
+                    .as_array_mut()
+                    .ok_or_else(|| ExecError::ScratchMirror {
+                        detail: "scratch root [workspace].exclude is not a TOML array".to_owned(),
+                    })?;
+            let already_excluded = exclude_arr
+                .iter()
+                .any(|entry| entry.as_str() == Some(exclude_rel.as_str()));
+            if !already_excluded {
+                exclude_arr.push(toml::Value::String(exclude_rel));
+                root_changed = true;
+            }
+            workspace_exclude_updated = true;
+        }
+
+        if root_is_mutated_member {
+            let rel_to_runtime =
+                lexical_relative(&workspace_dir, &runtime_crate_dir).ok_or_else(|| {
+                    ExecError::ScratchMirror {
+                        detail: "scratch runtime crate shares no common root with workspace"
+                            .to_owned(),
+                    }
+                })?;
+            if insert_runtime_dependency(&mut root_doc, &rel_to_runtime)? {
+                root_changed = true;
+            }
+            updated_manifests.push(WorkspaceRelPath::try_from("Cargo.toml").map_err(containment)?);
+        }
+
+        if root_changed {
+            write_scratch_manifest_toml(scratch_root, &root_scratch_rel, &root_doc)?;
+        }
+
+        for member in mutated_members {
+            if member.manifest_rel.as_str() == "Cargo.toml" {
+                continue;
+            }
+            let member_scratch_rel =
+                WorkspaceRelPath::try_from(format!("workspace/{}", member.manifest_rel.as_str()))
+                    .map_err(containment)?;
+            let member_dir = match member.manifest_rel.parent() {
+                Some(parent) => parent.to_confined_path(&workspace_dir),
+                None => workspace_dir.clone(),
+            };
+            let rel_to_runtime =
+                lexical_relative(&member_dir, &runtime_crate_dir).ok_or_else(|| {
+                    ExecError::ScratchMirror {
+                        detail: "scratch runtime crate shares no common root with member"
+                            .to_owned(),
+                    }
+                })?;
+            let mut doc = read_scratch_manifest_toml(scratch_root, &member_scratch_rel)?;
+            if insert_runtime_dependency(&mut doc, &rel_to_runtime)? {
+                write_scratch_manifest_toml(scratch_root, &member_scratch_rel, &doc)?;
+            }
+            updated_manifests.push(member.manifest_rel.clone());
+        }
+
+        Ok(InjectedRuntime {
+            crate_dir: runtime_crate_dir,
+            max_mutant_id,
+            bitset_words,
+            updated_manifests,
+            workspace_exclude_updated,
+        })
+    }
+}
+
+fn render_runtime_config(max_mutant_id: u32) -> String {
+    if max_mutant_id == MAX_WORKSPACE_MUTANT_SITES {
+        return RUNTIME_CONFIG_RS_TEMPLATE.to_owned();
+    }
+    format!(
+        "pub(crate) const MAX_MUTANT_ID: u32 = {max_mutant_id};\npub(crate) const WORDS: usize = (MAX_MUTANT_ID as usize / 64) + 1;\n"
+    )
+}
+
+fn read_scratch_manifest_toml(
+    scratch_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<toml::Value, ExecError> {
+    let mut file = open_confined_readonly(scratch_root, rel).map_err(containment)?;
+    let text =
+        read_bounded_utf8(&mut file, MAX_CONFIG_BYTES).map_err(|err| ExecError::ScratchIo {
+            path: rel.as_str().to_owned(),
+            kind: match err {
+                turtles_model::ReadBoundedError::LimitExceeded { .. } => {
+                    io::ErrorKind::FileTooLarge
+                }
+                turtles_model::ReadBoundedError::InvalidUtf8 => io::ErrorKind::InvalidData,
+                turtles_model::ReadBoundedError::Io { kind } => kind,
+            },
+        })?;
+    toml::from_str(&text).map_err(|err| ExecError::ScratchMirror {
+        detail: format!("scratch manifest '{}' parse failed: {err}", rel.as_str()),
+    })
+}
+
+fn write_scratch_manifest_toml(
+    scratch_root: &Path,
+    rel: &WorkspaceRelPath,
+    value: &toml::Value,
+) -> Result<(), ExecError> {
+    let serialized = toml::to_string(value).map_err(|err| ExecError::ScratchMirror {
+        detail: format!("scratch manifest serialization failed: {err}"),
+    })?;
+    let mut out = open_confined_truncate_writable(scratch_root, rel).map_err(containment)?;
+    out.write_all(serialized.as_bytes())
+        .map_err(|err| ExecError::ScratchIo {
+            path: rel.as_str().to_owned(),
+            kind: err.kind(),
+        })
+}
+
+fn insert_runtime_dependency(
+    doc: &mut toml::Value,
+    rel_to_runtime: &str,
+) -> Result<bool, ExecError> {
+    let root_table = doc.as_table_mut().ok_or_else(|| ExecError::ScratchMirror {
+        detail: "scratch manifest root is not a TOML table".to_owned(),
+    })?;
+    let deps_val = root_table
+        .entry("dependencies".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    let deps_table = deps_val
+        .as_table_mut()
+        .ok_or_else(|| ExecError::ScratchMirror {
+            detail: "scratch manifest [dependencies] is not a TOML table".to_owned(),
+        })?;
+
+    if let Some(existing) = deps_table.get(RUNTIME_CRATE_NAME) {
+        let matches = existing.as_table().is_some_and(|t| {
+            t.len() == 1 && t.get("path").and_then(toml::Value::as_str) == Some(rel_to_runtime)
+        });
+        if matches {
+            return Ok(false);
+        }
+        return Err(ExecError::IpcContract {
+            detail: format!(
+                "target manifest already declares conflicting dependency '{RUNTIME_CRATE_NAME}'"
+            ),
+        });
+    }
+
+    let mut dep_spec = toml::map::Map::new();
+    dep_spec.insert(
+        "path".to_owned(),
+        toml::Value::String(rel_to_runtime.to_owned()),
+    );
+    deps_table.insert(RUNTIME_CRATE_NAME.to_owned(), toml::Value::Table(dep_spec));
+    Ok(true)
 }
 
 struct CopyCtx<'a> {

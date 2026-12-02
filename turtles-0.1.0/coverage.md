@@ -1,14 +1,13 @@
 # Coverage — turtles-0.1.0
 
-verified 2/19 · deferred 0 · planned 17 · implemented 0 · unclaimed 17
+verified 3/19 · deferred 0 · planned 16 · implemented 0 · unclaimed 16
 
-## planned, unclaimed (17)
+## planned, unclaimed (16)
 - v1-01 · Stable-Rust zero-side-dependency build
 - v1-02 · Modular workspace and fail-closed boundaries
 - v1-03 · Static security, supply-chain, and diagnostic hygiene
 - v1-04 · Single-build mutant schemata
 - v1-05 · Bounded fail-closed unviable-mutant pruning
-- v1-08 · Built-in cross-crate reach mapping and fail-closed IPC
 - v1-09 · Fail-closed baseline verification and opt-in flake handling
 - v1-10 · Reach-filtered fastest-first execution and native no-coverage
 - v1-11 · Baseline-relative timeouts, cancellation, and fault containment
@@ -21,6 +20,7 @@ verified 2/19 · deferred 0 · planned 17 · implemented 0 · unclaimed 17
 - v1-18 · Opt-in real-workspace stand and parity proof
 - v1-19 · Release integrity, CI least-privilege, and trust boundaries
 
-## verified (2)
+## verified (3)
 - v1-06 · Line-preserving sound rewriting · 2026-12-02-switch-native-ast-mutant-generation
 - v1-07 · Explicit safety exclusions and denominator accounting · 2026-12-02-safety-exclusions-and-skip-accounting
+- v1-08 · Built-in cross-crate reach mapping and fail-closed IPC · 2026-12-02-minimal-runtime-switch-and-reach-recorder

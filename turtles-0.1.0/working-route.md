@@ -10,13 +10,13 @@
 
 [2026-12-02-switch-native-ast-mutant-generation] Switch-native AST mutant generation — pure-Rust expression rewriting across switchable operators with deterministic structural fingerprints and property checks
 [2026-12-02-safety-exclusions-and-skip-accounting] Safety exclusions and skip accounting — unsafe, constant, pattern, guard, macro, proc-macro, build-script, and test exclusions with categorized skip and series-break reporting
-Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
+[2026-12-02-minimal-runtime-switch-and-reach-recorder] Minimal runtime switch and reach recorder — zero-dependency injected runtime for fail-closed mutant activation and concurrent execution reach capture
 Iterative single-build pruning — one workspace compilation with error attribution, unviable-mutant dropping, and fail-closed pruning iteration bounds
 
 ### Epoch 3 — Test Execution, Reach & Isolation
 
-Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph
-Isolated mutant execution engine — process-per-mutant scheduling, reach-filtered fastest-first runs, native no-coverage verdicts, and correlated worker heartbeats
+Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph  CARRY: Detect the fixed `turtles-runtime:` stderr prefix on child exit `101` during baseline execution as an IPC contract error (exit `1`), never a baseline test failure (exit `4`) or cacheable verdict (per Ruling R-20261202-0001; deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).  CARRY: Expand representative `site_id = active_arms[0].id` reach entries to sibling mutants across the workspace reach graph and complete multi-test baseline reach graph orchestration for `matrix#v1-08` (deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).
+Isolated mutant execution engine — process-per-mutant scheduling, reach-filtered fastest-first runs, native no-coverage verdicts, and correlated worker heartbeats  CARRY: Detect the fixed `turtles-runtime:` stderr prefix on child exit `101` during mutant execution as an IPC contract error (exit `1`), never a mutant kill (`caught`) or cacheable verdict (per Ruling R-20261202-0001; deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).
 Baseline-relative timeouts and fault containment — per-test timeout scaling, interrupt cancellation teardown, and abort, memory-exhaustion, or hang reaping
 
 ### Epoch 4 — Cache, Sharding & Audit Reporting
@@ -28,6 +28,6 @@ Audit reports, schemas, and dual CLI — native reports, streaming outcomes, off
 
 ### Epoch 5 — Polish & ship
 
-Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, and zero-failpoint release checks
+Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, and zero-failpoint release checks  CARRY: Add `loom 0.7.3` under `#[cfg(loom)]` for model-checked `ReachBitset` concurrency verification while preserving zero non-loom dependencies on `turtles-runtime` (deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).
 Real-workspace stand and parity proof — opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification
 Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation

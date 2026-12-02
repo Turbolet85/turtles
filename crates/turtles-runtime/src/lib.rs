@@ -1,13 +1,87 @@
 #![forbid(unsafe_code)]
 
+mod config;
+
 use std::env::VarError;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::sync::OnceLock;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub const MAX_WORKSPACE_MUTANT_SITES: u32 = 1_000_000;
+pub const MAX_MUTANT_ID: u32 = config::MAX_MUTANT_ID;
+pub const REACH_BITSET_WORDS: usize = config::WORDS;
 pub const MUTANT_ID_ENV: &str = "TURTLES_MUTANT_ID";
+pub const REACH_OUT_ENV: &str = "TURTLES_REACH_OUT";
+
+const _: () = {
+    assert!(config::MAX_MUTANT_ID <= MAX_WORKSPACE_MUTANT_SITES);
+    assert!(config::WORDS == (config::MAX_MUTANT_ID as usize / 64) + 1);
+    assert!(config::WORDS * std::mem::size_of::<AtomicU64>() <= 125 * 1024);
+};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    unix,
+    not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+    ))
+))]
+compile_error!("Unsupported Unix target architecture for std-only O_NOFOLLOW");
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 static ACTIVE_MUTANT: OnceLock<u32> = OnceLock::new();
+static REACH_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
+static REACH_SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+
+pub struct ReachBitset<const N: usize> {
+    words: [AtomicU64; N],
+}
+
+impl<const N: usize> ReachBitset<N> {
+    pub const fn new() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; N],
+        }
+    }
+
+    pub fn mark_reached(&self, id: u32) -> bool {
+        if id == 0 || id > config::MAX_MUTANT_ID {
+            return false;
+        }
+        let idx = (id as usize) / 64;
+        if idx >= N {
+            return false;
+        }
+        let mask = 1u64 << ((id as usize) % 64);
+        if (self.words[idx].load(Ordering::Relaxed) & mask) != 0 {
+            return false;
+        }
+        let prev = self.words[idx].fetch_or(mask, Ordering::AcqRel);
+        (prev & mask) == 0
+    }
+}
+
+impl<const N: usize> Default for ReachBitset<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub fn parse_mutant_id(raw: Option<&str>) -> Result<u32, &'static str> {
     let Some(value) = raw else {
@@ -30,8 +104,8 @@ pub fn parse_mutant_id(raw: Option<&str>) -> Result<u32, &'static str> {
         .parse::<u32>()
         .map_err(|_| "invalid TURTLES_MUTANT_ID: integer overflow")?;
 
-    if parsed > MAX_WORKSPACE_MUTANT_SITES {
-        return Err("invalid TURTLES_MUTANT_ID: exceeds MAX_WORKSPACE_MUTANT_SITES");
+    if parsed > config::MAX_MUTANT_ID {
+        return Err("invalid TURTLES_MUTANT_ID: exceeds MAX_MUTANT_ID");
     }
 
     Ok(parsed)
@@ -50,16 +124,233 @@ pub fn active_mutant() -> u32 {
     })
 }
 
-pub fn record_reach(_id: u32) {}
+pub fn record_reach(id: u32) {
+    if active_mutant() != 0 {
+        return;
+    }
+
+    if id == 0 || id > config::MAX_MUTANT_ID {
+        return;
+    }
+
+    // Initialize and validate the baseline reach sink before setting the bitset bit
+    // so an invalid TURTLES_REACH_OUT fails closed immediately rather than dropping a hit.
+    let sink = REACH_SINK.get_or_init(|| match std::env::var(REACH_OUT_ENV) {
+        Ok(raw) => match open_confined_reach_sink(&raw) {
+            Ok(file) => Some(Mutex::new(file)),
+            Err(msg) => fail_closed(msg),
+        },
+        Err(VarError::NotPresent) => None,
+        Err(VarError::NotUnicode(_)) => {
+            fail_closed("invalid TURTLES_REACH_OUT: non-UTF-8 environment value")
+        }
+    });
+
+    let Some(file_lock) = sink else {
+        return;
+    };
+
+    if !REACH_BITSET.mark_reached(id) {
+        return;
+    }
+
+    let mut buf = [0u8; 16];
+    let line = format_u32_line(id, &mut buf);
+    let mut file = match file_lock.lock() {
+        Ok(guard) => guard,
+        Err(_) => fail_closed("reach sink mutex poisoned"),
+    };
+    if file.write_all(line).is_err() || file.flush().is_err() {
+        fail_closed("failed to flush reach sink");
+    }
+}
+
+fn format_u32_line(id: u32, buf: &mut [u8; 16]) -> &[u8] {
+    let mut pos = buf.len();
+    pos -= 1;
+    buf[pos] = b'\n';
+    let mut n = id;
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    &buf[pos..]
+}
+
+fn validate_reach_path_str(raw: &str) -> Result<&Path, &'static str> {
+    if raw.is_empty() {
+        return Err("invalid TURTLES_REACH_OUT: empty path");
+    }
+
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || raw.chars().any(|c| (0x80..=0x9f).contains(&u32::from(c)))
+    {
+        return Err("invalid TURTLES_REACH_OUT: control character in path");
+    }
+
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err("invalid TURTLES_REACH_OUT: path must name a regular file");
+    }
+
+    for seg in raw.split(['/', '\\']) {
+        if seg == ".." {
+            return Err("invalid TURTLES_REACH_OUT: parent traversal forbidden");
+        }
+        if seg == "." {
+            return Err("invalid TURTLES_REACH_OUT: current-dir segment forbidden");
+        }
+    }
+
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err("invalid TURTLES_REACH_OUT: path must be absolute");
+    }
+
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err("invalid TURTLES_REACH_OUT: parent traversal forbidden");
+            }
+            Component::CurDir => {
+                return Err("invalid TURTLES_REACH_OUT: current-dir segment forbidden");
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
+        }
+    }
+
+    if path.parent().is_none() || path.file_name().is_none() {
+        return Err("invalid TURTLES_REACH_OUT: path must include parent directory and file name");
+    }
+
+    Ok(path)
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
+    let path = validate_reach_path_str(raw)?;
+    let parent = path
+        .parent()
+        .ok_or("invalid TURTLES_REACH_OUT: missing parent directory")?;
+
+    // Check immediate parent directory only (never walk OS ancestor symlinks like /var -> /private/var).
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory unavailable")?;
+    if is_symlink_or_reparse(&parent_meta) {
+        return Err("invalid TURTLES_REACH_OUT: parent directory is a symlink or reparse point");
+    }
+    if !parent_meta.file_type().is_dir() {
+        return Err("invalid TURTLES_REACH_OUT: parent path is not a directory");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent_handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(parent)
+            .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory open rejected")?;
+        let handle_meta = parent_handle
+            .metadata()
+            .map_err(|_| "invalid TURTLES_REACH_OUT: parent directory metadata unavailable")?;
+        if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_dir() {
+            return Err("invalid TURTLES_REACH_OUT: parent directory failed confinement check");
+        }
+        if (handle_meta.permissions().mode() & 0o777) != 0o700 {
+            return Err("invalid TURTLES_REACH_OUT: parent directory permissions must be 0700");
+        }
+    }
+
+    let file_meta = fs::symlink_metadata(path)
+        .map_err(|_| "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible")?;
+    if is_symlink_or_reparse(&file_meta) {
+        return Err("invalid TURTLES_REACH_OUT: reach file is a symlink or reparse point");
+    }
+    if !file_meta.file_type().is_file() {
+        return Err("invalid TURTLES_REACH_OUT: reach path is not a regular file");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (file_meta.permissions().mode() & 0o777) != 0o600 {
+            return Err("invalid TURTLES_REACH_OUT: reach file permissions must be 0600");
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(false);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts
+        .open(path)
+        .map_err(|_| "invalid TURTLES_REACH_OUT: confined append open failed")?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|_| "invalid TURTLES_REACH_OUT: reach file handle metadata unavailable")?;
+    if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
+        return Err("invalid TURTLES_REACH_OUT: reach file failed handle confinement check");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (handle_meta.permissions().mode() & 0o777) != 0o600 {
+            return Err("invalid TURTLES_REACH_OUT: reach file handle permissions must be 0600");
+        }
+    }
+
+    Ok(file)
+}
 
 fn fail_closed(msg: &'static str) -> ! {
-    let _ = writeln!(io::stderr(), "turtles-runtime: {msg}");
-    panic!("turtles-runtime: {msg}");
+    // Uncatchable immediate exit(101) prevents #[should_panic] / catch_unwind from
+    // masking IPC errors as mutant kills and avoids noisy SIGABRT core dumps.
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "turtles-runtime: {msg}");
+    let _ = stderr.flush();
+    std::process::exit(101);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_WORKSPACE_MUTANT_SITES, parse_mutant_id, record_reach};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use super::{
+        MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, ReachBitset, format_u32_line, parse_mutant_id,
+        record_reach, validate_reach_path_str,
+    };
 
     #[test]
     fn valid_wire_values_parse_correctly() {
@@ -108,5 +399,97 @@ mod tests {
         record_reach(0);
         record_reach(1);
         record_reach(MAX_WORKSPACE_MUTANT_SITES);
+    }
+
+    #[test]
+    fn format_u32_line_formats_canonical_decimal_lines() {
+        let mut buf = [0u8; 16];
+        assert_eq!(format_u32_line(0, &mut buf), b"0\n");
+        assert_eq!(format_u32_line(1, &mut buf), b"1\n");
+        assert_eq!(format_u32_line(42, &mut buf), b"42\n");
+        assert_eq!(format_u32_line(1_000_000, &mut buf), b"1000000\n");
+        assert_eq!(format_u32_line(u32::MAX, &mut buf), b"4294967295\n");
+    }
+
+    #[test]
+    fn validate_reach_path_str_enforces_absolute_clean_paths() {
+        #[cfg(unix)]
+        assert!(validate_reach_path_str("/tmp/turtles-scratch/reach/worker-0.txt").is_ok());
+
+        let rejected = [
+            "",
+            "relative/reach.txt",
+            "./reach.txt",
+            "../reach.txt",
+            "/tmp/../reach.txt",
+            "/tmp/./reach.txt",
+            "/tmp/reach\0.txt",
+            "/tmp/\x1b[31mreach.txt",
+            "/tmp/reach\u{0085}.txt",
+            "/tmp/reach\x7f.txt",
+            "/tmp/reach/",
+            "/",
+        ];
+        for raw in rejected {
+            assert!(
+                validate_reach_path_str(raw).is_err(),
+                "expected rejection for reach path {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reach_bitset_bounds_and_idempotency() {
+        let bits = ReachBitset::<{ super::REACH_BITSET_WORDS }>::new();
+        assert!(!bits.mark_reached(0));
+        assert!(!bits.mark_reached(MAX_MUTANT_ID + 1));
+
+        for id in [1, 63, 64, 65, 128, MAX_MUTANT_ID] {
+            assert!(bits.mark_reached(id), "first hit for {id} must return true");
+            assert!(
+                !bits.mark_reached(id),
+                "second hit for {id} must return false"
+            );
+        }
+
+        let tiny = ReachBitset::<1>::new();
+        assert!(tiny.mark_reached(63));
+        assert!(!tiny.mark_reached(64));
+    }
+
+    #[test]
+    fn reach_bitset_concurrent_threads_single_winner() {
+        const THREADS: usize = 8;
+        const MAX_ID: u32 = 256;
+
+        let bits = Arc::new(ReachBitset::<5>::new());
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+
+        for _ in 0..THREADS {
+            let bits = Arc::clone(&bits);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                let mut won = Vec::new();
+                for id in 1..=MAX_ID {
+                    if bits.mark_reached(id) {
+                        won.push(id);
+                    }
+                }
+                won
+            }));
+        }
+
+        let mut all_winners = Vec::new();
+        for handle in handles {
+            all_winners.extend(handle.join().expect("worker thread join"));
+        }
+        all_winners.sort_unstable();
+        let expected: Vec<u32> = (1..=MAX_ID).collect();
+        assert_eq!(
+            all_winners, expected,
+            "every mutant ID in 1..=256 must be claimed by exactly one thread"
+        );
     }
 }
