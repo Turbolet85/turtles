@@ -18,3 +18,7 @@ target/
 *.cer
 .env*
 
+# Andromeda v4 managed ignores
+.andromeda/approvals/
+scripts/__pycache__/
+.andromeda/overseer/inbox/

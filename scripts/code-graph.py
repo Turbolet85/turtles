@@ -10,6 +10,7 @@ vendored scip_pb2.py (same dir). A missing indexer SKIPS that plane (recipe prin
 refresh writes .refresh-stale only when NO plane can build — exit 0 either way (never
 blocks the pipeline). See integrity-protocol.md."""
 import sys, os, json, re, time, hashlib, subprocess, shutil
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # vendored scip_pb2 + sibling code-graph-views.sql
