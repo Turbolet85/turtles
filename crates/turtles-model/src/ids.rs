@@ -321,6 +321,33 @@ impl fmt::Display for CacheKey {
 pub struct CanonicalTestKey(String);
 
 impl CanonicalTestKey {
+    pub fn from_parts(
+        package: &str,
+        target_kind: &str,
+        target_name: &str,
+        test_name: &str,
+    ) -> Result<Self, IdValidationError> {
+        if package.is_empty()
+            || target_kind.is_empty()
+            || target_name.is_empty()
+            || test_name.is_empty()
+            || package.contains(':')
+            || target_kind.contains(':')
+            || target_name.contains(':')
+            || package.chars().any(is_control_char)
+            || target_kind.chars().any(is_control_char)
+            || target_name.chars().any(is_control_char)
+            || test_name.chars().any(is_control_char)
+        {
+            return Err(IdValidationError::InvalidCanonicalTestKey {
+                max: MAX_CANONICAL_TEST_KEY_BYTES,
+            });
+        }
+        Self::try_from(format!(
+            "{package}::{target_kind}::{target_name}::{test_name}"
+        ))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -600,6 +627,32 @@ mod tests {
         assert!(CanonicalTestKey::try_from("pkg::tests::happy_path").is_ok());
         assert!(CanonicalTestKey::try_from("").is_err());
         assert!(CanonicalTestKey::try_from("pkg::tests::bad\x1b[31m").is_err());
+    }
+
+    #[test]
+    fn canonical_test_key_from_parts_builds_collision_free_keys_and_rejects_bad_segments() {
+        let unit = CanonicalTestKey::from_parts("crate_a", "lib", "crate_a", "math::adds")
+            .expect("valid unit test key");
+        let integ = CanonicalTestKey::from_parts("crate_a", "test", "int_math", "math::adds")
+            .expect("valid integration test key");
+        let sibling = CanonicalTestKey::from_parts("crate_b", "lib", "crate_b", "math::adds")
+            .expect("valid sibling crate key");
+        assert_eq!(unit.as_str(), "crate_a::lib::crate_a::math::adds");
+        assert_eq!(integ.as_str(), "crate_a::test::int_math::math::adds");
+        assert_ne!(unit, integ);
+        assert_ne!(unit, sibling);
+
+        assert!(CanonicalTestKey::from_parts("", "lib", "pkg", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "", "pkg", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "lib", "", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "lib", "pkg", "").is_err());
+        assert!(CanonicalTestKey::from_parts("bad:pkg", "lib", "pkg", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "lib:x", "pkg", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "lib", "bad:target", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg\n", "lib", "pkg", "t").is_err());
+        assert!(CanonicalTestKey::from_parts("pkg", "lib", "pkg", "t\x1b[31m").is_err());
+        let huge = "a".repeat(super::MAX_CANONICAL_TEST_KEY_BYTES);
+        assert!(CanonicalTestKey::from_parts("pkg", "lib", "pkg", &huge).is_err());
     }
 
     #[test]

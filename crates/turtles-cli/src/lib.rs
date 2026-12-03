@@ -482,10 +482,24 @@ fn execute_run(
                     count = pruned.prune.compiled_test_binaries.len() as u64,
                     "single-build pruning converged"
                 );
-                Err(ExecError::NotYetImplemented {
-                    operation: "baseline and mutant execution",
+                match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, &cancel) {
+                    Ok(verified) => {
+                        tracing::info!(
+                            command = "run",
+                            stage = "baseline_verified",
+                            "baseline.ready" = verified.baseline.summary.ready,
+                            "baseline.passed" = verified.baseline.summary.passed,
+                            count = verified.baseline.active_tests.len() as u64,
+                            duration_ms = verified.baseline.summary.duration_ms,
+                            "baseline verification and reach mapping completed"
+                        );
+                        Err(ExecError::NotYetImplemented {
+                            operation: "mutant execution",
+                        }
+                        .into())
+                    }
+                    Err(err) => Err(err),
                 }
-                .into())
             }
             Err(err) => Err(err),
         }
@@ -966,10 +980,12 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
             baseline: BaselineSummary {
+                ready: true,
                 passed: true,
+                tests_total: 1,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
                 duration_ms: 5,
-                tests_run: 1,
-                flaky_excluded: vec![],
             },
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,

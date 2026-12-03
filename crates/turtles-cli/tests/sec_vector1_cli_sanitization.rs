@@ -485,10 +485,12 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         execution_mode: ExecutionMode::SingleBuildSchemata,
         exit_code: ExitCode::Success,
         baseline: BaselineSummary {
+            ready: true,
             passed: true,
+            tests_total: 2,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
             duration_ms: 10,
-            tests_run: 2,
-            flaky_excluded: vec![],
         },
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,

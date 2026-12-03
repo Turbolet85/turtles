@@ -73,6 +73,54 @@ impl WorkspaceAttributionMap {
         self.files.get(file).map(Vec::as_slice)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&WorkspaceRelPath, &[AttributionSpan])> {
+        self.files
+            .iter()
+            .map(|(file, spans)| (file, spans.as_slice()))
+    }
+
+    pub fn representative_sibling_groups(&self) -> BTreeMap<MutantId, Vec<MutantId>> {
+        let mut grouped: BTreeMap<MutantId, BTreeSet<MutantId>> = BTreeMap::new();
+        for spans in self.files.values() {
+            for span in spans {
+                if let MutantSpanKind::NodeWrapper(ids) = &span.kind
+                    && let Some(&representative) = ids.first()
+                {
+                    let entry = grouped.entry(representative).or_default();
+                    for &id in ids {
+                        entry.insert(id);
+                    }
+                }
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|(rep, siblings)| (rep, siblings.into_iter().collect()))
+            .collect()
+    }
+
+    pub fn expand_representative_reach(
+        &self,
+        reached_representatives: &BTreeSet<MutantId>,
+        active_mutant_ids: &BTreeSet<MutantId>,
+    ) -> BTreeSet<MutantId> {
+        let groups = self.representative_sibling_groups();
+        let mut expanded = BTreeSet::new();
+        for &reached in reached_representatives {
+            if let Some(siblings) = groups.get(&reached) {
+                for &sibling in siblings {
+                    if active_mutant_ids.contains(&sibling) {
+                        expanded.insert(sibling);
+                    }
+                }
+            }
+            if active_mutant_ids.contains(&reached) {
+                expanded.insert(reached);
+            }
+        }
+        expanded
+    }
+
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
@@ -227,5 +275,59 @@ mod tests {
         assert_eq!(res.updated_files, vec![rel("src/lib.rs")]);
         assert_eq!(res.active_mutant_ids, vec![mid(2)]);
         assert_eq!(res.attribution_map.file_count(), 1);
+    }
+
+    #[test]
+    fn expand_representative_reach_expands_surviving_siblings_and_passes_through_direct_ids() {
+        let mut map = WorkspaceAttributionMap::new();
+        map.insert(
+            rel("crates/a/src/lib.rs"),
+            vec![
+                AttributionSpan {
+                    start_byte: 0,
+                    end_byte: 60,
+                    kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2), mid(3)]),
+                },
+                AttributionSpan {
+                    start_byte: 10,
+                    end_byte: 20,
+                    kind: MutantSpanKind::Arm(mid(1)),
+                },
+                AttributionSpan {
+                    start_byte: 70,
+                    end_byte: 90,
+                    kind: MutantSpanKind::NodeWrapper(vec![]),
+                },
+            ],
+        );
+        map.insert(
+            rel("crates/b/src/lib.rs"),
+            vec![AttributionSpan {
+                start_byte: 0,
+                end_byte: 40,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(4), mid(5)]),
+            }],
+        );
+
+        let files: Vec<&WorkspaceRelPath> = map.iter().map(|(f, _)| f).collect();
+        assert_eq!(files.len(), 2);
+
+        let groups = map.representative_sibling_groups();
+        assert_eq!(groups.get(&mid(1)), Some(&vec![mid(1), mid(2), mid(3)]));
+        assert_eq!(groups.get(&mid(4)), Some(&vec![mid(4), mid(5)]));
+        assert_eq!(groups.len(), 2);
+
+        // mid(2) pruned out of active_mutant_ids; mid(9) is a direct active ID without a wrapper.
+        let active: BTreeSet<MutantId> = [mid(1), mid(3), mid(4), mid(5), mid(9)]
+            .into_iter()
+            .collect();
+        let reached: BTreeSet<MutantId> = [mid(1), mid(9), mid(99)].into_iter().collect();
+        let expanded = map.expand_representative_reach(&reached, &active);
+        assert_eq!(
+            expanded,
+            [mid(1), mid(3), mid(9)]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -18,10 +19,92 @@ pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BaselineSummary {
+    pub ready: bool,
     pub passed: bool,
+    pub tests_total: u64,
+    pub failed_tests: Vec<CanonicalTestKey>,
+    pub excluded_flaky_tests: Vec<CanonicalTestKey>,
     pub duration_ms: u64,
-    pub tests_run: u64,
-    pub flaky_excluded: Vec<CanonicalTestKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestBaselineTiming {
+    pub test_key: CanonicalTestKey,
+    pub baseline_duration_ms: u64,
+    pub timeout_limit_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReachGraph {
+    test_to_mutants: BTreeMap<CanonicalTestKey, BTreeSet<MutantId>>,
+    mutant_to_tests: BTreeMap<MutantId, Vec<CanonicalTestKey>>,
+}
+
+impl ReachGraph {
+    pub fn from_active_and_hits(
+        active_mutant_ids: &[MutantId],
+        test_to_mutants: BTreeMap<CanonicalTestKey, BTreeSet<MutantId>>,
+    ) -> Self {
+        let active_set: BTreeSet<MutantId> = active_mutant_ids.iter().copied().collect();
+        let mut mutant_to_tests: BTreeMap<MutantId, Vec<CanonicalTestKey>> = active_set
+            .iter()
+            .copied()
+            .map(|id| (id, Vec::new()))
+            .collect();
+        let mut filtered_test_to_mutants = BTreeMap::new();
+
+        for (test_key, mutants) in test_to_mutants {
+            let filtered: BTreeSet<MutantId> = mutants
+                .into_iter()
+                .filter(|id| active_set.contains(id))
+                .collect();
+            for &mutant_id in &filtered {
+                if let Some(tests) = mutant_to_tests.get_mut(&mutant_id) {
+                    tests.push(test_key.clone());
+                }
+            }
+            filtered_test_to_mutants.insert(test_key, filtered);
+        }
+
+        Self {
+            test_to_mutants: filtered_test_to_mutants,
+            mutant_to_tests,
+        }
+    }
+
+    pub fn active_tests(&self) -> Vec<CanonicalTestKey> {
+        self.test_to_mutants.keys().cloned().collect()
+    }
+
+    pub fn tests_for_mutant(&self, mutant_id: MutantId) -> &[CanonicalTestKey] {
+        self.mutant_to_tests
+            .get(&mutant_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn mutants_for_test(&self, test_key: &CanonicalTestKey) -> Option<&BTreeSet<MutantId>> {
+        self.test_to_mutants.get(test_key)
+    }
+
+    pub fn zero_reach_mutants(&self) -> Vec<MutantId> {
+        self.mutant_to_tests
+            .iter()
+            .filter_map(|(&id, tests)| tests.is_empty().then_some(id))
+            .collect()
+    }
+
+    pub fn mutant_count(&self) -> usize {
+        self.mutant_to_tests.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineVerificationOutcome {
+    pub summary: BaselineSummary,
+    pub active_tests: Vec<CanonicalTestKey>,
+    pub timings: BTreeMap<CanonicalTestKey, TestBaselineTiming>,
+    pub reach_graph: ReachGraph,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,4 +447,74 @@ pub trait RespliceHook {
         file: &WorkspaceRelPath,
         sites_spliced: u32,
     ) -> Result<(), TurtlesError>;
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{BaselineSummary, BaselineVerificationOutcome, ReachGraph, TestBaselineTiming};
+    use crate::ids::{CanonicalTestKey, MutantId};
+
+    fn mid(raw: u32) -> MutantId {
+        MutantId::try_from(raw).unwrap()
+    }
+
+    fn tkey(name: &str) -> CanonicalTestKey {
+        CanonicalTestKey::from_parts("pkg", "lib", "pkg", name).unwrap()
+    }
+
+    #[test]
+    fn reach_graph_preserves_zero_reach_mutants_and_deterministic_ordering() {
+        let t_a = tkey("a_test");
+        let t_b = tkey("b_test");
+        let t_missing = tkey("missing");
+
+        let mut hits = BTreeMap::new();
+        hits.insert(
+            t_b.clone(),
+            [mid(1), mid(2), mid(99)]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
+        hits.insert(t_a.clone(), [mid(1)].into_iter().collect::<BTreeSet<_>>());
+
+        let graph = ReachGraph::from_active_and_hits(&[mid(1), mid(2), mid(3)], hits);
+        assert_eq!(graph.mutant_count(), 3);
+        assert_eq!(graph.active_tests(), vec![t_a.clone(), t_b.clone()]);
+        assert_eq!(graph.tests_for_mutant(mid(1)), &[t_a.clone(), t_b.clone()]);
+        assert_eq!(graph.tests_for_mutant(mid(2)), std::slice::from_ref(&t_b));
+        assert!(graph.tests_for_mutant(mid(3)).is_empty());
+        assert!(graph.tests_for_mutant(mid(99)).is_empty());
+        assert_eq!(
+            graph.mutants_for_test(&t_b),
+            Some(&[mid(1), mid(2)].into_iter().collect())
+        );
+        assert_eq!(graph.mutants_for_test(&t_missing), None);
+        assert_eq!(graph.zero_reach_mutants(), vec![mid(3)]);
+
+        let timing = TestBaselineTiming {
+            test_key: t_a.clone(),
+            baseline_duration_ms: 15,
+            timeout_limit_ms: 5_000,
+        };
+        let mut timings = BTreeMap::new();
+        timings.insert(t_a.clone(), timing);
+        let outcome = BaselineVerificationOutcome {
+            summary: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 2,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
+                duration_ms: 25,
+            },
+            active_tests: vec![t_a, t_b],
+            timings,
+            reach_graph: graph,
+        };
+        assert!(outcome.summary.ready);
+        assert!(outcome.summary.passed);
+    }
 }

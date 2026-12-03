@@ -50,9 +50,10 @@ pub use prune::{
     WorkspaceAttributionMap,
 };
 pub use report::{
-    BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, ExcludedTargetsSummary,
-    OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, REPORT_SCHEMA_VERSION, RespliceHook,
-    RunReport, RunScope, ScoreSeriesBreak, SkipsByCategory, VerdictSummary,
+    BaselineSummary, BaselineVerificationOutcome, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry,
+    ExcludedTargetsSummary, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
+    REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook, RunReport, RunScope, ScoreSeriesBreak,
+    SkipsByCategory, TestBaselineTiming, VerdictSummary,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,

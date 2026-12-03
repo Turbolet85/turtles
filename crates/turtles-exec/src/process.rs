@@ -34,11 +34,24 @@ pub struct IsolatedCommandSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedCommandOutput {
     pub exit_code: Option<i32>,
+    pub exit_signal: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub timed_out: bool,
     pub cancelled: bool,
     pub output_limit_exceeded: Option<&'static str>,
+    pub duration_ms: u64,
+}
+
+/// Returns the platform process-tree termination mechanism label for telemetry.
+pub const fn termination_mechanism_label() -> &'static str {
+    if cfg!(unix) {
+        "process_group"
+    } else if cfg!(windows) {
+        "job_object"
+    } else {
+        "process"
+    }
 }
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(
@@ -75,11 +88,13 @@ pub fn run_isolated_command(
     if cancel.is_cancelled() {
         return Ok(IsolatedCommandOutput {
             exit_code: None,
+            exit_signal: None,
             stdout: Vec::new(),
             stderr: Vec::new(),
             timed_out: false,
             cancelled: true,
             output_limit_exceeded: None,
+            duration_ms: 0,
         });
     }
 
@@ -126,8 +141,10 @@ pub fn run_isolated_command(
         Arc::clone(&stderr_overflow),
     );
 
-    let deadline = Instant::now() + spec.timeout;
+    let started = Instant::now();
+    let deadline = started + spec.timeout;
     let mut exit_code: Option<i32> = None;
+    let mut exit_signal: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
     let mut output_limit_exceeded: Option<&'static str> = None;
@@ -150,6 +167,11 @@ pub fn run_isolated_command(
         match child.try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    exit_signal = status.signal();
+                }
                 break;
             }
             Ok(None) => {}
@@ -232,13 +254,17 @@ pub fn run_isolated_command(
         }
     };
 
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
     Ok(IsolatedCommandOutput {
         exit_code,
+        exit_signal,
         stdout,
         stderr,
         timed_out,
         cancelled,
         output_limit_exceeded,
+        duration_ms,
     })
 }
 
@@ -358,9 +384,14 @@ mod tests {
 
         let out = run_isolated_command(&ok_spec, &cancel).unwrap();
         assert_eq!(out.exit_code, Some(0));
+        assert_eq!(out.exit_signal, None);
         assert!(!out.timed_out);
         assert!(!out.cancelled);
         assert_eq!(out.output_limit_exceeded, None);
+        #[cfg(unix)]
+        assert_eq!(super::termination_mechanism_label(), "process_group");
+        #[cfg(windows)]
+        assert_eq!(super::termination_mechanism_label(), "job_object");
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("out:hello:removed=false"),
             "unexpected stdout: {:?}",
@@ -405,6 +436,8 @@ mod tests {
         let pre_out = run_isolated_command(&pre_spec, &pre_cancel).unwrap();
         assert!(pre_out.cancelled);
         assert_eq!(pre_out.exit_code, None);
+        assert_eq!(pre_out.exit_signal, None);
+        assert_eq!(pre_out.duration_ms, 0);
 
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();

@@ -9,18 +9,28 @@ use turtles_model::{
     TimeoutError, TurtlesError, UnviableBuildError, Verdict, sanitize_diagnostic_fragment,
 };
 
+pub mod baseline;
 pub mod ipc;
 pub mod process;
 pub mod prune;
 pub mod scratch;
 pub mod workspace;
 
+pub use baseline::{
+    BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineRunConfig, Clock,
+    DEFAULT_BASELINE_TEST_TIMEOUT_MS, DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest,
+    ProcessBaselineCommandRunner, SystemClock, compute_test_timeout_ms, discover_baseline_tests,
+    run_baseline_and_build_reach_graph,
+};
 pub use ipc::{
     CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,
-    RUSTFLAGS_ENV, ReachDir, ReachFileHandle, STRIPPED_OTEL_ENV_VARS, ensure_reach_dir,
-    hash_ambient_rustflags, hash_rustflags_pair, read_reach_file,
+    RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX, RUSTFLAGS_ENV, ReachDir, ReachFileHandle,
+    STRIPPED_OTEL_ENV_VARS, ensure_reach_dir, extract_runtime_ipc_diagnostic,
+    hash_ambient_rustflags, hash_rustflags_pair, is_runtime_ipc_failure, read_reach_file,
 };
-pub use process::{IsolatedCommandOutput, IsolatedCommandSpec, run_isolated_command};
+pub use process::{
+    IsolatedCommandOutput, IsolatedCommandSpec, run_isolated_command, termination_mechanism_label,
+};
 pub use prune::{
     AttributionOutcome, CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
     ParsedCargoBuildMessages, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,

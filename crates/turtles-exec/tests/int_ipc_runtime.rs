@@ -1,19 +1,23 @@
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::Duration;
 
 use cargo_metadata::Message;
 use turtles_exec::{
-    ChildIpcEnv, DiscoverOptions, ExecError, STRIPPED_OTEL_ENV_VARS, ScratchOptions,
-    discover_workspace, ensure_reach_dir, hash_ambient_rustflags, hash_rustflags_pair,
-    prepare_scratch, read_reach_file,
+    CancellationToken, ChildIpcEnv, DiscoverOptions, ExecError, IsolatedCommandSpec, MUTANT_ID_ENV,
+    RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX, STRIPPED_OTEL_ENV_VARS, ScratchOptions,
+    discover_workspace, ensure_reach_dir, extract_runtime_ipc_diagnostic, hash_ambient_rustflags,
+    hash_rustflags_pair, is_runtime_ipc_failure, prepare_scratch, read_reach_file,
+    run_isolated_command,
 };
-use turtles_model::{MAX_REACH_FILE_BYTES, MutantId, WorkspaceRelPath};
+use turtles_model::{MAX_BUILD_STDERR_BYTES, MAX_REACH_FILE_BYTES, MutantId, WorkspaceRelPath};
 
 fn cargo_bin() -> PathBuf {
     env::var_os("CARGO")
@@ -352,6 +356,56 @@ mod tests {
         ChildIpcEnv::mutant(MutantId::try_from(1).unwrap()).apply(&mut mut_cmd);
         let mut_out = mut_cmd.output().expect("run single-pkg mutant 1");
         assert!(!mut_out.status.success());
+
+        // Epoch 3 isolated command execution with `ChildIpcEnv::to_isolated_env()` and
+        // Ruling R-20261202-0001 exit-101 `"turtles-runtime: "` IPC failure classification.
+        let iso_reach = reach_dir.create_reach_file("isolated.reach").unwrap();
+        let (iso_env_set, iso_env_remove) =
+            ChildIpcEnv::baseline(Some(&iso_reach)).to_isolated_env();
+        let iso_spec = IsolatedCommandSpec {
+            program: pkg_bin.as_os_str().to_os_string(),
+            args: vec![
+                OsString::from("--exact"),
+                OsString::from("tests::flips_sign"),
+            ],
+            current_dir: scratch.workspace_root(),
+            env_set: iso_env_set,
+            env_remove: iso_env_remove,
+            timeout: Duration::from_secs(30),
+            max_stdout_bytes: MAX_BUILD_STDERR_BYTES,
+            max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
+        };
+        let cancel = CancellationToken::new();
+        let iso_out = run_isolated_command(&iso_spec, &cancel).unwrap();
+        assert_eq!(iso_out.exit_code, Some(0));
+        assert!(!is_runtime_ipc_failure(iso_out.exit_code, &iso_out.stderr));
+        assert_eq!(
+            iso_reach.read_reached(1).unwrap(),
+            BTreeSet::from([MutantId::try_from(1).unwrap()])
+        );
+
+        let bad_ipc_spec = IsolatedCommandSpec {
+            program: pkg_bin.as_os_str().to_os_string(),
+            args: vec![
+                OsString::from("--exact"),
+                OsString::from("tests::flips_sign"),
+            ],
+            current_dir: scratch.workspace_root(),
+            env_set: vec![(OsString::from(MUTANT_ID_ENV), OsString::from("not-a-u32"))],
+            env_remove: vec![],
+            timeout: Duration::from_secs(30),
+            max_stdout_bytes: MAX_BUILD_STDERR_BYTES,
+            max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
+        };
+        let bad_ipc_out = run_isolated_command(&bad_ipc_spec, &cancel).unwrap();
+        assert_eq!(bad_ipc_out.exit_code, Some(RUNTIME_IPC_EXIT_CODE));
+        assert!(is_runtime_ipc_failure(
+            bad_ipc_out.exit_code,
+            &bad_ipc_out.stderr
+        ));
+        let diag =
+            extract_runtime_ipc_diagnostic(&bad_ipc_out.stderr, Some(&scratch.workspace_root()));
+        assert!(diag.starts_with(RUNTIME_STDERR_PREFIX));
     }
 }
 

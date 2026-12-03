@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use turtles_exec::{
-    CancellationToken, DiscoverOptions, InjectedRuntime, ProcessCargoBuildRunner,
-    PruneBuildOutcome, PruneConfig, PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace,
-    TargetWorkspace, discover_workspace, prepare_scratch, prune_and_build_workspace,
+    BaselineRunConfig, CancellationToken, DiscoverOptions, InjectedRuntime,
+    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
+    PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace, SystemClock, TargetWorkspace,
+    discover_workspace, prepare_scratch, prune_and_build_workspace,
+    run_baseline_and_build_reach_graph,
 };
-use turtles_model::{MutantId, ResolvedRunConfig};
+use turtles_model::{BaselineVerificationOutcome, MutantId, ResolvedRunConfig};
 use turtles_rewrite::{
     RewriteMetrics, RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig,
     WorkspaceRewriteSummary,
@@ -121,4 +123,33 @@ pub fn prepare_and_prune_workspace(
         injected_runtime,
         prune,
     })
+}
+
+/// Complete Epoch-3 baseline-verified workspace ready for parallel mutant execution.
+#[derive(Debug)]
+pub struct VerifiedWorkspaceBaseline {
+    pub build: PrunedWorkspaceBuild,
+    pub baseline: BaselineVerificationOutcome,
+}
+
+/// Runs fail-closed baseline verification and cross-crate reach graph construction
+/// over a converged single-build scratch workspace.
+pub fn verify_baseline_and_build_reach_graph(
+    build: PrunedWorkspaceBuild,
+    resolved: &ResolvedRunConfig,
+    cancel: &CancellationToken,
+) -> anyhow::Result<VerifiedWorkspaceBaseline> {
+    let config = BaselineRunConfig::from_run_config(resolved);
+    let clock = SystemClock::new();
+    let baseline = run_baseline_and_build_reach_graph(
+        &build.workspace,
+        &build.scratch,
+        &build.prune,
+        build.rewrite.max_mutant_id,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &config,
+        cancel,
+    )?;
+    Ok(VerifiedWorkspaceBaseline { build, baseline })
 }

@@ -46,8 +46,14 @@ pub const DIAGNOSTICS_FILENAME: &str = "diagnostics.jsonl";
 const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 
 const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
+    "baseline.excluded_flaky_tests",
+    "baseline.failed_tests",
+    "baseline.passed",
+    "baseline.ready",
+    "baseline_duration_ms",
     "cache_dir",
     "category",
+    "child_exit_signal",
     "command",
     "count",
     "deployment.environment.name",
@@ -74,6 +80,8 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "panic.payload",
     "prune_iteration",
     "pruned_mutant_ids",
+    "reach_out_confined",
+    "reach_out_mode_ok",
     "reason",
     "run_id",
     "score_series_break",
@@ -85,7 +93,9 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "stage",
     "status",
     "subcommand",
+    "termination_mechanism",
     "test_key",
+    "timeout_limit_ms",
     "timeout_multiplier",
     "unattributable_error",
     "worker_id",
@@ -737,11 +747,13 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         other => other,
     };
 
-    // tracing_panic and turtles_exec::prune fatal errors are rendered directly as a single
-    // sanitized stderr line by the CLI boundary while diagnostics.jsonl records full structured logs.
+    // tracing_panic, turtles_exec::prune, and turtles_exec::baseline fatal errors are rendered
+    // directly as a single sanitized stderr line by the CLI boundary while diagnostics.jsonl
+    // records full structured logs.
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
+        .with_target("turtles_exec::baseline", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)

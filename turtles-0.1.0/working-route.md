@@ -16,7 +16,7 @@
 
 ### Epoch 3 — Test Execution, Reach & Isolation
 
-Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph  CARRY: Detect the fixed `turtles-runtime:` stderr prefix on child exit `101` during baseline execution as an IPC contract error (exit `1`), never a baseline test failure (exit `4`) or cacheable verdict (per Ruling R-20261202-0001; deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).  CARRY: Expand representative `site_id = active_arms[0].id` reach entries to sibling mutants across the workspace reach graph and complete multi-test baseline reach graph orchestration for `matrix#v1-08` notes (deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).
+[2026-12-03-baseline-verification-and-reach-mapping] Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph
 Isolated mutant execution engine — process-per-mutant scheduling, reach-filtered fastest-first runs, native no-coverage verdicts, and correlated worker heartbeats  CARRY: Detect the fixed `turtles-runtime:` stderr prefix on child exit `101` during mutant execution as an IPC contract error (exit `1`), never a mutant kill (`caught`) or cacheable verdict (per Ruling R-20261202-0001; deferred from 2026-12-02-minimal-runtime-switch-and-reach-recorder).
 Baseline-relative timeouts and fault containment — per-test timeout scaling, interrupt cancellation teardown, and abort, memory-exhaustion, or hang reaping
 

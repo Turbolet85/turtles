@@ -10,9 +10,10 @@ use std::process::Command;
 
 use tracing::info_span;
 use turtles_model::{
-    CacheKey, MAX_REACH_FILE_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError,
-    ReadBoundedError, WorkspaceRelPath, create_confined_dir_all, encoded_rustflags_blake3,
-    is_symlink_or_reparse, open_confined_readonly, read_bounded_utf8,
+    CacheKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_REACH_FILE_BYTES, MAX_WORKSPACE_MUTANT_SITES,
+    MutantId, PathContainmentError, ReadBoundedError, WorkspaceRelPath, create_confined_dir_all,
+    encoded_rustflags_blake3, is_symlink_or_reparse, open_confined_readonly, read_bounded_utf8,
+    sanitize_diagnostic_with_paths,
 };
 
 use crate::{ExecError, ScratchWorkspace, os_type_label};
@@ -22,6 +23,8 @@ pub const REACH_OUT_ENV: &str = "TURTLES_REACH_OUT";
 pub const REACH_DIR_REL: &str = "reach";
 pub const CARGO_ENCODED_RUSTFLAGS_ENV: &str = "CARGO_ENCODED_RUSTFLAGS";
 pub const RUSTFLAGS_ENV: &str = "RUSTFLAGS";
+pub const RUNTIME_STDERR_PREFIX: &str = "turtles-runtime: ";
+pub const RUNTIME_IPC_EXIT_CODE: i32 = 101;
 
 /// Ambient OpenTelemetry / W3C Trace Context variables explicitly stripped from
 /// child test processes so target binaries never inherit runner trace context.
@@ -401,6 +404,20 @@ impl ChildIpcEnv {
         removed
     }
 
+    pub fn to_isolated_env(&self) -> (Vec<(OsString, OsString)>, Vec<OsString>) {
+        let env_set = self
+            .env_pairs()
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), v))
+            .collect();
+        let env_remove = self
+            .removed_vars()
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        (env_set, env_remove)
+    }
+
     pub fn apply(&self, cmd: &mut Command) {
         let _span = info_span!(
             "exec.ipc.apply_child_env",
@@ -473,6 +490,37 @@ pub fn hash_ambient_rustflags() -> Result<CacheKey, ExecError> {
     Ok(hash_rustflags_pair(None, raw.as_deref()))
 }
 
+/// Classifies child exit `101` paired with a stderr line starting with
+/// [`RUNTIME_STDERR_PREFIX`] (`"turtles-runtime: "`) as an injected-runtime
+/// IPC contract error (exit `1`), never a baseline test failure or mutant kill.
+pub fn is_runtime_ipc_failure(exit_code: Option<i32>, stderr: &[u8]) -> bool {
+    if exit_code != Some(RUNTIME_IPC_EXIT_CODE) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(stderr);
+    text.lines().any(|line| {
+        line.trim_end_matches('\r')
+            .starts_with(RUNTIME_STDERR_PREFIX)
+    })
+}
+
+/// Extracts and scrubs the runtime IPC diagnostic line emitted by
+/// `__turtles_runtime::fail_closed`, stripping ANSI/OSC and host paths upstream.
+pub fn extract_runtime_ipc_diagnostic(stderr: &[u8], workspace_root: Option<&Path>) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let raw = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .find(|line| line.starts_with(RUNTIME_STDERR_PREFIX))
+        .unwrap_or_else(|| text.trim());
+    let cleaned = sanitize_diagnostic_with_paths(raw, workspace_root, DEFAULT_MAX_DIAGNOSTIC_BYTES);
+    if cleaned.is_empty() {
+        "injected runtime failed closed (exit 101)".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -520,6 +568,55 @@ mod tests {
             assert!(removed_mutant.contains(&var));
         }
         assert!(removed_mutant.contains(&REACH_OUT_ENV));
+
+        let (iso_set, iso_remove) = baseline_no_reach.to_isolated_env();
+        assert_eq!(
+            iso_set,
+            vec![(OsString::from(MUTANT_ID_ENV), OsString::from("0"))]
+        );
+        assert!(iso_remove.contains(&OsString::from(REACH_OUT_ENV)));
+        assert!(iso_remove.contains(&OsString::from("traceparent")));
+    }
+
+    #[test]
+    fn runtime_ipc_failure_classifier_distinguishes_runtime_prefix_from_normal_panics() {
+        assert!(super::is_runtime_ipc_failure(
+            Some(101),
+            b"turtles-runtime: invalid TURTLES_MUTANT_ID\n"
+        ));
+        assert!(super::is_runtime_ipc_failure(
+            Some(101),
+            b"some noise\r\nturtles-runtime: unconfined TURTLES_REACH_OUT\r\n"
+        ));
+        assert!(!super::is_runtime_ipc_failure(
+            Some(101),
+            b"thread 'tests::boom' panicked at 'assertion failed'\n"
+        ));
+        assert!(!super::is_runtime_ipc_failure(
+            Some(1),
+            b"turtles-runtime: wrong exit code\n"
+        ));
+        assert!(!super::is_runtime_ipc_failure(
+            None,
+            b"turtles-runtime: killed by signal\n"
+        ));
+
+        let scrubbed = super::extract_runtime_ipc_diagnostic(
+            b"noise\n\x1b[31mturtles-runtime: bad /home/secret/file\x1b[0m\n",
+            None,
+        );
+        assert!(!scrubbed.contains('\x1b'));
+        assert!(!scrubbed.contains("/home/secret"));
+
+        let prefixed = super::extract_runtime_ipc_diagnostic(
+            b"noise\nturtles-runtime: invalid TURTLES_MUTANT_ID at /home/secret/x\r\n",
+            None,
+        );
+        assert!(prefixed.starts_with("turtles-runtime: "));
+        assert!(!prefixed.contains("/home/secret"));
+
+        let fallback = super::extract_runtime_ipc_diagnostic(b"   \n", None);
+        assert_eq!(fallback, "injected runtime failed closed (exit 101)");
     }
 
     #[test]

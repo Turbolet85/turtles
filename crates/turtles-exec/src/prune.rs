@@ -72,6 +72,7 @@ pub struct CargoBuildOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledTestBinary {
     pub package_id: String,
+    pub manifest_path: PathBuf,
     pub target_name: String,
     pub target_kinds: Vec<String>,
     pub executable: PathBuf,
@@ -155,6 +156,11 @@ impl CargoBuildRunner for ProcessCargoBuildRunner {
 
         let mut args = vec![
             OsString::from("test"),
+            OsString::from("--manifest-path"),
+            request
+                .scratch_workspace_root
+                .join("Cargo.toml")
+                .into_os_string(),
             OsString::from("--workspace"),
             OsString::from("--no-run"),
             OsString::from("--message-format=json"),
@@ -238,6 +244,7 @@ pub fn parse_cargo_build_messages(stdout: &[u8]) -> Result<ParsedCargoBuildMessa
                 {
                     compiled_test_binaries.push(CompiledTestBinary {
                         package_id: artifact.package_id.repr,
+                        manifest_path: artifact.manifest_path.into_std_path_buf(),
                         target_name: artifact.target.name,
                         target_kinds: artifact
                             .target
@@ -827,6 +834,10 @@ mod tests {
         let parsed = parse_cargo_build_messages(stdout.as_bytes()).unwrap();
         assert_eq!(parsed.compiled_test_binaries.len(), 1);
         assert_eq!(parsed.compiled_test_binaries[0].target_name, "mini");
+        assert_eq!(
+            parsed.compiled_test_binaries[0].manifest_path,
+            Path::new("/ws/Cargo.toml")
+        );
         assert_eq!(parsed.error_diagnostics.len(), 1);
 
         let oversized = vec![b' '; MAX_CARGO_MESSAGE_LINE_BYTES + 1];

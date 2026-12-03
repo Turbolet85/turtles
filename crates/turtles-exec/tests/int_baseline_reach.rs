@@ -1,0 +1,730 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use turtles_exec::{
+    BaselineCommandRunner, BaselineRunConfig, CancellationToken, DiscoverOptions, ExecError,
+    IsolatedCommandOutput, IsolatedCommandSpec, MUTANT_ID_ENV, ProcessBaselineCommandRunner,
+    ProcessCargoBuildRunner, PruneConfig, ScratchOptions, SystemClock, discover_baseline_tests,
+    discover_workspace, prepare_scratch, prune_and_build_workspace,
+    run_baseline_and_build_reach_graph, run_isolated_command,
+};
+use turtles_model::{
+    AttributionSpan, CanonicalTestKey, ExitCode, MutantId, MutantSpanKind, PruneResplicer,
+    RespliceResult, TimeoutMultiplier, TurtlesError, WorkspaceAttributionMap, WorkspaceRelPath,
+};
+
+fn cargo_bin() -> PathBuf {
+    env::var_os("CARGO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cargo"))
+}
+
+fn write_file(path: &Path, content: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, content).expect("write fixture file");
+}
+
+fn mid(raw: u32) -> MutantId {
+    MutantId::try_from(raw).unwrap()
+}
+
+fn rel(raw: &str) -> WorkspaceRelPath {
+    WorkspaceRelPath::try_from(raw).unwrap()
+}
+
+struct NoopResplicer(WorkspaceAttributionMap, Vec<MutantId>);
+
+impl PruneResplicer for NoopResplicer {
+    fn resplice_disabled(
+        &mut self,
+        _disabled_ids: &BTreeSet<MutantId>,
+    ) -> Result<RespliceResult, TurtlesError> {
+        Ok(RespliceResult {
+            updated_files: vec![],
+            active_mutant_ids: self.1.clone(),
+            attribution_map: self.0.clone(),
+        })
+    }
+}
+
+#[test]
+fn multi_crate_parallel_baseline_keys_filters_cargo_env_sibling_expansion_and_zero_reach() {
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws");
+    let sentinel_dir = tempfile::tempdir().unwrap();
+    let sentinel_path = sentinel_dir.path().join("harness_false_ran.sentinel");
+    let sentinel_literal = sentinel_path.to_string_lossy().replace('\\', "/");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/alpha", "crates/beta"]
+resolver = "2"
+"#,
+    );
+
+    write_file(
+        &ws_root.join("crates/alpha/Cargo.toml"),
+        r#"[package]
+name = "alpha"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "no_harness"
+harness = false
+"#,
+    );
+    write_file(
+        &ws_root.join("crates/alpha/src/lib.rs"),
+        r#"pub fn calc(a: i32, b: i32) -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => a - b,
+        2 => a * b,
+        _ => a + b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calc;
+
+    #[test]
+    fn shared_name() {
+        assert_eq!(calc(3, 4), 7);
+    }
+
+    #[test]
+    #[ignore = "must be excluded from baseline"]
+    fn ignored_boom() {
+        panic!("ignored test must never run during baseline");
+    }
+
+    #[test]
+    fn reads_cargo_env() {
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR must be injected")
+            .replace('\\', "/");
+        assert!(
+            manifest_dir.ends_with("/crates/alpha"),
+            "unexpected CARGO_MANIFEST_DIR: {manifest_dir}"
+        );
+        assert_eq!(
+            std::env::var("CARGO_PKG_NAME").expect("CARGO_PKG_NAME must be injected"),
+            "alpha"
+        );
+    }
+}
+"#,
+    );
+    write_file(
+        &ws_root.join("crates/alpha/tests/int_api.rs"),
+        r#"#[test]
+fn shared_name() {
+    assert_eq!(alpha::calc(10, 5), 15);
+}
+"#,
+    );
+    write_file(
+        &ws_root.join("crates/alpha/tests/no_harness.rs"),
+        &format!(
+            r#"fn main() {{
+    let _ = std::fs::write({sentinel_literal:?}, "ran");
+    panic!("harness = false target must never be executed");
+}}
+"#
+        ),
+    );
+
+    write_file(
+        &ws_root.join("crates/beta/Cargo.toml"),
+        r#"[package]
+name = "beta"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alpha = { path = "../alpha" }
+"#,
+    );
+    write_file(
+        &ws_root.join("crates/beta/src/lib.rs"),
+        r#"pub fn combine(a: i32, b: i32) -> i32 {
+    alpha::calc(a, b)
+}
+
+pub fn unused_helper(x: i32) -> i32 {
+    __turtles_runtime::record_reach(3);
+    match __turtles_runtime::active_mutant() {
+        3 => x - 1,
+        4 => x * 2,
+        _ => x + 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_name() {
+        assert_eq!(super::combine(6, 7), 13);
+    }
+}
+"#,
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&ws, 4).unwrap();
+
+    let mut attribution_map = WorkspaceAttributionMap::new();
+    attribution_map.insert(
+        rel("crates/alpha/src/lib.rs"),
+        vec![AttributionSpan {
+            start_byte: 0,
+            end_byte: 50,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2)]),
+        }],
+    );
+    attribution_map.insert(
+        rel("crates/beta/src/lib.rs"),
+        vec![AttributionSpan {
+            start_byte: 0,
+            end_byte: 50,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(3), mid(4)]),
+        }],
+    );
+    let active_ids = vec![mid(1), mid(2), mid(3), mid(4)];
+    let mut resplicer = NoopResplicer(attribution_map.clone(), active_ids.clone());
+    let cancel = CancellationToken::new();
+
+    let prune_outcome = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        attribution_map,
+        active_ids,
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let cfg = BaselineRunConfig {
+        exclude_flaky: false,
+        timeout_multiplier: TimeoutMultiplier::try_from(5.0).unwrap(),
+        min_timeout_ms: 5_000,
+        jobs: 2,
+        ..BaselineRunConfig::default()
+    };
+
+    // Verify discovery counts explicitly.
+    let discovery = discover_baseline_tests(
+        &ws,
+        &scratch,
+        &prune_outcome.compiled_test_binaries,
+        &ProcessBaselineCommandRunner,
+        &cfg,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(discovery.skipped_ignored, 1);
+    assert_eq!(discovery.skipped_harness_false, 1);
+    assert_eq!(discovery.tests.len(), 4);
+    assert!(!sentinel_path.exists(), "harness=false must never spawn");
+
+    // Run baseline with jobs = 2 parallel execution.
+    let clock = SystemClock::new();
+    let outcome = run_baseline_and_build_reach_graph(
+        &ws,
+        &scratch,
+        &prune_outcome,
+        4,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &cfg,
+        &cancel,
+    )
+    .unwrap();
+
+    assert!(!sentinel_path.exists(), "harness=false must never spawn");
+    assert!(outcome.summary.ready);
+    assert!(outcome.summary.passed);
+    assert_eq!(outcome.summary.tests_total, 4);
+    assert!(outcome.summary.failed_tests.is_empty());
+    assert!(outcome.summary.excluded_flaky_tests.is_empty());
+
+    let alpha_cargo_env =
+        CanonicalTestKey::from_parts("alpha", "lib", "alpha", "tests::reads_cargo_env").unwrap();
+    let alpha_unit =
+        CanonicalTestKey::from_parts("alpha", "lib", "alpha", "tests::shared_name").unwrap();
+    let alpha_int =
+        CanonicalTestKey::from_parts("alpha", "test", "int_api", "shared_name").unwrap();
+    let beta_unit =
+        CanonicalTestKey::from_parts("beta", "lib", "beta", "tests::shared_name").unwrap();
+
+    // Deterministic CanonicalTestKey ordering regardless of jobs = 2 completion order.
+    assert_eq!(
+        outcome.active_tests,
+        vec![
+            alpha_cargo_env.clone(),
+            alpha_unit.clone(),
+            alpha_int.clone(),
+            beta_unit.clone(),
+        ]
+    );
+    for key in &outcome.active_tests {
+        let timing = &outcome.timings[key];
+        assert!(timing.timeout_limit_ms >= 5_000);
+    }
+
+    // Cross-crate reach + representative site_id = 1 expanded to sibling {1, 2}.
+    let expected_reachers = vec![alpha_unit, alpha_int, beta_unit];
+    assert_eq!(
+        outcome.reach_graph.tests_for_mutant(mid(1)),
+        &expected_reachers
+    );
+    assert_eq!(
+        outcome.reach_graph.tests_for_mutant(mid(2)),
+        &expected_reachers
+    );
+
+    // Zero-reach surviving mutants {3, 4} preserved natively with empty test slices.
+    assert!(outcome.reach_graph.tests_for_mutant(mid(3)).is_empty());
+    assert!(outcome.reach_graph.tests_for_mutant(mid(4)).is_empty());
+    assert_eq!(
+        outcome.reach_graph.zero_reach_mutants(),
+        vec![mid(3), mid(4)]
+    );
+}
+
+#[test]
+fn baseline_fail_closed_on_failing_and_timed_out_tests_by_default() {
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("red_ws");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"redpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn one() -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failing_assertion() {
+        assert_eq!(super::one(), 999);
+    }
+}
+"#,
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&ws, 1).unwrap();
+
+    let map = WorkspaceAttributionMap::new();
+    let active_ids = vec![mid(1)];
+    let mut resplicer = NoopResplicer(map.clone(), active_ids.clone());
+    let cancel = CancellationToken::new();
+    let prune = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        map,
+        active_ids,
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let err = run_baseline_and_build_reach_graph(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &ProcessBaselineCommandRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: false,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::BaselineFailed(_)));
+    assert_eq!(err.exit_code(), ExitCode::BaselineFailure);
+    assert!(
+        err.to_string()
+            .contains("redpkg::lib::redpkg::tests::failing_assertion")
+    );
+
+    // Timeout baseline test fails closed with ExitCode::BaselineFailure (4) and reaps promptly.
+    let timeout_ws = base.path().join("slow_ws");
+    write_file(
+        &timeout_ws.join("Cargo.toml"),
+        "[package]\nname = \"slowpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &timeout_ws.join("src/lib.rs"),
+        r#"pub fn v() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hangs_baseline() {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
+"#,
+    );
+    let ws2 = discover_workspace(
+        &timeout_ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch2 = prepare_scratch(&ws2, &ScratchOptions::default(), None).unwrap();
+    scratch2.inject_runtime(&ws2, 1).unwrap();
+    let mut resplicer2 = NoopResplicer(WorkspaceAttributionMap::new(), vec![]);
+    let prune2 = prune_and_build_workspace(
+        &scratch2,
+        &mut resplicer2,
+        WorkspaceAttributionMap::new(),
+        vec![],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let err2 = run_baseline_and_build_reach_graph(
+        &ws2,
+        &scratch2,
+        &prune2,
+        1,
+        &ProcessBaselineCommandRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: false,
+            baseline_test_timeout: Duration::from_millis(200),
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err2, ExecError::BaselineFailed(_)));
+    assert_eq!(err2.exit_code(), ExitCode::BaselineFailure);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "timed-out baseline test must be reaped promptly"
+    );
+}
+
+#[test]
+fn opt_in_exclude_flaky_retries_once_and_aborts_on_persistent_failure() {
+    let base = tempfile::tempdir().unwrap();
+    let state_dir = tempfile::tempdir().unwrap();
+    let counter_path = state_dir.path().join("flaky.count");
+    let counter_literal = counter_path.to_string_lossy().replace('\\', "/");
+
+    let ws_root = base.path().join("flaky_ws");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"flakypkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        &format!(
+            r#"pub fn f(x: i32) -> i32 {{
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {{
+        1 => x - 1,
+        _ => x + 1,
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    const COUNTER: &str = {counter_literal:?};
+
+    #[test]
+    fn transient_flake() {{
+        let prev: u32 = std::fs::read_to_string(COUNTER)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let next = prev + 1;
+        std::fs::write(COUNTER, next.to_string()).unwrap();
+        assert!(next >= 2, "fail attempt 1, pass attempt 2");
+        assert_eq!(super::f(1), 2);
+    }}
+
+    #[test]
+    fn steady_pass() {{
+        assert_eq!(super::f(2), 3);
+    }}
+}}
+"#
+        ),
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&ws, 1).unwrap();
+    let mut resplicer = NoopResplicer(WorkspaceAttributionMap::new(), vec![mid(1)]);
+    let cancel = CancellationToken::new();
+    let prune = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        WorkspaceAttributionMap::new(),
+        vec![mid(1)],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let outcome = run_baseline_and_build_reach_graph(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &ProcessBaselineCommandRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: true,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+
+    let flaky_key =
+        CanonicalTestKey::from_parts("flakypkg", "lib", "flakypkg", "tests::transient_flake")
+            .unwrap();
+    let steady_key =
+        CanonicalTestKey::from_parts("flakypkg", "lib", "flakypkg", "tests::steady_pass").unwrap();
+    assert_eq!(outcome.summary.tests_total, 2);
+    assert_eq!(outcome.summary.excluded_flaky_tests, vec![flaky_key]);
+    assert_eq!(outcome.active_tests, vec![steady_key.clone()]);
+    assert_eq!(
+        outcome.reach_graph.tests_for_mutant(mid(1)),
+        std::slice::from_ref(&steady_key)
+    );
+
+    // Persistent failure still aborts fail-closed with exit 4 under exclude_flaky = true.
+    let persist_ws = base.path().join("persist_ws");
+    write_file(
+        &persist_ws.join("Cargo.toml"),
+        "[package]\nname = \"persistpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &persist_ws.join("src/lib.rs"),
+        r#"pub fn f() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn always_fails() {
+        panic!("persistent failure");
+    }
+}
+"#,
+    );
+    let ws2 = discover_workspace(
+        &persist_ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch2 = prepare_scratch(&ws2, &ScratchOptions::default(), None).unwrap();
+    scratch2.inject_runtime(&ws2, 1).unwrap();
+    let mut resplicer2 = NoopResplicer(WorkspaceAttributionMap::new(), vec![]);
+    let prune2 = prune_and_build_workspace(
+        &scratch2,
+        &mut resplicer2,
+        WorkspaceAttributionMap::new(),
+        vec![],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+    let err = run_baseline_and_build_reach_graph(
+        &ws2,
+        &scratch2,
+        &prune2,
+        1,
+        &ProcessBaselineCommandRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: true,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::FlakyBaseline(_)));
+    assert_eq!(err.exit_code(), ExitCode::BaselineFailure);
+}
+
+#[test]
+fn real_injected_runtime_exit_101_classifies_as_ipc_contract_not_baseline_failure() {
+    struct CorruptMutantIdOnExactRunner;
+
+    impl BaselineCommandRunner for CorruptMutantIdOnExactRunner {
+        fn run_command(
+            &self,
+            spec: &IsolatedCommandSpec,
+            cancel: &CancellationToken,
+        ) -> Result<IsolatedCommandOutput, ExecError> {
+            let mut modified = spec.clone();
+            if modified.args.iter().any(|a| a == "--exact") {
+                modified.env_set.retain(|(k, _)| k != MUTANT_ID_ENV);
+                modified.env_set.push((
+                    OsString::from(MUTANT_ID_ENV),
+                    OsString::from("corrupt-non-numeric"),
+                ));
+            }
+            run_isolated_command(&modified, cancel)
+        }
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ipc_ws");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"ipcpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn f(x: i32) -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => x - 1,
+        _ => x + 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn invokes_runtime() {
+        assert_eq!(super::f(4), 5);
+    }
+}
+"#,
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&ws, 1).unwrap();
+    let mut resplicer = NoopResplicer(WorkspaceAttributionMap::new(), vec![mid(1)]);
+    let cancel = CancellationToken::new();
+    let prune = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        WorkspaceAttributionMap::new(),
+        vec![mid(1)],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    let err = run_baseline_and_build_reach_graph(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &CorruptMutantIdOnExactRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: true,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ExecError::IpcContract { .. }),
+        "expected ExecError::IpcContract on turtles-runtime exit 101, got {err:?}"
+    );
+    assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+    assert!(err.to_string().contains("turtles-runtime:"));
+}

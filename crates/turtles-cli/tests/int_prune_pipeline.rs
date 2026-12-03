@@ -561,7 +561,7 @@ mod tests {
     assert!(
         std::str::from_utf8(&out_converge.stderr)
             .unwrap()
-            .contains("baseline and mutant execution")
+            .contains("mutant execution")
     );
 
     let conv_records = parse_diagnostics_jsonl(

@@ -1,7 +1,7 @@
 //! Target Cargo workspace graph discovery, production target selection, and
 //! symlink-safe `../sibling` path-dependency validation.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::env;
 use std::path::{Component, Path, PathBuf};
 
@@ -67,6 +67,7 @@ pub struct WorkspaceMember {
     pub manifest_rel: WorkspaceRelPath,
     pub targets: Vec<MutationTarget>,
     pub excluded: ExcludedTargets,
+    pub harness_false_targets: BTreeSet<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,141 @@ impl TargetWorkspace {
             summary.merge(&member.excluded.to_summary());
         }
         summary
+    }
+
+    /// Resolves a compiled Cargo artifact's `manifest_path` to its owning
+    /// [`WorkspaceMember`] using strictly lexical path matching (never
+    /// `Path::canonicalize()`), normalizing Windows separators and macOS
+    /// `/private` symlinked temp roots (`/var/folders/...` <-> `/private/var/folders/...`).
+    pub fn find_member_by_manifest(
+        &self,
+        workspace_root: &Path,
+        manifest_path: &Path,
+    ) -> Option<&WorkspaceMember> {
+        let rel = manifest_rel_from_workspace_root(workspace_root, manifest_path)?;
+        self.members
+            .iter()
+            .find(|member| member.manifest_rel == rel)
+    }
+
+    /// Returns `true` when `member`'s `Cargo.toml` explicitly declares
+    /// `harness = false` for `(target_kind, target_name)`, accounting for
+    /// Cargo's `-` to `_` library target name normalization.
+    pub fn is_harness_false(
+        &self,
+        member: &WorkspaceMember,
+        target_kind: &str,
+        target_name: &str,
+    ) -> bool {
+        if member
+            .harness_false_targets
+            .contains(&(target_kind.to_owned(), target_name.to_owned()))
+        {
+            return true;
+        }
+        if target_kind == "lib" {
+            let normalized = target_name.replace('-', "_");
+            return member
+                .harness_false_targets
+                .iter()
+                .any(|(kind, name)| kind == "lib" && name.replace('-', "_") == normalized);
+        }
+        false
+    }
+}
+
+fn strip_macos_private_prefix(raw: &str) -> &str {
+    if raw.starts_with("/private/") {
+        // Keep the leading `/` so the path remains rooted POSIX.
+        &raw["/private".len()..]
+    } else {
+        raw
+    }
+}
+
+fn manifest_rel_from_workspace_root(
+    workspace_root: &Path,
+    manifest_path: &Path,
+) -> Option<WorkspaceRelPath> {
+    if let Some(rel) = lexical_relative(workspace_root, manifest_path)
+        && rel != ".."
+        && !rel.starts_with("../")
+        && let Ok(valid) = WorkspaceRelPath::try_from(rel)
+    {
+        return Some(valid);
+    }
+
+    let root_posix = workspace_root.to_string_lossy().replace('\\', "/");
+    let manifest_posix = manifest_path.to_string_lossy().replace('\\', "/");
+
+    if let Some(rel) = lexical_relative_posix_or_windows(&root_posix, &manifest_posix)
+        && let Ok(valid) = WorkspaceRelPath::try_from(rel)
+    {
+        return Some(valid);
+    }
+
+    if root_posix.starts_with('/') && manifest_posix.starts_with('/') {
+        let root_stripped = strip_macos_private_prefix(&root_posix);
+        let manifest_stripped = strip_macos_private_prefix(&manifest_posix);
+        if (root_stripped != root_posix || manifest_stripped != manifest_posix)
+            && let Some(rel) = lexical_relative_posix_or_windows(root_stripped, manifest_stripped)
+            && let Ok(valid) = WorkspaceRelPath::try_from(rel)
+        {
+            return Some(valid);
+        }
+    }
+
+    None
+}
+
+fn parse_normalized_segments(raw: &str) -> Option<(String, Vec<String>)> {
+    let (root_key, remainder) = if let Some(rest) = raw.strip_prefix('/') {
+        ("/".to_owned(), rest)
+    } else if raw.len() >= 3
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':'
+        && raw.as_bytes()[2] == b'/'
+    {
+        (
+            format!("{}:/", raw.as_bytes()[0].to_ascii_lowercase() as char),
+            &raw[3..],
+        )
+    } else {
+        return None;
+    };
+
+    let mut segments = Vec::new();
+    for seg in remainder.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop()?;
+        } else {
+            segments.push(seg.to_owned());
+        }
+    }
+    Some((root_key, segments))
+}
+
+fn lexical_relative_posix_or_windows(root_posix: &str, target_posix: &str) -> Option<String> {
+    let (root_key, root_segs) = parse_normalized_segments(root_posix)?;
+    let (target_key, target_segs) = parse_normalized_segments(target_posix)?;
+    if root_key != target_key || target_segs.len() < root_segs.len() {
+        return None;
+    }
+    let root_matches = root_segs
+        .iter()
+        .zip(target_segs.iter())
+        .all(|(a, b)| a == b);
+    if !root_matches {
+        return None;
+    }
+    let tail = &target_segs[root_segs.len()..];
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail.join("/"))
     }
 }
 
@@ -322,7 +458,7 @@ pub fn discover_workspace(
         Err(err) => return Err(discovery_msg(discovery_detail(&root, &err.to_string()))),
     };
 
-    let members = collect_members(&metadata)?;
+    let members = collect_members(&root, &metadata)?;
     let siblings = discover_siblings(&root, &metadata, &members)?;
 
     Ok(TargetWorkspace {
@@ -333,7 +469,7 @@ pub fn discover_workspace(
     })
 }
 
-fn collect_members(metadata: &Metadata) -> Result<Vec<WorkspaceMember>, ExecError> {
+fn collect_members(root: &Path, metadata: &Metadata) -> Result<Vec<WorkspaceMember>, ExecError> {
     let workspace_root = metadata.workspace_root.as_std_path();
 
     let mut members = Vec::new();
@@ -347,15 +483,22 @@ fn collect_members(metadata: &Metadata) -> Result<Vec<WorkspaceMember>, ExecErro
                 "workspace member missing from cargo metadata packages",
             ));
         };
-        members.push(build_member(package, workspace_root)?);
+        members.push(build_member(root, package, workspace_root)?);
     }
 
     members.sort_by(|a, b| a.manifest_rel.as_str().cmp(b.manifest_rel.as_str()));
     Ok(members)
 }
 
-fn build_member(package: &Package, workspace_root: &Path) -> Result<WorkspaceMember, ExecError> {
+fn build_member(
+    root: &Path,
+    package: &Package,
+    workspace_root: &Path,
+) -> Result<WorkspaceMember, ExecError> {
     let manifest_rel = rel_from_root(workspace_root, package.manifest_path.as_std_path())?;
+    let manifest_value = read_manifest_toml(root, &manifest_rel)?;
+    let harness_false_targets =
+        extract_harness_false_targets(&manifest_value, package.name.as_ref());
 
     let mut targets = Vec::new();
     let mut excluded = ExcludedTargets::default();
@@ -389,7 +532,56 @@ fn build_member(package: &Package, workspace_root: &Path) -> Result<WorkspaceMem
         manifest_rel,
         targets,
         excluded,
+        harness_false_targets,
     })
+}
+
+fn extract_harness_false_targets(
+    manifest: &toml::Value,
+    package_name: &str,
+) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    let Some(root_table) = manifest.as_table() else {
+        return out;
+    };
+
+    if let Some(lib_table) = root_table.get("lib").and_then(toml::Value::as_table)
+        && lib_table.get("harness").and_then(toml::Value::as_bool) == Some(false)
+    {
+        let name = lib_table
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .unwrap_or(package_name);
+        out.insert(("lib".to_owned(), name.to_owned()));
+    }
+
+    for kind in ["bin", "test"] {
+        if let Some(entries) = root_table.get(kind).and_then(toml::Value::as_array) {
+            for entry in entries {
+                let Some(table) = entry.as_table() else {
+                    continue;
+                };
+                if table.get("harness").and_then(toml::Value::as_bool) != Some(false) {
+                    continue;
+                }
+                let inferred_name = table
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        table
+                            .get("path")
+                            .and_then(toml::Value::as_str)
+                            .and_then(|p| Path::new(p).file_stem())
+                            .map(|s| s.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_else(|| package_name.to_owned());
+                out.insert((kind.to_owned(), inferred_name));
+            }
+        }
+    }
+
+    out
 }
 
 enum Classified {
@@ -1073,5 +1265,94 @@ windev = { path = "../windev" }
         .unwrap();
         let (sib_name, _) = validate_sibling_manifest(&ws, &sib, "../sib").unwrap();
         assert_eq!(sib_name, "good-sib");
+    }
+
+    #[test]
+    fn harness_false_extraction_and_lexical_manifest_lookup_handle_macos_private_and_windows() {
+        let manifest: toml::Value = toml::from_str(
+            r#"
+[package]
+name = "my-crate"
+version = "0.1.0"
+
+[lib]
+harness = false
+
+[[bin]]
+name = "custom-bin"
+harness = false
+
+[[bin]]
+name = "normal-bin"
+harness = true
+
+[[test]]
+name = "custom_harness_test"
+harness = false
+
+[[test]]
+path = "tests/inferred_test.rs"
+harness = false
+"#,
+        )
+        .unwrap();
+        let harness_false = super::extract_harness_false_targets(&manifest, "my-crate");
+        assert!(harness_false.contains(&("lib".to_owned(), "my-crate".to_owned())));
+        assert!(harness_false.contains(&("bin".to_owned(), "custom-bin".to_owned())));
+        assert!(!harness_false.contains(&("bin".to_owned(), "normal-bin".to_owned())));
+        assert!(harness_false.contains(&("test".to_owned(), "custom_harness_test".to_owned())));
+        assert!(harness_false.contains(&("test".to_owned(), "inferred_test".to_owned())));
+
+        let member = super::WorkspaceMember {
+            name: "my-crate".to_owned(),
+            manifest_rel: WorkspaceRelPath::try_from("crates/my-crate/Cargo.toml").unwrap(),
+            targets: vec![],
+            excluded: super::ExcludedTargets::default(),
+            harness_false_targets: harness_false,
+        };
+        let ws = super::TargetWorkspace {
+            root: PathBuf::from("/var/folders/tmp/ws"),
+            has_lockfile: false,
+            members: vec![member],
+            siblings: vec![],
+        };
+
+        let found = ws
+            .find_member_by_manifest(
+                Path::new("/var/folders/tmp/scratch/workspace"),
+                Path::new("/private/var/folders/tmp/scratch/workspace/crates/my-crate/Cargo.toml"),
+            )
+            .expect("macOS /private prefix must match lexically");
+        assert_eq!(found.name, "my-crate");
+        assert!(ws.is_harness_false(found, "lib", "my_crate"));
+        assert!(ws.is_harness_false(found, "lib", "my-crate"));
+        assert!(ws.is_harness_false(found, "bin", "custom-bin"));
+        assert!(!ws.is_harness_false(found, "bin", "normal-bin"));
+        assert!(ws.is_harness_false(found, "test", "custom_harness_test"));
+        assert!(!ws.is_harness_false(found, "test", "other_test"));
+
+        let found_reverse = ws
+            .find_member_by_manifest(
+                Path::new("/private/var/folders/tmp/scratch/workspace"),
+                Path::new("/var/folders/tmp/scratch/workspace/crates/my-crate/Cargo.toml"),
+            )
+            .expect("reverse macOS /private lookup must match");
+        assert_eq!(found_reverse.name, "my-crate");
+
+        let found_win = ws
+            .find_member_by_manifest(
+                Path::new(r"C:\scratch\workspace"),
+                Path::new(r"c:\scratch\workspace\crates\my-crate\Cargo.toml"),
+            )
+            .expect("Windows backslash/drive-case lookup must match");
+        assert_eq!(found_win.name, "my-crate");
+
+        assert!(
+            ws.find_member_by_manifest(
+                Path::new("/var/folders/tmp/scratch/workspace"),
+                Path::new("/var/folders/tmp/other/crates/my-crate/Cargo.toml"),
+            )
+            .is_none()
+        );
     }
 }

@@ -150,10 +150,12 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
             baseline: BaselineSummary {
+                ready: true,
                 passed: true,
+                tests_total: 2,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
                 duration_ms: 10,
-                tests_run: 2,
-                flaky_excluded: vec![],
             },
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,
@@ -264,10 +266,12 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
             baseline: BaselineSummary {
+                ready: true,
                 passed: true,
+                tests_total: 4,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
                 duration_ms: 25,
-                tests_run: 4,
-                flaky_excluded: vec![],
             },
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,

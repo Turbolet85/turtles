@@ -31,3 +31,4 @@ paths:
 - Inspect raw root/member Cargo.toml before cargo_metadata, mirror ../sibling path deps into <scratch>/siblings/<slug>/ via confined no-follow copy (zero canonicalize()), and exclude .turtles/cache specifically (not all .turtles/).
 - turtles-runtime fail_closed flushes a fixed non-echoing turtles-runtime: stderr line and calls std::process::exit(101) (uncatchable, zero SIGABRT); runner MUST classify turtles-runtime: + exit 101 as IPC error (exit 1), never a mutant kill.
 - Pass --offline (never --locked) to scratch cargo test --no-run after inject_runtime so Cargo updates the scratch lockfile offline without mutating target repos; fail closed exit 1 on zero-diagnostic non-zero builds or unattributable errors.
+- When executing compiled test binaries directly in scratch, inject CARGO_MANIFEST_DIR, CARGO_PKG_NAME, and CARGO alongside ChildIpcEnv with current_dir on the confined member scratch dir and explicit MAX_BUILD_STDOUT_BYTES/MAX_BUILD_STDERR_BYTES caps.

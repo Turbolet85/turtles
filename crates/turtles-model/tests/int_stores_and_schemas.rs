@@ -142,10 +142,12 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         execution_mode: ExecutionMode::SingleBuildSchemata,
         exit_code: ExitCode::Success,
         baseline: BaselineSummary {
+            ready: true,
             passed: true,
+            tests_total: 5,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
             duration_ms: 120,
-            tests_run: 5,
-            flaky_excluded: vec![],
         },
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,
@@ -632,10 +634,12 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         execution_mode: ExecutionMode::SingleBuildSchemata,
         exit_code: ExitCode::Success,
         baseline: BaselineSummary {
+            ready: true,
             passed: true,
+            tests_total: 1,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
             duration_ms: 1,
-            tests_run: 1,
-            flaky_excluded: vec![],
         },
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,
@@ -776,6 +780,12 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
 
     let report_schema_text = serde_json::to_string(&report_schema).unwrap();
     for expected_key in [
+        "ready",
+        "passed",
+        "tests_total",
+        "failed_tests",
+        "excluded_flaky_tests",
+        "duration_ms",
         "const_context",
         "array_length",
         "pattern",
