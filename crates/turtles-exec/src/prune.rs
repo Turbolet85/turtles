@@ -613,15 +613,14 @@ fn normalize_diagnostic_file_path(
     raw_file_name: &str,
 ) -> Option<WorkspaceRelPath> {
     let posix = raw_file_name.replace('\\', "/");
-    let raw_path = Path::new(&posix);
-    if raw_path.is_absolute()
+    if posix.starts_with('/')
         || (posix.len() >= 2
             && posix.as_bytes()[0].is_ascii_alphabetic()
             && posix.as_bytes()[1] == b':')
     {
         let rel = match lexical_relative(workspace_root, Path::new(raw_file_name)) {
             Some(rel) => rel,
-            None => lexical_relative(workspace_root, raw_path)?,
+            None => lexical_relative(workspace_root, Path::new(&posix))?,
         };
         return WorkspaceRelPath::try_from(rel).ok();
     }
