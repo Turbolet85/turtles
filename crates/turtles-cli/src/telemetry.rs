@@ -47,22 +47,28 @@ const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 
 const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "active_workers",
+    "artifact",
     "baseline.excluded_flaky_tests",
     "baseline.failed_tests",
     "baseline.passed",
     "baseline.ready",
     "baseline_duration_ms",
     "cache_dir",
+    "cache_hit",
     "cache_hits",
+    "cache_key",
     "cache_written",
     "category",
+    "chaos.type",
     "child_exit_signal",
     "command",
+    "compacted",
     "completed_mutants",
     "count",
     "deployment.environment.name",
     "duration_ms",
     "elapsed_ms",
+    "encoded_rustflags_blake3",
     "error",
     "error.category",
     "error.type",
@@ -71,7 +77,12 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "exit_code",
     "fault",
     "fingerprint",
+    "invalidation_reason",
     "jobs",
+    "lines_after",
+    "lines_before",
+    "live_keys",
+    "lock_wait_ms",
     "max_prune_iterations",
     "min_timeout_ms",
     "mutant_id",
@@ -84,6 +95,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "output_dir",
     "panic.location",
     "panic.payload",
+    "path",
     "phase",
     "prune_iteration",
     "pruned_mutant_ids",
@@ -91,6 +103,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "reach_out_mode_ok",
     "reason",
     "run_id",
+    "schema_version",
     "score_series_break",
     "score_series_break_reason",
     "service.name",
@@ -753,7 +766,8 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         LevelFilter::TRACE => LevelFilter::DEBUG,
         LevelFilter::DEBUG => LevelFilter::INFO,
         LevelFilter::INFO => LevelFilter::WARN,
-        other => other,
+        LevelFilter::WARN => LevelFilter::ERROR,
+        LevelFilter::ERROR | LevelFilter::OFF => LevelFilter::OFF,
     };
 
     // tracing_panic, turtles_exec::prune, turtles_exec::baseline, turtles_exec::execute,
@@ -1291,7 +1305,7 @@ mod tests {
         assert_eq!(DeploymentEnvironment::Release.as_str(), "release");
 
         // Exercise diagnostics_targets / stderr_targets across verbosity levels
-        for (v, q) in [(2, 0), (1, 0), (0, 0), (0, 1)] {
+        for (v, q) in [(2, 0), (1, 0), (0, 0), (0, 1), (0, 2), (0, 3)] {
             let verbosity = Verbosity::<InfoLevel>::new(v, q);
             let _ = diagnostics_targets(&verbosity);
             let _ = stderr_targets(&verbosity);

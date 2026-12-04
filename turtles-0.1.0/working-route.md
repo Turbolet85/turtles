@@ -22,7 +22,7 @@
 
 ### Epoch 4 — Cache, Sharding & Audit Reporting
 
-Sound verdict cache and recovery — conservative hash-keyed persistent cache with file locking, atomic compaction, corrupt-entry fallback, and chaos resilience
+[2026-12-04-sound-verdict-cache-and-recovery] Sound verdict cache and recovery — conservative hash-keyed persistent cache with file locking, atomic compaction, corrupt-entry fallback, and chaos resilience
 Parallel sharding and fail-closed merge — deterministic mutant-range shards for multi-host or CI runs and lossless conflict-checked shard merging
 Equivalent ledger and unified-diff scoping — persistent fingerprinted equivalent marking and pruning, pure-Rust unified-diff filtering, and cap or declined handling
 Audit reports, schemas, and dual CLI — native reports, streaming outcomes, offline schema validation, synthetic parity checks, and dual invocation parity  CARRY: Wire end-to-end CLI RunReport assembly merging TargetWorkspace::excluded_targets_summary() with RewritePlan::excluded_test_items() into RunReport.excluded_targets and loading prior report.json/cache metadata as previous: Option<&ScoreSeriesDescriptor> for detect_and_record_score_series_breaks() (deferred from 2026-12-02-safety-exclusions-and-skip-accounting; v1-07 verified at library/API level).  CARRY: Expose user-facing allow_unsafe opt-in in .turtles.toml and CLI flags forwarding to RewriteConfig::with_allow_unsafe() (default false; deferred from 2026-12-02-safety-exclusions-and-skip-accounting).

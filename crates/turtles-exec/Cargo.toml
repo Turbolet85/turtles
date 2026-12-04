@@ -8,9 +8,14 @@ repository.workspace = true
 readme.workspace = true
 publish = true
 
+[features]
+default = []
+chaos-failpoints = ["dep:faultkit"]
+
 [dependencies]
 cargo_metadata = { workspace = true }
 crossbeam-channel = { workspace = true }
+faultkit = { workspace = true, optional = true }
 opentelemetry = { workspace = true }
 process-wrap = { workspace = true }
 serde_json = { workspace = true }
@@ -24,7 +29,9 @@ turtles-model = { workspace = true }
 blake3 = { workspace = true }
 mockall = { workspace = true }
 opentelemetry_sdk = { workspace = true }
+proptest = { workspace = true }
 rstest = { workspace = true }
+serial_test = { workspace = true }
 
 [lints]
 workspace = true

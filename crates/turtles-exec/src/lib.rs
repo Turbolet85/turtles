@@ -10,6 +10,7 @@ use turtles_model::{
 };
 
 pub mod baseline;
+pub mod cache;
 pub mod execute;
 pub mod ipc;
 pub mod process;
@@ -23,9 +24,19 @@ pub use baseline::{
     ProcessBaselineCommandRunner, SystemClock, compute_test_timeout_ms, discover_baseline_tests,
     run_baseline_and_build_reach_graph, run_baseline_with_targets,
 };
+pub use cache::{
+    AppendResult, CACHE_FORMAT_VERSION, CACHE_V1_SUBDIR, CARGO_BUILD_RUSTFLAGS_ENV,
+    COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheKeyEnvironment, CacheMetrics,
+    CacheShardDescriptor, CompactionResult, ShardSnapshot, VerdictCacheSession, VerdictCacheStore,
+    WorkspaceSourceSnapshot, cargo_target_rustflags_env_name, compute_verdict_cache_key,
+    hash_effective_rustflags, hash_effective_rustflags_values, hash_normalized_cargo_lock,
+    hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
+    parse_rustc_host_triple, query_rustc_version_verbose, shard_for_workspace_file,
+};
 pub use execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantExecutionOutcome,
-    MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, order_reaching_tests,
+    MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
+    order_reaching_tests,
 };
 pub use ipc::{
     CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,

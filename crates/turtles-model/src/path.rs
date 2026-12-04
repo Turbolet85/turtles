@@ -461,6 +461,57 @@ pub fn open_confined_truncate_writable(
     Ok(file)
 }
 
+pub fn open_confined_lock_file(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<File, PathContainmentError> {
+    open_confined_non_truncating(workspace_root, rel, OpenMode::LockReadWrite)
+}
+
+pub fn open_confined_append(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<File, PathContainmentError> {
+    open_confined_non_truncating(workspace_root, rel, OpenMode::AppendOnly)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OpenMode {
+    LockReadWrite,
+    AppendOnly,
+}
+
+fn open_confined_non_truncating(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+    mode: OpenMode,
+) -> Result<File, PathContainmentError> {
+    validate_workspace_root(workspace_root)?;
+
+    let parent_dir = match rel.parent() {
+        Some(parent_rel) => create_confined_dir_all(workspace_root, &parent_rel)?,
+        None => workspace_root.to_path_buf(),
+    };
+
+    let target = parent_dir.join(rel.file_name());
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => check_regular_file_meta(rel, &meta)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(map_io_err(rel.as_str(), &err));
+        }
+    }
+
+    let file = open_nofollow_non_truncating(&target, workspace_root, mode)?;
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => return Err(map_io_err(rel.as_str(), &err)),
+    };
+    check_regular_file_meta(rel, &meta)?;
+
+    Ok(file)
+}
+
 pub fn validate_confined_dir_root(dir: &Path) -> Result<(), PathContainmentError> {
     validate_workspace_root(dir)?;
 
@@ -586,6 +637,39 @@ fn open_nofollow_truncate_writable(
     }
 }
 
+fn open_nofollow_non_truncating(
+    target: &Path,
+    workspace_root: &Path,
+    mode: OpenMode,
+) -> Result<File, PathContainmentError> {
+    let mut opts = OpenOptions::new();
+    match mode {
+        OpenMode::LockReadWrite => {
+            opts.read(true).write(true).create(true);
+        }
+        OpenMode::AppendOnly => {
+            opts.write(true).create(true).append(true);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    match opts.open(target) {
+        Ok(file) => Ok(file),
+        Err(err) => Err(map_open_err(target, workspace_root, &err)),
+    }
+}
+
 #[cfg(windows)]
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -625,9 +709,9 @@ mod tests {
 
     use super::{
         WorkspaceRelPath, is_symlink_open_error, is_symlink_or_reparse, map_io_err, map_open_err,
-        open_confined_dir, open_confined_readonly, open_confined_truncate_writable,
-        open_nofollow_readonly, validate_confined_dir_root, validate_no_symlink_components,
-        validate_parent_no_symlink_components,
+        open_confined_append, open_confined_dir, open_confined_lock_file, open_confined_readonly,
+        open_confined_truncate_writable, open_nofollow_readonly, validate_confined_dir_root,
+        validate_no_symlink_components, validate_parent_no_symlink_components,
     };
     use crate::error::PathContainmentError;
 
@@ -855,6 +939,72 @@ mod tests {
             assert!(is_symlink_open_error(&io::Error::from_raw_os_error(40)));
             #[cfg(target_os = "macos")]
             assert!(is_symlink_open_error(&io::Error::from_raw_os_error(62)));
+        }
+    }
+
+    #[test]
+    fn open_confined_lock_and_append_preserve_content_and_reject_non_files() {
+        let root = tempfile::tempdir().unwrap();
+
+        let lock_rel = WorkspaceRelPath::try_from("v1/pkg.lock").unwrap();
+        let mut lock_file = open_confined_lock_file(root.path(), &lock_rel).unwrap();
+        lock_file.write_all(b"keep").unwrap();
+        drop(lock_file);
+
+        // Re-opening lock file must not truncate existing bytes.
+        let lock_file_again = open_confined_lock_file(root.path(), &lock_rel).unwrap();
+        drop(lock_file_again);
+        assert_eq!(
+            fs::read_to_string(root.path().join("v1/pkg.lock")).unwrap(),
+            "keep"
+        );
+
+        let shard_rel = WorkspaceRelPath::try_from("v1/pkg.ndjson").unwrap();
+        let mut shard_a = open_confined_append(root.path(), &shard_rel).unwrap();
+        shard_a.write_all(b"line1\n").unwrap();
+        drop(shard_a);
+
+        let mut shard_b = open_confined_append(root.path(), &shard_rel).unwrap();
+        shard_b.write_all(b"line2\n").unwrap();
+        drop(shard_b);
+
+        assert_eq!(
+            fs::read_to_string(root.path().join("v1/pkg.ndjson")).unwrap(),
+            "line1\nline2\n"
+        );
+
+        let top_lock = WorkspaceRelPath::try_from("top.lock").unwrap();
+        let top_handle = open_confined_lock_file(root.path(), &top_lock).unwrap();
+        drop(top_handle);
+
+        let dir_rel = WorkspaceRelPath::try_from("v1").unwrap();
+        assert!(matches!(
+            open_confined_lock_file(root.path(), &dir_rel),
+            Err(PathContainmentError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            open_confined_append(root.path(), &dir_rel),
+            Err(PathContainmentError::NotAFile { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("target.ndjson");
+            fs::write(&outside_file, "untouched").unwrap();
+
+            symlink(&outside_file, root.path().join("v1/linked.lock")).unwrap();
+            let link_lock = WorkspaceRelPath::try_from("v1/linked.lock").unwrap();
+            assert!(matches!(
+                open_confined_lock_file(root.path(), &link_lock),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+            assert!(matches!(
+                open_confined_append(root.path(), &link_lock),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
         }
     }
 }

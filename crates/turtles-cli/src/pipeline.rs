@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use turtles_exec::{
-    BaselineRunConfig, CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExecError,
-    ExecMetrics, InjectedRuntime, MutantDescriptor, MutantExecutionOutcome, MutantRunConfig,
-    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
-    PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace, SystemClock, TargetWorkspace,
-    discover_workspace, execute_mutants, prepare_scratch, prune_and_build_workspace,
-    run_baseline_with_targets,
+    BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken, DiscoverOptions,
+    DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantDescriptor,
+    MutantExecutionOutcome, MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner,
+    PruneBuildOutcome, PruneConfig, PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace,
+    SystemClock, TargetWorkspace, VerdictCacheSession, discover_workspace,
+    execute_mutants_with_cache, hash_effective_rustflags, prepare_scratch,
+    prune_and_build_workspace, query_rustc_version_verbose, run_baseline_with_targets,
+    shard_for_workspace_file,
 };
 use turtles_model::{BaselineVerificationOutcome, CanonicalTestKey, MutantId, ResolvedRunConfig};
 use turtles_rewrite::{
@@ -182,13 +184,15 @@ pub struct ExecutedWorkspaceMutants {
 }
 
 /// Executes all surviving viable mutants in isolated OS process groups / Job Objects
-/// using reach-filtered fastest-first test scheduling and native `no_coverage` recording.
+/// using reach-filtered fastest-first test scheduling, persistent verdict caching,
+/// and native `no_coverage` recording.
 pub fn execute_workspace_mutants(
     verified: VerifiedWorkspaceBaseline,
     resolved: &ResolvedRunConfig,
     run_id: impl Into<String>,
     cancel: &CancellationToken,
     exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
 ) -> anyhow::Result<ExecutedWorkspaceMutants> {
     check_cancelled(cancel)?;
     let sites_by_id: BTreeMap<MutantId, &MutantSite> = verified
@@ -200,6 +204,7 @@ pub fn execute_workspace_mutants(
         .collect();
 
     let mut descriptors = Vec::with_capacity(verified.build.prune.active_mutant_ids.len());
+    let mut mutant_shards: BTreeMap<MutantId, CacheShardDescriptor> = BTreeMap::new();
     for &mutant_id in &verified.build.prune.active_mutant_ids {
         let Some(site) = sites_by_id.get(&mutant_id) else {
             return Err(ExecError::IpcContract {
@@ -210,6 +215,8 @@ pub fn execute_workspace_mutants(
             }
             .into());
         };
+        let shard = shard_for_workspace_file(&verified.build.workspace, &site.package, &site.file);
+        mutant_shards.insert(site.id, shard);
         descriptors.push(MutantDescriptor {
             mutant_id: site.id,
             fingerprint: site.fingerprint.clone(),
@@ -220,9 +227,30 @@ pub fn execute_workspace_mutants(
         });
     }
 
+    check_cancelled(cancel)?;
+    let (rustc_version_verbose, target_triple) =
+        query_rustc_version_verbose(&verified.build.workspace.root, cancel)?;
+    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
+    check_cancelled(cancel)?;
+
+    let mut cache_session = VerdictCacheSession::open_for_workspace(
+        &verified.build.workspace,
+        Some(&verified.build.scratch.workspace_root()),
+        &resolved.cache_dir,
+        &resolved.output_dir,
+        rustc_version_verbose,
+        target_triple,
+        "test",
+        Vec::new(),
+        encoded_rustflags_blake3,
+        mutant_shards,
+        cache_metrics.cloned(),
+    )?;
+
+    check_cancelled(cancel)?;
     let config = MutantRunConfig::from_run_config(resolved, run_id);
     let clock = SystemClock::new();
-    let execution = execute_mutants(
+    let execution = execute_mutants_with_cache(
         &descriptors,
         &verified.baseline.reach_graph,
         &verified.baseline.timings,
@@ -233,6 +261,7 @@ pub fn execute_workspace_mutants(
         &config,
         cancel,
         exec_metrics,
+        Some(&mut cache_session),
     )?;
 
     Ok(ExecutedWorkspaceMutants {

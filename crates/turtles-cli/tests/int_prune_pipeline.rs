@@ -32,6 +32,9 @@ fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
             } else {
                 format!("{prefix}/{name}")
             };
+            if child_rel == ".turtles/cache" {
+                continue;
+            }
             let meta = fs::symlink_metadata(&full).unwrap();
             if meta.file_type().is_dir() {
                 stack.push((full, child_rel));

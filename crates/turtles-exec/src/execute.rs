@@ -17,12 +17,13 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Meter};
 use tracing::{Span, error, info, info_span, warn};
 use turtles_model::{
-    CanonicalTestKey, ExecutionMode, ExitCode, Fingerprint, MAX_BUILD_STDERR_BYTES,
+    CacheKey, CanonicalTestKey, ExecutionMode, ExitCode, Fingerprint, MAX_BUILD_STDERR_BYTES,
     MAX_BUILD_STDOUT_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, ReachGraph,
     ResolvedRunConfig, TestBaselineTiming, Verdict, VerdictSummary, WorkspaceRelPath,
 };
 
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest, build_child_test_env};
+use crate::cache::{CacheShardDescriptor, VerdictCacheSession};
 use crate::ipc::{ChildIpcEnv, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure};
 use crate::process::{
     ChildFaultKind, IsolatedCommandSpec, classify_child_fault, termination_mechanism_label,
@@ -121,6 +122,8 @@ pub struct MutantExecutionOutcome {
     pub summary: VerdictSummary,
     pub exit_code: ExitCode,
     pub total_test_invocations: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
     pub heartbeats_emitted: u64,
     pub duration_ms: u64,
 }
@@ -572,6 +575,7 @@ fn emit_heartbeat(
     completed_mutants: u64,
     total_mutants: u64,
     active_workers: u64,
+    cache_hits: u64,
     timeouts: u64,
     elapsed_ms: u64,
 ) {
@@ -581,7 +585,7 @@ fn emit_heartbeat(
         completed_mutants,
         total_mutants,
         active_workers,
-        cache_hits = 0_u64,
+        cache_hits,
         timeouts,
         elapsed_ms,
         "turtles.exec.heartbeat"
@@ -607,6 +611,38 @@ pub fn execute_mutants(
     cancel: &CancellationToken,
     metrics: Option<&ExecMetrics>,
 ) -> Result<MutantExecutionOutcome, ExecError> {
+    execute_mutants_with_cache(
+        mutants,
+        reach_graph,
+        timings,
+        discovered_tests,
+        scratch_workspace_root,
+        runner,
+        clock,
+        config,
+        cancel,
+        metrics,
+        None,
+    )
+}
+
+/// Same as [`execute_mutants`], optionally consulting and populating a persistent
+/// [`VerdictCacheSession`] for deterministic verdicts (`caught`, `missed`, `no_coverage`)
+/// while never caching `timeout`, `declined`, `ExecError::IpcContract`, or cancelled runs.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mutants_with_cache(
+    mutants: &[MutantDescriptor],
+    reach_graph: &ReachGraph,
+    timings: &BTreeMap<CanonicalTestKey, TestBaselineTiming>,
+    discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    scratch_workspace_root: &Path,
+    runner: &dyn BaselineCommandRunner,
+    clock: &dyn Clock,
+    config: &MutantRunConfig,
+    cancel: &CancellationToken,
+    metrics: Option<&ExecMetrics>,
+    mut cache: Option<&mut VerdictCacheSession>,
+) -> Result<MutantExecutionOutcome, ExecError> {
     let started_ms = clock.now_ms();
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled);
@@ -619,14 +655,15 @@ pub fn execute_mutants(
             summary: VerdictSummary::default(),
             exit_code: ExitCode::Success,
             total_test_invocations: 0,
+            cache_hits: 0,
+            cache_misses: 0,
             heartbeats_emitted: 0,
             duration_ms: clock.now_ms().saturating_sub(started_ms),
         });
     }
 
     let mut seen_ids = BTreeSet::new();
-    let mut zero_reach: Vec<&MutantDescriptor> = Vec::new();
-    let mut runnable: Vec<&MutantDescriptor> = Vec::new();
+    let mut validated: Vec<(&MutantDescriptor, bool)> = Vec::with_capacity(mutants.len());
 
     for descriptor in mutants {
         if !seen_ids.insert(descriptor.mutant_id) {
@@ -647,9 +684,8 @@ pub fn execute_mutants(
         }
 
         let ordered = order_reaching_tests(descriptor.mutant_id, reach_graph, timings)?;
-        if ordered.is_empty() {
-            zero_reach.push(descriptor);
-        } else {
+        let is_zero_reach = ordered.is_empty();
+        if !is_zero_reach {
             for test_key in &ordered {
                 if !discovered_tests.contains_key(test_key) {
                     return Err(ExecError::IpcContract {
@@ -660,8 +696,8 @@ pub fn execute_mutants(
                     });
                 }
             }
-            runnable.push(descriptor);
         }
+        validated.push((descriptor, is_zero_reach));
     }
 
     let total_mutants = mutants.len() as u64;
@@ -681,19 +717,88 @@ pub fn execute_mutants(
     let mut summary = VerdictSummary::default();
     let mut completed_mutants = 0u64;
     let mut total_test_invocations = 0u64;
+    let mut cache_hits = 0u64;
+    let mut cache_misses = 0u64;
     let mut timeouts = 0u64;
     let mut heartbeats_emitted = 0u64;
 
-    for descriptor in zero_reach {
+    let mut zero_reach: Vec<(&MutantDescriptor, Option<(CacheShardDescriptor, CacheKey)>)> =
+        Vec::new();
+    let mut runnable: Vec<&MutantDescriptor> = Vec::new();
+    let mut runnable_keys: BTreeMap<MutantId, (CacheShardDescriptor, CacheKey)> = BTreeMap::new();
+
+    for (descriptor, is_zero_reach) in validated {
+        if cancel.is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+
+        let key_info = if let Some(session) = cache.as_deref_mut() {
+            let (shard, key) = session.compute_key(descriptor, reach_graph, discovered_tests)?;
+            if let Some(cached_entry) = session.lookup(&shard, &key)? {
+                summary.record(cached_entry.verdict);
+                if let Some(m) = metrics {
+                    m.record_verdict(cached_entry.verdict);
+                }
+                outcomes.push(OutcomeRecord {
+                    schema_version: OUTCOME_SCHEMA_VERSION,
+                    mutant_id: descriptor.mutant_id,
+                    fingerprint: descriptor.fingerprint.clone(),
+                    cache_key: Some(key),
+                    file: descriptor.file.clone(),
+                    line: descriptor.line,
+                    operator: descriptor.operator.clone(),
+                    replacement: descriptor.replacement.clone(),
+                    verdict: cached_entry.verdict,
+                    duration_ms: cached_entry.duration_ms,
+                    killing_test: cached_entry.killing_test,
+                    cached: true,
+                });
+                cache_hits += 1;
+                completed_mutants += 1;
+                continue;
+            }
+            cache_misses += 1;
+            Some((shard, key))
+        } else {
+            None
+        };
+
+        if is_zero_reach {
+            zero_reach.push((descriptor, key_info));
+        } else {
+            if let Some(info) = key_info {
+                runnable_keys.insert(descriptor.mutant_id, info);
+            }
+            runnable.push(descriptor);
+        }
+    }
+
+    for (descriptor, key_info) in zero_reach {
         summary.record(Verdict::NoCoverage);
         if let Some(m) = metrics {
             m.record_verdict(Verdict::NoCoverage);
         }
+        let cache_key =
+            if let (Some(session), Some((shard, key))) = (cache.as_deref_mut(), &key_info) {
+                if !cancel.is_cancelled() {
+                    session.record_verdict(
+                        shard,
+                        key,
+                        &descriptor.fingerprint,
+                        Verdict::NoCoverage,
+                        0,
+                        None,
+                    )?;
+                }
+                Some(key.clone())
+            } else {
+                key_info.map(|(_, key)| key)
+            };
         outcomes.push(OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: descriptor.mutant_id,
             fingerprint: descriptor.fingerprint.clone(),
-            cache_key: None,
+            cache_key,
             file: descriptor.file.clone(),
             line: descriptor.line,
             operator: descriptor.operator.clone(),
@@ -813,7 +918,27 @@ pub fn execute_mutants(
             loop {
                 select! {
                     recv(result_rx) -> msg => match msg {
-                        Ok(WorkerMessage::Completed { outcome, tests_run }) => {
+                        Ok(WorkerMessage::Completed { mut outcome, tests_run }) => {
+                            if let Some((shard, key)) = runnable_keys.get(&outcome.mutant_id) {
+                                outcome.cache_key = Some(key.clone());
+                                outcome.cached = false;
+                                if outcome.verdict.is_cacheable()
+                                    && !cancel.is_cancelled()
+                                    && first_fatal_err.is_none()
+                                    && let Some(session) = cache.as_deref_mut()
+                                    && let Err(err) = session.record_verdict(
+                                        shard,
+                                        key,
+                                        &outcome.fingerprint,
+                                        outcome.verdict,
+                                        outcome.duration_ms,
+                                        outcome.killing_test.clone(),
+                                    )
+                                {
+                                    local_cancel.cancel();
+                                    record_fatal_error(&mut first_fatal_err, err, cancel.is_cancelled());
+                                }
+                            }
                             summary.record(outcome.verdict);
                             if let Some(m) = metrics {
                                 m.record_verdict(outcome.verdict);
@@ -844,6 +969,7 @@ pub fn execute_mutants(
                             completed_mutants,
                             total_mutants,
                             active_workers.load(Ordering::Acquire),
+                            cache_hits,
                             timeouts,
                             elapsed_ms,
                         );
@@ -872,6 +998,7 @@ pub fn execute_mutants(
         completed_mutants,
         total_mutants,
         0,
+        cache_hits,
         timeouts,
         duration_ms,
     );
@@ -888,6 +1015,8 @@ pub fn execute_mutants(
         summary,
         exit_code,
         total_test_invocations,
+        cache_hits,
+        cache_misses,
         heartbeats_emitted,
         duration_ms,
     })
@@ -919,10 +1048,15 @@ mod tests {
 
     use super::{
         DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantRunConfig,
-        SingleBuildExecutionBackend, execute_mutants, order_reaching_tests, record_fatal_error,
-        verdict_status_label,
+        SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
+        order_reaching_tests, record_fatal_error, verdict_status_label,
     };
     use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest};
+    use crate::cache::{
+        CACHE_FORMAT_VERSION, CacheKeyEnvironment, CacheMetrics, CacheShardDescriptor,
+        VerdictCacheSession, VerdictCacheStore, WorkspaceSourceSnapshot,
+        hash_effective_rustflags_values,
+    };
     use crate::ipc::{MUTANT_ID_ENV, REACH_OUT_ENV, STRIPPED_OTEL_ENV_VARS};
     use crate::process::{IsolatedCommandOutput, IsolatedCommandSpec};
     use crate::prune::PruneMetrics;
@@ -2204,6 +2338,254 @@ mod tests {
                 ("tests::fast_floor".to_owned(), Duration::from_millis(500)),
                 ("tests::slow_scaled".to_owned(), Duration::from_millis(800)),
             ]
+        );
+    }
+
+    fn make_test_cache_session(
+        dir: &Path,
+        ids: &[u32],
+        metrics: Option<CacheMetrics>,
+    ) -> VerdictCacheSession {
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let store = VerdictCacheStore::open(dir, &cache_rel, metrics).unwrap();
+        let dummy = turtles_model::CacheKey::try_from("1".repeat(64)).unwrap();
+        let mut file_hashes = BTreeMap::new();
+        file_hashes.insert("src/lib.rs".to_owned(), dummy.clone());
+        let env = CacheKeyEnvironment {
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: "0.1.0".to_owned(),
+            rustc_version_verbose: "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            cargo_profile: "test".to_owned(),
+            sorted_cargo_features: Vec::new(),
+            encoded_rustflags_blake3: hash_effective_rustflags_values(
+                "x86_64-unknown-linux-gnu",
+                None,
+                None,
+                None,
+                None,
+            ),
+            cargo_lock_blake3: dummy.clone(),
+            source_snapshot: WorkspaceSourceSnapshot {
+                combined_sources_blake3: dummy,
+                workspace_file_hashes: file_hashes,
+                sibling_file_hashes: BTreeMap::new(),
+            },
+            member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
+        };
+        let shards = ids
+            .iter()
+            .map(|&id| (mid(id), CacheShardDescriptor::new("demo", "lib", "demo")))
+            .collect();
+        VerdictCacheSession::from_parts(store, env, shards)
+    }
+
+    #[test]
+    fn execute_mutants_with_cache_serves_warm_hits_and_skips_non_cacheable_outcomes() {
+        let ws = tempfile::tempdir().unwrap();
+        let t1 = key("demo::lib::demo::tests::t1");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3), mid(4)],
+            BTreeMap::from([(t1.clone(), BTreeSet::from([mid(1), mid(2), mid(4)]))]),
+        );
+        let timings = BTreeMap::from([(t1.clone(), timing(&t1, 5, 500))]);
+        let targets = BTreeMap::from([(t1.clone(), discovered(&t1, "tests::t1"))]);
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            run_id: "run-cache-unit".to_owned(),
+            ..MutantRunConfig::default()
+        };
+
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = provider.meter("turtles-exec");
+        let exec_metrics = ExecMetrics::new(&meter);
+        let cache_metrics = CacheMetrics::new(&meter);
+
+        // Cold run: m1 Caught, m2 Missed, m3 NoCoverage (zero-reach), m4 Timeout (must NOT be cached).
+        let mut cold_runner = MockMutantCommandRunner::new();
+        cold_runner
+            .expect_run_command()
+            .times(3)
+            .returning(|spec, _| {
+                let id_str = spec
+                    .env_set
+                    .iter()
+                    .find(|(k, _)| k == MUTANT_ID_ENV)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+                    .unwrap();
+                match id_str.as_str() {
+                    "1" => Ok(cmd_out(Some(101), b"assertion failed")),
+                    "2" => Ok(cmd_out(Some(0), b"")),
+                    "4" => Ok(IsolatedCommandOutput {
+                        timed_out: true,
+                        ..cmd_out(None, b"")
+                    }),
+                    other => panic!("unexpected mutant id {other}"),
+                }
+            });
+
+        let mut cold_session =
+            make_test_cache_session(ws.path(), &[1, 2, 3, 4], Some(cache_metrics.clone()));
+        let cold = execute_mutants_with_cache(
+            &[
+                descriptor(1, 10),
+                descriptor(2, 20),
+                descriptor(3, 30),
+                descriptor(4, 40),
+            ],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &cold_runner,
+            &FakeClock::new([0, 10, 20, 30, 40, 50, 60, 70]),
+            &cfg,
+            &CancellationToken::new(),
+            Some(&exec_metrics),
+            Some(&mut cold_session),
+        )
+        .unwrap();
+        assert_eq!(cold.cache_hits, 0);
+        assert_eq!(cold.cache_misses, 4);
+        assert_eq!(cold.total_test_invocations, 3);
+        assert_eq!(cold.summary.caught, 1);
+        assert_eq!(cold.summary.missed, 1);
+        assert_eq!(cold.summary.no_coverage, 1);
+        assert_eq!(cold.summary.timeout, 1);
+        assert!(
+            cold.outcomes
+                .iter()
+                .all(|o| !o.cached && o.cache_key.is_some())
+        );
+
+        // Warm run over m1, m2, m3 -> 100% cache hit, 0 test invocations, completion heartbeat emitted.
+        let mut all_hit_runner = MockMutantCommandRunner::new();
+        all_hit_runner.expect_run_command().times(0);
+        let mut warm_session =
+            make_test_cache_session(ws.path(), &[1, 2, 3, 4], Some(cache_metrics.clone()));
+        let warm = execute_mutants_with_cache(
+            &[descriptor(1, 10), descriptor(2, 20), descriptor(3, 30)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &all_hit_runner,
+            &FakeClock::new([0, 5]),
+            &cfg,
+            &CancellationToken::new(),
+            Some(&exec_metrics),
+            Some(&mut warm_session),
+        )
+        .unwrap();
+        assert_eq!(warm.cache_hits, 3);
+        assert_eq!(warm.cache_misses, 0);
+        assert_eq!(warm.total_test_invocations, 0);
+        assert_eq!(warm.heartbeats_emitted, 1);
+        assert!(
+            warm.outcomes
+                .iter()
+                .all(|o| o.cached && o.cache_key.is_some())
+        );
+        assert_eq!(warm.outcomes[0].verdict, Verdict::Caught);
+        assert_eq!(warm.outcomes[1].verdict, Verdict::Missed);
+        assert_eq!(warm.outcomes[2].verdict, Verdict::NoCoverage);
+
+        // Warm run for m4 (which timed out before) MUST miss and invoke the runner again.
+        let mut retry_runner = MockMutantCommandRunner::new();
+        retry_runner
+            .expect_run_command()
+            .times(1)
+            .returning(|_, _| Ok(cmd_out(Some(101), b"now caught")));
+        let mut retry_session =
+            make_test_cache_session(ws.path(), &[1, 2, 3, 4], Some(cache_metrics.clone()));
+        let retried = execute_mutants_with_cache(
+            &[descriptor(4, 40)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &retry_runner,
+            &FakeClock::new([0, 5, 10]),
+            &cfg,
+            &CancellationToken::new(),
+            Some(&exec_metrics),
+            Some(&mut retry_session),
+        )
+        .unwrap();
+        assert_eq!(retried.cache_hits, 0);
+        assert_eq!(retried.cache_misses, 1);
+        assert_eq!(retried.outcomes[0].verdict, Verdict::Caught);
+
+        // Runtime IPC exit 101 failure and cancelled runs must NOT persist to cache.
+        let ipc_ws = tempfile::tempdir().unwrap();
+        let mut ipc_runner = MockMutantCommandRunner::new();
+        ipc_runner.expect_run_command().times(1).returning(|_, _| {
+            Ok(cmd_out(
+                Some(101),
+                b"turtles-runtime: invalid TURTLES_MUTANT_ID\n",
+            ))
+        });
+        let mut ipc_session = make_test_cache_session(ipc_ws.path(), &[1], None);
+        let ipc_err = execute_mutants_with_cache(
+            &[descriptor(1, 10)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &ipc_runner,
+            &FakeClock::new([0, 5, 10]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut ipc_session),
+        )
+        .unwrap_err();
+        assert!(matches!(ipc_err, ExecError::IpcContract { .. }));
+        let shard = CacheShardDescriptor::new("demo", "lib", "demo");
+        assert!(
+            ipc_session
+                .store()
+                .load_shard(&shard)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+
+        let cancel_token = CancellationToken::new();
+        let cancel_clone = cancel_token.clone();
+        let mut cancel_runner = MockMutantCommandRunner::new();
+        cancel_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                cancel_clone.cancel();
+                Ok(cmd_out(Some(0), b""))
+            });
+        let cancel_err = execute_mutants_with_cache(
+            &[descriptor(1, 10)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &cancel_runner,
+            &FakeClock::new([0, 5, 10]),
+            &cfg,
+            &cancel_token,
+            None,
+            Some(&mut ipc_session),
+        )
+        .unwrap_err();
+        assert!(matches!(cancel_err, ExecError::Cancelled));
+        assert!(
+            ipc_session
+                .store()
+                .load_shard(&shard)
+                .unwrap()
+                .entries
+                .is_empty()
         );
     }
 }

@@ -11,7 +11,7 @@ paths:
 - `turtles-runtime` MUST have zero third-party runtime dependencies (strictly `std`-only; `loom` allowed only under `#[cfg(loom)]` dev-deps).
 - Enforce `#![forbid(unsafe_code)]` (`unsafe_code = "forbid"` in workspace lints); zero C/C++ `-sys` crates, zero async runtimes (`tokio`, `async-std`), and confine `ctrlc` (`build = false`) strictly to `turtles-cli`.
 - Separate errors cleanly: typed `thiserror` enums in domain crates, `anyhow` boundary wrapping only in `turtles-cli`, zero default backtraces.
-- Keep `chaos-failpoints` strictly opt-in; never enable failpoints in default features or release profiles.
+- Gate optional `faultkit` (`dep:faultkit`) strictly on `turtles-exec` behind opt-in `chaos-failpoints` (`default = []`); never enable it in `turtles-cli`, default features, or release profiles.
 
 ## 2. Line-Preserving Mutant Rewriting
 - Splice switchable mutations directly by `proc_macro2` byte/line spans so every original line stays on its exact line number (`line!()`, `file!()`, snapshots).
@@ -22,7 +22,7 @@ paths:
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()` and preserve non-`Cancelled` fatal errors.
 - Record zero-reach sites as native `no_coverage` (0 test runs, exit `2`), mapped to `MissedMutant` only in the `cargo-mutants` adapter; run viable mutants via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast, sorted by `MutantId`.
-- Cache only deterministic verdicts (`caught`, `missed`, `no_coverage`); never cache `timeout` or `declined`; check `turtles-runtime:` exit 101 (`IpcContract` exit 1) before `classify_child_fault` (`Timeout`/`Oom`/`Abort`) and use `checked_add` deadlines.
+- Cache deterministic verdicts (`caught`/`missed`/`no_coverage`) via `VerdictCacheSession`, confined `.lock`/append openers, and `CacheEntry::from_json_line` (never `timeout`/`declined`); check `turtles-runtime:` exit 101 before `classify_child_fault` + `checked_add`.
 - Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags).
 
 ## Session Additions

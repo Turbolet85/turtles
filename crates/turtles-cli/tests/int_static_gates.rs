@@ -729,3 +729,73 @@ fn bundled_runtime_template_matches_runtime_src_and_forbids_literal_cargo_toml()
         "crates/turtles-exec/runtime_template/src must match crates/turtles-runtime/src byte-for-byte"
     );
 }
+
+#[test]
+fn chaos_failpoints_feature_is_opt_in_and_excluded_from_default_and_cli_builds() {
+    let root = workspace_root();
+
+    let exec_raw = fs::read_to_string(root.join("crates/turtles-exec/Cargo.toml"))
+        .expect("read exec Cargo.toml");
+    let exec_doc: toml::Value = toml::from_str(&exec_raw).expect("parse exec Cargo.toml");
+
+    let features = exec_doc["features"]
+        .as_table()
+        .expect("turtles-exec [features] table");
+    let default_features = features["default"]
+        .as_array()
+        .expect("turtles-exec [features].default array");
+    assert!(
+        default_features.is_empty(),
+        "turtles-exec [features].default must be empty (excluding chaos-failpoints), found: {default_features:?}"
+    );
+    let chaos_features: Vec<&str> = features["chaos-failpoints"]
+        .as_array()
+        .expect("turtles-exec [features].chaos-failpoints array")
+        .iter()
+        .map(|v| v.as_str().expect("feature string"))
+        .collect();
+    assert_eq!(
+        chaos_features,
+        vec!["dep:faultkit"],
+        "chaos-failpoints must gate dep:faultkit exclusively"
+    );
+
+    let exec_deps = exec_doc["dependencies"]
+        .as_table()
+        .expect("turtles-exec [dependencies]");
+    let faultkit_dep = exec_deps["faultkit"]
+        .as_table()
+        .expect("turtles-exec [dependencies].faultkit table");
+    assert_eq!(
+        faultkit_dep.get("optional").and_then(toml::Value::as_bool),
+        Some(true),
+        "faultkit must be strictly optional = true in turtles-exec [dependencies]"
+    );
+    assert!(
+        !exec_deps.contains_key("serial_test"),
+        "serial_test must never appear in turtles-exec [dependencies]"
+    );
+
+    let exec_dev_deps = exec_doc["dev-dependencies"]
+        .as_table()
+        .expect("turtles-exec [dev-dependencies]");
+    assert!(
+        exec_dev_deps.contains_key("serial_test"),
+        "serial_test must be declared strictly in turtles-exec [dev-dependencies]"
+    );
+
+    let cli_raw = fs::read_to_string(root.join("crates/turtles-cli/Cargo.toml"))
+        .expect("read cli Cargo.toml");
+    assert!(
+        !cli_raw.contains("chaos-failpoints") && !cli_raw.contains("faultkit"),
+        "crates/turtles-cli/Cargo.toml must never enable chaos-failpoints or depend on faultkit"
+    );
+
+    for rel in ["scripts/agent-run.sh", "scripts/agent-run.ps1"] {
+        let text = fs::read_to_string(root.join(rel)).expect("read harness script");
+        assert!(
+            text.contains("turtles-exec/chaos-failpoints"),
+            "{rel} must pass --features turtles-exec/chaos-failpoints on the --chaos pass"
+        );
+    }
+}

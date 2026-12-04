@@ -353,6 +353,7 @@ mod tests {
             cache_key: CacheKey::try_from("a".repeat(64)).unwrap(),
             fingerprint: Fingerprint::try_from("b".repeat(64)).unwrap(),
             verdict: Verdict::Caught,
+            duration_ms: 15,
             recorded_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
             killing_test: None,
         };

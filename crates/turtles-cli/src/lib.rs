@@ -17,7 +17,10 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
-use turtles_exec::{CancellationToken, ExecError, ExecMetrics, PruneMetrics, ScratchMetrics};
+use turtles_exec::{
+    CacheMetrics, CancellationToken, ExecError, ExecMetrics, PruneMetrics, ScratchMetrics,
+    VerdictCacheStore,
+};
 use turtles_model::{
     CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
     ExitCode, Fingerprint, FramedHasher, ProjectConfig, ResolvedRunConfig, ShardSpec,
@@ -520,62 +523,77 @@ fn execute_run(
         let scratch_metrics = ScratchMetrics::new(&exec_meter);
         let prune_metrics = PruneMetrics::new(&exec_meter);
         let exec_metrics = ExecMetrics::new(&exec_meter);
+        let cache_metrics = CacheMetrics::new(&exec_meter);
 
-        let run_result = match pipeline::prepare_and_prune_workspace(
+        let cache_validated = VerdictCacheStore::open(
             workspace_root,
-            &resolved,
-            &pipeline::PipelineOptions::default(),
-            cancel,
-            Some(&rewrite_metrics),
-            Some(&scratch_metrics),
-            Some(&prune_metrics),
-        ) {
-            Ok(pruned) => {
-                tracing::info!(
-                    command = "run",
-                    stage = "prune_converged",
-                    prune_iteration = pruned.prune.iterations,
-                    count = pruned.prune.compiled_test_binaries.len() as u64,
-                    "single-build pruning converged"
-                );
-                match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, cancel) {
-                    Ok(verified) => {
-                        tracing::info!(
-                            command = "run",
-                            stage = "baseline_verified",
-                            "baseline.ready" = verified.baseline.summary.ready,
-                            "baseline.passed" = verified.baseline.summary.passed,
-                            count = verified.baseline.active_tests.len() as u64,
-                            duration_ms = verified.baseline.summary.duration_ms,
-                            "baseline verification and reach mapping completed"
-                        );
-                        match pipeline::execute_workspace_mutants(
-                            verified,
-                            &resolved,
-                            &run_id,
-                            cancel,
-                            Some(&exec_metrics),
-                        ) {
-                            Ok(executed) => {
-                                tracing::info!(
-                                    command = "run",
-                                    stage = "mutant_execution_completed",
-                                    run_id = %run_id,
-                                    execution_mode = "single_build_schemata",
-                                    exit_code = i64::from(executed.execution.exit_code.as_i32()),
-                                    count = executed.execution.outcomes.len() as u64,
-                                    duration_ms = executed.execution.duration_ms,
-                                    "mutant execution completed"
-                                );
-                                Ok(executed.execution.exit_code)
+            &resolved.cache_dir,
+            Some(cache_metrics.clone()),
+        );
+
+        let run_result = match cache_validated {
+            Err(err) => Err(err.into()),
+            Ok(_) => match pipeline::prepare_and_prune_workspace(
+                workspace_root,
+                &resolved,
+                &pipeline::PipelineOptions::default(),
+                cancel,
+                Some(&rewrite_metrics),
+                Some(&scratch_metrics),
+                Some(&prune_metrics),
+            ) {
+                Ok(pruned) => {
+                    tracing::info!(
+                        command = "run",
+                        stage = "prune_converged",
+                        prune_iteration = pruned.prune.iterations,
+                        count = pruned.prune.compiled_test_binaries.len() as u64,
+                        "single-build pruning converged"
+                    );
+                    match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, cancel)
+                    {
+                        Ok(verified) => {
+                            tracing::info!(
+                                command = "run",
+                                stage = "baseline_verified",
+                                "baseline.ready" = verified.baseline.summary.ready,
+                                "baseline.passed" = verified.baseline.summary.passed,
+                                count = verified.baseline.active_tests.len() as u64,
+                                duration_ms = verified.baseline.summary.duration_ms,
+                                "baseline verification and reach mapping completed"
+                            );
+                            match pipeline::execute_workspace_mutants(
+                                verified,
+                                &resolved,
+                                &run_id,
+                                cancel,
+                                Some(&exec_metrics),
+                                Some(&cache_metrics),
+                            ) {
+                                Ok(executed) => {
+                                    tracing::info!(
+                                        command = "run",
+                                        stage = "mutant_execution_completed",
+                                        run_id = %run_id,
+                                        execution_mode = "single_build_schemata",
+                                        exit_code =
+                                            i64::from(executed.execution.exit_code.as_i32()),
+                                        count = executed.execution.outcomes.len() as u64,
+                                        cache_hits = executed.execution.cache_hits,
+                                        cache_dir = %resolved.cache_dir,
+                                        duration_ms = executed.execution.duration_ms,
+                                        "mutant execution completed"
+                                    );
+                                    Ok(executed.execution.exit_code)
+                                }
+                                Err(err) => Err(err),
                             }
-                            Err(err) => Err(err),
                         }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => Err(err),
                 }
-            }
-            Err(err) => Err(err),
+                Err(err) => Err(err),
+            },
         };
 
         if run_result

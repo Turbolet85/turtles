@@ -406,8 +406,43 @@ pub struct CacheEntry {
     pub cache_key: CacheKey,
     pub fingerprint: Fingerprint,
     pub verdict: Verdict,
+    pub duration_ms: u64,
     pub recorded_at: Rfc3339Utc,
     pub killing_test: Option<CanonicalTestKey>,
+}
+
+const MAX_JSON_NESTING_DEPTH: usize = 128;
+
+fn exceeds_json_depth_limit(line: &[u8], max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in line {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 impl CacheEntry {
@@ -425,6 +460,27 @@ impl CacheEntry {
             });
         }
         Ok(())
+    }
+
+    pub fn from_json_line(line: &[u8]) -> Result<Self, SchemaError> {
+        if line.len() > MAX_NDJSON_LINE_BYTES {
+            return Err(SchemaError::InputTooLarge {
+                limit_bytes: MAX_NDJSON_LINE_BYTES,
+            });
+        }
+        if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {
+            return Err(SchemaError::ParseFailed {
+                detail: format!("recursion limit exceeded (depth > {MAX_JSON_NESTING_DEPTH})"),
+            });
+        }
+        let entry: Self = serde_json::from_slice(line).map_err(map_parse_err)?;
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    pub fn to_json_line(&self) -> Result<String, SchemaError> {
+        self.validate()?;
+        serde_json::to_string(self).map_err(map_parse_err)
     }
 
     pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {

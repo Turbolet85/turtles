@@ -10,8 +10,8 @@ use turtles_model::{
     PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput,
     SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary,
-    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all,
-    open_confined_truncate_writable,
+    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_append,
+    open_confined_lock_file, open_confined_truncate_writable,
 };
 #[cfg(unix)]
 use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
@@ -309,6 +309,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         cache_key: ck,
         fingerprint: fp,
         verdict: Verdict::Timeout,
+        duration_ms: 500,
         recorded_at: ts,
         killing_test: None,
     };
@@ -544,14 +545,36 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         cache_key: ck.clone(),
         fingerprint: fp.clone(),
         verdict: Verdict::Caught,
+        duration_ms: 17,
         recorded_at: ts.clone(),
         killing_test: Some(CanonicalTestKey::try_from("pkg::tests::hit").unwrap()),
     };
-    let cache_json = serde_json::to_string(&valid_cache).unwrap();
+    let cache_json = valid_cache.to_json_line().unwrap();
+    assert_eq!(
+        CacheEntry::from_json_line(cache_json.as_bytes()).unwrap(),
+        valid_cache
+    );
     assert_eq!(
         CacheEntry::from_json_reader(cache_json.as_bytes()).unwrap(),
         valid_cache
     );
+    assert!(matches!(
+        CacheEntry::from_json_line(&vec![b' '; MAX_NDJSON_LINE_BYTES + 1]),
+        Err(SchemaError::InputTooLarge {
+            limit_bytes
+        }) if limit_bytes == MAX_NDJSON_LINE_BYTES
+    ));
+    let deep_cache = format!("{}{}", "[".repeat(140), "]".repeat(140));
+    assert!(matches!(
+        CacheEntry::from_json_line(deep_cache.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    let unknown_field_cache =
+        cache_json.replacen("\"duration_ms\":17", "\"duration_ms\":17,\"x\":1", 1);
+    assert!(matches!(
+        CacheEntry::from_json_line(unknown_field_cache.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
     assert!(matches!(
         CacheEntry::from_json_reader(b"{not-json".as_slice()),
         Err(SchemaError::ParseFailed { .. })
@@ -570,16 +593,77 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
             expected: 1,
         })
     ));
+    assert!(matches!(
+        CacheEntry::from_json_line(bad_ver_cache.as_bytes()),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "cache_entry",
+            found: 9,
+            expected: 1,
+        })
+    ));
 
-    let uncacheable_json = serde_json::to_string(&CacheEntry {
+    let uncacheable_entry = CacheEntry {
         verdict: Verdict::Declined,
         ..valid_cache
-    })
-    .unwrap();
+    };
+    assert!(matches!(
+        uncacheable_entry.to_json_line(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let uncacheable_json = serde_json::to_string(&uncacheable_entry).unwrap();
     assert!(matches!(
         CacheEntry::from_json_reader(uncacheable_json.as_bytes()),
         Err(SchemaError::InvariantViolation { .. })
     ));
+    assert!(matches!(
+        CacheEntry::from_json_line(uncacheable_json.as_bytes()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Confined lock + append helpers preserve existing bytes and reject symlinks.
+    let lock_ws = tempfile::tempdir().unwrap();
+    let lock_rel = WorkspaceRelPath::try_from(".turtles/cache/v1/demo.lock").unwrap();
+    let mut lock_handle = open_confined_lock_file(lock_ws.path(), &lock_rel).unwrap();
+    lock_handle.write_all(b"lock-sentinel").unwrap();
+    drop(lock_handle);
+    let reopened_lock = open_confined_lock_file(lock_ws.path(), &lock_rel).unwrap();
+    drop(reopened_lock);
+    assert_eq!(
+        fs::read_to_string(lock_rel.to_confined_path(lock_ws.path())).unwrap(),
+        "lock-sentinel"
+    );
+    let shard_rel = WorkspaceRelPath::try_from(".turtles/cache/v1/demo.ndjson").unwrap();
+    let mut a = open_confined_append(lock_ws.path(), &shard_rel).unwrap();
+    a.write_all(b"first\n").unwrap();
+    drop(a);
+    let mut b = open_confined_append(lock_ws.path(), &shard_rel).unwrap();
+    b.write_all(b"second\n").unwrap();
+    drop(b);
+    assert_eq!(
+        fs::read_to_string(shard_rel.to_confined_path(lock_ws.path())).unwrap(),
+        "first\nsecond\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let outside_shard = outside.path().join("outside.ndjson");
+        fs::write(&outside_shard, "safe").unwrap();
+        symlink(
+            &outside_shard,
+            lock_ws.path().join(".turtles/cache/v1/link.ndjson"),
+        )
+        .unwrap();
+        let link_rel = WorkspaceRelPath::try_from(".turtles/cache/v1/link.ndjson").unwrap();
+        assert!(matches!(
+            open_confined_append(lock_ws.path(), &link_rel),
+            Err(PathContainmentError::SymlinkDetected { .. })
+        ));
+        assert!(matches!(
+            open_confined_lock_file(lock_ws.path(), &link_rel),
+            Err(PathContainmentError::SymlinkDetected { .. })
+        ));
+    }
 
     // OutcomeRecord error branches
     assert!(matches!(
@@ -809,12 +893,22 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         );
     }
 
+    let cache_schema = serde_json::to_value(schemars::schema_for!(CacheEntry)).unwrap();
+    let cache_props = cache_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("CacheEntry schema must declare properties");
+    assert!(
+        cache_props.contains_key("duration_ms"),
+        "CacheEntry schema missing duration_ms"
+    );
+
     let schemas = [
         serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap(),
         serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap(),
         report_schema,
         serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(CacheEntry)).unwrap(),
+        cache_schema,
     ];
 
     for schema in schemas {

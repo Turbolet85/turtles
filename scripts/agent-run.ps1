@@ -510,7 +510,7 @@ function Invoke-Run {
     if ($doChaos) {
         $ranTestPass = $true
         $expr = if ($filterExpr) { "(binary(/^chaos_/)) & ($filterExpr)" } else { 'binary(/^chaos_/)' }
-        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'chaos' -FilterExpr $expr -ExtraArgs @('--workspace')
+        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'chaos' -FilterExpr $expr -ExtraArgs @('--workspace', '--features', 'turtles-exec/chaos-failpoints')
         $totalTests += $res.Count
         if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'chaos pass failed' }
     }

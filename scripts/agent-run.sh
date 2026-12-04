@@ -574,7 +574,7 @@ cmd_run() {
     ran_test_pass=1
     local expr='binary(/^chaos_/)'
     [ -n "${filter_expr}" ] && expr="(${expr}) & (${filter_expr})"
-    if ! run_nextest_pass "${log_file}" "${run_id}" "chaos" "${expr}" --workspace; then
+    if ! run_nextest_pass "${log_file}" "${run_id}" "chaos" "${expr}" --workspace --features turtles-exec/chaos-failpoints; then
       rc=1
       last_error="chaos pass failed"
     fi

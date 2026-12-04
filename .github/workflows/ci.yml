@@ -131,7 +131,7 @@ jobs:
             export PATH="${TOOLS_DIR}:${PATH}"
           fi
           bash scripts/agent-run.sh boot
-          bash scripts/agent-run.sh run --unit --integration --security --schema
+          bash scripts/agent-run.sh run --unit --integration --security --schema --chaos
           bash scripts/agent-run.sh cleanup
 
       - name: Run PowerShell verification harness (Windows)
@@ -141,7 +141,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 boot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 run --unit --integration --security --schema
+          pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 run --unit --integration --security --schema --chaos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 cleanup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

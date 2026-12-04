@@ -5,5 +5,5 @@
 - **AST & Workspace Rewriting:** `syn`, `proc-macro2` (`span-locations`), `cargo_metadata` (`--offline`/`--locked`).
 - **CLI & Serialization:** `clap` (`derive`, minimal features), `serde` (`deny_unknown_fields`), `toml`, `serde_json`, optional `schemars` (`--features schema`), `blake3`, `tempfile`.
 - **Errors & Observability:** `thiserror` (domain crates), `anyhow` (`turtles-cli` only), local-only `tracing`/`tracing-subscriber` + `opentelemetry` OTLP/JSON + `SharedManualReader` + `tracing-panic` + `anstyle-parse` scrubbing.
-- **Testing & Quality Gates:** `cargo-nextest`, `cargo-llvm-cov`, `rstest`, `proptest`, `mockall`, `mock_instant`, `loom`, `shuttle`, `assert_cmd`, `assert_fs`, `jsonschema`, `faultkit`, `criterion`, `hdrhistogram`, `hyperfine`.
+- **Testing & Quality Gates:** `cargo-nextest`, `cargo-llvm-cov`, `rstest`, `proptest`, `mockall`, `mock_instant`, `loom`, `shuttle`, `assert_cmd`, `assert_fs`, `jsonschema`, optional `faultkit` (`turtles-exec --features chaos-failpoints`), `criterion`, `hdrhistogram`, `hyperfine`.
 - **Supply-Chain & Release:** `cargo-deny`, `cargo-audit`, `cargo-shear`, `cargo-vet`, `zizmor`, `gitleaks`, `release-plz` (OIDC), `cargo-dist` (GitHub attestations + SHA256), `cargo-binstall`.
