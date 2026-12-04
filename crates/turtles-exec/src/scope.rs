@@ -201,6 +201,7 @@ mod tests {
                 kind: TargetKind::Lib,
                 rel_path: rel(lib_path),
             }],
+            extra_target_paths: Vec::new(),
             excluded: ExcludedTargets::default(),
             harness_false_targets: BTreeSet::new(),
         }

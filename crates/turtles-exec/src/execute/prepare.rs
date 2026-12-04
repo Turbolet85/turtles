@@ -194,7 +194,10 @@ fn lookup_cached_mutant(
     };
 
     let (shard, key) = session.compute_key(descriptor, reach_graph, discovered_tests)?;
-    let Some(cached_entry) = session.lookup(&shard, &key)? else {
+    let Some(cached_entry) = session
+        .lookup_with_reason(&shard, &key, Some(&descriptor.fingerprint))?
+        .entry
+    else {
         prepared.cache_misses += 1;
         return Ok(CacheLookupState::Miss(Some((shard, key))));
     };

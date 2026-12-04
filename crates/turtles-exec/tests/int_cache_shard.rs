@@ -16,11 +16,12 @@ use opentelemetry_sdk::metrics::{
 };
 use serial_test::file_serial;
 use turtles_exec::{
-    COMPACTION_MIN_LINES, CacheMetrics, CacheShardDescriptor, CancellationToken,
-    DiscoveredBaselineTest, ExcludedTargets, ExecError, IsolatedCommandSpec, MutantDescriptor,
-    MutationTarget, SiblingDependency, TargetKind, TargetWorkspace, VerdictCacheSession,
-    VerdictCacheStore, WorkspaceMember, hash_effective_rustflags_values,
-    hash_normalized_cargo_lock_str, hash_workspace_and_sibling_sources, run_isolated_command,
+    COMPACTION_MIN_LINES, CacheInvalidationReason, CacheMetrics, CacheShardDescriptor,
+    CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExcludedTargets, ExecError,
+    IsolatedCommandSpec, MutantDescriptor, MutationTarget, SiblingDependency, TargetKind,
+    TargetWorkspace, VerdictCacheSession, VerdictCacheStore, WorkspaceMember, discover_workspace,
+    hash_effective_rustflags_values, hash_normalized_cargo_lock_str,
+    hash_workspace_and_sibling_sources, run_isolated_command,
 };
 use turtles_model::{
     CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, CacheKey, CanonicalTestKey, Fingerprint,
@@ -135,6 +136,7 @@ fn create_workspace_with_sibling(ws_root: &Path, sib_root: &Path) -> TargetWorks
                 kind: TargetKind::Lib,
                 rel_path: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             }],
+            extra_target_paths: Vec::new(),
             excluded: ExcludedTargets::default(),
             harness_false_targets: BTreeSet::new(),
         }],
@@ -568,4 +570,637 @@ fn concurrent_multi_thread_and_multi_process_lock_contention_and_compaction_lose
     assert!(!forced.persist_error);
     assert_eq!(forced.lines_after, 126);
     assert_eq!(store.load_shard(&shard).unwrap().entries.len(), 126);
+}
+
+fn write_test_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+}
+
+#[cfg(unix)]
+fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(err) if err.raw_os_error() == Some(1314) => false,
+        Err(err) => panic!("failed to create Windows file symlink: {err}"),
+    }
+}
+
+#[test]
+fn stray_root_files_and_dirs_preserve_cache_keys_across_single_and_virtual_workspaces() {
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let mid1 = MutantId::try_from(1).unwrap();
+    let rf = hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+
+    // 1. Single-crate root-package workspace.
+    let single_dir = tempfile::tempdir().unwrap();
+    let single_root = single_dir.path();
+    write_test_file(
+        &single_root.join("Cargo.toml"),
+        "[package]\nname = \"single_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(
+        &single_root.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    let single_ws = discover_workspace(single_root, &DiscoverOptions::default()).unwrap();
+    let single_desc = MutantDescriptor {
+        mutant_id: mid1,
+        fingerprint: Fingerprint::try_from("c".repeat(64)).unwrap(),
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 1,
+        column: Some(1),
+        end_line: Some(1),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+    };
+    let graph = ReachGraph::from_active_and_hits(&[mid1], BTreeMap::new());
+    let discovered = BTreeMap::new();
+
+    let single_snap_before =
+        hash_workspace_and_sibling_sources(&single_ws, &cache_rel, &out_rel, None).unwrap();
+    let single_sess_before = VerdictCacheSession::open_for_workspace(
+        &single_ws,
+        None,
+        &cache_rel,
+        &out_rel,
+        "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        Vec::new(),
+        rf.clone(),
+        BTreeMap::from([(
+            mid1,
+            CacheShardDescriptor::new("single_ws", "lib", "single_ws"),
+        )]),
+        None,
+    )
+    .unwrap();
+    let single_key_before = single_sess_before
+        .compute_key(&single_desc, &graph, &discovered)
+        .unwrap()
+        .1;
+
+    write_test_file(&single_root.join("debug.log"), "trace line 1\n");
+    write_test_file(&single_root.join("notes.txt"), "scratch note\n");
+    write_test_file(&single_root.join("editor.swp"), "swap bytes\n");
+    write_test_file(&single_root.join(".DS_Store"), "finder\n");
+    write_test_file(&single_root.join(".env.local"), "SECRET_TOKEN=xyz\n");
+    write_test_file(
+        &single_root.join("untracked_dir/nested/dump.bin"),
+        "dump-1\n",
+    );
+
+    let single_snap_after =
+        hash_workspace_and_sibling_sources(&single_ws, &cache_rel, &out_rel, None).unwrap();
+    let single_sess_after = VerdictCacheSession::open_for_workspace(
+        &single_ws,
+        None,
+        &cache_rel,
+        &out_rel,
+        "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        Vec::new(),
+        rf.clone(),
+        BTreeMap::from([(
+            mid1,
+            CacheShardDescriptor::new("single_ws", "lib", "single_ws"),
+        )]),
+        None,
+    )
+    .unwrap();
+    let single_key_after = single_sess_after
+        .compute_key(&single_desc, &graph, &discovered)
+        .unwrap()
+        .1;
+    assert_eq!(
+        single_snap_before.combined_sources_blake3,
+        single_snap_after.combined_sources_blake3
+    );
+    assert_eq!(
+        single_snap_before.category_digests,
+        single_snap_after.category_digests
+    );
+    assert_eq!(single_key_before, single_key_after);
+
+    // 2. Multi-crate virtual workspace.
+    let virtual_dir = tempfile::tempdir().unwrap();
+    let vroot = virtual_dir.path();
+    write_test_file(
+        &vroot.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\nresolver = \"2\"\n",
+    );
+    write_test_file(
+        &vroot.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(
+        &vroot.join("crates/core/src/lib.rs"),
+        "pub fn double(x: i32) -> i32 { x + x }\n",
+    );
+    write_test_file(
+        &vroot.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_crate = { path = \"../core\" }\n",
+    );
+    write_test_file(
+        &vroot.join("crates/app/src/lib.rs"),
+        "pub fn quad(x: i32) -> i32 { core_crate::double(x) * 2 }\n",
+    );
+    let virtual_ws = discover_workspace(vroot, &DiscoverOptions::default()).unwrap();
+    let virtual_desc = MutantDescriptor {
+        file: WorkspaceRelPath::try_from("crates/core/src/lib.rs").unwrap(),
+        ..single_desc
+    };
+
+    let virtual_snap_before =
+        hash_workspace_and_sibling_sources(&virtual_ws, &cache_rel, &out_rel, None).unwrap();
+    let virtual_sess_before = VerdictCacheSession::open_for_workspace(
+        &virtual_ws,
+        None,
+        &cache_rel,
+        &out_rel,
+        "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        Vec::new(),
+        rf.clone(),
+        BTreeMap::from([(
+            mid1,
+            CacheShardDescriptor::new("core_crate", "lib", "core_crate"),
+        )]),
+        None,
+    )
+    .unwrap();
+    let virtual_key_before = virtual_sess_before
+        .compute_key(&virtual_desc, &graph, &discovered)
+        .unwrap()
+        .1;
+
+    write_test_file(&vroot.join("debug.log"), "virtual stray log\n");
+    write_test_file(&vroot.join("notes.txt"), "virtual note\n");
+    write_test_file(&vroot.join("editor.swp"), "swap\n");
+    write_test_file(&vroot.join(".DS_Store"), "finder\n");
+    write_test_file(&vroot.join("scratch_root/sub/blob.bin"), "blob-v1\n");
+
+    let virtual_snap_after =
+        hash_workspace_and_sibling_sources(&virtual_ws, &cache_rel, &out_rel, None).unwrap();
+    let virtual_sess_after = VerdictCacheSession::open_for_workspace(
+        &virtual_ws,
+        None,
+        &cache_rel,
+        &out_rel,
+        "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        Vec::new(),
+        rf,
+        BTreeMap::from([(
+            mid1,
+            CacheShardDescriptor::new("core_crate", "lib", "core_crate"),
+        )]),
+        None,
+    )
+    .unwrap();
+    let virtual_key_after = virtual_sess_after
+        .compute_key(&virtual_desc, &graph, &discovered)
+        .unwrap()
+        .1;
+    assert_eq!(
+        virtual_snap_before.combined_sources_blake3,
+        virtual_snap_after.combined_sources_blake3
+    );
+    assert_eq!(
+        virtual_snap_before.category_digests,
+        virtual_snap_after.category_digests
+    );
+    assert_eq!(virtual_key_before, virtual_key_after);
+}
+
+#[test]
+fn sound_invalidation_covers_all_cargo_inputs_and_records_auditable_reasons() {
+    let parent = tempfile::tempdir().unwrap();
+    let ws_root = parent.path().join("ws");
+    let sib_root = parent.path().join("ext_sib");
+
+    write_test_file(
+        &sib_root.join("Cargo.toml"),
+        "[package]\nname = \"ext_sib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(&sib_root.join("src/lib.rs"), "pub fn s() -> i32 { 1 }\n");
+
+    write_test_file(
+        &ws_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"deps/in_ws_dep\"]\nresolver = \"2\"\n",
+    );
+    write_test_file(
+        &ws_root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"ext_sib\", \"in_ws_dep\"]\n\n[[package]]\nname = \"ext_sib\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"in_ws_dep\"\nversion = \"0.1.0\"\n",
+    );
+    write_test_file(
+        &ws_root.join("deps/in_ws_dep/Cargo.toml"),
+        "[package]\nname = \"in_ws_dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(
+        &ws_root.join("deps/in_ws_dep/src/lib.rs"),
+        "pub fn local() -> i32 { 2 }\n",
+    );
+    write_test_file(
+        &ws_root.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nin_ws_dep = { path = \"../../deps/in_ws_dep\" }\next_sib = { path = \"../../../ext_sib\" }\n",
+    );
+    write_test_file(&ws_root.join("crates/app/build.rs"), "fn main() {}\n");
+    write_test_file(&ws_root.join("crates/app/assets/msg.txt"), "hello-v1\n");
+    write_test_file(&ws_root.join("crates/app/assets/raw.bin"), "bin-v1\n");
+    write_test_file(
+        &ws_root.join("crates/app/src/lib.rs"),
+        "pub const M: &str = include_str!(\"../assets/msg.txt\");\npub const B: &[u8] = include_bytes!(\"../assets/raw.bin\");\npub fn add(a: i32, b: i32) -> i32 { a + b + in_ws_dep::local() + ext_sib::s() }\n",
+    );
+    write_test_file(
+        &ws_root.join("crates/app/tests/int_test.rs"),
+        "#[test] fn t() { assert_eq!(app::add(1, 2), 6); }\n",
+    );
+    write_test_file(&ws_root.join(".cargo/config.toml"), "[build]\njobs = 2\n");
+    write_test_file(
+        &ws_root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.89.0\"\n",
+    );
+
+    let ws = discover_workspace(&ws_root, &DiscoverOptions::default()).unwrap();
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let mid1 = MutantId::try_from(1).unwrap();
+    let t1 = CanonicalTestKey::try_from("app::tests::t1").unwrap();
+    let t2 = CanonicalTestKey::try_from("app::tests::t2").unwrap();
+    let discovered = BTreeMap::from([
+        (
+            t1.clone(),
+            DiscoveredBaselineTest {
+                key: t1.clone(),
+                package_name: "app".to_owned(),
+                executable: PathBuf::from("app-test"),
+                member_dir: ws_root.join("crates/app"),
+                test_name: "tests::t1".to_owned(),
+            },
+        ),
+        (
+            t2.clone(),
+            DiscoveredBaselineTest {
+                key: t2.clone(),
+                package_name: "app".to_owned(),
+                executable: PathBuf::from("app-test"),
+                member_dir: ws_root.join("crates/app"),
+                test_name: "tests::t2".to_owned(),
+            },
+        ),
+    ]);
+    let desc = MutantDescriptor {
+        mutant_id: mid1,
+        fingerprint: Fingerprint::try_from("d".repeat(64)).unwrap(),
+        file: WorkspaceRelPath::try_from("crates/app/src/lib.rs").unwrap(),
+        line: 3,
+        column: Some(1),
+        end_line: Some(3),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+    };
+    let graph1 = ReachGraph::from_active_and_hits(
+        &[mid1],
+        BTreeMap::from([(t1.clone(), BTreeSet::from([mid1]))]),
+    );
+    let graph2 = ReachGraph::from_active_and_hits(
+        &[mid1],
+        BTreeMap::from([
+            (t1.clone(), BTreeSet::from([mid1])),
+            (t2.clone(), BTreeSet::from([mid1])),
+        ]),
+    );
+    let base_rf =
+        hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+
+    let open_session = |rf: CacheKey, build_pkgs: Vec<String>| -> VerdictCacheSession {
+        VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            rf,
+            BTreeMap::from([(mid1, CacheShardDescriptor::new("app", "lib", "app"))]),
+            None,
+        )
+        .unwrap()
+        .with_build_packages(build_pkgs)
+    };
+
+    // Cold miss seeds cache + key-basis.json.
+    let mut sess = open_session(base_rf.clone(), vec!["app".to_owned()]);
+    let (shard, key0) = sess.compute_key(&desc, &graph1, &discovered).unwrap();
+    let cold = sess
+        .lookup_with_reason(&shard, &key0, Some(&desc.fingerprint))
+        .unwrap();
+    assert!(cold.entry.is_none());
+    assert_eq!(cold.invalidation_reason, CacheInvalidationReason::ColdMiss);
+    sess.record_verdict(
+        &shard,
+        &key0,
+        &desc.fingerprint,
+        Verdict::Caught,
+        5,
+        Some(t1.clone()),
+    )
+    .unwrap();
+
+    // Warm hit reports None.
+    let mut warm_sess = open_session(base_rf.clone(), vec!["app".to_owned()]);
+    let (shard, warm_key) = warm_sess.compute_key(&desc, &graph1, &discovered).unwrap();
+    let warm = warm_sess
+        .lookup_with_reason(&shard, &warm_key, Some(&desc.fingerprint))
+        .unwrap();
+    assert!(warm.entry.is_some());
+    assert_eq!(warm.invalidation_reason, CacheInvalidationReason::None);
+
+    let assert_miss_and_seed =
+        |rf: CacheKey, pkgs: Vec<String>, graph: &ReachGraph, expected: CacheInvalidationReason| {
+            let mut s = open_session(rf, pkgs);
+            let (sh, k) = s.compute_key(&desc, graph, &discovered).unwrap();
+            let out = s
+                .lookup_with_reason(&sh, &k, Some(&desc.fingerprint))
+                .unwrap();
+            assert!(
+                out.entry.is_none(),
+                "expected cache miss for {expected:?}, got hit"
+            );
+            assert_eq!(out.invalidation_reason, expected);
+            s.record_verdict(
+                &sh,
+                &k,
+                &desc.fingerprint,
+                Verdict::Caught,
+                5,
+                Some(t1.clone()),
+            )
+            .unwrap();
+        };
+
+    // 1. .rs source edit -> SourceChanged
+    write_test_file(
+        &ws_root.join("crates/app/src/lib.rs"),
+        "pub const M: &str = include_str!(\"../assets/msg.txt\");\npub const B: &[u8] = include_bytes!(\"../assets/raw.bin\");\npub fn add(a: i32, b: i32) -> i32 { a + b + in_ws_dep::local() + ext_sib::s() + 0 }\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::SourceChanged,
+    );
+
+    // 2. Root/member Cargo.toml -> ManifestChanged
+    write_test_file(
+        &ws_root.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"edited\"\n\n[dependencies]\nin_ws_dep = { path = \"../../deps/in_ws_dep\" }\next_sib = { path = \"../../../ext_sib\" }\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::ManifestChanged,
+    );
+
+    // 3. Cargo.lock -> LockfileChanged
+    let lock_now = fs::read_to_string(ws_root.join("Cargo.lock")).unwrap();
+    write_test_file(
+        &ws_root.join("Cargo.lock"),
+        &format!("{lock_now}\n[metadata]\nrev = \"2\"\n"),
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::LockfileChanged,
+    );
+
+    // 4. build.rs -> BuildScriptChanged
+    write_test_file(
+        &ws_root.join("crates/app/build.rs"),
+        "fn main() { let _ = 1; }\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::BuildScriptChanged,
+    );
+
+    // 5. .cargo/config.toml and .cargo/config -> CargoConfigChanged
+    write_test_file(&ws_root.join(".cargo/config.toml"), "[build]\njobs = 4\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::CargoConfigChanged,
+    );
+    write_test_file(&ws_root.join(".cargo/config"), "[build]\njobs = 1\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::CargoConfigChanged,
+    );
+
+    // 6. rust-toolchain.toml and rust-toolchain -> ToolchainChanged
+    write_test_file(
+        &ws_root.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.90.0\"\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::ToolchainChanged,
+    );
+    write_test_file(&ws_root.join("rust-toolchain"), "1.90.0\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::ToolchainChanged,
+    );
+
+    // 7. Member-owned include_str!/include_bytes! assets -> AssetChanged
+    write_test_file(&ws_root.join("crates/app/assets/msg.txt"), "hello-v2\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::AssetChanged,
+    );
+    write_test_file(&ws_root.join("crates/app/assets/raw.bin"), "bin-v2\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::AssetChanged,
+    );
+
+    // 8. Integration test in tests/ and reaching-test set -> ReachingTestsChanged
+    write_test_file(
+        &ws_root.join("crates/app/tests/int_test.rs"),
+        "#[test] fn t() { assert_eq!(app::add(2, 2), 7); }\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph1,
+        CacheInvalidationReason::ReachingTestsChanged,
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph2,
+        CacheInvalidationReason::ReachingTestsChanged,
+    );
+
+    // 9. In-workspace non-member local path dep -> PathDependencyChanged
+    write_test_file(
+        &ws_root.join("deps/in_ws_dep/src/lib.rs"),
+        "pub fn local() -> i32 { 3 }\n",
+    );
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph2,
+        CacheInvalidationReason::PathDependencyChanged,
+    );
+
+    // 10. ../sibling path dep -> PathDependencyChanged
+    write_test_file(&sib_root.join("src/lib.rs"), "pub fn s() -> i32 { 2 }\n");
+    assert_miss_and_seed(
+        base_rf.clone(),
+        vec!["app".to_owned()],
+        &graph2,
+        CacheInvalidationReason::PathDependencyChanged,
+    );
+
+    // 11. RUSTFLAGS -> RustflagsChanged
+    let changed_rf = hash_effective_rustflags_values(
+        "x86_64-unknown-linux-gnu",
+        None,
+        Some("-C debug-assertions=yes"),
+        None,
+        None,
+    );
+    assert_miss_and_seed(
+        changed_rf.clone(),
+        vec!["app".to_owned()],
+        &graph2,
+        CacheInvalidationReason::RustflagsChanged,
+    );
+
+    // 12. Build-packages scope change -> ScopeChanged
+    assert_miss_and_seed(
+        changed_rf,
+        Vec::new(),
+        &graph2,
+        CacheInvalidationReason::ScopeChanged,
+    );
+}
+
+#[test]
+fn escaping_symlinks_at_root_and_in_stray_dirs_fail_closed() {
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    write_test_file(&secret, "top-secret");
+
+    assert!(WorkspaceRelPath::try_from("../outside").is_err());
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+
+    let mut expected_rejects = 0u64;
+    for link_rel in [
+        "root_escape.txt",
+        ".cargo/config.toml",
+        "stray_clutter/nested/escape.txt",
+    ] {
+        let ws_dir = tempfile::tempdir().unwrap();
+        let sib_dir = tempfile::tempdir().unwrap();
+        let ws = create_workspace_with_sibling(ws_dir.path(), sib_dir.path());
+        let link_path = ws_dir.path().join(link_rel);
+        if let Some(parent) = link_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        if !try_create_file_symlink(&secret, &link_path) {
+            continue;
+        }
+        let err = hash_workspace_and_sibling_sources(&ws, &cache_rel, &out_rel, Some(&metrics))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                ))
+            ),
+            "expected SymlinkDetected for {link_rel}, got {err:?}"
+        );
+        expected_rejects += 1;
+        assert_eq!(
+            counter_sum(&reader, "storage.confinement.rejected_total"),
+            expected_rejects
+        );
+    }
+
+    // Symlinked key-basis.json inside cache_dir fails closed on session open.
+    let basis_ws_dir = tempfile::tempdir().unwrap();
+    let basis_sib_dir = tempfile::tempdir().unwrap();
+    let basis_ws = create_workspace_with_sibling(basis_ws_dir.path(), basis_sib_dir.path());
+    fs::create_dir_all(basis_ws_dir.path().join(".turtles/cache/v1")).unwrap();
+    let basis_link = basis_ws_dir.path().join(".turtles/cache/key-basis.json");
+    if try_create_file_symlink(&secret, &basis_link) {
+        let err = VerdictCacheSession::open_for_workspace(
+            &basis_ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None),
+            BTreeMap::new(),
+            Some(metrics),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        expected_rejects += 1;
+        assert_eq!(
+            counter_sum(&reader, "storage.confinement.rejected_total"),
+            expected_rejects
+        );
+    }
 }

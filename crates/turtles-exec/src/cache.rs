@@ -13,23 +13,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
+use serde_json::{Map as JsonMap, Value as JsonValue};
 use tempfile::NamedTempFile;
-use tracing::{info, info_span, warn};
+use tracing::{debug, info, info_span, warn};
 use turtles_model::{
     CACHE_ENTRY_SCHEMA_VERSION, CacheCorruptError, CacheEntry, CacheKey, CanonicalTestKey,
-    DEFAULT_CACHE_DIR, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, Fingerprint, FramedHasher,
-    MAX_CACHE_SHARD_BYTES, MAX_REACH_FILE_BYTES, MutantId, PathContainmentError, ReachGraph,
-    ReadBoundedError, Rfc3339Utc, SchemaError, TurtlesError, Verdict, WorkspaceRelPath,
-    create_confined_dir_all, is_symlink_or_reparse, open_confined_append, open_confined_lock_file,
-    open_confined_readonly, read_bounded, read_bounded_utf8, sanitize_diagnostic_fragment,
-    scrub_host_path, validate_confined_dir_root,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, Fingerprint, FramedHasher, MAX_CACHE_SHARD_BYTES,
+    MAX_CONFIG_BYTES, MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId, PathContainmentError,
+    ReachGraph, ReadBoundedError, Rfc3339Utc, SchemaError, TurtlesError, Verdict, WorkspaceRelPath,
+    create_confined_dir_all, exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_append,
+    open_confined_lock_file, open_confined_readonly, read_bounded, read_bounded_utf8,
+    sanitize_diagnostic_fragment,
 };
 
 use crate::baseline::DiscoveredBaselineTest;
+use crate::cache_inputs::{SourceCategoryDigests, collect_workspace_source_snapshot};
 use crate::execute::MutantDescriptor;
 use crate::ipc::{CARGO_ENCODED_RUSTFLAGS_ENV, RUSTFLAGS_ENV, hash_rustflags_pair};
 use crate::process::{IsolatedCommandSpec, run_isolated_command};
-use crate::scratch::{DEFAULT_MAX_DIR_DEPTH, RUNTIME_CRATE_NAME};
+use crate::scratch::RUNTIME_CRATE_NAME;
 use crate::workspace::{TargetKind, TargetWorkspace};
 use crate::{CancellationToken, ExecError, os_type_label};
 
@@ -45,7 +47,9 @@ pub const COMPACTION_BLOAT_FACTOR: usize = 2;
 /// Cargo build-level rustflags environment variable included in conservative cache keys.
 pub const CARGO_BUILD_RUSTFLAGS_ENV: &str = "CARGO_BUILD_RUSTFLAGS";
 
-const DEFAULT_OUTPUT_ALT_REL: &str = ".turtles/output";
+const KEY_BASIS_SCHEMA_VERSION: u32 = 1;
+const KEY_BASIS_REL: &str = "key-basis.json";
+const KEY_BASIS_LOCK_REL: &str = "key-basis.lock";
 const RUSTC_VERSION_TIMEOUT_SECS: u64 = 30;
 const RUSTC_VERSION_MAX_BYTES: usize = 64 * 1024;
 
@@ -616,6 +620,7 @@ pub struct WorkspaceSourceSnapshot {
     pub combined_sources_blake3: CacheKey,
     pub workspace_file_hashes: BTreeMap<String, CacheKey>,
     pub sibling_file_hashes: BTreeMap<String, CacheKey>,
+    pub category_digests: SourceCategoryDigests,
 }
 
 impl WorkspaceSourceSnapshot {
@@ -624,203 +629,71 @@ impl WorkspaceSourceSnapshot {
     }
 }
 
-fn should_skip_workspace_dir(
-    child_rel: &str,
-    name: &str,
-    parent_rel: &str,
-    cache_dir: &WorkspaceRelPath,
-    output_dir: &WorkspaceRelPath,
-) -> bool {
-    (parent_rel.is_empty() && name == "target")
-        || name == ".git"
-        || child_rel == cache_dir.as_str()
-        || child_rel == DEFAULT_CACHE_DIR
-        || child_rel == output_dir.as_str()
-        || child_rel == DEFAULT_OUTPUT_DIR
-        || child_rel == DEFAULT_OUTPUT_ALT_REL
+/// Closed, low-cardinality auditable verdict cache invalidation reason emitted on
+/// `cache.lookup` spans and debug events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CacheInvalidationReason {
+    None,
+    ColdMiss,
+    VersionChanged,
+    ToolchainChanged,
+    CargoConfigChanged,
+    RustflagsChanged,
+    BuildConfigChanged,
+    ScopeChanged,
+    LockfileChanged,
+    ManifestChanged,
+    BuildScriptChanged,
+    PathDependencyChanged,
+    AssetChanged,
+    SourceChanged,
+    ReachingTestsChanged,
+    CorruptShardFallback,
+    KeyChanged,
 }
 
-fn hash_confined_file(root: &Path, rel: &WorkspaceRelPath) -> Result<CacheKey, ExecError> {
-    let mut file = match open_confined_readonly(root, rel) {
-        Ok(file) => file,
-        Err(err) => return Err(ExecError::Model(TurtlesError::PathContainment(err))),
-    };
-    let bytes = match read_bounded(&mut file, MAX_CACHE_SHARD_BYTES) {
-        Ok(bytes) => bytes,
-        Err(ReadBoundedError::LimitExceeded { .. } | ReadBoundedError::InvalidUtf8) => {
-            return Err(ExecError::ScratchIo {
-                path: rel.as_str().to_owned(),
-                kind: io::ErrorKind::InvalidData,
-            });
-        }
-        Err(ReadBoundedError::Io { kind }) => {
-            return Err(ExecError::ScratchIo {
-                path: rel.as_str().to_owned(),
-                kind,
-            });
-        }
-    };
-    drop(file);
-    let mut hasher = FramedHasher::new("turtles:source-file:v1");
-    hasher.update_str(rel.as_str()).update_bytes(&bytes);
-    Ok(hasher.finalize_cache_key())
-}
-
-fn walk_and_hash_tree(
-    root: &Path,
-    skip_workspace_outputs: Option<(&WorkspaceRelPath, &WorkspaceRelPath)>,
-    metrics: Option<&CacheMetrics>,
-) -> Result<BTreeMap<String, CacheKey>, ExecError> {
-    if let Err(err) = validate_confined_dir_root(root) {
-        if let Some(m) = metrics {
-            m.record_confinement_rejected("workspace_source");
-        }
-        return Err(ExecError::Model(TurtlesError::PathContainment(err)));
-    }
-
-    let mut file_hashes = BTreeMap::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-
-    while let Some((dir, rel)) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) => {
-                return Err(ExecError::ScratchIo {
-                    path: scrub_host_path(&dir, root),
-                    kind: err.kind(),
-                });
-            }
-        };
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    return Err(ExecError::ScratchIo {
-                        path: scrub_host_path(&dir, root),
-                        kind: err.kind(),
-                    });
-                }
-            };
-            let os_name = entry.file_name();
-            let Some(name) = os_name.to_str().map(str::to_owned) else {
-                if let Some(m) = metrics {
-                    m.record_confinement_rejected("workspace_source");
-                }
-                return Err(ExecError::Model(TurtlesError::PathContainment(
-                    PathContainmentError::InvalidRelativePath {
-                        reason: "non-UTF-8 path entry rejected during source hashing".to_owned(),
-                    },
-                )));
-            };
-
-            let full = dir.join(&name);
-            let meta = match fs::symlink_metadata(&full) {
-                Ok(meta) => meta,
-                Err(err) => {
-                    return Err(ExecError::ScratchIo {
-                        path: scrub_host_path(&full, root),
-                        kind: err.kind(),
-                    });
-                }
-            };
-
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-
-            if is_symlink_or_reparse(&meta) {
-                if let Some(m) = metrics {
-                    m.record_confinement_rejected("workspace_source");
-                }
-                let scrubbed = clean_diag(&child_rel);
-                warn!(
-                    path = %scrubbed,
-                    artifact = "workspace_source",
-                    reason = "symlink or reparse point rejected during cache source hashing",
-                    "verdict cache source hashing rejected symlink"
-                );
-                return Err(ExecError::Model(TurtlesError::PathContainment(
-                    PathContainmentError::SymlinkDetected { path: scrubbed },
-                )));
-            }
-
-            if meta.file_type().is_dir() {
-                let excluded = match skip_workspace_outputs {
-                    Some((cache_dir, output_dir)) => {
-                        should_skip_workspace_dir(&child_rel, &name, &rel, cache_dir, output_dir)
-                    }
-                    None => (rel.is_empty() && name == "target") || name == ".git",
-                };
-                if excluded {
-                    continue;
-                }
-                let depth = child_rel.split('/').count();
-                if depth > DEFAULT_MAX_DIR_DEPTH {
-                    return Err(ExecError::Model(TurtlesError::PathContainment(
-                        PathContainmentError::InvalidRelativePath {
-                            reason: format!(
-                                "source directory depth exceeded {DEFAULT_MAX_DIR_DEPTH}"
-                            ),
-                        },
-                    )));
-                }
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let rel_path = match WorkspaceRelPath::try_from(child_rel.as_str()) {
-                    Ok(rel_path) => rel_path,
-                    Err(err) => return Err(ExecError::Model(TurtlesError::PathContainment(err))),
-                };
-                let digest = hash_confined_file(root, &rel_path)?;
-                file_hashes.insert(rel_path.as_str().to_owned(), digest);
-            }
+impl CacheInvalidationReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ColdMiss => "cold_miss",
+            Self::VersionChanged => "version_changed",
+            Self::ToolchainChanged => "toolchain_changed",
+            Self::CargoConfigChanged => "cargo_config_changed",
+            Self::RustflagsChanged => "rustflags_changed",
+            Self::BuildConfigChanged => "build_config_changed",
+            Self::ScopeChanged => "scope_changed",
+            Self::LockfileChanged => "lockfile_changed",
+            Self::ManifestChanged => "manifest_changed",
+            Self::BuildScriptChanged => "build_script_changed",
+            Self::PathDependencyChanged => "path_dependency_changed",
+            Self::AssetChanged => "asset_changed",
+            Self::SourceChanged => "source_changed",
+            Self::ReachingTestsChanged => "reaching_tests_changed",
+            Self::CorruptShardFallback => "corrupt_shard_fallback",
+            Self::KeyChanged => "key_changed",
         }
     }
-
-    Ok(file_hashes)
 }
 
-/// Walks `workspace.root` and every transitive `../sibling` path dependency root once,
-/// rejecting any symlink or reparse point fail-closed without calling `Path::canonicalize()`,
-/// skipping `target/`, `.git/`, `cache_dir` (+ `.turtles/cache`), and `output_dir` (+ `.turtles/output`),
-/// and returning normalized POSIX-sorted file digests plus their combined length-framed BLAKE3 digest.
+/// Outcome of a single verdict cache lookup carrying the optional cached entry
+/// and the closed low-cardinality [`CacheInvalidationReason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheLookupOutcome {
+    pub entry: Option<CacheEntry>,
+    pub invalidation_reason: CacheInvalidationReason,
+}
+
+/// Walks `workspace.root` and every transitive `../sibling` path dependency root once
+/// with dependency-aware, stray-file-immune input discovery and bounded no-follow
+/// symlink confinement (zero `Path::canonicalize()`, zero `git` binary).
 pub fn hash_workspace_and_sibling_sources(
     workspace: &TargetWorkspace,
     cache_dir: &WorkspaceRelPath,
     output_dir: &WorkspaceRelPath,
     metrics: Option<&CacheMetrics>,
 ) -> Result<WorkspaceSourceSnapshot, ExecError> {
-    let workspace_file_hashes =
-        walk_and_hash_tree(&workspace.root, Some((cache_dir, output_dir)), metrics)?;
-
-    let mut sibling_file_hashes = BTreeMap::new();
-    let mut sorted_siblings: Vec<&crate::SiblingDependency> = workspace.siblings.iter().collect();
-    sorted_siblings.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.name.cmp(&b.name)));
-
-    for sibling in sorted_siblings {
-        let hashes = walk_and_hash_tree(&sibling.source_root, None, metrics)?;
-        for (rel, digest) in hashes {
-            sibling_file_hashes.insert(format!("{}/{rel}", sibling.slug), digest);
-        }
-    }
-
-    let mut combined = FramedHasher::new("turtles:workspace-and-siblings:v1");
-    combined.update_u64(workspace_file_hashes.len() as u64);
-    for (rel, digest) in &workspace_file_hashes {
-        combined.update_str(rel).update_str(digest.as_str());
-    }
-    combined.update_u64(sibling_file_hashes.len() as u64);
-    for (rel, digest) in &sibling_file_hashes {
-        combined.update_str(rel).update_str(digest.as_str());
-    }
-
-    Ok(WorkspaceSourceSnapshot {
-        combined_sources_blake3: combined.finalize_cache_key(),
-        workspace_file_hashes,
-        sibling_file_hashes,
-    })
+    collect_workspace_source_snapshot(workspace, cache_dir, output_dir, metrics)
 }
 
 /// Computes the length-framed BLAKE3 digest of all reaching tests for `mutant_id`
@@ -1397,6 +1270,390 @@ impl VerdictCacheStore {
             }
         }
     }
+
+    fn load_key_basis(&self) -> Result<Option<CacheKeyBasis>, ExecError> {
+        let lock_rel = WorkspaceRelPath::try_from(KEY_BASIS_LOCK_REL)
+            .expect("key-basis.lock is a valid WorkspaceRelPath");
+        let basis_rel = WorkspaceRelPath::try_from(KEY_BASIS_REL)
+            .expect("key-basis.json is a valid WorkspaceRelPath");
+
+        let lock_file = match open_confined_lock_file(&self.cache_root, &lock_rel) {
+            Ok(file) => file,
+            Err(err) => {
+                if let Some(m) = &self.metrics {
+                    m.record_confinement_rejected("cache_lock");
+                }
+                return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+            }
+        };
+        if let Err(err) = lock_file.lock_shared() {
+            return Err(ExecError::ScratchIo {
+                path: lock_rel.as_str().to_owned(),
+                kind: err.kind(),
+            });
+        }
+
+        let mut file = match open_confined_readonly(&self.cache_root, &basis_rel) {
+            Ok(file) => file,
+            Err(PathContainmentError::NotFound { .. }) => {
+                let _ = lock_file.unlock();
+                return Ok(None);
+            }
+            Err(err) => {
+                let _ = lock_file.unlock();
+                if let Some(m) = &self.metrics {
+                    m.record_confinement_rejected("cache_key_basis");
+                }
+                warn!(
+                    path = %basis_rel,
+                    artifact = "cache_key_basis",
+                    reason = %clean_diag(&err.to_string()),
+                    "verdict cache key-basis failed confinement validation"
+                );
+                return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+            }
+        };
+
+        let read_res = read_bounded(&mut file, MAX_CONFIG_BYTES);
+        // Drop read handle immediately before releasing lock (Windows handle rule).
+        drop(file);
+        let _ = lock_file.unlock();
+        drop(lock_file);
+
+        let bytes = match read_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warn!(
+                    path = %basis_rel,
+                    artifact = "cache_key_basis",
+                    reason = %clean_diag(&err.to_string()),
+                    "discarding unreadable verdict cache key-basis metadata"
+                );
+                return Ok(None);
+            }
+        };
+
+        match CacheKeyBasis::from_json_bytes(&bytes) {
+            Ok(basis) => Ok(Some(basis)),
+            Err(reason) => {
+                if reason == "depth_limit"
+                    && let Some(m) = &self.metrics
+                {
+                    m.record_json_depth_limit_rejected("cache_key_basis");
+                }
+                warn!(
+                    path = %basis_rel,
+                    artifact = "cache_key_basis",
+                    reason,
+                    "discarding corrupt verdict cache key-basis metadata"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn persist_key_basis(&self, basis: &CacheKeyBasis) -> Result<(), ExecError> {
+        let payload = basis.to_json_bytes()?;
+        let lock_rel = WorkspaceRelPath::try_from(KEY_BASIS_LOCK_REL)
+            .expect("key-basis.lock is a valid WorkspaceRelPath");
+        let basis_rel = WorkspaceRelPath::try_from(KEY_BASIS_REL)
+            .expect("key-basis.json is a valid WorkspaceRelPath");
+        let basis_abs = basis_rel.to_confined_path(&self.cache_root);
+
+        let lock_file = match open_confined_lock_file(&self.cache_root, &lock_rel) {
+            Ok(file) => file,
+            Err(err) => {
+                if let Some(m) = &self.metrics {
+                    m.record_confinement_rejected("cache_lock");
+                }
+                return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+            }
+        };
+        if let Err(err) = lock_file.lock() {
+            return Err(ExecError::ScratchIo {
+                path: lock_rel.as_str().to_owned(),
+                kind: err.kind(),
+            });
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&basis_abs)
+            && is_symlink_or_reparse(&meta)
+        {
+            let _ = lock_file.unlock();
+            if let Some(m) = &self.metrics {
+                m.record_confinement_rejected("cache_key_basis");
+            }
+            return Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected {
+                    path: KEY_BASIS_REL.to_owned(),
+                },
+            )));
+        }
+
+        let write_res = write_and_persist_bytes(&self.cache_root, &basis_abs, &payload);
+        let _ = lock_file.unlock();
+        drop(lock_file);
+
+        if let Err(err) = write_res {
+            if let Some(m) = &self.metrics {
+                m.record_atomic_persist_error("cache_key_basis", "key_basis_persist_failed");
+            }
+            warn!(
+                path = %basis_rel,
+                artifact = "cache_key_basis",
+                reason = %clean_diag(&err.to_string()),
+                "failed to persist advisory cache key-basis metadata"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn write_and_persist_bytes(dir: &Path, dest: &Path, payload: &[u8]) -> io::Result<()> {
+    let mut temp = NamedTempFile::new_in(dir)?;
+    temp.as_file_mut().write_all(payload)?;
+    temp.as_file_mut().flush()?;
+    temp.as_file_mut().sync_all()?;
+    // Explicitly close the temp file handle before atomic replacement (Windows requirement).
+    let temp_path = temp.into_temp_path();
+    temp_path.persist(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKeyBasis {
+    schema_version: u32,
+    cache_format_version: u32,
+    turtles_version: String,
+    rustc_version_blake3: CacheKey,
+    toolchain_files_blake3: CacheKey,
+    cargo_config_blake3: CacheKey,
+    encoded_rustflags_blake3: CacheKey,
+    build_config_blake3: CacheKey,
+    build_packages_blake3: CacheKey,
+    cargo_lock_blake3: CacheKey,
+    manifests_blake3: CacheKey,
+    build_scripts_blake3: CacheKey,
+    path_deps_blake3: CacheKey,
+    assets_blake3: CacheKey,
+    test_sources_blake3: CacheKey,
+    rust_sources_blake3: CacheKey,
+    combined_sources_blake3: CacheKey,
+}
+
+impl CacheKeyBasis {
+    fn from_env(env: &CacheKeyEnvironment) -> Self {
+        let mut rustc_hasher = FramedHasher::new("turtles:basis-rustc:v1");
+        rustc_hasher
+            .update_str(&env.rustc_version_verbose)
+            .update_str(&env.target_triple);
+
+        let mut features = env.sorted_cargo_features.clone();
+        features.sort();
+        let mut build_cfg_hasher = FramedHasher::new("turtles:basis-build-config:v1");
+        build_cfg_hasher
+            .update_str(&env.cargo_profile)
+            .update_u64(features.len() as u64);
+        for feature in &features {
+            build_cfg_hasher.update_str(feature);
+        }
+
+        let build_pkgs: BTreeSet<&str> = env.build_packages.iter().map(String::as_str).collect();
+        let mut scope_hasher = FramedHasher::new("turtles:basis-scope:v1");
+        scope_hasher.update_u64(build_pkgs.len() as u64);
+        for pkg in build_pkgs {
+            scope_hasher.update_str(pkg);
+        }
+
+        let cats = &env.source_snapshot.category_digests;
+        Self {
+            schema_version: KEY_BASIS_SCHEMA_VERSION,
+            cache_format_version: env.cache_format_version,
+            turtles_version: env.turtles_version.clone(),
+            rustc_version_blake3: rustc_hasher.finalize_cache_key(),
+            toolchain_files_blake3: cats.toolchain_files_blake3.clone(),
+            cargo_config_blake3: cats.cargo_config_blake3.clone(),
+            encoded_rustflags_blake3: env.encoded_rustflags_blake3.clone(),
+            build_config_blake3: build_cfg_hasher.finalize_cache_key(),
+            build_packages_blake3: scope_hasher.finalize_cache_key(),
+            cargo_lock_blake3: env.cargo_lock_blake3.clone(),
+            manifests_blake3: cats.manifests_blake3.clone(),
+            build_scripts_blake3: cats.build_scripts_blake3.clone(),
+            path_deps_blake3: cats.path_deps_blake3.clone(),
+            assets_blake3: cats.assets_blake3.clone(),
+            test_sources_blake3: cats.test_sources_blake3.clone(),
+            rust_sources_blake3: cats.rust_sources_blake3.clone(),
+            combined_sources_blake3: env.source_snapshot.combined_sources_blake3.clone(),
+        }
+    }
+
+    fn classify_diff(&self, prior: &Self) -> Option<CacheInvalidationReason> {
+        if self.cache_format_version != prior.cache_format_version
+            || self.turtles_version != prior.turtles_version
+        {
+            return Some(CacheInvalidationReason::VersionChanged);
+        }
+        if self.rustc_version_blake3 != prior.rustc_version_blake3
+            || self.toolchain_files_blake3 != prior.toolchain_files_blake3
+        {
+            return Some(CacheInvalidationReason::ToolchainChanged);
+        }
+        if self.cargo_config_blake3 != prior.cargo_config_blake3 {
+            return Some(CacheInvalidationReason::CargoConfigChanged);
+        }
+        if self.encoded_rustflags_blake3 != prior.encoded_rustflags_blake3 {
+            return Some(CacheInvalidationReason::RustflagsChanged);
+        }
+        if self.build_config_blake3 != prior.build_config_blake3 {
+            return Some(CacheInvalidationReason::BuildConfigChanged);
+        }
+        if self.build_packages_blake3 != prior.build_packages_blake3 {
+            return Some(CacheInvalidationReason::ScopeChanged);
+        }
+        if self.cargo_lock_blake3 != prior.cargo_lock_blake3 {
+            return Some(CacheInvalidationReason::LockfileChanged);
+        }
+        if self.manifests_blake3 != prior.manifests_blake3 {
+            return Some(CacheInvalidationReason::ManifestChanged);
+        }
+        if self.build_scripts_blake3 != prior.build_scripts_blake3 {
+            return Some(CacheInvalidationReason::BuildScriptChanged);
+        }
+        if self.path_deps_blake3 != prior.path_deps_blake3 {
+            return Some(CacheInvalidationReason::PathDependencyChanged);
+        }
+        if self.assets_blake3 != prior.assets_blake3 {
+            return Some(CacheInvalidationReason::AssetChanged);
+        }
+        if self.rust_sources_blake3 != prior.rust_sources_blake3 {
+            return Some(CacheInvalidationReason::SourceChanged);
+        }
+        if self.test_sources_blake3 != prior.test_sources_blake3 {
+            return Some(CacheInvalidationReason::ReachingTestsChanged);
+        }
+        if self.combined_sources_blake3 != prior.combined_sources_blake3 {
+            return Some(CacheInvalidationReason::SourceChanged);
+        }
+        None
+    }
+
+    fn to_json_bytes(&self) -> Result<Vec<u8>, ExecError> {
+        let mut map = JsonMap::new();
+        map.insert(
+            "schema_version".to_owned(),
+            JsonValue::from(self.schema_version),
+        );
+        map.insert(
+            "cache_format_version".to_owned(),
+            JsonValue::from(self.cache_format_version),
+        );
+        map.insert(
+            "turtles_version".to_owned(),
+            JsonValue::String(self.turtles_version.clone()),
+        );
+        for (name, key) in [
+            ("rustc_version_blake3", &self.rustc_version_blake3),
+            ("toolchain_files_blake3", &self.toolchain_files_blake3),
+            ("cargo_config_blake3", &self.cargo_config_blake3),
+            ("encoded_rustflags_blake3", &self.encoded_rustflags_blake3),
+            ("build_config_blake3", &self.build_config_blake3),
+            ("build_packages_blake3", &self.build_packages_blake3),
+            ("cargo_lock_blake3", &self.cargo_lock_blake3),
+            ("manifests_blake3", &self.manifests_blake3),
+            ("build_scripts_blake3", &self.build_scripts_blake3),
+            ("path_deps_blake3", &self.path_deps_blake3),
+            ("assets_blake3", &self.assets_blake3),
+            ("test_sources_blake3", &self.test_sources_blake3),
+            ("rust_sources_blake3", &self.rust_sources_blake3),
+            ("combined_sources_blake3", &self.combined_sources_blake3),
+        ] {
+            map.insert(name.to_owned(), JsonValue::String(key.as_str().to_owned()));
+        }
+        let mut bytes = serde_json::to_vec(&JsonValue::Object(map)).map_err(|err| {
+            ExecError::Model(TurtlesError::Schema(SchemaError::ParseFailed {
+                detail: err.to_string(),
+            }))
+        })?;
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+
+    fn from_json_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err("oversized");
+        }
+        if exceeds_json_depth_limit(bytes, MAX_JSON_NESTING_DEPTH) {
+            return Err("depth_limit");
+        }
+        let value: JsonValue = serde_json::from_slice(bytes).map_err(|_| "invalid_json")?;
+        let JsonValue::Object(mut map) = value else {
+            return Err("not_object");
+        };
+
+        let schema_version = take_u32(&mut map, "schema_version")?;
+        if schema_version != KEY_BASIS_SCHEMA_VERSION {
+            return Err("unsupported_schema_version");
+        }
+        let cache_format_version = take_u32(&mut map, "cache_format_version")?;
+        let turtles_version = take_non_empty_string(&mut map, "turtles_version")?;
+
+        let basis = Self {
+            schema_version,
+            cache_format_version,
+            turtles_version,
+            rustc_version_blake3: take_cache_key(&mut map, "rustc_version_blake3")?,
+            toolchain_files_blake3: take_cache_key(&mut map, "toolchain_files_blake3")?,
+            cargo_config_blake3: take_cache_key(&mut map, "cargo_config_blake3")?,
+            encoded_rustflags_blake3: take_cache_key(&mut map, "encoded_rustflags_blake3")?,
+            build_config_blake3: take_cache_key(&mut map, "build_config_blake3")?,
+            build_packages_blake3: take_cache_key(&mut map, "build_packages_blake3")?,
+            cargo_lock_blake3: take_cache_key(&mut map, "cargo_lock_blake3")?,
+            manifests_blake3: take_cache_key(&mut map, "manifests_blake3")?,
+            build_scripts_blake3: take_cache_key(&mut map, "build_scripts_blake3")?,
+            path_deps_blake3: take_cache_key(&mut map, "path_deps_blake3")?,
+            assets_blake3: take_cache_key(&mut map, "assets_blake3")?,
+            test_sources_blake3: take_cache_key(&mut map, "test_sources_blake3")?,
+            rust_sources_blake3: take_cache_key(&mut map, "rust_sources_blake3")?,
+            combined_sources_blake3: take_cache_key(&mut map, "combined_sources_blake3")?,
+        };
+        if !map.is_empty() {
+            return Err("unknown_field");
+        }
+        Ok(basis)
+    }
+}
+
+fn take_u32(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<u32, &'static str> {
+    let raw = map
+        .remove(key)
+        .and_then(|v| v.as_u64())
+        .ok_or("invalid_field")?;
+    u32::try_from(raw).map_err(|_| "invalid_field")
+}
+
+fn take_non_empty_string(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<String, &'static str> {
+    let s = map
+        .remove(key)
+        .and_then(|v| match v {
+            JsonValue::String(s) => Some(s),
+            _ => None,
+        })
+        .ok_or("invalid_field")?;
+    if s.is_empty() {
+        return Err("invalid_field");
+    }
+    Ok(s)
+}
+
+fn take_cache_key(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<CacheKey, &'static str> {
+    let s = take_non_empty_string(map, key)?;
+    CacheKey::try_from(s).map_err(|_| "invalid_field")
 }
 
 fn write_line_and_len(file: &mut fs::File, json_line: &str) -> io::Result<u64> {
@@ -1588,6 +1845,9 @@ fn current_utc_rfc3339() -> Rfc3339Utc {
 pub struct VerdictCacheSession {
     store: VerdictCacheStore,
     env: CacheKeyEnvironment,
+    current_basis: CacheKeyBasis,
+    prior_basis: Option<CacheKeyBasis>,
+    basis_persisted: bool,
     mutant_shards: BTreeMap<MutantId, CacheShardDescriptor>,
     loaded_shards: BTreeMap<String, ShardSnapshot>,
 }
@@ -1611,6 +1871,7 @@ impl VerdictCacheSession {
         metrics: Option<CacheMetrics>,
     ) -> Result<Self, ExecError> {
         let store = VerdictCacheStore::open(&workspace.root, cache_dir, metrics.clone())?;
+        let prior_basis = store.load_key_basis()?;
         let cargo_lock_blake3 = hash_normalized_cargo_lock(workspace, scratch_workspace_root)?;
         let source_snapshot =
             hash_workspace_and_sibling_sources(workspace, cache_dir, output_dir, metrics.as_ref())?;
@@ -1637,10 +1898,14 @@ impl VerdictCacheSession {
             member_dir_prefixes,
             build_packages: Vec::new(),
         };
+        let current_basis = CacheKeyBasis::from_env(&env);
 
         Ok(Self {
             store,
             env,
+            current_basis,
+            prior_basis,
+            basis_persisted: false,
             mutant_shards,
             loaded_shards: BTreeMap::new(),
         })
@@ -1651,6 +1916,7 @@ impl VerdictCacheSession {
     pub fn with_build_packages(mut self, packages: Vec<String>) -> Self {
         let canonical: BTreeSet<String> = packages.into_iter().collect();
         self.env.build_packages = canonical.into_iter().collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
         self
     }
 
@@ -1659,9 +1925,14 @@ impl VerdictCacheSession {
         env: CacheKeyEnvironment,
         mutant_shards: BTreeMap<MutantId, CacheShardDescriptor>,
     ) -> Self {
+        let prior_basis = store.load_key_basis().unwrap_or(None);
+        let current_basis = CacheKeyBasis::from_env(&env);
         Self {
             store,
             env,
+            current_basis,
+            prior_basis,
+            basis_persisted: false,
             mutant_shards,
             loaded_shards: BTreeMap::new(),
         }
@@ -1735,13 +2006,43 @@ impl VerdictCacheSession {
         Ok((shard, key))
     }
 
+    fn classify_miss_reason(
+        &self,
+        stem: &str,
+        fingerprint: Option<&Fingerprint>,
+    ) -> CacheInvalidationReason {
+        let shard_snap = self.loaded_shards.get(stem);
+        if shard_snap.is_some_and(|snap| snap.corrupt_lines > 0) {
+            return CacheInvalidationReason::CorruptShardFallback;
+        }
+        if let Some(prior) = &self.prior_basis
+            && let Some(reason) = self.current_basis.classify_diff(prior)
+        {
+            return reason;
+        }
+        if let Some(snap) = shard_snap {
+            if fingerprint
+                .is_some_and(|fp| snap.entries.values().any(|entry| &entry.fingerprint == fp))
+            {
+                return CacheInvalidationReason::ReachingTestsChanged;
+            }
+            if !snap.entries.is_empty() {
+                return CacheInvalidationReason::KeyChanged;
+            }
+        }
+        CacheInvalidationReason::ColdMiss
+    }
+
     /// Queries the shard for `cache_key`, loading the shard once per session under
-    /// shared `.lock` and recording `turtles.cache.verdicts_total{result="hit"|"miss"}`.
-    pub fn lookup(
+    /// shared `.lock`, classifying the closed low-cardinality [`CacheInvalidationReason`],
+    /// emitting it on both the `cache.lookup` span and a `tracing::debug!` event, and
+    /// recording `turtles.cache.verdicts_total{result="hit"|"miss"}`.
+    pub fn lookup_with_reason(
         &mut self,
         shard: &CacheShardDescriptor,
         cache_key: &CacheKey,
-    ) -> Result<Option<CacheEntry>, ExecError> {
+        fingerprint: Option<&Fingerprint>,
+    ) -> Result<CacheLookupOutcome, ExecError> {
         let stem = shard.shard_stem();
         if !self.loaded_shards.contains_key(&stem) {
             let loaded = self.store.load_shard(shard)?;
@@ -1755,6 +2056,11 @@ impl VerdictCacheSession {
             .cloned();
 
         let hit = found.is_some();
+        let invalidation_reason = if hit {
+            CacheInvalidationReason::None
+        } else {
+            self.classify_miss_reason(&stem, fingerprint)
+        };
         let shard_rel = shard.shard_rel_path();
         let _span = info_span!(
             "cache.lookup",
@@ -1763,15 +2069,37 @@ impl VerdictCacheSession {
             path = %shard_rel,
             cache_key = %cache_key,
             cache_hit = hit,
+            invalidation_reason = invalidation_reason.as_str(),
             schema_version = u64::from(CACHE_ENTRY_SCHEMA_VERSION),
         )
         .entered();
+        debug!(
+            path = %shard_rel,
+            cache_key = %cache_key,
+            cache_hit = hit,
+            invalidation_reason = invalidation_reason.as_str(),
+            "verdict cache lookup completed"
+        );
 
         if let Some(m) = self.store.metrics() {
             m.record_lookup(hit);
         }
 
-        Ok(found)
+        Ok(CacheLookupOutcome {
+            entry: found,
+            invalidation_reason,
+        })
+    }
+
+    /// Queries the shard for `cache_key`, loading the shard once per session under
+    /// shared `.lock` and recording `turtles.cache.verdicts_total{result="hit"|"miss"}`.
+    pub fn lookup(
+        &mut self,
+        shard: &CacheShardDescriptor,
+        cache_key: &CacheKey,
+    ) -> Result<Option<CacheEntry>, ExecError> {
+        self.lookup_with_reason(shard, cache_key, None)
+            .map(|outcome| outcome.entry)
     }
 
     /// Persists a deterministic verdict (`caught`, `missed`, `no_coverage`) into the
@@ -1820,6 +2148,10 @@ impl VerdictCacheSession {
         span.record("compacted", res.compacted);
 
         if res.written {
+            if !self.basis_persisted {
+                self.store.persist_key_basis(&self.current_basis)?;
+                self.basis_persisted = true;
+            }
             let stem = shard.shard_stem();
             self.loaded_shards
                 .entry(stem)
@@ -1856,8 +2188,9 @@ mod tests {
     };
 
     use super::{
-        CACHE_FORMAT_VERSION, COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheKeyEnvironment,
-        CacheMetrics, CacheShardDescriptor, VerdictCacheSession, VerdictCacheStore,
+        CACHE_FORMAT_VERSION, COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES,
+        CacheInvalidationReason, CacheKeyBasis, CacheKeyEnvironment, CacheMetrics,
+        CacheShardDescriptor, SourceCategoryDigests, VerdictCacheSession, VerdictCacheStore,
         cargo_target_rustflags_env_name, compute_verdict_cache_key,
         hash_effective_rustflags_values, hash_normalized_cargo_lock,
         hash_normalized_cargo_lock_str, hash_reaching_test_inputs,
@@ -1958,6 +2291,7 @@ mod tests {
                         rel_path: WorkspaceRelPath::try_from("src/bin/tool.rs").unwrap(),
                     },
                 ],
+                extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
             }],
@@ -2560,6 +2894,7 @@ dependencies = [
                     combined_sources_blake3: dummy.clone(),
                     workspace_file_hashes: BTreeMap::new(),
                     sibling_file_hashes: BTreeMap::new(),
+                    category_digests: SourceCategoryDigests::default(),
                 },
                 member_dir_prefixes: BTreeMap::new(),
                 build_packages: Vec::new(),
@@ -2572,5 +2907,227 @@ dependencies = [
                 prop_assert_ne!(k1, k2);
             }
         }
+    }
+
+    #[test]
+    fn cache_key_basis_codec_and_invalidation_reasons_cover_all_variants_and_rejections() {
+        let all_reasons = [
+            (CacheInvalidationReason::None, "none"),
+            (CacheInvalidationReason::ColdMiss, "cold_miss"),
+            (CacheInvalidationReason::VersionChanged, "version_changed"),
+            (
+                CacheInvalidationReason::ToolchainChanged,
+                "toolchain_changed",
+            ),
+            (
+                CacheInvalidationReason::CargoConfigChanged,
+                "cargo_config_changed",
+            ),
+            (
+                CacheInvalidationReason::RustflagsChanged,
+                "rustflags_changed",
+            ),
+            (
+                CacheInvalidationReason::BuildConfigChanged,
+                "build_config_changed",
+            ),
+            (CacheInvalidationReason::ScopeChanged, "scope_changed"),
+            (CacheInvalidationReason::LockfileChanged, "lockfile_changed"),
+            (CacheInvalidationReason::ManifestChanged, "manifest_changed"),
+            (
+                CacheInvalidationReason::BuildScriptChanged,
+                "build_script_changed",
+            ),
+            (
+                CacheInvalidationReason::PathDependencyChanged,
+                "path_dependency_changed",
+            ),
+            (CacheInvalidationReason::AssetChanged, "asset_changed"),
+            (CacheInvalidationReason::SourceChanged, "source_changed"),
+            (
+                CacheInvalidationReason::ReachingTestsChanged,
+                "reaching_tests_changed",
+            ),
+            (
+                CacheInvalidationReason::CorruptShardFallback,
+                "corrupt_shard_fallback",
+            ),
+            (CacheInvalidationReason::KeyChanged, "key_changed"),
+        ];
+        for (reason, label) in all_reasons {
+            assert_eq!(reason.as_str(), label);
+        }
+
+        let k_a = CacheKey::try_from("a".repeat(64)).unwrap();
+        let k_b = CacheKey::try_from("b".repeat(64)).unwrap();
+        let base = CacheKeyBasis {
+            schema_version: 1,
+            cache_format_version: 1,
+            turtles_version: "0.1.5".to_owned(),
+            rustc_version_blake3: k_a.clone(),
+            toolchain_files_blake3: k_a.clone(),
+            cargo_config_blake3: k_a.clone(),
+            encoded_rustflags_blake3: k_a.clone(),
+            build_config_blake3: k_a.clone(),
+            build_packages_blake3: k_a.clone(),
+            cargo_lock_blake3: k_a.clone(),
+            manifests_blake3: k_a.clone(),
+            build_scripts_blake3: k_a.clone(),
+            path_deps_blake3: k_a.clone(),
+            assets_blake3: k_a.clone(),
+            test_sources_blake3: k_a.clone(),
+            rust_sources_blake3: k_a.clone(),
+            combined_sources_blake3: k_a.clone(),
+        };
+
+        let raw = base.to_json_bytes().unwrap();
+        assert_eq!(CacheKeyBasis::from_json_bytes(&raw).unwrap(), base);
+
+        // Fail-closed rejection cases for strict closed-field JSON codec.
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(&vec![b' '; turtles_model::MAX_CONFIG_BYTES + 1]),
+            Err("oversized")
+        );
+        let deep = format!("{}{}", "[".repeat(135), "]".repeat(135));
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(deep.as_bytes()),
+            Err("depth_limit")
+        );
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(b"{bad json"),
+            Err("invalid_json")
+        );
+        assert_eq!(CacheKeyBasis::from_json_bytes(b"[]"), Err("not_object"));
+        let bad_ver = String::from_utf8(raw.clone())
+            .unwrap()
+            .replace("\"schema_version\":1", "\"schema_version\":2");
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(bad_ver.as_bytes()),
+            Err("unsupported_schema_version")
+        );
+        let unknown = String::from_utf8(raw.clone()).unwrap().replacen(
+            "\"schema_version\":1",
+            "\"schema_version\":1,\"rogue\":true",
+            1,
+        );
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(unknown.as_bytes()),
+            Err("unknown_field")
+        );
+        let empty_ver = String::from_utf8(raw.clone())
+            .unwrap()
+            .replace("\"turtles_version\":\"0.1.5\"", "\"turtles_version\":\"\"");
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(empty_ver.as_bytes()),
+            Err("invalid_field")
+        );
+        let bad_key = String::from_utf8(raw).unwrap().replace(
+            &format!("\"manifests_blake3\":\"{}\"", k_a.as_str()),
+            "\"manifests_blake3\":\"not-hex\"",
+        );
+        assert_eq!(
+            CacheKeyBasis::from_json_bytes(bad_key.as_bytes()),
+            Err("invalid_field")
+        );
+
+        // Classify every single diff dimension cleanly.
+        assert_eq!(base.classify_diff(&base), None);
+        let mut diff = base.clone();
+        diff.turtles_version = "0.2.0".to_owned();
+        assert_eq!(
+            diff.classify_diff(&base),
+            Some(CacheInvalidationReason::VersionChanged)
+        );
+        type BasisMutator = fn(&mut CacheKeyBasis, CacheKey);
+        let cases: Vec<(BasisMutator, CacheInvalidationReason)> = vec![
+            (
+                |b, k| b.rustc_version_blake3 = k,
+                CacheInvalidationReason::ToolchainChanged,
+            ),
+            (
+                |b, k| b.toolchain_files_blake3 = k,
+                CacheInvalidationReason::ToolchainChanged,
+            ),
+            (
+                |b, k| b.cargo_config_blake3 = k,
+                CacheInvalidationReason::CargoConfigChanged,
+            ),
+            (
+                |b, k| b.encoded_rustflags_blake3 = k,
+                CacheInvalidationReason::RustflagsChanged,
+            ),
+            (
+                |b, k| b.build_config_blake3 = k,
+                CacheInvalidationReason::BuildConfigChanged,
+            ),
+            (
+                |b, k| b.build_packages_blake3 = k,
+                CacheInvalidationReason::ScopeChanged,
+            ),
+            (
+                |b, k| b.cargo_lock_blake3 = k,
+                CacheInvalidationReason::LockfileChanged,
+            ),
+            (
+                |b, k| b.manifests_blake3 = k,
+                CacheInvalidationReason::ManifestChanged,
+            ),
+            (
+                |b, k| b.build_scripts_blake3 = k,
+                CacheInvalidationReason::BuildScriptChanged,
+            ),
+            (
+                |b, k| b.path_deps_blake3 = k,
+                CacheInvalidationReason::PathDependencyChanged,
+            ),
+            (
+                |b, k| b.assets_blake3 = k,
+                CacheInvalidationReason::AssetChanged,
+            ),
+            (
+                |b, k| b.rust_sources_blake3 = k,
+                CacheInvalidationReason::SourceChanged,
+            ),
+            (
+                |b, k| b.test_sources_blake3 = k,
+                CacheInvalidationReason::ReachingTestsChanged,
+            ),
+            (
+                |b, k| b.combined_sources_blake3 = k,
+                CacheInvalidationReason::SourceChanged,
+            ),
+        ];
+        for (mutate, expected) in cases {
+            let mut next = base.clone();
+            mutate(&mut next, k_b.clone());
+            assert_eq!(next.classify_diff(&base), Some(expected));
+        }
+
+        // Corrupt key-basis.json degrades fail-safe to None without blocking runs.
+        let dir = tempfile::tempdir().unwrap();
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        let store = VerdictCacheStore::open(
+            dir.path(),
+            &WorkspaceRelPath::try_from(".turtles/cache").unwrap(),
+            Some(metrics),
+        )
+        .unwrap();
+        let basis_path = store.cache_root().join("key-basis.json");
+        fs::write(
+            &basis_path,
+            format!("{}{}", "[".repeat(135), "]".repeat(135)),
+        )
+        .unwrap();
+        assert!(store.load_key_basis().unwrap().is_none());
+        assert_eq!(
+            collect_counter_sum(&reader, "json.depth_limit.rejected_total"),
+            1
+        );
+        store.persist_key_basis(&base).unwrap();
+        assert_eq!(store.load_key_basis().unwrap(), Some(base));
     }
 }

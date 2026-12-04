@@ -66,6 +66,7 @@ pub struct WorkspaceMember {
     pub name: String,
     pub manifest_rel: WorkspaceRelPath,
     pub targets: Vec<MutationTarget>,
+    pub extra_target_paths: Vec<WorkspaceRelPath>,
     pub excluded: ExcludedTargets,
     pub harness_false_targets: BTreeSet<(String, String)>,
 }
@@ -517,6 +518,7 @@ fn build_member(
         extract_harness_false_targets(&manifest_value, package.name.as_ref());
 
     let mut targets = Vec::new();
+    let mut extra_target_paths = BTreeSet::new();
     let mut excluded = ExcludedTargets::default();
     for target in &package.targets {
         let rel_path = rel_from_root(workspace_root, target.src_path.as_std_path())?;
@@ -526,13 +528,16 @@ fn build_member(
                 kind,
                 rel_path,
             }),
-            Classified::Excluded(kind) => match kind {
-                ExcludedKind::ProcMacro => excluded.proc_macro += 1,
-                ExcludedKind::CustomBuild => excluded.custom_build += 1,
-                ExcludedKind::Test => excluded.test += 1,
-                ExcludedKind::Example => excluded.example += 1,
-                ExcludedKind::Bench => excluded.bench += 1,
-            },
+            Classified::Excluded(kind) => {
+                extra_target_paths.insert(rel_path);
+                match kind {
+                    ExcludedKind::ProcMacro => excluded.proc_macro += 1,
+                    ExcludedKind::CustomBuild => excluded.custom_build += 1,
+                    ExcludedKind::Test => excluded.test += 1,
+                    ExcludedKind::Example => excluded.example += 1,
+                    ExcludedKind::Bench => excluded.bench += 1,
+                }
+            }
         }
     }
 
@@ -547,6 +552,7 @@ fn build_member(
         name: package.name.as_ref().to_owned(),
         manifest_rel,
         targets,
+        extra_target_paths: extra_target_paths.into_iter().collect(),
         excluded,
         harness_false_targets,
     })
@@ -1323,6 +1329,7 @@ harness = false
             name: "my-crate".to_owned(),
             manifest_rel: WorkspaceRelPath::try_from("crates/my-crate/Cargo.toml").unwrap(),
             targets: vec![],
+            extra_target_paths: Vec::new(),
             excluded: super::ExcludedTargets::default(),
             harness_false_targets: harness_false,
         };
@@ -1370,5 +1377,67 @@ harness = false
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn discovers_sorted_deduplicated_extra_target_paths_for_build_test_and_proc_macro() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::create_dir_all(root.join("crates/app/src")).unwrap();
+        fs::create_dir_all(root.join("crates/app/tests")).unwrap();
+        fs::create_dir_all(root.join("crates/macros/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\", \"crates/macros\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"custom_build.rs\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/app/custom_build.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            root.join("crates/app/src/lib.rs"),
+            "pub fn v() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/app/tests/smoke.rs"),
+            "#[test]\nfn ok() { assert_eq!(app::v(), 1); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/macros/Cargo.toml"),
+            "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/macros/src/lib.rs"), "").unwrap();
+
+        let discovered = discover_workspace(root, &DiscoverOptions::default())
+            .expect("workspace with extra targets");
+        assert_eq!(discovered.members.len(), 2);
+
+        let app = discovered.members.iter().find(|m| m.name == "app").unwrap();
+        let app_extra: Vec<&str> = app.extra_target_paths.iter().map(|p| p.as_str()).collect();
+        assert_eq!(
+            app_extra,
+            vec!["crates/app/custom_build.rs", "crates/app/tests/smoke.rs"]
+        );
+        assert_eq!(app.excluded.custom_build, 1);
+        assert_eq!(app.excluded.test, 1);
+
+        let macros = discovered
+            .members
+            .iter()
+            .find(|m| m.name == "macros")
+            .unwrap();
+        let macro_extra: Vec<&str> = macros
+            .extra_target_paths
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(macro_extra, vec!["crates/macros/src/lib.rs"]);
+        assert_eq!(macros.excluded.proc_macro, 1);
     }
 }

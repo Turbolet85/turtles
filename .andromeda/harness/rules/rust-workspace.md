@@ -22,8 +22,8 @@ paths:
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline fails closed (`exclude_flaky=false`, exit 4); use `run_baseline_checked` (`<=256B` excerpts, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`, no re-discovery); abort via `CancellationToken::child()`, keep non-`Cancelled` errors, skip if `N>|viable|`.
 - Record zero-reach sites as `no_coverage` (0 runs, exit `2`; `MissedMutant` only in `cargo-mutants`); shard via `partition_viable_mutants` (`<= MAX_SHARDS`) and run via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast by `MutantId`.
-- Cache verdicts via `VerdictCacheSession` (`.lock`, never `timeout`/`declined`); pre-flight cache confinement & `resolve_workspace_scope` (`-p`/`-f`, CLI>`.turtles.toml`, `open_confined_readonly`); check `turtles-runtime:` 101 before `classify_child_fault`+`checked_add`.
-- Frame BLAKE3 (`build_packages`); validate merges in memory (`scope.files`, `shard_set_digest`, 128-depth); confine `turtles-report` I/O (128 MiB `outcomes.jsonl`, 4 MiB v2), `FnValue` parity; render `RunSummaryMetrics` on `run` (`merge`->`None`, 12-field `RunReport`).
+- Cache verdicts via `VerdictCacheSession` (`lookup_with_reason`/`lookup`, `.lock`, never `timeout`/`declined`) & `key-basis.json` (v1, 128-depth, `key-basis.lock`, corrupt->`None`); confine cache/scope (`-p`/`-f`, CLI>`.turtles.toml`); check `turtles-runtime:` 101 first.
+- Frame BLAKE3 (`build_packages`, pure-Rust stray-file-immune `SourceCategoryDigests`/`extra_target_paths`, `is_symlink_or_reparse` depth<=128, never read stray files); validate merges in memory; confine `turtles-report` I/O, `FnValue` parity, `RunSummaryMetrics`.
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).

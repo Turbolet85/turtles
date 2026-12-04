@@ -6,5 +6,5 @@
 - **Native `no_coverage` vs `missed`:** Zero-reach sites MUST be recorded as `no_coverage` (not `missed`) in native `report.json` / `outcomes.jsonl` and v2.0 exports; only the `cargo-mutants` adapter maps them to `MissedMutant`.
 - **Windows file handles:** Close all open file handles before `NamedTempFile::persist()` on Windows or atomic swaps fail with sharing violations.
 - **No `Path::canonicalize()` for security:** Canonicalize-then-open is a TOCTOU race; always walk components with `symlink_metadata()` and open with `O_NOFOLLOW` / Windows reparse checks.
-- **No external `git` binary:** `--in-diff` MUST parse unified diffs in pure Rust so diff-scoped runs work with `git` absent from `PATH`.
+- **No external `git` binary:** `--in-diff` unified-diff parsing and stray-file-immune cache input fingerprinting MUST stay pure Rust so runs work with `git` absent from `PATH`.
 - **No ambient telemetry leaks:** Ignore `RUST_LOG` and `OTEL_*`, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE` and never inject `traceparent` in child test processes, and keep `outcomes.jsonl` untouched by obs fields.

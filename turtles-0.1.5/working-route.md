@@ -13,7 +13,7 @@
 
 ### Epoch 3 — Fast Warm Runs & Clean Cache Keying
 
-Stray-file-immune workspace cache keying — sound dependency-aware fingerprinting ignoring untracked workspace clutter without external git invocation
+[2026-12-04-stray-file-immune-workspace-cache-keying] Stray-file-immune workspace cache keying — sound dependency-aware fingerprinting ignoring untracked workspace clutter without external git invocation
 Fast warm runs and confined scratch reuse — warm-cache SLO runs via auditable pre-build cache resolution or locked confined scratch reuse
 
 ### Epoch 4 — Polish & ship

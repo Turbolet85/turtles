@@ -472,6 +472,7 @@ pub(super) mod test_support {
                 combined_sources_blake3: dummy,
                 workspace_file_hashes: file_hashes,
                 sibling_file_hashes: BTreeMap::new(),
+                category_digests: crate::SourceCategoryDigests::default(),
             },
             member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
             build_packages: Vec::new(),

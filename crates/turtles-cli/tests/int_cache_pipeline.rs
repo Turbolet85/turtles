@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -758,5 +761,599 @@ mod tests {{
             fs::read_to_string(&shard).unwrap().trim().is_empty(),
             "cancelled run must not persist verdict entries"
         );
+    }
+}
+
+fn write_fixture_file(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+}
+
+fn collect_span_attr_strings(
+    records: &[JsonValue],
+    span_name: &str,
+    attr_key: &str,
+) -> Vec<String> {
+    let mut values = Vec::new();
+    for rec in records {
+        let Some(rss) = rec.get("resourceSpans").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rs in rss {
+            let Some(sss) = rs.get("scopeSpans").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for ss in sss {
+                let Some(spans) = ss.get("spans").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for span in spans {
+                    if span.get("name").and_then(JsonValue::as_str) != Some(span_name) {
+                        continue;
+                    }
+                    if let Some(attrs) = span.get("attributes").and_then(JsonValue::as_array) {
+                        for attr in attrs {
+                            if attr.get("key").and_then(JsonValue::as_str) == Some(attr_key)
+                                && let Some(s) = attr
+                                    .get("value")
+                                    .and_then(|v| v.get("stringValue"))
+                                    .and_then(JsonValue::as_str)
+                            {
+                                values.push(s.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+fn collect_debug_lookup_reasons(records: &[JsonValue]) -> Vec<String> {
+    let mut values = Vec::new();
+    for rec in records {
+        if rec.get("level").and_then(JsonValue::as_str) == Some("DEBUG")
+            && rec.get("message").and_then(JsonValue::as_str)
+                == Some("verdict cache lookup completed")
+            && let Some(reason) = rec
+                .get("fields")
+                .and_then(|f| f.get("invalidation_reason"))
+                .and_then(JsonValue::as_str)
+        {
+            values.push(reason.to_owned());
+        }
+    }
+    values
+}
+
+#[cfg(unix)]
+fn write_poison_git_shim(trap_bin: &Path, marker_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim_path = trap_bin.join("git");
+    let marker = marker_path.to_str().expect("UTF-8 marker path");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' 'git' >> '{marker}'\nexit 99\n");
+    fs::write(&shim_path, script).expect("write unix poison git shim");
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755 unix poison git shim");
+}
+
+#[cfg(windows)]
+fn write_poison_git_shim(trap_bin: &Path, marker_path: &Path) {
+    let shim_path = trap_bin.join("git.cmd");
+    let marker = marker_path.to_str().expect("UTF-8 marker path");
+    let script = format!("@echo off\r\n>>\"{marker}\" echo git\r\nexit /b 99\r\n");
+    fs::write(&shim_path, script).expect("write windows poison git shim");
+}
+
+fn build_git_stripped_path(clean_bin: &Path) -> OsString {
+    fs::create_dir_all(clean_bin).expect("create clean_bin dir");
+    let git_names: BTreeSet<&str> = if cfg!(windows) {
+        ["git.exe", "git.cmd", "git.bat"].into_iter().collect()
+    } else {
+        ["git"].into_iter().collect()
+    };
+
+    let mut path_entries = Vec::new();
+    if let Some(existing_path) = env::var_os("PATH") {
+        for dir in env::split_paths(&existing_path) {
+            let has_git = git_names.iter().any(|name| dir.join(name).exists());
+            if !has_git {
+                path_entries.push(dir);
+            } else if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let lower = fname.to_string_lossy().to_ascii_lowercase();
+                    if git_names.contains(lower.as_str()) {
+                        continue;
+                    }
+                    let src = entry.path();
+                    if src.is_file() {
+                        let dst = clean_bin.join(&fname);
+                        if !dst.exists() {
+                            #[cfg(unix)]
+                            let _ = std::os::unix::fs::symlink(&src, &dst);
+                            #[cfg(windows)]
+                            let _ = fs::copy(&src, &dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    path_entries.push(clean_bin.to_path_buf());
+    env::join_paths(&path_entries).expect("join git-stripped PATH")
+}
+
+fn build_poisoned_git_path(trap_bin: &Path, clean_bin: &Path) -> OsString {
+    let stripped = build_git_stripped_path(clean_bin);
+    let mut entries = vec![trap_bin.to_path_buf()];
+    entries.extend(env::split_paths(&stripped));
+    env::join_paths(&entries).expect("join poisoned git PATH")
+}
+
+#[cfg(unix)]
+fn invoke_git_probe(
+    target_dir: &Path,
+    path_env: &OsStr,
+) -> Result<std::process::Output, std::io::Error> {
+    Command::new("git")
+        .arg("--version")
+        .current_dir(target_dir)
+        .env("PATH", path_env)
+        .output()
+}
+
+#[cfg(windows)]
+fn invoke_git_probe(
+    target_dir: &Path,
+    path_env: &OsStr,
+) -> Result<std::process::Output, std::io::Error> {
+    Command::new("cmd")
+        .args(["/C", "git", "--version"])
+        .current_dir(target_dir)
+        .env("PATH", path_env)
+        .output()
+}
+
+#[cfg(unix)]
+fn try_create_escape_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn try_create_escape_symlink(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(err) if err.raw_os_error() == Some(1314) => false,
+        Err(err) => panic!("failed to create Windows symlink: {err}"),
+    }
+}
+
+#[test]
+fn v1_07_stray_root_clutter_preserves_full_cache_hits_with_poisoned_and_absent_git() {
+    let env_tmp = tempfile::tempdir().unwrap();
+    let trap_bin = env_tmp.path().join("trap_bin");
+    let clean_bin = env_tmp.path().join("clean_bin");
+    let marker_path = env_tmp.path().join("git_called.log");
+    fs::create_dir_all(&trap_bin).unwrap();
+    write_poison_git_shim(&trap_bin, &marker_path);
+
+    let poisoned_path = build_poisoned_git_path(&trap_bin, &clean_bin);
+    let absent_git_path = build_git_stripped_path(&env_tmp.path().join("absent_bin"));
+
+    // Armed-trap sanity check: invoking `git` under poisoned PATH MUST exit 99 and write marker.
+    let probe = invoke_git_probe(env_tmp.path(), &poisoned_path).expect("run armed poison git");
+    assert_eq!(probe.status.code(), Some(99));
+    assert!(marker_path.exists());
+    let recorded = fs::read_to_string(&marker_path).unwrap();
+    assert!(recorded.lines().any(|line| line.trim() == "git"));
+    fs::remove_file(&marker_path).unwrap();
+
+    // Verify git is genuinely absent under absent_git_path.
+    let absent_probe = invoke_git_probe(env_tmp.path(), &absent_git_path);
+    assert!(
+        absent_probe.is_err() || absent_probe.unwrap().status.code() != Some(0),
+        "git must be unavailable under git-stripped PATH"
+    );
+
+    // 1. Multi-crate virtual workspace.
+    let virtual_ws = tempfile::tempdir().unwrap();
+    let vroot = virtual_ws.path();
+    write_fixture_file(
+        &vroot.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\nresolver = \"2\"\n",
+    );
+    write_fixture_file(
+        &vroot.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_math\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_fixture_file(
+        &vroot.join("crates/core/src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { assert_eq!(super::add(2, 3), 5); }\n}\n",
+    );
+    write_fixture_file(
+        &vroot.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_math\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncore_math = { path = \"../core\" }\n",
+    );
+    write_fixture_file(
+        &vroot.join("crates/app/src/lib.rs"),
+        "pub fn sum_plus_one(a: i32, b: i32) -> i32 { core_math::add(a, b) + 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { assert_eq!(super::sum_plus_one(2, 3), 6); }\n}\n",
+    );
+
+    // 2. Single-crate root-package workspace.
+    let single_ws = tempfile::tempdir().unwrap();
+    write_basic_pkg(
+        single_ws.path(),
+        "single_stray_ws",
+        "pub fn mul(a: i32, b: i32) -> i32 { a * b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { assert_eq!(super::mul(3, 4), 12); }\n}\n",
+    );
+
+    for (label, ws_root) in [("virtual", vroot), ("single", single_ws.path())] {
+        let cold = turtles_bin()
+            .current_dir(ws_root)
+            .env("PATH", &poisoned_path)
+            .args(["run", "--output-dir", "target/turtles/cold"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            cold.status.code(),
+            Some(0),
+            "{label} cold run failed: stderr={:?}",
+            String::from_utf8_lossy(&cold.stderr)
+        );
+        assert!(cold.stdout.is_empty());
+        assert!(!marker_path.exists(), "{label} cold run invoked git");
+
+        let cold_diag =
+            parse_diagnostics_jsonl(&ws_root.join("target/turtles/cold/diagnostics.jsonl"));
+        let cold_misses = sum_metric_by_attr(
+            &cold_diag,
+            "turtles.cache.verdicts_total",
+            Some("result"),
+            Some("miss"),
+        );
+        assert!(cold_misses >= 2, "{label} expected >= 2 cold misses");
+
+        // Add unrelated stray root files and directories.
+        write_fixture_file(&ws_root.join("notes.txt"), "todo notes v1\n");
+        write_fixture_file(&ws_root.join("debug.log"), "debug trace v1\n");
+        write_fixture_file(&ws_root.join("editor.swp"), "swap v1\n");
+        write_fixture_file(&ws_root.join("scratch_dir/dump.bin"), "dump v1\n");
+        let after_stray_snapshot = snapshot_tree_blake3(ws_root);
+
+        // Warm run via `turtles` under armed poison-git PATH.
+        let warm_turtles = turtles_bin()
+            .current_dir(ws_root)
+            .env("PATH", &poisoned_path)
+            .args(["run", "--output-dir", "target/turtles/warm_turtles"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            warm_turtles.status.code(),
+            Some(0),
+            "{label} warm turtles failed: stderr={:?}",
+            String::from_utf8_lossy(&warm_turtles.stderr)
+        );
+        assert!(warm_turtles.stdout.is_empty());
+        assert!(!marker_path.exists(), "{label} warm turtles invoked git");
+        assert_eq!(snapshot_tree_blake3(ws_root), after_stray_snapshot);
+
+        let warm_diag =
+            parse_diagnostics_jsonl(&ws_root.join("target/turtles/warm_turtles/diagnostics.jsonl"));
+        assert_eq!(
+            sum_metric_by_attr(
+                &warm_diag,
+                "turtles.cache.verdicts_total",
+                Some("result"),
+                Some("miss")
+            ),
+            0
+        );
+        assert_eq!(
+            sum_metric_by_attr(
+                &warm_diag,
+                "turtles.cache.verdicts_total",
+                Some("result"),
+                Some("hit")
+            ),
+            cold_misses
+        );
+        assert_eq!(count_spans_named(&warm_diag, "ipc.mutant_exec"), 0);
+        let warm_reasons =
+            collect_span_attr_strings(&warm_diag, "cache.lookup", "invalidation_reason");
+        assert_eq!(warm_reasons.len() as u64, cold_misses);
+        assert!(warm_reasons.iter().all(|r| r == "none"));
+
+        // Mutate stray root files again and verify `cargo-turtles` under git-absent PATH.
+        write_fixture_file(&ws_root.join("notes.txt"), "todo notes v2\n");
+        write_fixture_file(&ws_root.join("scratch_dir/dump.bin"), "dump v2\n");
+        let after_edit_snapshot = snapshot_tree_blake3(ws_root);
+
+        let warm_cargo = cargo_turtles_bin()
+            .current_dir(ws_root)
+            .env("PATH", &absent_git_path)
+            .args([
+                "turtles",
+                "run",
+                "--output-dir",
+                "target/turtles/warm_cargo",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            warm_cargo.status.code(),
+            Some(0),
+            "{label} warm cargo-turtles failed: stderr={:?}",
+            String::from_utf8_lossy(&warm_cargo.stderr)
+        );
+        assert!(warm_cargo.stdout.is_empty());
+        assert_eq!(snapshot_tree_blake3(ws_root), after_edit_snapshot);
+
+        let cargo_diag =
+            parse_diagnostics_jsonl(&ws_root.join("target/turtles/warm_cargo/diagnostics.jsonl"));
+        assert_eq!(
+            sum_metric_by_attr(
+                &cargo_diag,
+                "turtles.cache.verdicts_total",
+                Some("result"),
+                Some("miss")
+            ),
+            0
+        );
+        assert_eq!(
+            sum_metric_by_attr(
+                &cargo_diag,
+                "turtles.cache.verdicts_total",
+                Some("result"),
+                Some("hit")
+            ),
+            cold_misses
+        );
+        assert_eq!(count_spans_named(&cargo_diag, "ipc.mutant_exec"), 0);
+        let cargo_reasons =
+            collect_span_attr_strings(&cargo_diag, "cache.lookup", "invalidation_reason");
+        assert_eq!(cargo_reasons.len() as u64, cold_misses);
+        assert!(cargo_reasons.iter().all(|r| r == "none"));
+    }
+}
+
+#[test]
+fn v1_07_relevant_input_edits_invalidate_soundly_with_auditable_reasons_and_reject_symlinks() {
+    let parent = tempfile::tempdir().unwrap();
+    let sib_dir = parent.path().join("sib_dep");
+    let ws_dir = parent.path().join("ws_app");
+
+    write_fixture_file(
+        &sib_dir.join("Cargo.toml"),
+        "[package]\nname = \"sib_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_fixture_file(&sib_dir.join("src/lib.rs"), "pub fn bias() -> i32 { 10 }\n");
+
+    write_fixture_file(
+        &ws_dir.join("deps/local_dep/Cargo.toml"),
+        "[package]\nname = \"local_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_fixture_file(
+        &ws_dir.join("deps/local_dep/src/lib.rs"),
+        "pub fn extra() -> i32 { 5 }\n",
+    );
+
+    write_fixture_file(
+        &ws_dir.join("Cargo.toml"),
+        "[package]\nname = \"ws_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\ndescription = \"v1\"\n\n[dependencies]\nlocal_dep = { path = \"deps/local_dep\" }\nsib_dep = { path = \"../sib_dep\" }\n",
+    );
+    write_fixture_file(
+        &ws_dir.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"local_dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"sib_dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"ws_app\"\nversion = \"0.1.0\"\ndependencies = [\n \"local_dep\",\n \"sib_dep\",\n]\n",
+    );
+    write_fixture_file(&ws_dir.join(".cargo/config.toml"), "# cargo config v1\n");
+    write_fixture_file(
+        &ws_dir.join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=assets/label.txt\"); }\n",
+    );
+    write_fixture_file(&ws_dir.join("assets/label.txt"), "v1");
+    write_fixture_file(&ws_dir.join("assets/magic.bin"), "m1");
+    write_fixture_file(
+        &ws_dir.join("src/lib.rs"),
+        r#"pub const LABEL: &str = include_str!("../assets/label.txt");
+pub const MAGIC: &[u8] = include_bytes!("../assets/magic.bin");
+
+pub fn calc(a: i32, b: i32) -> i32 {
+    (a + b) + local_dep::extra() + sib_dep::bias()
+}
+"#,
+    );
+    write_fixture_file(
+        &ws_dir.join("tests/integration.rs"),
+        r#"#[test]
+fn verifies_calc() {
+    assert!(!ws_app::LABEL.is_empty());
+    assert!(!ws_app::MAGIC.is_empty());
+    assert_eq!(ws_app::calc(2, 3), 20);
+}
+"#,
+    );
+
+    let run_checked = |step: &str, extra_env: Option<(&str, &str)>| -> Vec<JsonValue> {
+        let out_rel = format!("target/turtles/{step}");
+        let mut cmd = turtles_bin();
+        cmd.current_dir(&ws_dir)
+            .args(["-v", "run", "--output-dir", &out_rel]);
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "step '{step}' failed: stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        parse_diagnostics_jsonl(&ws_dir.join(&out_rel).join("diagnostics.jsonl"))
+    };
+
+    let assert_miss_reason = |diag: &[JsonValue], step: &str, expected: &str| {
+        let misses = sum_metric_by_attr(
+            diag,
+            "turtles.cache.verdicts_total",
+            Some("result"),
+            Some("miss"),
+        );
+        assert!(misses > 0, "step '{step}' must record cache misses");
+        let span_reasons = collect_span_attr_strings(diag, "cache.lookup", "invalidation_reason");
+        assert!(
+            span_reasons.iter().any(|r| r == expected),
+            "step '{step}' expected span invalidation_reason '{expected}', got {span_reasons:?}"
+        );
+        let debug_reasons = collect_debug_lookup_reasons(diag);
+        assert!(
+            debug_reasons.iter().any(|r| r == expected),
+            "step '{step}' expected debug invalidation_reason '{expected}', got {debug_reasons:?}"
+        );
+    };
+
+    // Seed cache.
+    let seed_diag = run_checked("seed", None);
+    assert_miss_reason(&seed_diag, "seed", "cold_miss");
+
+    // 1. .rs source edit -> source_changed
+    let lib_v1 = fs::read_to_string(ws_dir.join("src/lib.rs")).unwrap();
+    write_fixture_file(
+        &ws_dir.join("src/lib.rs"),
+        &format!("{lib_v1}\n// source comment edit\n"),
+    );
+    assert_miss_reason(&run_checked("edit_rs", None), "edit_rs", "source_changed");
+
+    // 2. Cargo.toml edit -> manifest_changed
+    let manifest_v1 = fs::read_to_string(ws_dir.join("Cargo.toml")).unwrap();
+    write_fixture_file(
+        &ws_dir.join("Cargo.toml"),
+        &manifest_v1.replace("description = \"v1\"", "description = \"v2\""),
+    );
+    assert_miss_reason(
+        &run_checked("edit_manifest", None),
+        "edit_manifest",
+        "manifest_changed",
+    );
+
+    // 3. Cargo.lock edit -> lockfile_changed
+    let lock_v1 = fs::read_to_string(ws_dir.join("Cargo.lock")).unwrap();
+    write_fixture_file(
+        &ws_dir.join("Cargo.lock"),
+        &format!("{lock_v1}\n[metadata]\nmarker = \"v2\"\n"),
+    );
+    assert_miss_reason(
+        &run_checked("edit_lock", None),
+        "edit_lock",
+        "lockfile_changed",
+    );
+
+    // 4. build.rs edit -> build_script_changed
+    write_fixture_file(
+        &ws_dir.join("build.rs"),
+        "fn main() { let _ = 2; println!(\"cargo:rerun-if-changed=assets/label.txt\"); }\n",
+    );
+    assert_miss_reason(
+        &run_checked("edit_build_rs", None),
+        "edit_build_rs",
+        "build_script_changed",
+    );
+
+    // 5. .cargo/config.toml edit -> cargo_config_changed
+    write_fixture_file(&ws_dir.join(".cargo/config.toml"), "# cargo config v2\n");
+    assert_miss_reason(
+        &run_checked("edit_cargo_cfg", None),
+        "edit_cargo_cfg",
+        "cargo_config_changed",
+    );
+
+    // 6. Member-owned include_str! / include_bytes! assets -> asset_changed
+    write_fixture_file(&ws_dir.join("assets/label.txt"), "v2");
+    assert_miss_reason(
+        &run_checked("edit_asset_str", None),
+        "edit_asset_str",
+        "asset_changed",
+    );
+    write_fixture_file(&ws_dir.join("assets/magic.bin"), "m2");
+    assert_miss_reason(
+        &run_checked("edit_asset_bin", None),
+        "edit_asset_bin",
+        "asset_changed",
+    );
+
+    // 7. Integration test in tests/ -> reaching_tests_changed
+    let test_v1 = fs::read_to_string(ws_dir.join("tests/integration.rs")).unwrap();
+    write_fixture_file(
+        &ws_dir.join("tests/integration.rs"),
+        &test_v1.replace(
+            "assert_eq!(ws_app::calc(2, 3), 20);",
+            "assert_eq!(ws_app::calc(2, 3), 20);\n    assert_eq!(ws_app::calc(1, 1), 17);",
+        ),
+    );
+    assert_miss_reason(
+        &run_checked("edit_int_test", None),
+        "edit_int_test",
+        "reaching_tests_changed",
+    );
+
+    // 8. In-workspace local path dep -> path_dependency_changed
+    write_fixture_file(
+        &ws_dir.join("deps/local_dep/src/lib.rs"),
+        "pub fn extra() -> i32 { 5 + 0 }\n",
+    );
+    assert_miss_reason(
+        &run_checked("edit_local_dep", None),
+        "edit_local_dep",
+        "path_dependency_changed",
+    );
+
+    // 9. ../sibling path dep -> path_dependency_changed
+    write_fixture_file(
+        &sib_dir.join("src/lib.rs"),
+        "pub fn bias() -> i32 { 10 + 0 }\n",
+    );
+    assert_miss_reason(
+        &run_checked("edit_sib_dep", None),
+        "edit_sib_dep",
+        "path_dependency_changed",
+    );
+
+    // 10. RUSTFLAGS -> rustflags_changed
+    assert_miss_reason(
+        &run_checked(
+            "edit_rustflags",
+            Some(("RUSTFLAGS", "-C debug-assertions=yes")),
+        ),
+        "edit_rustflags",
+        "rustflags_changed",
+    );
+
+    // 11. Escaping symlink inside a stray root directory fails closed with exit 1 and zero target mutations.
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("outside_secret.txt");
+    write_fixture_file(&secret, "do-not-read");
+    let stray_link = ws_dir.join("stray_clutter/escape.txt");
+    fs::create_dir_all(stray_link.parent().unwrap()).unwrap();
+    if try_create_escape_symlink(&secret, &stray_link) {
+        let before_sym = snapshot_tree_blake3(&ws_dir);
+        let sym_out = turtles_bin()
+            .current_dir(&ws_dir)
+            .args(["-q", "run", "--output-dir", "target/turtles/stray_symlink"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            sym_out.status.code(),
+            Some(1),
+            "escaping symlink in stray dir must fail closed exit 1, stderr={:?}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        assert!(sym_out.stdout.is_empty());
+        assert_eq!(snapshot_tree_blake3(&ws_dir), before_sym);
     }
 }

@@ -12,6 +12,7 @@ use turtles_model::{
 pub mod baseline;
 pub mod baseline_excerpt;
 pub mod cache;
+pub mod cache_inputs;
 pub mod execute;
 pub mod ipc;
 pub mod process;
@@ -31,13 +32,15 @@ pub use baseline::{
 pub use baseline_excerpt::{extract_baseline_failure_summary, format_baseline_failure_detail};
 pub use cache::{
     AppendResult, CACHE_FORMAT_VERSION, CACHE_V1_SUBDIR, CARGO_BUILD_RUSTFLAGS_ENV,
-    COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheKeyEnvironment, CacheMetrics,
-    CacheShardDescriptor, CompactionResult, ShardSnapshot, VerdictCacheSession, VerdictCacheStore,
-    WorkspaceSourceSnapshot, cargo_target_rustflags_env_name, compute_verdict_cache_key,
-    hash_effective_rustflags, hash_effective_rustflags_values, hash_normalized_cargo_lock,
-    hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
-    parse_rustc_host_triple, query_rustc_version_verbose, shard_for_workspace_file,
+    COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheInvalidationReason, CacheKeyEnvironment,
+    CacheLookupOutcome, CacheMetrics, CacheShardDescriptor, CompactionResult, ShardSnapshot,
+    VerdictCacheSession, VerdictCacheStore, WorkspaceSourceSnapshot,
+    cargo_target_rustflags_env_name, compute_verdict_cache_key, hash_effective_rustflags,
+    hash_effective_rustflags_values, hash_normalized_cargo_lock, hash_normalized_cargo_lock_str,
+    hash_reaching_test_inputs, hash_workspace_and_sibling_sources, parse_rustc_host_triple,
+    query_rustc_version_verbose, shard_for_workspace_file,
 };
+pub use cache_inputs::SourceCategoryDigests;
 pub use execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantExecutionOutcome,
     MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
