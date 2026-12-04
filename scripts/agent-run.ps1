@@ -528,7 +528,7 @@ function Invoke-Run {
     if ($doPerf) {
         $ranTestPass = $true
         $expr = if ($filterExpr) { "(binary(/^perf_/)) & ($filterExpr)" } else { 'binary(/^perf_/)' }
-        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'perf' -FilterExpr $expr -ExtraArgs @('--release', '--workspace')
+        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'perf' -FilterExpr $expr -ExtraArgs @('--release', '--workspace', '--test-threads', '1')
         $totalTests += $res.Count
         if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'perf pass failed' }
     }

@@ -599,7 +599,7 @@ cmd_run() {
     ran_test_pass=1
     local expr='binary(/^perf_/)'
     [ -n "${filter_expr}" ] && expr="(${expr}) & (${filter_expr})"
-    if ! run_nextest_pass "${log_file}" "${run_id}" "perf" "${expr}" --release --workspace; then
+    if ! run_nextest_pass "${log_file}" "${run_id}" "perf" "${expr}" --release --workspace --test-threads 1; then
       rc=1
       last_error="perf pass failed"
     fi
