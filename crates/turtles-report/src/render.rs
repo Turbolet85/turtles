@@ -71,6 +71,15 @@ pub fn render_human_report(report: &RunReport, outcomes: &[OutcomeRecord]) -> St
         packages.join(", "),
         report.scope.diff_scoped
     );
+    if !report.scope.files.is_empty() {
+        let files: Vec<String> = report
+            .scope
+            .files
+            .iter()
+            .map(|f| sanitize(f.as_str()))
+            .collect();
+        let _ = write!(out, " files=[{}]", files.join(", "));
+    }
     if let Some(shard) = report.scope.shard {
         let _ = write!(out, " shard={shard}");
     }
@@ -231,6 +240,7 @@ mod tests {
                 shard_viable_total: None,
                 shard_set_digest: None,
                 packages: vec!["demo\x1b[31m".to_owned()],
+                files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
                 diff_scoped: true,
             },
             verdicts: VerdictSummary {
@@ -326,6 +336,7 @@ mod tests {
             )
         );
         assert!(human.contains("failed=1 excluded_flaky=1"));
+        assert!(human.contains("files=[src/lib.rs]"));
         assert!(human.contains("shard=1/2"));
         assert!(human.contains("score: 40.0% (2/5)"));
         assert!(human.contains("score_series_break:"));
@@ -345,6 +356,7 @@ mod tests {
             },
             scope: RunScope {
                 shard: None,
+                files: vec![],
                 ..report.scope.clone()
             },
             verdicts: VerdictSummary::default(),
@@ -353,6 +365,7 @@ mod tests {
             ..report.clone()
         };
         let min_human = render_human_report(&minimal, &[]);
+        assert!(!min_human.contains("files=["));
         assert!(!min_human.contains("score:"));
         assert!(!min_human.contains("findings:"));
 

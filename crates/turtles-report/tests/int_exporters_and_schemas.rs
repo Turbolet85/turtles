@@ -163,6 +163,7 @@ fn sample_report() -> RunReport {
             shard_viable_total: None,
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
+            files: vec![],
             diff_scoped: false,
         },
         verdicts: VerdictSummary {
@@ -617,4 +618,46 @@ fn streaming_sink_renderers_and_score_series_metadata_round_trip() {
         .expect("prior report metadata");
     assert_eq!(prior.report_schema_version, REPORT_SCHEMA_VERSION);
     assert_eq!(prior.score_series_break, report.score_series_break);
+}
+
+#[test]
+fn scoped_report_renders_files_and_exports_valid_stryker_v2_schema() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("crates/alpha/src")).unwrap();
+    let src = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    fs::write(ws.path().join("crates/alpha/src/math.rs"), src).unwrap();
+
+    let (_provider, _reader, metrics) = new_metrics();
+    let mut scoped_report = sample_report();
+    scoped_report.scope.packages = vec!["alpha".to_owned()];
+    scoped_report.scope.files = vec![rel("crates/alpha/src/math.rs")];
+
+    let rec = outcome(
+        Some(1),
+        0,
+        "crates/alpha/src/math.rs",
+        2,
+        "+",
+        "-",
+        Verdict::Caught,
+        None,
+    );
+
+    let human = render_human_report(&scoped_report, std::slice::from_ref(&rec));
+    assert!(human.contains("packages=[alpha]"));
+    assert!(human.contains("files=[crates/alpha/src/math.rs]"));
+
+    let v2 = build_v2_report(
+        &scoped_report,
+        std::slice::from_ref(&rec),
+        Some(ws.path()),
+        Some(&metrics),
+    )
+    .unwrap();
+    let validator = load_vendored_v2_validator();
+    let v2_val = serde_json::to_value(&v2).unwrap();
+    if let Err(err) = validator.validate(&v2_val) {
+        panic!("scoped v2.0 export failed official Stryker schema validation: {err}");
+    }
+    assert!(v2.files.contains_key("crates/alpha/src/math.rs"));
 }

@@ -121,6 +121,8 @@ pub struct RunScope {
     #[serde(default)]
     pub shard_set_digest: Option<Fingerprint>,
     pub packages: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<WorkspaceRelPath>,
     pub diff_scoped: bool,
 }
 

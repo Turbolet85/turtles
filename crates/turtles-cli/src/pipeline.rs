@@ -9,11 +9,12 @@ use turtles_exec::{
     BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken, DiscoverOptions,
     DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantRunConfig,
     ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
-    PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace, ShardMutantEntry,
-    ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession, discover_baseline_tests,
-    discover_workspace, execute_mutants_with_cache_and_sink, hash_effective_rustflags,
-    partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
-    query_rustc_version_verbose, run_baseline_with_targets, shard_for_workspace_file,
+    PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions, ScratchWorkspace,
+    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
+    discover_baseline_tests, discover_workspace, execute_mutants_with_cache_and_sink,
+    hash_effective_rustflags, partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
+    query_rustc_version_verbose, resolve_workspace_scope, run_baseline_with_targets,
+    shard_for_workspace_file,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
@@ -76,6 +77,7 @@ pub struct WorkspaceRunFilter {
 #[derive(Debug)]
 pub struct PrunedWorkspaceBuild {
     pub workspace: TargetWorkspace,
+    pub scope: ResolvedWorkspaceScope,
     pub scratch: ScratchWorkspace,
     pub rewrite: WorkspaceRewriteSummary,
     pub injected_runtime: InjectedRuntime,
@@ -87,6 +89,7 @@ pub struct PrunedWorkspaceBuild {
 #[derive(Debug)]
 pub struct DeclinedWorkspaceRun {
     pub workspace: TargetWorkspace,
+    pub scope: ResolvedWorkspaceScope,
     pub reason: String,
     pub max_mutants: u32,
     pub candidate_sites: Vec<MutantSite>,
@@ -157,6 +160,8 @@ pub fn prepare_and_prune_workspace_filtered(
         },
     )?;
 
+    let scope = resolve_workspace_scope(&workspace, &resolved.packages, &resolved.files)?;
+
     check_cancelled(cancel)?;
     let scratch = prepare_scratch(
         &workspace,
@@ -168,8 +173,12 @@ pub fn prepare_and_prune_workspace_filtered(
     )?;
 
     check_cancelled(cancel)?;
+    let build_pkg_set: BTreeSet<String> = scope.build_packages.iter().cloned().collect();
     let mut targets: Vec<RewriteTargetRoot> = Vec::new();
     for member in &workspace.members {
+        if !build_pkg_set.contains(member.name.as_str()) {
+            continue;
+        }
         for target in &member.targets {
             targets.push(RewriteTargetRoot {
                 package_name: member.name.clone(),
@@ -182,6 +191,8 @@ pub fn prepare_and_prune_workspace_filtered(
     let diff_was_empty = filter.diff_scope.as_ref().is_some_and(DiffScope::is_empty);
 
     let ws_filter = WorkspaceFilter {
+        files: (!scope.selected_files.is_empty())
+            .then(|| scope.selected_files.iter().cloned().collect()),
         diff_scope: filter.diff_scope.clone(),
         equivalents: filter.equivalents.clone(),
         max_mutants: resolved.max_mutants,
@@ -221,6 +232,7 @@ pub fn prepare_and_prune_workspace_filtered(
             return Ok(PreparedWorkspaceOutcome::Declined(Box::new(
                 DeclinedWorkspaceRun {
                     workspace,
+                    scope,
                     reason,
                     max_mutants,
                     candidate_sites,
@@ -244,7 +256,11 @@ pub fn prepare_and_prune_workspace_filtered(
     };
 
     check_cancelled(cancel)?;
-    let injected_runtime = scratch.inject_runtime(&workspace, rewrite.max_mutant_id)?;
+    let injected_runtime = scratch.inject_runtime_for_packages(
+        &workspace,
+        scope.is_scoped.then_some(&build_pkg_set),
+        rewrite.max_mutant_id,
+    )?;
 
     if diff_scoped && rewrite.sites.is_empty() && rewrite.equivalent_matches.is_empty() {
         if diff_was_empty {
@@ -277,6 +293,7 @@ pub fn prepare_and_prune_workspace_filtered(
         return Ok(PreparedWorkspaceOutcome::Ready(Box::new(
             PrunedWorkspaceBuild {
                 workspace,
+                scope,
                 scratch,
                 rewrite,
                 injected_runtime,
@@ -293,6 +310,11 @@ pub fn prepare_and_prune_workspace_filtered(
         build_timeout: options.build_timeout,
         cargo_path: options.cargo_path.clone(),
         offline: options.offline,
+        packages: if scope.is_scoped {
+            scope.build_packages.clone()
+        } else {
+            Vec::new()
+        },
     };
 
     let prune = prune_and_build_workspace(
@@ -309,6 +331,7 @@ pub fn prepare_and_prune_workspace_filtered(
     Ok(PreparedWorkspaceOutcome::Ready(Box::new(
         PrunedWorkspaceBuild {
             workspace,
+            scope,
             scratch,
             rewrite,
             injected_runtime,
@@ -557,16 +580,11 @@ pub fn emit_declined_workspace_run_with_series_break(
         });
     }
 
-    let packages: Vec<String> = declined
-        .workspace
-        .members
-        .iter()
-        .map(|m| m.name.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let packages = declined.scope.selected_packages.clone();
 
-    let mut excluded_targets = declined.workspace.excluded_targets_summary();
+    let mut excluded_targets = declined
+        .workspace
+        .excluded_targets_summary_for_packages(&declined.scope.selected_packages);
     excluded_targets.inline_test_items = excluded_targets
         .inline_test_items
         .saturating_add(declined.excluded_inline_test_items);
@@ -603,6 +621,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             shard_viable_total: resolved.shard.map(|_| 0),
             shard_set_digest: resolved.shard.map(|_| empty_digest),
             packages,
+            files: declined.scope.selected_files.clone(),
             diff_scoped: declined.diff_scoped,
         },
         verdicts,
@@ -677,16 +696,11 @@ pub fn build_run_report_with_series_break(
     baseline_failed: bool,
     score_series_break: Option<ScoreSeriesBreak>,
 ) -> RunReport {
-    let packages: Vec<String> = build
-        .workspace
-        .members
-        .iter()
-        .map(|m| m.name.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let packages = build.scope.selected_packages.clone();
 
-    let mut excluded_targets = build.workspace.excluded_targets_summary();
+    let mut excluded_targets = build
+        .workspace
+        .excluded_targets_summary_for_packages(&build.scope.selected_packages);
     excluded_targets.inline_test_items = excluded_targets
         .inline_test_items
         .saturating_add(build.rewrite.excluded_inline_test_items);
@@ -727,6 +741,7 @@ pub fn build_run_report_with_series_break(
             shard_viable_total: resolved.shard.map(|_| partition.total_viable as u64),
             shard_set_digest: resolved.shard.map(|_| partition.viable_set_digest.clone()),
             packages,
+            files: build.scope.selected_files.clone(),
             diff_scoped: build.diff_scoped,
         },
         verdicts,
@@ -905,7 +920,12 @@ pub fn execute_sharded_workspace_run_with_metrics(
         encoded_rustflags_blake3,
         mutant_shards,
         cache_metrics.cloned(),
-    )?;
+    )?
+    .with_build_packages(if pruned.scope.is_scoped {
+        pruned.scope.build_packages.clone()
+    } else {
+        Vec::new()
+    });
 
     check_cancelled(cancel)?;
     let outcomes_rel =

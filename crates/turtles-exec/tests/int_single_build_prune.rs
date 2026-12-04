@@ -235,6 +235,7 @@ mod tests {
         build_timeout: Duration::from_secs(120),
         cargo_path: None,
         offline: true,
+        ..PruneConfig::default()
     };
     let cancel = CancellationToken::new();
     let outcome = prune_and_build_workspace(
@@ -370,6 +371,7 @@ mod tests {
             build_timeout: Duration::from_secs(120),
             cargo_path: None,
             offline: true,
+            ..PruneConfig::default()
         };
         let err = prune_and_build_workspace(
             &scratch,
@@ -419,6 +421,7 @@ mod tests {
             build_timeout: Duration::from_secs(120),
             cargo_path: None,
             offline: true,
+            ..PruneConfig::default()
         };
         let outcome = prune_and_build_workspace(
             &scratch,
@@ -479,6 +482,7 @@ fn unattributable_compile_error_aborts_fail_closed_with_exit_1() {
         build_timeout: Duration::from_secs(120),
         cargo_path: None,
         offline: true,
+        ..PruneConfig::default()
     };
     let err = prune_and_build_workspace(
         &scratch,
@@ -493,4 +497,110 @@ fn unattributable_compile_error_aborts_fail_closed_with_exit_1() {
     .unwrap_err();
     assert!(matches!(err, ExecError::UnviableBuild(_)));
     assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+}
+
+#[test]
+fn scoped_package_prune_compiles_only_targeted_crate_and_skips_broken_sibling_test_target() {
+    let target = tempfile::tempdir().unwrap();
+    fs::create_dir_all(target.path().join("crates/alpha/src")).unwrap();
+    fs::create_dir_all(target.path().join("crates/beta/src")).unwrap();
+
+    fs::write(
+        target.path().join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/alpha\", \"crates/beta\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        target.path().join("crates/alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        target.path().join("crates/beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let alpha_orig = r#"pub fn add_alpha(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checks_add() {
+        assert_eq!(add_alpha(2, 3), 5);
+    }
+}
+"#;
+    // Deliberately broken test target in untargeted sibling `beta` that fails to compile if `--workspace` is used.
+    let beta_orig = r#"pub fn beta_ok() -> i32 { 1 }
+
+#[cfg(test)]
+mod broken_tests {
+    #[test]
+    fn fails_to_compile() {
+        let _: i32 = "deliberately_broken_untargeted_sibling";
+    }
+}
+"#;
+    fs::write(target.path().join("crates/alpha/src/lib.rs"), alpha_orig).unwrap();
+    fs::write(target.path().join("crates/beta/src/lib.rs"), beta_orig).unwrap();
+
+    let ws = discover_workspace(target.path(), &DiscoverOptions::default()).unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    let alpha_only = BTreeSet::from(["alpha".to_owned()]);
+    let injected = scratch
+        .inject_runtime_for_packages(&ws, Some(&alpha_only), 1)
+        .unwrap();
+    assert_eq!(
+        injected.updated_manifests,
+        vec![rel("crates/alpha/Cargo.toml")]
+    );
+    let beta_scratch_toml =
+        fs::read_to_string(scratch.workspace_root().join("crates/beta/Cargo.toml")).unwrap();
+    assert!(
+        !beta_scratch_toml.contains("__turtles_runtime"),
+        "untargeted member manifest must remain untouched in scratch"
+    );
+
+    let (prefix, suffix) = alpha_orig.split_once("a + b").unwrap();
+    let mut resplicer = FixtureResplicer {
+        scratch_ws_root: scratch.workspace_root(),
+        files: vec![FileSpec {
+            rel_path: rel("crates/alpha/src/lib.rs"),
+            prefix: prefix.to_owned(),
+            lhs: "a".to_owned(),
+            rhs: "b".to_owned(),
+            orig_op: "+".to_owned(),
+            arms: vec![(mid(1), "-")],
+            suffix: suffix.to_owned(),
+        }],
+    };
+    let (_, active_ids, map) = resplicer.write_all(&BTreeSet::new()).unwrap();
+
+    let cfg = PruneConfig {
+        max_prune_iterations: 2,
+        build_timeout: Duration::from_secs(120),
+        cargo_path: None,
+        offline: true,
+        packages: vec!["alpha".to_owned()],
+    };
+    let outcome = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        map,
+        active_ids,
+        &ProcessCargoBuildRunner,
+        &cfg,
+        &CancellationToken::new(),
+        None,
+    )
+    .expect("scoped -p alpha build must succeed without compiling broken sibling beta");
+
+    assert_eq!(outcome.iterations, 0);
+    assert_eq!(outcome.active_mutant_ids, vec![mid(1)]);
+    assert_eq!(outcome.compiled_test_binaries.len(), 1);
+    assert_eq!(outcome.compiled_test_binaries[0].target_name, "alpha");
 }

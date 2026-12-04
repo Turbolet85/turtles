@@ -15,7 +15,8 @@ pub mod sanitize;
 pub use config::{
     CONFIG_SCHEMA_VERSION, CliConfigOverrides, DEFAULT_CACHE_DIR, DEFAULT_EQUIVALENTS_REL_PATH,
     DEFAULT_OUTPUT_DIR, EQUIVALENTS_SCHEMA_VERSION, EquivalentEntry, EquivalentsLedger,
-    MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, ProjectConfig, ResolvedRunConfig,
+    MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_PACKAGE_NAME_BYTES, ProjectConfig,
+    ResolvedRunConfig, validate_package_name,
 };
 pub use enums::{
     ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,

@@ -1,7 +1,7 @@
 //! Symlink-safe ephemeral scratch mirroring of a target workspace and its
 //! declared `../sibling` path dependencies.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -161,6 +161,19 @@ impl ScratchWorkspace {
         workspace: &TargetWorkspace,
         max_mutant_id: u32,
     ) -> Result<InjectedRuntime, ExecError> {
+        self.inject_runtime_for_packages(workspace, None, max_mutant_id)
+    }
+
+    /// Materializes `<scratch_root>/__turtles_runtime/` and wires local path
+    /// dependencies strictly into workspace members matching `packages` (or all
+    /// members with production targets when `packages` is `None`), leaving
+    /// untargeted member manifests untouched in scratch.
+    pub fn inject_runtime_for_packages(
+        &self,
+        workspace: &TargetWorkspace,
+        packages: Option<&BTreeSet<String>>,
+        max_mutant_id: u32,
+    ) -> Result<InjectedRuntime, ExecError> {
         let _span = info_span!("exec.inject_runtime", "os.type" = os_type_label()).entered();
 
         if max_mutant_id > MAX_WORKSPACE_MUTANT_SITES {
@@ -206,7 +219,10 @@ impl ScratchWorkspace {
         let mutated_members: Vec<&crate::WorkspaceMember> = workspace
             .members
             .iter()
-            .filter(|m| !m.targets.is_empty())
+            .filter(|m| {
+                !m.targets.is_empty()
+                    && packages.is_none_or(|allowed| allowed.contains(m.name.as_str()))
+            })
             .collect();
         let root_is_mutated_member = mutated_members
             .iter()

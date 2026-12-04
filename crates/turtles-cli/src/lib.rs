@@ -28,7 +28,7 @@ use turtles_model::{
     OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
     ShardSpec, TimeoutMultiplier, TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
     sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
-    validate_no_symlink_components,
+    validate_no_symlink_components, validate_package_name,
 };
 use turtles_report::{
     MergeOutputPaths, ReportError, ReportMetrics, build_cargo_mutants_diff, build_v2_report,
@@ -91,6 +91,14 @@ pub enum InDiffArg {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    /// Target one or more Cargo workspace packages by name (repeatable; overrides .turtles.toml)
+    #[arg(short = 'p', long = "package", value_name = "PACKAGE", value_parser = parse_package_name)]
+    pub package: Vec<String>,
+
+    /// Target one or more workspace-relative Rust source files (repeatable; overrides .turtles.toml)
+    #[arg(short = 'f', long = "file", value_name = "PATH", value_parser = parse_workspace_rel_path)]
+    pub file: Vec<WorkspaceRelPath>,
+
     /// Shard specification in '<index>/<total>' form (1-indexed)
     #[arg(long, value_parser = parse_shard_spec)]
     pub shard: Option<ShardSpec>,
@@ -209,6 +217,12 @@ pub struct MergeArgs {
     /// Optional workspace root used to populate files[path].source on --export-v2 during merge
     #[arg(long)]
     pub workspace_root: Option<PathBuf>,
+}
+
+fn parse_package_name(raw: &str) -> Result<String, String> {
+    validate_package_name(raw)
+        .map(|()| raw.to_owned())
+        .map_err(|err| err.to_string())
 }
 
 fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
@@ -745,10 +759,16 @@ fn execute_run(
             cache_dir: args.cache_dir,
             output_dir: args.output_dir,
             shard: args.shard,
+            packages: (!args.package.is_empty()).then_some(args.package),
+            files: (!args.file.is_empty()).then_some(args.file),
         };
 
         let resolved = ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides)
             .map_err(TurtlesError::from)?;
+
+        for rel in &resolved.files {
+            let _ = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
+        }
 
         if let Some(ref export_v2) = args.export_v2 {
             validate_export_target_confinement(workspace_root, export_v2)
@@ -827,12 +847,24 @@ fn execute_run(
             .instruments()
             .cli_invocations_total
             .add(1, &[KeyValue::new("command", "run")]);
+        let scope_packages_str =
+            (!resolved.packages.is_empty()).then(|| resolved.packages.join(","));
+        let scope_files_str = (!resolved.files.is_empty()).then(|| {
+            resolved
+                .files
+                .iter()
+                .map(WorkspaceRelPath::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        });
         tracing::info!(
             command = "run",
             stage = "stage1_initialized",
             run_id = %run_id,
             output_dir = %resolved.output_dir,
             allow_unsafe = resolved.allow_unsafe,
+            "scope.packages" = scope_packages_str.as_deref(),
+            "scope.files" = scope_files_str.as_deref(),
             "stage1 telemetry initialized"
         );
 
@@ -985,11 +1017,26 @@ fn execute_run(
                                 );
                             }
                             let scope_shard = resolved.shard.map(|s| s.to_string());
+                            let report_scope_pkgs = (!artifacts.report.scope.packages.is_empty())
+                                .then(|| artifacts.report.scope.packages.join(","));
+                            let report_scope_files = (!artifacts.report.scope.files.is_empty())
+                                .then(|| {
+                                    artifacts
+                                        .report
+                                        .scope
+                                        .files
+                                        .iter()
+                                        .map(WorkspaceRelPath::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                });
                             tracing::info!(
                                 command = "run",
                                 stage = "mutant_execution_completed",
                                 run_id = %run_id,
                                 execution_mode = "single_build_schemata",
+                                "scope.packages" = report_scope_pkgs.as_deref(),
+                                "scope.files" = report_scope_files.as_deref(),
                                 "scope.shard" = scope_shard.as_deref(),
                                 shard_index = resolved.shard.map(ShardSpec::index),
                                 shard_total = resolved.shard.map(ShardSpec::total),
@@ -1012,6 +1059,20 @@ fn execute_run(
         if let Err(ref err) = run_result {
             if let Some(artifact) = rejected_schema_artifact(err) {
                 guard.instruments().note_config_schema_rejected(artifact);
+            }
+            if err.downcast_ref::<ExecError>().is_some_and(|e| {
+                matches!(
+                    e,
+                    ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
+                        field: "packages",
+                        ..
+                    }))
+                )
+            }) {
+                guard
+                    .instruments()
+                    .cli_input_rejected_total
+                    .add(1, &[KeyValue::new("reason", "invalid_flag")]);
             }
             if err
                 .downcast_ref::<ExecError>()
@@ -1805,6 +1866,7 @@ mod tests {
                 shard_viable_total: None,
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
+                files: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
@@ -2181,6 +2243,7 @@ mod tests {
                 shard_viable_total: None,
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
+                files: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),

@@ -55,6 +55,7 @@ impl Default for WorkspaceRewriteConfig {
 /// Optional pre-splice filtering parameters for workspace rewriting.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFilter {
+    pub files: Option<BTreeSet<WorkspaceRelPath>>,
     pub diff_scope: Option<DiffScope>,
     pub equivalents: Option<EquivalentsLedger>,
     pub max_mutants: Option<u32>,
@@ -126,7 +127,6 @@ fn plan_workspace_files(
     workspace_root: &Path,
     targets: &[RewriteTargetRoot],
     config: &WorkspaceRewriteConfig,
-    metrics: Option<&RewriteMetrics>,
 ) -> Result<(Vec<PlannedWorkspaceFile>, SkipsByCategory, u64), RewriteError> {
     let mut queue: VecDeque<(String, WorkspaceRelPath, bool)> = VecDeque::new();
     for target in targets {
@@ -169,9 +169,6 @@ fn plan_workspace_files(
         merge_skips(&mut skips_by_category, plan.skips());
         excluded_inline_test_items =
             excluded_inline_test_items.saturating_add(plan.excluded_test_items());
-        if let Some(metrics) = metrics {
-            metrics.record_skips(plan.skip_breakdown());
-        }
 
         planned_files.push(PlannedWorkspaceFile {
             source,
@@ -221,7 +218,7 @@ pub fn scan_workspace_active_sites(
     let _entered = span.enter();
 
     let (planned_files, skips_by_category, excluded_inline_test_items) =
-        plan_workspace_files(workspace_root, targets, config, None)?;
+        plan_workspace_files(workspace_root, targets, config)?;
 
     let mut sites = Vec::new();
     let mut fingerprints = BTreeSet::new();
@@ -292,11 +289,43 @@ impl WorkspaceResplicer {
         filter: &WorkspaceFilter,
         metrics: Option<&RewriteMetrics>,
     ) -> Result<WorkspaceRewriteOutcome, RewriteError> {
-        let (planned_files, skips_by_category, excluded_inline_test_items) =
-            plan_workspace_files(scratch_workspace_root, targets, config, metrics)?;
+        let (planned_files, mut skips_by_category, mut excluded_inline_test_items) =
+            plan_workspace_files(scratch_workspace_root, targets, config)?;
 
         let mut disabled_ids: BTreeSet<MutantId> = BTreeSet::new();
         let mut out_of_diff_count = 0u64;
+
+        if let Some(allowed_files) = &filter.files {
+            let span = info_span!(
+                "rewrite.filter_file_scope",
+                "otel.kind" = "internal",
+                count = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            let mut out_of_file_scope_count = 0u64;
+            skips_by_category = SkipsByCategory::default();
+            excluded_inline_test_items = 0;
+            for entry in &planned_files {
+                if allowed_files.contains(entry.source.rel_path()) {
+                    merge_skips(&mut skips_by_category, entry.plan.skips());
+                    excluded_inline_test_items =
+                        excluded_inline_test_items.saturating_add(entry.plan.excluded_test_items());
+                    if let Some(metrics) = metrics {
+                        metrics.record_skips(entry.plan.skip_breakdown());
+                    }
+                } else {
+                    for site in entry.plan.sites() {
+                        disabled_ids.insert(site.id);
+                        out_of_file_scope_count = out_of_file_scope_count.saturating_add(1);
+                    }
+                }
+            }
+            span.record("count", out_of_file_scope_count);
+        } else if let Some(metrics) = metrics {
+            for entry in &planned_files {
+                metrics.record_skips(entry.plan.skip_breakdown());
+            }
+        }
 
         if let Some(diff_scope) = &filter.diff_scope {
             let span = info_span!(
@@ -307,6 +336,9 @@ impl WorkspaceResplicer {
             let _entered = span.enter();
             for entry in &planned_files {
                 for site in entry.plan.sites() {
+                    if disabled_ids.contains(&site.id) {
+                        continue;
+                    }
                     let (start_line, end_line) = site_line_range(&entry.source, site);
                     if !diff_scope.matches_line_range(&site.file, start_line, end_line) {
                         disabled_ids.insert(site.id);
@@ -933,6 +965,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
 
         // Declined pre-splice when candidate_sites.len() > max_mutants.
         let declined_filter = WorkspaceFilter {
+            files: None,
             diff_scope: Some(diff_scope.clone()),
             equivalents: Some(ledger.clone()),
             max_mutants: Some(0),
@@ -950,6 +983,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
 
         // Ready when candidate_sites.len() <= max_mutants; src/nomut.rs has 0 edits so not rewritten.
         let ready_filter = WorkspaceFilter {
+            files: None,
             diff_scope: Some(diff_scope),
             equivalents: Some(ledger),
             max_mutants: Some(100),
@@ -969,6 +1003,31 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
         assert_eq!(summary.out_of_diff_count, out_diff_sites.len() as u64);
         assert_eq!(summary.rewritten_files, vec![rel("src/lib.rs")]);
         assert!(!summary.sites.is_empty());
+
+        // Exercise file-scope filtering with metrics enabled (covers in-scope metrics branch and out-of-scope file disable).
+        fs::write(src_dir.join("lib.rs"), lib_src).unwrap();
+        let file_scoped = WorkspaceResplicer::rewrite_workspace_filtered(
+            scratch.path(),
+            &targets,
+            &cfg,
+            &WorkspaceFilter {
+                files: Some(BTreeSet::from([rel("src/nomut.rs")])),
+                diff_scope: None,
+                equivalents: None,
+                max_mutants: None,
+            },
+            Some(&metrics),
+        )
+        .unwrap();
+        let WorkspaceRewriteOutcome::Ready {
+            summary: nomut_summary,
+            ..
+        } = file_scoped
+        else {
+            panic!("expected Ready outcome");
+        };
+        assert!(nomut_summary.sites.is_empty());
+        assert!(nomut_summary.rewritten_files.is_empty());
     }
 
     #[test]

@@ -892,10 +892,11 @@ pub struct CacheKeyEnvironment {
     pub cargo_lock_blake3: CacheKey,
     pub source_snapshot: WorkspaceSourceSnapshot,
     pub member_dir_prefixes: BTreeMap<String, String>,
+    pub build_packages: Vec<String>,
 }
 
-/// Computes the length-framed conservative BLAKE3 verdict cache key over all 14
-/// soundness-critical build, source, mutation-site, and reaching-test inputs.
+/// Computes the length-framed conservative BLAKE3 verdict cache key over all
+/// soundness-critical build, scope, source, mutation-site, and reaching-test inputs.
 pub fn compute_verdict_cache_key(
     env: &CacheKeyEnvironment,
     mutation_site_fingerprint: &Fingerprint,
@@ -906,6 +907,7 @@ pub fn compute_verdict_cache_key(
 ) -> CacheKey {
     let mut features = env.sorted_cargo_features.clone();
     features.sort();
+    let build_packages: BTreeSet<&str> = env.build_packages.iter().map(String::as_str).collect();
 
     let mut hasher = FramedHasher::new("turtles:verdict-cache-key:v1");
     hasher
@@ -917,6 +919,10 @@ pub fn compute_verdict_cache_key(
         .update_u64(features.len() as u64);
     for feature in &features {
         hasher.update_str(feature);
+    }
+    hasher.update_u64(build_packages.len() as u64);
+    for pkg in &build_packages {
+        hasher.update_str(pkg);
     }
     hasher
         .update_str(env.encoded_rustflags_blake3.as_str())
@@ -1629,6 +1635,7 @@ impl VerdictCacheSession {
             cargo_lock_blake3,
             source_snapshot,
             member_dir_prefixes,
+            build_packages: Vec::new(),
         };
 
         Ok(Self {
@@ -1637,6 +1644,14 @@ impl VerdictCacheSession {
             mutant_shards,
             loaded_shards: BTreeMap::new(),
         })
+    }
+
+    /// Attaches canonical sorted unique build packages to this session's cache key
+    /// environment so scoped runs isolate cache entries cleanly from unscoped runs.
+    pub fn with_build_packages(mut self, packages: Vec<String>) -> Self {
+        let canonical: BTreeSet<String> = packages.into_iter().collect();
+        self.env.build_packages = canonical.into_iter().collect();
+        self
     }
 
     pub fn from_parts(
@@ -2443,6 +2458,83 @@ dependencies = [
             collect_counter_sum(&reader, "storage.atomic_persist.error_total"),
             1
         );
+
+        // Scoped build_packages isolation and package-order invariance.
+        let scoped_a = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec!["default".to_owned()],
+            hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None),
+            BTreeMap::from([(mid1, CacheShardDescriptor::new("demo", "lib", "demo"))]),
+            None,
+        )
+        .unwrap()
+        .with_build_packages(vec![
+            "beta".to_owned(),
+            "alpha".to_owned(),
+            "alpha".to_owned(),
+        ]);
+        assert_eq!(
+            scoped_a.environment().build_packages,
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        let scoped_b = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec!["default".to_owned()],
+            hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None),
+            BTreeMap::from([(mid1, CacheShardDescriptor::new("demo", "lib", "demo"))]),
+            None,
+        )
+        .unwrap()
+        .with_build_packages(vec!["alpha".to_owned(), "beta".to_owned()]);
+        let scoped_only_alpha = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec!["default".to_owned()],
+            hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None),
+            BTreeMap::from([(mid1, CacheShardDescriptor::new("demo", "lib", "demo"))]),
+            None,
+        )
+        .unwrap()
+        .with_build_packages(vec!["alpha".to_owned()]);
+
+        let (_, k_scoped_a) = scoped_a
+            .compute_key(&desc, &reached_graph, &discovered)
+            .unwrap();
+        let (_, k_scoped_b) = scoped_b
+            .compute_key(&desc, &reached_graph, &discovered)
+            .unwrap();
+        let (_, k_alpha) = scoped_only_alpha
+            .compute_key(&desc, &reached_graph, &discovered)
+            .unwrap();
+        assert_eq!(
+            k_scoped_a, k_scoped_b,
+            "package order and duplicates must not perturb cache keys"
+        );
+        assert_ne!(
+            k_scoped_a, key_reached,
+            "scoped cache key must differ from unscoped cache key"
+        );
+        assert_ne!(
+            k_scoped_a, k_alpha,
+            "distinct build_packages scopes must produce distinct cache keys"
+        );
     }
 
     proptest! {
@@ -2470,6 +2562,7 @@ dependencies = [
                     sibling_file_hashes: BTreeMap::new(),
                 },
                 member_dir_prefixes: BTreeMap::new(),
+                build_packages: Vec::new(),
             };
             let k1 = compute_verdict_cache_key(&env, &fp, &op_a, &rep_a, &dummy, &dummy);
             let k1_again = compute_verdict_cache_key(&env, &fp, &op_a, &rep_a, &dummy, &dummy);

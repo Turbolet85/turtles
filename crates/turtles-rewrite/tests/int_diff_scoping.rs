@@ -70,6 +70,7 @@ pub fn second(a: i32, b: i32) -> i32 {
         &targets,
         &cfg,
         &WorkspaceFilter {
+            files: None,
             diff_scope: Some(scope),
             equivalents: None,
             max_mutants: None,
@@ -160,6 +161,7 @@ fn line_shift_preserves_fingerprint_and_equivalents_ledger_suppresses_pre_splice
         &targets,
         &cfg,
         &WorkspaceFilter {
+            files: None,
             diff_scope: None,
             equivalents: Some(ledger),
             max_mutants: None,
@@ -201,6 +203,7 @@ fn max_mutants_declines_pre_splice_without_mutating_scratch_files() {
         &targets,
         &cfg,
         &WorkspaceFilter {
+            files: None,
             diff_scope: None,
             equivalents: None,
             max_mutants: Some(1),
@@ -239,6 +242,164 @@ fn diff_parser_rejects_traversal_and_control_bytes() {
         DiffScope::parse_str(bad),
         Err(RewriteError::InvalidDiffPath { .. })
     ));
+}
+
+#[test]
+fn file_scope_filter_restricts_splicing_preserves_fingerprints_and_intersects_diff_and_equivalents()
+{
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+
+    let lib_src = "\
+pub mod math;
+pub const LIB_CONST: i32 = 1 + 2;
+pub fn lib_fn(a: i32, b: i32) -> i32 {
+    a + b
+}
+#[cfg(test)]
+mod lib_tests {
+    #[test]
+    fn t() {}
+}
+";
+    let math_src = "\
+pub const MATH_CONST: i32 = 3 + 4;
+pub fn math_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+pub fn math_mul(a: i32, b: i32) -> i32 {
+    a * b
+}
+#[cfg(test)]
+mod math_tests {
+    #[test]
+    fn t() {}
+}
+";
+    fs::write(ws.path().join("src/lib.rs"), lib_src).unwrap();
+    fs::write(ws.path().join("src/math.rs"), math_src).unwrap();
+
+    let targets = vec![RewriteTargetRoot {
+        package_name: "demo".to_owned(),
+        root_file: rel("src/lib.rs"),
+    }];
+    let cfg = WorkspaceRewriteConfig::default();
+
+    let baseline_scan = scan_workspace_active_sites(ws.path(), &targets, &cfg).unwrap();
+    let baseline_math_sites: Vec<_> = baseline_scan
+        .sites
+        .iter()
+        .filter(|s| s.file == rel("src/math.rs"))
+        .cloned()
+        .collect();
+    assert!(!baseline_math_sites.is_empty());
+
+    // File scope only: only src/math.rs is spliced; src/lib.rs stays untouched and its skips/tests are excluded.
+    let math_only = BTreeSet::from([rel("src/math.rs")]);
+    let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
+        ws.path(),
+        &targets,
+        &cfg,
+        &WorkspaceFilter {
+            files: Some(math_only.clone()),
+            diff_scope: None,
+            equivalents: None,
+            max_mutants: None,
+        },
+        None,
+    )
+    .unwrap();
+    let WorkspaceRewriteOutcome::Ready { summary, .. } = outcome else {
+        panic!("expected Ready outcome");
+    };
+    assert_eq!(summary.rewritten_files, vec![rel("src/math.rs")]);
+    assert_eq!(
+        fs::read_to_string(ws.path().join("src/lib.rs")).unwrap(),
+        lib_src
+    );
+    assert_eq!(summary.skips_by_category.const_context, 1);
+    assert_eq!(summary.excluded_inline_test_items, 1);
+    let math_fps: BTreeSet<_> = summary
+        .sites
+        .iter()
+        .map(|s| s.fingerprint.clone())
+        .collect();
+    let expected_math_fps: BTreeSet<_> = baseline_math_sites
+        .iter()
+        .map(|s| s.fingerprint.clone())
+        .collect();
+    assert_eq!(math_fps, expected_math_fps);
+
+    // Restore files and test combined file-scope + diff-scope + equivalents intersection.
+    fs::write(ws.path().join("src/lib.rs"), lib_src).unwrap();
+    fs::write(ws.path().join("src/math.rs"), math_src).unwrap();
+
+    let diff_text = concat!(
+        "--- a/src/math.rs\n",
+        "+++ b/src/math.rs\n",
+        "@@ -2,3 +2,3 @@ pub fn math_add\n",
+        " pub fn math_add(a: i32, b: i32) -> i32 {\n",
+        "-    a - b\n",
+        "+    a + b\n",
+        " }\n",
+    );
+    let diff_scope = DiffScope::parse_str(diff_text).unwrap();
+
+    let add_sites: Vec<_> = baseline_math_sites
+        .iter()
+        .filter(|s| s.enclosing_item_path == "math_add")
+        .collect();
+    assert!(add_sites.len() >= 2);
+    let suppressed_fp = add_sites[0].fingerprint.clone();
+    let mut ledger = EquivalentsLedger::empty();
+    ledger
+        .upsert(EquivalentEntry {
+            fingerprint: suppressed_fp.clone(),
+            reason: "proved equivalent".to_owned(),
+            marked_at: Rfc3339Utc::try_from("2026-12-04T00:00:00Z").unwrap(),
+            file: Some(rel("src/math.rs")),
+            package: Some("demo".to_owned()),
+            operator: Some("+".to_owned()),
+        })
+        .unwrap();
+
+    let combined = WorkspaceResplicer::rewrite_workspace_filtered(
+        ws.path(),
+        &targets,
+        &cfg,
+        &WorkspaceFilter {
+            files: Some(math_only),
+            diff_scope: Some(diff_scope),
+            equivalents: Some(ledger),
+            max_mutants: None,
+        },
+        None,
+    )
+    .unwrap();
+    let WorkspaceRewriteOutcome::Ready {
+        summary: combined_summary,
+        ..
+    } = combined
+    else {
+        panic!("expected Ready outcome");
+    };
+    assert_eq!(combined_summary.rewritten_files, vec![rel("src/math.rs")]);
+    assert_eq!(combined_summary.equivalent_matches.len(), 1);
+    assert!(
+        combined_summary
+            .sites
+            .iter()
+            .all(|s| s.file == rel("src/math.rs")
+                && s.enclosing_item_path == "math_add"
+                && s.fingerprint != suppressed_fp)
+    );
+    assert_eq!(combined_summary.sites.len() + 1, add_sites.len());
+    // Out-of-file-scope sites in src/lib.rs are NOT double-counted as out_of_diff_count.
+    let mul_sites_count = baseline_math_sites
+        .iter()
+        .filter(|s| s.enclosing_item_path == "math_mul")
+        .count();
+    assert_eq!(combined_summary.out_of_diff_count, mul_sites_count as u64);
 }
 
 proptest! {

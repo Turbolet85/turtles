@@ -474,6 +474,7 @@ pub(super) mod test_support {
                 sibling_file_hashes: BTreeMap::new(),
             },
             member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
+            build_packages: Vec::new(),
         };
         let shards = ids
             .iter()

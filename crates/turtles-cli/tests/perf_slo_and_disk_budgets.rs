@@ -681,6 +681,7 @@ fn perf_shard_merge_8_shards_1000_mutants_latency_budget() {
                 shard_viable_total: Some(total_mutants as u64),
                 shard_set_digest: Some(shard_set_digest.clone()),
                 packages: vec!["perf_merge_pkg".to_owned()],
+                files: vec![],
                 diff_scoped: false,
             },
             verdicts,

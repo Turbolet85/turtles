@@ -311,6 +311,7 @@ mod tests {
                 shard_viable_total: None,
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
+                files: vec![],
                 diff_scoped: true,
             },
             verdicts,

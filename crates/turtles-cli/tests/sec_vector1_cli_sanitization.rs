@@ -511,6 +511,7 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             shard_viable_total: None,
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
+            files: vec![],
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),

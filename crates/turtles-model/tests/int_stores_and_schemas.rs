@@ -9,14 +9,15 @@ use turtles_model::{
     DEFAULT_EQUIVALENTS_REL_PATH, EquivalentEntry, EquivalentsLedger, ExcludedTargetsSummary,
     ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
     MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES,
-    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId,
-    OutcomeRecord, PathContainmentError, ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
-    Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak,
-    ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory,
-    SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary, WorkspaceRelPath,
+    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES,
+    MAX_WORKSPACE_MUTANT_SITES, MutantId, OutcomeRecord, PathContainmentError, ProjectConfig,
+    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason,
+    ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory, SkipsByCategory,
+    TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary, WorkspaceRelPath,
     compute_site_fingerprint, compute_viable_set_digest, create_confined_dir_all,
     exceeds_json_depth_limit, open_confined_append, open_confined_lock_file,
-    open_confined_truncate_writable,
+    open_confined_truncate_writable, validate_package_name,
 };
 #[cfg(unix)]
 use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
@@ -186,6 +187,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
             shard_viable_total: None,
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
+            files: vec![],
             diff_scoped: true,
         },
         verdicts: VerdictSummary::default(),
@@ -1051,6 +1053,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
             shard_viable_total: None,
             shard_set_digest: None,
             packages: vec![],
+            files: vec![],
             diff_scoped: false,
         },
         verdicts,
@@ -1517,6 +1520,9 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         .expect("ProjectConfig schema must declare properties");
     assert!(config_props.contains_key("max_mutants"));
     assert!(config_props.contains_key("allow_unsafe"));
+    assert!(config_props.contains_key("packages"));
+    assert!(config_props.contains_key("files"));
+    assert!(report_schema_text.contains("\"files\""));
 
     let ledger_schema = serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap();
     let ledger_schema_text = serde_json::to_string(&ledger_schema).unwrap();
@@ -1580,6 +1586,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
             shard_viable_total: None,
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
+            files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),
@@ -1624,4 +1631,190 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
     };
     let series_validator = jsonschema::draft202012::new(&series_schema).unwrap();
     assert!(series_validator.is_valid(&serde_json::to_value(&sample_series).unwrap()));
+
+    let sample_config = ProjectConfig::from_toml_reader(
+        br#"
+schema_version = 1
+packages = ["alpha", "beta"]
+files = ["crates/alpha/src/lib.rs"]
+"#
+        .as_slice(),
+    )
+    .unwrap();
+    let config_validator = jsonschema::draft202012::new(&config_schema).unwrap();
+    assert!(config_validator.is_valid(&serde_json::to_value(&sample_config).unwrap()));
+}
+
+#[test]
+fn project_config_package_and_file_scope_defaults_precedence_and_validation() {
+    let raw = r#"
+schema_version = 1
+packages = ["beta", "alpha", "alpha"]
+files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/src/math.rs"]
+"#;
+    let file_cfg = ProjectConfig::from_toml_reader(raw.as_bytes()).unwrap();
+    assert_eq!(
+        file_cfg.packages.as_deref(),
+        Some(&["beta".to_owned(), "alpha".to_owned(), "alpha".to_owned()][..])
+    );
+
+    let from_file =
+        ResolvedRunConfig::resolve(Some(&file_cfg), &CliConfigOverrides::default()).unwrap();
+    assert_eq!(
+        from_file.packages,
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    );
+    assert_eq!(
+        from_file
+            .files
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["crates/alpha/src/math.rs", "crates/beta/src/lib.rs"]
+    );
+
+    // CLI overrides file defaults and deduplicates/sorts deterministically.
+    let cli = CliConfigOverrides {
+        packages: Some(vec![
+            "gamma".to_owned(),
+            "alpha".to_owned(),
+            "gamma".to_owned(),
+        ]),
+        files: Some(vec![
+            WorkspaceRelPath::try_from(r"crates\gamma\src\lib.rs").unwrap(),
+            WorkspaceRelPath::try_from("crates/alpha/src/lib.rs").unwrap(),
+            WorkspaceRelPath::try_from("crates/alpha/src/lib.rs").unwrap(),
+        ]),
+        ..CliConfigOverrides::default()
+    };
+    let resolved = ResolvedRunConfig::resolve(Some(&file_cfg), &cli).unwrap();
+    assert_eq!(
+        resolved.packages,
+        vec!["alpha".to_owned(), "gamma".to_owned()]
+    );
+    assert_eq!(
+        resolved
+            .files
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["crates/alpha/src/lib.rs", "crates/gamma/src/lib.rs"]
+    );
+
+    // Unscoped defaults produce empty canonical vectors.
+    let unscoped = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
+    assert!(unscoped.packages.is_empty());
+    assert!(unscoped.files.is_empty());
+
+    // Fail closed on empty arrays and invalid package names in .turtles.toml.
+    for bad_toml in [
+        "schema_version = 1\npackages = []\n".to_owned(),
+        "schema_version = 1\nfiles = []\n".to_owned(),
+        "schema_version = 1\npackages = [\"\"]\n".to_owned(),
+        "schema_version = 1\npackages = [\"   \"]\n".to_owned(),
+        "schema_version = 1\npackages = [\" alpha\"]\n".to_owned(),
+        "schema_version = 1\npackages = [\"alpha \"]\n".to_owned(),
+        "schema_version = 1\npackages = [\"alpha\\u0000\"]\n".to_owned(),
+        format!(
+            "schema_version = 1\npackages = [\"{}\"]\n",
+            "a".repeat(MAX_PACKAGE_NAME_BYTES + 1)
+        ),
+    ] {
+        assert!(
+            matches!(
+                ProjectConfig::from_toml_reader(bad_toml.as_bytes()),
+                Err(ConfigError::InvalidField { .. })
+            ),
+            "expected InvalidField for {bad_toml:?}"
+        );
+    }
+
+    // Fail closed on traversal, absolute, and Windows drive paths in .turtles.toml files.
+    for bad_path_toml in [
+        "schema_version = 1\nfiles = [\"../escape.rs\"]\n",
+        "schema_version = 1\nfiles = [\"/etc/passwd\"]\n",
+        "schema_version = 1\nfiles = [\"C:\\\\secret\\\\lib.rs\"]\n",
+        "schema_version = 1\nfiles = [\"./src/lib.rs\"]\n",
+    ] {
+        assert!(
+            matches!(
+                ProjectConfig::from_toml_reader(bad_path_toml.as_bytes()),
+                Err(ConfigError::ParseFailed { .. })
+            ),
+            "expected ParseFailed for {bad_path_toml:?}"
+        );
+    }
+
+    // Fail closed on empty or invalid CLI overrides directly via ResolvedRunConfig::resolve.
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                packages: Some(vec![]),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField {
+            field: "packages",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                files: Some(vec![]),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField { field: "files", .. })
+    ));
+    assert!(validate_package_name("valid-crate_1").is_ok());
+    assert!(validate_package_name("").is_err());
+    assert!(validate_package_name("  ").is_err());
+    assert!(validate_package_name(" lead").is_err());
+    assert!(validate_package_name("trail ").is_err());
+    assert!(validate_package_name("bad\x1b").is_err());
+    assert!(validate_package_name(&"x".repeat(MAX_PACKAGE_NAME_BYTES + 1)).is_err());
+
+    // Backwards-compatible v1 RunReport deserialization when `scope.files` is omitted.
+    let legacy_report_json = r#"{
+        "schema_version": 1,
+        "generated_at": "2026-12-04T08:00:00Z",
+        "execution_mode": "single_build_schemata",
+        "exit_code": 0,
+        "baseline": {
+            "ready": true,
+            "passed": true,
+            "tests_total": 1,
+            "failed_tests": [],
+            "excluded_flaky_tests": [],
+            "duration_ms": 10
+        },
+        "scope": {
+            "mode": "single_build_schemata",
+            "shard": null,
+            "shard_viable_total": null,
+            "shard_set_digest": null,
+            "packages": ["demo"],
+            "diff_scoped": false
+        },
+        "verdicts": {
+            "caught": 0, "missed": 0, "no_coverage": 0,
+            "timeout": 0, "unviable": 0, "equivalent": 0, "declined": 0
+        },
+        "skips_by_category": {
+            "const_context": 0, "array_length": 0, "pattern": 0, "match_guard": 0,
+            "unsafe_block": 0, "macro_invocation": 0, "non_switchable_operator": 0
+        },
+        "excluded_targets": {
+            "proc_macro": 0, "custom_build": 0, "test": 0,
+            "example": 0, "bench": 0, "inline_test_items": 0
+        },
+        "score_series_break": null,
+        "declined_reason": null,
+        "equivalent_ids": []
+    }"#;
+    let parsed_legacy = RunReport::from_json_reader(legacy_report_json.as_bytes()).unwrap();
+    assert!(parsed_legacy.scope.files.is_empty());
 }

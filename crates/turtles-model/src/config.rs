@@ -17,6 +17,7 @@ pub const EQUIVALENTS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_JOBS: u32 = 1024;
 pub const MAX_EQUIVALENT_REASON_BYTES: usize = 1024;
 pub const MAX_EQUIVALENT_META_BYTES: usize = 256;
+pub const MAX_PACKAGE_NAME_BYTES: usize = 256;
 pub const DEFAULT_CACHE_DIR: &str = ".turtles/cache";
 pub const DEFAULT_OUTPUT_DIR: &str = "target/turtles";
 pub const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
@@ -46,6 +47,10 @@ pub struct ProjectConfig {
     pub output_dir: Option<WorkspaceRelPath>,
     #[serde(default)]
     pub shard: Option<ShardSpec>,
+    #[serde(default)]
+    pub packages: Option<Vec<String>>,
+    #[serde(default)]
+    pub files: Option<Vec<WorkspaceRelPath>>,
 }
 
 fn map_toml_parse_err(err: toml::de::Error) -> ConfigError {
@@ -95,6 +100,12 @@ impl ProjectConfig {
         if let Some(jobs) = self.jobs {
             validate_jobs(jobs)?;
         }
+        if let Some(packages) = &self.packages {
+            validate_package_list(packages)?;
+        }
+        if let Some(files) = &self.files {
+            validate_file_list(files)?;
+        }
         Ok(())
     }
 }
@@ -111,6 +122,8 @@ pub struct CliConfigOverrides {
     pub cache_dir: Option<WorkspaceRelPath>,
     pub output_dir: Option<WorkspaceRelPath>,
     pub shard: Option<ShardSpec>,
+    pub packages: Option<Vec<String>>,
+    pub files: Option<Vec<WorkspaceRelPath>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +138,8 @@ pub struct ResolvedRunConfig {
     pub cache_dir: WorkspaceRelPath,
     pub output_dir: WorkspaceRelPath,
     pub shard: Option<ShardSpec>,
+    pub packages: Vec<String>,
+    pub files: Vec<WorkspaceRelPath>,
 }
 
 impl ResolvedRunConfig {
@@ -195,6 +210,32 @@ impl ResolvedRunConfig {
 
         let shard = cli.shard.or_else(|| file_cfg.and_then(|c| c.shard));
 
+        let packages = match cli
+            .packages
+            .as_deref()
+            .or_else(|| file_cfg.and_then(|c| c.packages.as_deref()))
+        {
+            Some(list) => {
+                validate_package_list(list)?;
+                let canonical: BTreeSet<String> = list.iter().cloned().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
+        let files = match cli
+            .files
+            .as_deref()
+            .or_else(|| file_cfg.and_then(|c| c.files.as_deref()))
+        {
+            Some(list) => {
+                validate_file_list(list)?;
+                let canonical: BTreeSet<WorkspaceRelPath> = list.iter().cloned().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
         Ok(Self {
             exclude_flaky,
             allow_unsafe,
@@ -206,6 +247,8 @@ impl ResolvedRunConfig {
             cache_dir,
             output_dir,
             shard,
+            packages,
+            files,
         })
     }
 }
@@ -409,6 +452,45 @@ fn validate_jobs(value: u32) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidField {
             field: "jobs",
             detail: format!("must be in 1..={MAX_JOBS}"),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_package_name(raw: &str) -> Result<(), ConfigError> {
+    if raw.trim().is_empty()
+        || raw.trim() != raw
+        || raw.len() > MAX_PACKAGE_NAME_BYTES
+        || has_control_chars(raw)
+    {
+        return Err(ConfigError::InvalidField {
+            field: "packages",
+            detail: format!(
+                "package name must be non-empty, trimmed, <= {MAX_PACKAGE_NAME_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_package_list(packages: &[String]) -> Result<(), ConfigError> {
+    if packages.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "packages",
+            detail: "packages must not be empty".to_owned(),
+        });
+    }
+    for package in packages {
+        validate_package_name(package)?;
+    }
+    Ok(())
+}
+
+fn validate_file_list(files: &[WorkspaceRelPath]) -> Result<(), ConfigError> {
+    if files.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "files",
+            detail: "files must not be empty".to_owned(),
         });
     }
     Ok(())

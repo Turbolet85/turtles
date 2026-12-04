@@ -34,6 +34,7 @@ pub struct PruneConfig {
     pub build_timeout: Duration,
     pub cargo_path: Option<PathBuf>,
     pub offline: bool,
+    pub packages: Vec<String>,
 }
 
 impl Default for PruneConfig {
@@ -43,6 +44,7 @@ impl Default for PruneConfig {
             build_timeout: Duration::from_secs(DEFAULT_BUILD_TIMEOUT_SECS),
             cargo_path: None,
             offline: true,
+            packages: Vec::new(),
         }
     }
 }
@@ -55,6 +57,7 @@ pub struct CargoBuildRequest {
     pub cargo_path: Option<PathBuf>,
     pub offline: bool,
     pub timeout: Duration,
+    pub packages: Vec<String>,
 }
 
 /// Raw output from a single `cargo test --workspace --no-run --message-format=json` build.
@@ -140,6 +143,31 @@ pub trait CargoBuildRunner {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessCargoBuildRunner;
 
+fn build_cargo_test_args(request: &CargoBuildRequest) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("test"),
+        OsString::from("--manifest-path"),
+        request
+            .scratch_workspace_root
+            .join("Cargo.toml")
+            .into_os_string(),
+    ];
+    if request.packages.is_empty() {
+        args.push(OsString::from("--workspace"));
+    } else {
+        for package in &request.packages {
+            args.push(OsString::from("-p"));
+            args.push(OsString::from(package));
+        }
+    }
+    args.push(OsString::from("--no-run"));
+    args.push(OsString::from("--message-format=json"));
+    if request.offline {
+        args.push(OsString::from("--offline"));
+    }
+    args
+}
+
 impl CargoBuildRunner for ProcessCargoBuildRunner {
     fn run_build_no_run(
         &self,
@@ -154,20 +182,7 @@ impl CargoBuildRunner for ProcessCargoBuildRunner {
             OsString::from("cargo")
         };
 
-        let mut args = vec![
-            OsString::from("test"),
-            OsString::from("--manifest-path"),
-            request
-                .scratch_workspace_root
-                .join("Cargo.toml")
-                .into_os_string(),
-            OsString::from("--workspace"),
-            OsString::from("--no-run"),
-            OsString::from("--message-format=json"),
-        ];
-        if request.offline {
-            args.push(OsString::from("--offline"));
-        }
+        let args = build_cargo_test_args(request);
 
         let env_set = vec![
             (
@@ -413,6 +428,7 @@ pub fn prune_and_build_workspace(
         cargo_path: config.cargo_path.clone(),
         offline: config.offline,
         timeout: config.build_timeout,
+        packages: config.packages.clone(),
     };
 
     let mut pruned_mutant_ids: BTreeSet<MutantId> = BTreeSet::new();
@@ -1170,6 +1186,7 @@ mod tests {
                 build_timeout: Duration::from_secs(30),
                 cargo_path: None,
                 offline: true,
+                packages: Vec::new(),
             };
             let err = prune_and_build_workspace(
                 &scratch,
@@ -1325,5 +1342,38 @@ mod tests {
             .unwrap_err();
             assert!(matches!(err, ExecError::Cancelled));
         }
+    }
+
+    #[test]
+    fn build_cargo_test_args_uses_workspace_by_default_and_repeatable_p_when_scoped() {
+        let base = CargoBuildRequest {
+            scratch_workspace_root: Path::new("/scratch/workspace").to_path_buf(),
+            cargo_target_dir: Path::new("/scratch/target").to_path_buf(),
+            cargo_path: None,
+            offline: true,
+            timeout: Duration::from_secs(30),
+            packages: Vec::new(),
+        };
+        let unscoped: Vec<String> = super::build_cargo_test_args(&base)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(unscoped.contains(&"--workspace".to_owned()));
+        assert!(!unscoped.contains(&"-p".to_owned()));
+        assert!(unscoped.contains(&"--offline".to_owned()));
+
+        let scoped_req = CargoBuildRequest {
+            offline: false,
+            packages: vec!["alpha".to_owned(), "beta".to_owned()],
+            ..base
+        };
+        let scoped: Vec<String> = super::build_cargo_test_args(&scoped_req)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!scoped.contains(&"--workspace".to_owned()));
+        assert!(!scoped.contains(&"--offline".to_owned()));
+        assert!(scoped.windows(2).any(|w| w == ["-p", "alpha"]));
+        assert!(scoped.windows(2).any(|w| w == ["-p", "beta"]));
     }
 }

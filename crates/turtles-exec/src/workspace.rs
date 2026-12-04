@@ -101,6 +101,22 @@ impl TargetWorkspace {
         summary
     }
 
+    /// Aggregates non-production Cargo target exclusions strictly across workspace
+    /// members whose package name is listed in `packages`.
+    pub fn excluded_targets_summary_for_packages(
+        &self,
+        packages: &[String],
+    ) -> ExcludedTargetsSummary {
+        let allowed: BTreeSet<&str> = packages.iter().map(String::as_str).collect();
+        let mut summary = ExcludedTargetsSummary::default();
+        for member in &self.members {
+            if allowed.contains(member.name.as_str()) {
+                summary.merge(&member.excluded.to_summary());
+            }
+        }
+        summary
+    }
+
     /// Resolves a compiled Cargo artifact's `manifest_path` to its owning
     /// [`WorkspaceMember`] using strictly lexical path matching (never
     /// `Path::canonicalize()`), normalizing Windows separators and macOS

@@ -15,6 +15,7 @@ pub mod execute;
 pub mod ipc;
 pub mod process;
 pub mod prune;
+pub mod scope;
 pub mod scratch;
 pub mod shard;
 pub mod workspace;
@@ -54,6 +55,7 @@ pub use prune::{
     ParsedCargoBuildMessages, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
     PruneMetrics, attribute_compile_errors, parse_cargo_build_messages, prune_and_build_workspace,
 };
+pub use scope::{ResolvedWorkspaceScope, find_member_for_file, resolve_workspace_scope};
 pub use scratch::{
     InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
     ScratchWorkspace, prepare_scratch,

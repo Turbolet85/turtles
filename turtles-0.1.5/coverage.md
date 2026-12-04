@@ -1,9 +1,8 @@
 # Coverage — turtles-0.1.5
 
-verified 2/13 · deferred 0 · planned 11 · implemented 0 · unclaimed 11
+verified 3/13 · deferred 0 · planned 10 · implemented 0 · unclaimed 10
 
-## planned, unclaimed (11)
-- v1-01 · Multi-crate package and file scope targeting
+## planned, unclaimed (10)
 - v1-02 · Clean CLI validation error rendering
 - v1-03 · Actionable sanitized baseline failure diagnostics
 - v1-04 · Human-readable and verbose run summary metrics
@@ -15,6 +14,7 @@ verified 2/13 · deferred 0 · planned 11 · implemented 0 · unclaimed 11
 - v1-12 · Single-command local release build, install, and verification
 - v1-13 · Minimalist attested GitHub Releases artifact workflow
 
-## verified (2)
+## verified (3)
+- v1-01 · Multi-crate package and file scope targeting · 2026-12-04-multi-crate-package-and-file-scope-targeting
 - v1-08 · Legacy wrapper removal and zero-warning manifest hygiene · 2026-12-04-dead-wrapper-and-manifest-warning-cleanup
 - v1-09 · Cohesive decomposition of rewriter and execution hotspots · 2026-12-04-rewriter-and-executor-hotspot-decomposition

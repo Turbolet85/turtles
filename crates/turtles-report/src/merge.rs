@@ -566,6 +566,12 @@ fn validate_and_order_shards(
                 detail: format!("mismatched scope.packages in shard {spec}"),
             });
         }
+        if rep.scope.files != first_report.scope.files {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.files in shard {spec}"),
+            });
+        }
         if rep.scope.diff_scoped != first_report.scope.diff_scoped {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
@@ -917,6 +923,7 @@ fn recompute_merged_report(
             shard_viable_total: None,
             shard_set_digest: None,
             packages: first.scope.packages.clone(),
+            files: first.scope.files.clone(),
             diff_scoped: first.scope.diff_scoped,
         },
         verdicts,
@@ -1170,6 +1177,7 @@ mod tests {
                 shard_viable_total: Some(viable_total),
                 shard_set_digest: Some(digest),
                 packages: vec!["demo".to_owned()],
+                files: vec![],
                 diff_scoped: false,
             },
             verdicts,

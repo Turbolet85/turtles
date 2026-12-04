@@ -118,6 +118,8 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "reason",
     "run_id",
     "schema_version",
+    "scope.files",
+    "scope.packages",
     "scope.shard",
     "score_series_break",
     "score_series_break_reason",
@@ -897,6 +899,7 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::execute", LevelFilter::OFF)
         .with_target("turtles_exec::process", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
+        .with_target("turtles_exec::scope", LevelFilter::OFF)
         .with_target("turtles_exec::shard", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
@@ -1301,6 +1304,8 @@ mod tests {
         assert!(is_allowed_telemetry_key("false_caught_count"));
         assert!(is_allowed_telemetry_key("input_rejected_reason"));
         assert!(is_allowed_telemetry_key("parity_workspace"));
+        assert!(is_allowed_telemetry_key("scope.files"));
+        assert!(is_allowed_telemetry_key("scope.packages"));
         assert!(is_allowed_telemetry_key("unviable_count"));
         assert!(is_allowed_telemetry_key("panic.payload"));
         assert!(is_allowed_telemetry_key("panic.location"));

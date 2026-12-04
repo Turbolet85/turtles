@@ -205,6 +205,7 @@ fn make_shard_data(
             shard_viable_total: Some(viable_total),
             shard_set_digest: Some(set_digest),
             packages: vec!["demo".to_owned()],
+            files: vec![],
             diff_scoped: false,
         },
         verdicts,
@@ -632,6 +633,11 @@ fn vector2_fail_closed_aborts_create_zero_output_and_record_metrics() {
     let mut bad_pkgs = valid_s2.clone();
     bad_pkgs.report.scope.packages = vec!["other".to_owned()];
     bad_cases.push(("bad_packages", vec![valid_s1.clone(), bad_pkgs]));
+
+    // Mismatched scope.files
+    let mut bad_files = valid_s2.clone();
+    bad_files.report.scope.files = vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()];
+    bad_cases.push(("bad_files", vec![valid_s1.clone(), bad_files]));
 
     // Mismatched scope.diff_scoped
     let mut bad_diff = valid_s2.clone();
@@ -1191,4 +1197,112 @@ fn unspliced_equivalent_and_declined_outcomes_collapse_and_preserve_report_field
         merged_declined.report.declined_reason.as_deref(),
         Some("shard 1 cap exceeded; shard 2 cap exceeded")
     );
+}
+
+#[test]
+fn scoped_shards_merge_preserving_scope_and_abort_fail_closed_on_package_or_file_mismatch() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let v1 = make_outcome(1, 1, Verdict::Caught, 10);
+    let v2 = make_outcome(2, 2, Verdict::Caught, 12);
+    let digest = compute_viable_set_digest([
+        (v1.mutant_id.unwrap(), &v1.fingerprint),
+        (v2.mutant_id.unwrap(), &v2.fingerprint),
+    ]);
+
+    let scoped_files = vec![
+        WorkspaceRelPath::try_from("crates/alpha/src/lib.rs").unwrap(),
+        WorkspaceRelPath::try_from("crates/alpha/src/math.rs").unwrap(),
+    ];
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![v1],
+        passing_baseline(2, 10),
+        false,
+    );
+    s1.report.scope.packages = vec!["alpha".to_owned()];
+    s1.report.scope.files = scoped_files.clone();
+
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![v2],
+        passing_baseline(2, 12),
+        false,
+    );
+    s2.report.scope.packages = vec!["alpha".to_owned()];
+    s2.report.scope.files = scoped_files.clone();
+
+    let s1_dir = WorkspaceRelPath::try_from("scoped_s1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("scoped_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    // Matching scoped shards merge cleanly and preserve scope.packages + scope.files.
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("scoped_ok").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert_eq!(merged.report.scope.packages, vec!["alpha".to_owned()]);
+    assert_eq!(merged.report.scope.files, scoped_files);
+
+    // Mismatched scope.files fails closed with zero disk output and increments merge.abort_total.
+    let mut s2_other_files = s2.clone();
+    s2_other_files.report.scope.files =
+        vec![WorkspaceRelPath::try_from("crates/alpha/src/lib.rs").unwrap()];
+    let s2_bad_files_dir = WorkspaceRelPath::try_from("scoped_s2_bad_files").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_bad_files_dir,
+        &s2_other_files.report,
+        &s2_other_files.outcomes,
+    )
+    .unwrap();
+
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let bad_files_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("out_bad_files").unwrap())
+            .unwrap();
+    assert!(matches!(
+        merge_shard_inputs(
+            ws.path(),
+            &[s1_dir.clone(), s2_bad_files_dir],
+            &bad_files_out,
+            &metrics
+        ),
+        Err(ReportError::MergeAborted { .. })
+    ));
+    assert!(!ws.path().join("out_bad_files").exists());
+
+    // Mismatched scope.packages fails closed with zero disk output and increments merge.abort_total.
+    let mut s2_other_pkgs = s2;
+    s2_other_pkgs.report.scope.packages = vec!["alpha".to_owned(), "beta".to_owned()];
+    let s2_bad_pkgs_dir = WorkspaceRelPath::try_from("scoped_s2_bad_pkgs").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_bad_pkgs_dir,
+        &s2_other_pkgs.report,
+        &s2_other_pkgs.outcomes,
+    )
+    .unwrap();
+
+    let bad_pkgs_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("out_bad_pkgs").unwrap())
+            .unwrap();
+    assert!(matches!(
+        merge_shard_inputs(
+            ws.path(),
+            &[s1_dir, s2_bad_pkgs_dir],
+            &bad_pkgs_out,
+            &metrics
+        ),
+        Err(ReportError::MergeAborted { .. })
+    ));
+    assert!(!ws.path().join("out_bad_pkgs").exists());
+    assert_eq!(counter_sum(&reader, "merge.abort_total") - aborts_before, 2);
 }
