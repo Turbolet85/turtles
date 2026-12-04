@@ -507,6 +507,89 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
 }
 
 #[test]
+fn stand_parity_workflow_enforces_least_privilege_sha_pins_and_cargo_mutants_pin() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join(".github/workflows/stand-parity.yml"))
+        .expect("read stand-parity.yml");
+
+    assert!(
+        raw.lines().any(|line| line.trim() == "permissions: {}"),
+        "stand-parity.yml must declare top-level permissions: {{}}"
+    );
+    assert!(
+        !raw.contains("id-token: write"),
+        "stand-parity.yml must never request id-token: write"
+    );
+    assert!(
+        !raw.contains("CARGO_REGISTRY_TOKEN"),
+        "stand-parity.yml must never reference CARGO_REGISTRY_TOKEN"
+    );
+    assert!(
+        !raw.contains("archive: false"),
+        "stand-parity.yml must not set archive: false on actions/upload-artifact"
+    );
+
+    for required in [
+        "schedule:",
+        "workflow_dispatch:",
+        "ubuntu-24.04",
+        "1.100.1",
+        "cargo-nextest@0.9.152",
+        "cargo-mutants@27.1.0",
+        "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f",
+        "TURTLES_REQUIRE_LIVE_CARGO_MUTANTS",
+        "scripts/agent-run.sh run --stand",
+        "TURTLES_REAL_WORKSPACES_DIR",
+        "turtles-model",
+        "turtles-rewrite",
+        "turtles-report",
+    ] {
+        assert!(
+            raw.contains(required),
+            "stand-parity.yml missing required pin or check: {required}"
+        );
+    }
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut uses_count = 0usize;
+    let mut checkout_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("uses:") {
+            uses_count += 1;
+            let action_ref = rest.split('#').next().unwrap_or("").trim();
+            let Some((_, sha)) = action_ref.rsplit_once('@') else {
+                panic!("action missing @<sha> pin: {action_ref}");
+            };
+            assert!(
+                sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "action must be pinned to a 40-char hex SHA, found: {action_ref}"
+            );
+
+            if action_ref.starts_with("actions/checkout@") {
+                checkout_count += 1;
+                let window = &lines[idx..lines.len().min(idx + 5)];
+                assert!(
+                    window
+                        .iter()
+                        .any(|l| l.trim() == "persist-credentials: false"),
+                    "every actions/checkout step must set persist-credentials: false"
+                );
+            }
+        }
+    }
+
+    assert!(
+        uses_count >= 5,
+        "expected >= 5 pinned actions in stand-parity.yml, got {uses_count}"
+    );
+    assert_eq!(
+        checkout_count, 1,
+        "expected 1 actions/checkout step in stand-parity.yml"
+    );
+}
+
+#[test]
 fn agent_harness_scripts_have_five_verb_parity_and_zero_daemon_markers() {
     let root = workspace_root();
     let sh_path = root.join("scripts/agent-run.sh");
@@ -526,6 +609,9 @@ fn agent_harness_scripts_have_five_verb_parity_and_zero_daemon_markers() {
             "TURTLES_STRICT_TOOLS",
             "runtime_template",
             "--static-gates",
+            "--stand",
+            "e2e_real_workspace_stand_parity",
+            ".github/workflows",
             "--purge-logs",
             "--filter",
             "--tail",

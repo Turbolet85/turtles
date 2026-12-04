@@ -1,15 +1,14 @@
 # Coverage — turtles-0.1.0
 
-verified 14/19 · deferred 0 · planned 5 · implemented 0 · unclaimed 5
+verified 15/19 · deferred 0 · planned 4 · implemented 0 · unclaimed 4
 
-## planned, unclaimed (5)
+## planned, unclaimed (4)
 - v1-01 · Stable-Rust zero-side-dependency build
 - v1-02 · Modular workspace and fail-closed boundaries
 - v1-03 · Static security, supply-chain, and diagnostic hygiene
-- v1-18 · Opt-in real-workspace stand and parity proof
 - v1-19 · Release integrity, CI least-privilege, and trust boundaries
 
-## verified (14)
+## verified (15)
 - v1-04 · Single-build mutant schemata · 2026-12-04-performance-chaos-and-slo-hardening
 - v1-05 · Bounded fail-closed unviable-mutant pruning · 2026-12-02-iterative-single-build-pruning
 - v1-06 · Line-preserving sound rewriting · 2026-12-02-switch-native-ast-mutant-generation
@@ -24,3 +23,4 @@ verified 14/19 · deferred 0 · planned 5 · implemented 0 · unclaimed 5
 - v1-15 · Persistent equivalent-mutant ledger and pruning · 2026-12-04-equivalent-ledger-and-unified-diff-scoping
 - v1-16 · Audit reports, offline schemas, diff scoping, and synthetic parity · 2026-12-04-audit-reports-schemas-and-dual-cli
 - v1-17 · Local-only observability pyramid, SLO gates, and cross-OS harness · 2026-12-04-performance-chaos-and-slo-hardening
+- v1-18 · Opt-in real-workspace stand and parity proof · 2026-12-04-real-workspace-stand-and-parity-proof

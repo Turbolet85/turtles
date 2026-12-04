@@ -250,6 +250,7 @@ pub struct TelemetryInstruments {
     pub config_schema_rejected_total: Counter<u64>,
     pub run_warm_duration_ms: Histogram<f64>,
     pub build_overhead_ratio: Histogram<f64>,
+    pub run_breakeven_ratio: Histogram<f64>,
 }
 
 impl TelemetryInstruments {
@@ -286,6 +287,13 @@ impl TelemetryInstruments {
             )
             .with_boundaries(vec![0.5, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0])
             .build();
+        let run_breakeven_ratio = meter
+            .f64_histogram("turtles.run.breakeven_ratio")
+            .with_description(
+                "Ratio of turtles wall-clock duration to cargo-mutants baseline duration",
+            )
+            .with_boundaries(vec![0.25, 0.5, 0.75, 0.85, 1.0, 1.25, 1.5])
+            .build();
 
         Self {
             panics_total,
@@ -294,6 +302,7 @@ impl TelemetryInstruments {
             config_schema_rejected_total,
             run_warm_duration_ms,
             build_overhead_ratio,
+            run_breakeven_ratio,
         }
     }
 
@@ -310,6 +319,13 @@ impl TelemetryInstruments {
     pub fn record_build_overhead_ratio(&self, ratio: f64) {
         self.build_overhead_ratio
             .record(ratio, &[KeyValue::new("os.type", os_type_label())]);
+    }
+
+    pub fn record_breakeven_ratio(&self, ratio: f64) {
+        if ratio.is_finite() && ratio >= 0.0 {
+            self.run_breakeven_ratio
+                .record(ratio, &[KeyValue::new("os.type", os_type_label())]);
+        }
     }
 }
 
@@ -1527,6 +1543,10 @@ mod tests {
             .note_config_schema_rejected("score-series.json");
         scoped.instruments().record_warm_run_duration_ms(420.5);
         scoped.instruments().record_build_overhead_ratio(1.35);
+        scoped.instruments().record_breakeven_ratio(0.45);
+        scoped.instruments().record_breakeven_ratio(f64::NAN);
+        scoped.instruments().record_breakeven_ratio(f64::INFINITY);
+        scoped.instruments().record_breakeven_ratio(-0.25);
 
         scoped.shutdown();
 
@@ -1540,6 +1560,7 @@ mod tests {
         assert!(metrics_text.contains("score-series.json"));
         assert!(metrics_text.contains("turtles.run.warm.duration_ms"));
         assert!(metrics_text.contains("turtles.build.overhead_ratio"));
+        assert!(metrics_text.contains("turtles.run.breakeven_ratio"));
         assert!(metrics_text.contains(os_type_label()));
     }
 }

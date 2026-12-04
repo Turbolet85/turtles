@@ -11,7 +11,7 @@
 
 ## Agent Harness (`scripts/agent-run.sh` / `scripts/agent-run.ps1`)
 - `scripts/agent-run.sh boot` — initialize `${TURTLES_HARNESS_STATE_DIR:-target/agent-harness}` (`0700`) and verify toolchain/runtime freshness
-- `scripts/agent-run.sh run --static-gates|--unit|--integration|--schema|--security|--chaos|--e2e|--perf` — run scoped gate tiers (`--schema` runs `schema_model` + `schema_report`; `--chaos` passes `--features turtles-exec/chaos-failpoints`; `--perf` runs `perf_*` under `--release`) with atomic `status.json` and NDJSON logs
+- `scripts/agent-run.sh run --static-gates|--unit|--integration|--schema|--security|--chaos|--e2e|--perf|--stand` — run scoped gate tiers (`--schema` runs `schema_model` + `schema_report`; `--chaos` passes `--features turtles-exec/chaos-failpoints`; `--perf` runs `perf_*` under `--release`; `--stand` runs `e2e_real_workspace_stand_parity` under `--release`) with atomic `status.json` and NDJSON logs
 - `scripts/agent-run.sh status` — print machine-readable harness status
 - `scripts/agent-run.sh logs` — inspect run NDJSON logs
 - `scripts/agent-run.sh cleanup` — clean harness state and temp directories

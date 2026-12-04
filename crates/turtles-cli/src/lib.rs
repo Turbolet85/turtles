@@ -3,6 +3,7 @@
 
 pub mod pipeline;
 pub mod signal;
+pub mod stand;
 pub mod telemetry;
 
 use std::ffi::OsString;

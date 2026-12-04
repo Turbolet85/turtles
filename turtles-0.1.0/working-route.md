@@ -30,5 +30,5 @@
 ### Epoch 5 — Polish & ship
 
 [2026-12-04-performance-chaos-and-slo-hardening] Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, and zero-failpoint release checks
-Real-workspace stand and parity proof — opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification  CARRY: Wire `turtles.run.breakeven_ratio` when live `cargo-mutants` stand parity runs measure real break-even ratios (deferred from 2026-12-04-performance-chaos-and-slo-hardening per Ruling R-20261204-0004; matrix#v1-17 notes: all other obs-plan runtime metrics and SLO gates verified).
+[2026-12-04-real-workspace-stand-and-parity-proof] Real-workspace stand and parity proof — opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification
 Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation

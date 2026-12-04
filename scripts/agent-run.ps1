@@ -369,7 +369,7 @@ function Invoke-StaticGates {
     if (-not (Invoke-GateCmd -LogFile $LogFile -RunId $RunId -Suite 'static-gates' -Label 'cargo_check_schema' -Exe 'cargo' -CmdArgs @('check', '-p', 'turtles-model', '--features', 'schema', '--locked'))) { $failed = $true }
 
     if (Get-Command zizmor -ErrorAction SilentlyContinue) {
-        if (-not (Invoke-GateCmd -LogFile $LogFile -RunId $RunId -Suite 'static-gates' -Label 'zizmor' -Exe 'zizmor' -CmdArgs @('--pedantic', '.github/workflows/ci.yml'))) { $failed = $true }
+        if (-not (Invoke-GateCmd -LogFile $LogFile -RunId $RunId -Suite 'static-gates' -Label 'zizmor' -Exe 'zizmor' -CmdArgs @('--pedantic', '.github/workflows'))) { $failed = $true }
     } else {
         Emit-Event -LogFile $LogFile -Level 'error' -EventType 'gate_check' -RunId $RunId -CommandName 'zizmor' -Suite 'static-gates' -ExitCode 1 -DurationMs 0 -Message "Required tool 'zizmor' not found in PATH"
         $failed = $true
@@ -415,7 +415,7 @@ function Invoke-Run {
     Ensure-StateDirs
 
     $doUnit = $false; $doInt = $false; $doE2e = $false; $doSec = $false
-    $doSchema = $false; $doChaos = $false; $doPerf = $false; $doStatic = $false
+    $doSchema = $false; $doChaos = $false; $doPerf = $false; $doStand = $false; $doStatic = $false
     $anySuite = $false
     $filterExpr = ''
 
@@ -429,6 +429,7 @@ function Invoke-Run {
             '--schema'       { $doSchema = $true; $anySuite = $true }
             '--chaos'        { $doChaos = $true; $anySuite = $true }
             '--perf'         { $doPerf = $true; $anySuite = $true }
+            '--stand'        { $doStand = $true; $anySuite = $true }
             '--static-gates' { $doStatic = $true; $anySuite = $true }
             '--all' {
                 $doUnit = $true; $doInt = $true; $doE2e = $true
@@ -461,6 +462,7 @@ function Invoke-Run {
     if ($doSchema) { $suites.Add('schema') }
     if ($doChaos) { $suites.Add('chaos') }
     if ($doPerf) { $suites.Add('perf') }
+    if ($doStand) { $suites.Add('stand') }
     if ($doStatic) { $suites.Add('static-gates') }
     $suiteCsv = ($suites -join ',')
 
@@ -529,6 +531,13 @@ function Invoke-Run {
         $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'perf' -FilterExpr $expr -ExtraArgs @('--release', '--workspace')
         $totalTests += $res.Count
         if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'perf pass failed' }
+    }
+    if ($doStand) {
+        $ranTestPass = $true
+        $expr = if ($filterExpr) { "(binary(/^e2e_real_workspace_stand_parity$/)) & ($filterExpr)" } else { 'binary(/^e2e_real_workspace_stand_parity$/)' }
+        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'stand' -FilterExpr $expr -ExtraArgs @('--release', '--workspace')
+        $totalTests += $res.Count
+        if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'stand pass failed' }
     }
     if ($doStatic) {
         if (-not (Invoke-StaticGates -LogFile $logFile -RunId $runId)) {

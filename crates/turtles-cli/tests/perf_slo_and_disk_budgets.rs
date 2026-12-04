@@ -12,6 +12,11 @@ use turtles_cli::pipeline::{
     PipelineOptions, execute_sharded_workspace_run_with_metrics, prepare_and_prune_workspace,
     verify_baseline_and_build_reach_graph,
 };
+use turtles_cli::stand::{
+    StandBudgetConfig, StandEnvConfig, StandParityInput, StandWorkspaceKind,
+    copy_workspace_readonly_to_isolated_dir, evaluate_and_record_stand_parity,
+    hash_readonly_tree_blake3, validate_mutation_exit_codes,
+};
 use turtles_cli::telemetry::os_type_label;
 use turtles_cli::{DeploymentEnvironment, TelemetryConfig, init_stage1_scoped, run_from_args};
 use turtles_exec::{
@@ -27,7 +32,8 @@ use turtles_model::{
     compute_viable_set_digest,
 };
 use turtles_report::{
-    MergeOutputPaths, ReportMetrics, merge_shard_inputs, write_run_artifacts_atomic,
+    CargoMutantsDiffExport, MergeOutputPaths, ReportMetrics, merge_shard_inputs,
+    parse_cargo_mutants_outcomes_json, write_run_artifacts_atomic,
 };
 use turtles_rewrite::{RewriteConfig, RewriteMetrics, SourceFile, rewrite_file};
 
@@ -1095,5 +1101,297 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
         build_overhead_ratio <= 2.0 * scale,
         "cold single-build overhead ratio {build_overhead_ratio:.3}x exceeded budget {:.1}x (plain={plain_build_ms:.1}ms, inst={inst_build_ms:.1}ms)",
         2.0 * scale
+    );
+}
+
+fn seed_breakeven_multi_crate_fixture(root: &Path) {
+    fs::create_dir_all(root.join("crates/be_core/src")).unwrap();
+    fs::create_dir_all(root.join("crates/be_engine/src")).unwrap();
+    fs::create_dir_all(root.join("crates/be_app/src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/be_core\", \"crates/be_engine\", \"crates/be_app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/be_core/Cargo.toml"),
+        "[package]\nname = \"be_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/be_core/src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 { a + b }
+pub fn sub(a: i32, b: i32) -> i32 { a - b }
+pub fn mul(a: i32, b: i32) -> i32 { a * b }
+pub fn div(a: i32, b: i32) -> i32 { a / b }
+pub fn neg(x: i32) -> i32 { -x }
+pub fn not_flag(f: bool) -> bool { !f }
+pub fn gt(a: i32, b: i32) -> bool { a > b }
+pub fn ge(a: i32, b: i32) -> bool { a >= b }
+pub fn eq(a: i32, b: i32) -> bool { a == b }
+pub fn and_both(a: bool, b: bool) -> bool { a && b }
+pub fn or_either(a: bool, b: bool) -> bool { a || b }
+pub fn weak_plus(a: i32, b: i32) -> i32 { a + b }
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("crates/be_engine/Cargo.toml"),
+        "[package]\nname = \"be_engine\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nbe_core = { path = \"../be_core\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/be_engine/src/lib.rs"),
+        r#"pub fn score(a: i32, b: i32, active: bool) -> i32 {
+    let s = be_core::add(a, b);
+    let d = be_core::sub(a, b);
+    let p = be_core::mul(a, b);
+    if active && be_core::gt(s, d) {
+        p + 2
+    } else {
+        be_core::neg(d)
+    }
+}
+
+pub fn in_range(x: i32, lo: i32, hi: i32) -> bool {
+    be_core::and_both(be_core::ge(x, lo), x <= hi) && x != 0
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("crates/be_app/Cargo.toml"),
+        "[package]\nname = \"be_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nbe_core = { path = \"../be_core\" }\nbe_engine = { path = \"../be_engine\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/be_app/src/lib.rs"),
+        r#"pub fn dispatch(a: i32, b: i32) -> i32 {
+    let base = be_engine::score(a, b, true);
+    let q = be_core::div(base + 12, 3);
+    if be_core::eq(a, b) || a < b {
+        q - 1
+    } else {
+        q + 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dispatch;
+
+    #[test]
+    fn breakeven_fixture_checks() {
+        assert_eq!(be_core::add(6, 4), 10);
+        assert_eq!(be_core::sub(6, 4), 2);
+        assert_eq!(be_core::mul(6, 4), 24);
+        assert_eq!(be_core::div(24, 6), 4);
+        assert_eq!(be_core::neg(5), -5);
+        assert!(!be_core::not_flag(true));
+        assert!(be_core::not_flag(false));
+        assert!(be_core::gt(5, 3));
+        assert!(!be_core::gt(3, 3));
+        assert!(!be_core::gt(2, 3));
+        assert!(be_core::ge(5, 3));
+        assert!(be_core::ge(3, 3));
+        assert!(!be_core::ge(2, 3));
+        assert!(be_core::eq(4, 4));
+        assert!(!be_core::eq(4, 5));
+        assert!(be_core::and_both(true, true));
+        assert!(!be_core::and_both(true, false));
+        assert!(!be_core::and_both(false, true));
+        assert!(be_core::or_either(true, false));
+        assert!(be_core::or_either(false, true));
+        assert!(!be_core::or_either(false, false));
+
+        assert_eq!(be_engine::score(5, 3, true), 17);
+        assert_eq!(be_engine::score(5, 3, false), -2);
+        assert_eq!(be_engine::score(5, -2, true), -7);
+        assert!(be_engine::in_range(4, 1, 8));
+        assert!(be_engine::in_range(1, 1, 8));
+        assert!(be_engine::in_range(8, 1, 8));
+        assert!(!be_engine::in_range(0, -2, 2));
+        assert!(!be_engine::in_range(9, 1, 8));
+
+        assert_eq!(dispatch(5, 3), 11);
+        assert_eq!(dispatch(3, 3), 6);
+        assert_eq!(dispatch(2, 4), 6);
+        assert_eq!(be_core::weak_plus(5, 0), 5);
+    }
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+#[file_serial(perf)]
+fn perf_breakeven_ratio_against_live_cargo_mutants_and_telemetry_budget() {
+    let env_cfg = StandEnvConfig::from_env();
+    let cm_available = Command::new("cargo")
+        .args(["mutants", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cm_available {
+        if env_cfg.require_live_cargo_mutants {
+            panic!(
+                "TURTLES_REQUIRE_LIVE_CARGO_MUTANTS=1 is set but `cargo mutants --version` is unavailable"
+            );
+        }
+        return;
+    }
+
+    let scale = slo_scale();
+    let tmp = tempfile::tempdir().unwrap();
+    let orig = tmp.path().join("orig_fixture");
+    seed_breakeven_multi_crate_fixture(&orig);
+    let orig_hash_before = hash_readonly_tree_blake3(&orig).expect("hash original fixture");
+
+    let turtles_ws = tmp.path().join("turtles_ws");
+    let turtles_target = tmp.path().join("turtles_target");
+    copy_workspace_readonly_to_isolated_dir(&orig, &turtles_ws).expect("mirror turtles ws");
+
+    let cm_ws = tmp.path().join("cm_ws");
+    let cm_out = tmp.path().join("cm_out");
+    let cm_target = tmp.path().join("cm_target");
+    fs::create_dir_all(&cm_target).unwrap();
+    copy_workspace_readonly_to_isolated_dir(&orig, &cm_ws).expect("mirror cm ws");
+
+    let turtles_bin = PathBuf::from(env!("CARGO_BIN_EXE_turtles"));
+    let turtles_t0 = Instant::now();
+    let turtles_out = Command::new(&turtles_bin)
+        .current_dir(&turtles_ws)
+        .env("CARGO_TARGET_DIR", &turtles_target)
+        .args([
+            "run",
+            "--jobs",
+            "2",
+            "--output-dir",
+            "out",
+            "--export-cargo-mutants-diff",
+            "out/cm-diff.json",
+        ])
+        .output()
+        .expect("run turtles for break-even SLO");
+    let turtles_ms = turtles_t0.elapsed().as_secs_f64() * 1000.0;
+    let turtles_code = turtles_out.status.code().unwrap_or(-1);
+    validate_mutation_exit_codes("turtles run", &[turtles_code]).unwrap_or_else(|e| {
+        panic!(
+            "turtles failed ({e}): {}",
+            String::from_utf8_lossy(&turtles_out.stderr)
+        )
+    });
+
+    let turtles_diff: CargoMutantsDiffExport =
+        serde_json::from_str(&fs::read_to_string(turtles_ws.join("out/cm-diff.json")).unwrap())
+            .unwrap();
+    assert!(
+        turtles_diff.outcomes.len() >= 20,
+        "expected >= 20 mutants for break-even SLO, got {}",
+        turtles_diff.outcomes.len()
+    );
+
+    let cm_t0 = Instant::now();
+    let cm_run = Command::new("cargo")
+        .args([
+            "mutants",
+            "--dir",
+            cm_ws.to_str().unwrap(),
+            "--output",
+            cm_out.to_str().unwrap(),
+            "--test-workspace=true",
+            "--no-shuffle",
+            "--jobs",
+            "2",
+        ])
+        .env_remove("CARGO_TARGET_DIR")
+        .env("TMPDIR", &cm_target)
+        .output()
+        .expect("run live cargo mutants for break-even SLO");
+    let cm_ms = cm_t0.elapsed().as_secs_f64() * 1000.0;
+    let cm_code = cm_run.status.code().unwrap_or(-1);
+    validate_mutation_exit_codes("cargo mutants", &[cm_code]).unwrap_or_else(|e| {
+        panic!(
+            "cargo-mutants failed ({e}): {}",
+            String::from_utf8_lossy(&cm_run.stderr)
+        )
+    });
+
+    let cm_outcomes = parse_cargo_mutants_outcomes_json(
+        fs::File::open(cm_out.join("mutants.out/outcomes.json"))
+            .expect("open cargo-mutants outcomes.json"),
+    )
+    .expect("parse cargo-mutants outcomes.json");
+
+    let telemetry_ws = tempfile::tempdir().unwrap();
+    let tcfg = TelemetryConfig {
+        workspace_root: telemetry_ws.path().to_path_buf(),
+        output_dir: WorkspaceRelPath::try_from("target/turtles/perf-breakeven").unwrap(),
+        deployment_env: DeploymentEnvironment::Local,
+        verbosity: Verbosity::<InfoLevel>::new(0, 0),
+        enable_stderr: false,
+    };
+    let scoped = init_stage1_scoped(&tcfg).expect("init stage1 scoped");
+    let diag_path = scoped.diagnostics_path().to_path_buf();
+    let report_metrics = ReportMetrics::new(&scoped.meter("turtles-report"));
+
+    let mut budgets = StandBudgetConfig::default();
+    budgets.max_breakeven_median *= scale;
+    budgets.max_breakeven_max *= scale;
+
+    let eval = evaluate_and_record_stand_parity(
+        &StandParityInput {
+            workspace_kind: StandWorkspaceKind::SyntheticStand,
+            turtles_export: &turtles_diff,
+            reference_outcomes: &cm_outcomes,
+            turtles_median_ms: turtles_ms,
+            cargo_mutants_median_ms: cm_ms,
+            turtles_max_ms: None,
+            cargo_mutants_max_ms: None,
+            cold_overhead_ratio: None,
+            warm_run_duration_ms: None,
+            scratch_disk_ratio: None,
+            in_diff_duration_secs: None,
+            budgets,
+        },
+        Some(scoped.instruments()),
+        Some(&report_metrics),
+    )
+    .expect("perf break-even ratio & parity budget");
+
+    scoped.shutdown();
+
+    let records = parse_diagnostics_stream(&diag_path);
+    assert_eq!(
+        histogram_sample_count(
+            &records,
+            "turtles.run.breakeven_ratio",
+            Some(("os.type", os_type_label())),
+        ),
+        1,
+        "turtles.run.breakeven_ratio must be recorded with os.type label"
+    );
+    assert_eq!(
+        sum_metric_counter(&records, "turtles.parity.false_caught_total", None),
+        0
+    );
+    assert_eq!(
+        hash_readonly_tree_blake3(&orig).unwrap(),
+        orig_hash_before,
+        "original fixture BLAKE3 hash must remain unchanged"
+    );
+    assert!(eval.parity.matched_sites >= 10);
+    assert_eq!(eval.parity.false_caught_count, 0);
+    assert!(!eval.parity.unviable_exceeds_caught);
+
+    eprintln!(
+        "perf_breakeven_ratio_against_live_cargo_mutants_and_telemetry_budget (scale={scale}x): turtles_ms={turtles_ms:.1} cargo_mutants_ms={cm_ms:.1} breakeven_ratio={:.3}x matched_sites={} caught={} unviable={}",
+        eval.breakeven_median_ratio,
+        eval.parity.matched_sites,
+        eval.parity.turtles_caught,
+        eval.parity.turtles_unviable,
     );
 }

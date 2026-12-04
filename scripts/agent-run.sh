@@ -399,7 +399,7 @@ run_static_gates() {
   run_gate_cmd "${log_file}" "${run_id}" "static-gates" "cargo_check_schema" cargo check -p turtles-model --features schema --locked || failed=1
 
   if command -v zizmor >/dev/null 2>&1; then
-    run_gate_cmd "${log_file}" "${run_id}" "static-gates" "zizmor" zizmor --pedantic .github/workflows/ci.yml || failed=1
+    run_gate_cmd "${log_file}" "${run_id}" "static-gates" "zizmor" zizmor --pedantic .github/workflows || failed=1
   else
     emit_event "${log_file}" "error" "gate_check" "${run_id}" "zizmor" "static-gates" 1 0 "Required tool 'zizmor' not found in PATH"
     failed=1
@@ -449,6 +449,7 @@ cmd_run() {
   local do_schema=0
   local do_chaos=0
   local do_perf=0
+  local do_stand=0
   local do_static=0
   local filter_expr=""
   local any_suite=0
@@ -462,6 +463,7 @@ cmd_run() {
       --schema) do_schema=1; any_suite=1 ;;
       --chaos) do_chaos=1; any_suite=1 ;;
       --perf) do_perf=1; any_suite=1 ;;
+      --stand) do_stand=1; any_suite=1 ;;
       --static-gates) do_static=1; any_suite=1 ;;
       --all)
         do_unit=1
@@ -500,6 +502,7 @@ cmd_run() {
   [ "${do_schema}" -eq 1 ] && suites+=("schema")
   [ "${do_chaos}" -eq 1 ] && suites+=("chaos")
   [ "${do_perf}" -eq 1 ] && suites+=("perf")
+  [ "${do_stand}" -eq 1 ] && suites+=("stand")
   [ "${do_static}" -eq 1 ] && suites+=("static-gates")
   local suite_csv
   suite_csv="$(IFS=,; echo "${suites[*]}")"
@@ -599,6 +602,17 @@ cmd_run() {
     if ! run_nextest_pass "${log_file}" "${run_id}" "perf" "${expr}" --release --workspace; then
       rc=1
       last_error="perf pass failed"
+    fi
+    total_tests=$(( total_tests + LAST_PASS_TESTS ))
+  fi
+
+  if [ "${do_stand}" -eq 1 ]; then
+    ran_test_pass=1
+    local expr='binary(/^e2e_real_workspace_stand_parity$/)'
+    [ -n "${filter_expr}" ] && expr="(${expr}) & (${filter_expr})"
+    if ! run_nextest_pass "${log_file}" "${run_id}" "stand" "${expr}" --release --workspace; then
+      rc=1
+      last_error="stand pass failed"
     fi
     total_tests=$(( total_tests + LAST_PASS_TESTS ))
   fi
