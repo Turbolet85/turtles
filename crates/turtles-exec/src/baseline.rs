@@ -107,6 +107,14 @@ pub struct BaselineDiscoveryOutcome {
     pub skipped_other_kinds: u64,
 }
 
+/// Complete baseline verification result retaining discovered test binary metadata
+/// for subsequent mutant execution without re-running `--list --format terse`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineExecutionResult {
+    pub outcome: BaselineVerificationOutcome,
+    pub discovered_tests: BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+}
+
 /// Monotonic millisecond clock seam for deterministic timing and timeout math tests.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -177,7 +185,7 @@ impl BaselineCommandRunner for ProcessBaselineCommandRunner {
     }
 }
 
-fn build_baseline_env(
+pub(crate) fn build_child_test_env(
     ipc_env: &ChildIpcEnv,
     member_dir: &Path,
     package_name: &str,
@@ -325,7 +333,7 @@ pub fn discover_baseline_tests(
         };
         let target_label = format!("{}::{}::{}", member.name, target_kind, bin.target_name);
         let ipc_env = ChildIpcEnv::baseline(None);
-        let (env_set, env_remove) = build_baseline_env(&ipc_env, &member_dir, &member.name);
+        let (env_set, env_remove) = build_child_test_env(&ipc_env, &member_dir, &member.name);
 
         let list_spec = IsolatedCommandSpec {
             program: bin.executable.as_os_str().to_os_string(),
@@ -444,7 +452,8 @@ fn run_single_baseline_test(
 
     let reach_file = reach_dir.create_reach_file(&format!("baseline-{idx}-attempt-0.reach"))?;
     let ipc_env = ChildIpcEnv::baseline(Some(&reach_file));
-    let (env_set, env_remove) = build_baseline_env(&ipc_env, &test.member_dir, &test.package_name);
+    let (env_set, env_remove) =
+        build_child_test_env(&ipc_env, &test.member_dir, &test.package_name);
 
     let spec = IsolatedCommandSpec {
         program: test.executable.as_os_str().to_os_string(),
@@ -550,7 +559,7 @@ fn run_single_baseline_test(
 
     let retry_ipc = ChildIpcEnv::baseline(None);
     let (retry_env_set, retry_env_remove) =
-        build_baseline_env(&retry_ipc, &test.member_dir, &test.package_name);
+        build_child_test_env(&retry_ipc, &test.member_dir, &test.package_name);
     let retry_spec = IsolatedCommandSpec {
         program: test.executable.as_os_str().to_os_string(),
         args: vec![OsString::from("--exact"), OsString::from(&test.test_name)],
@@ -606,9 +615,10 @@ fn format_test_keys_csv(keys: &[CanonicalTestKey]) -> String {
 /// Runs baseline test discovery, executes all discovered baseline tests across up
 /// to `config.jobs` worker threads with isolated `0600` reach files, applies
 /// fail-closed or opt-in single-retry flake handling, expands representative
-/// reach IDs to all surviving siblings, and returns a deterministic [`ReachGraph`].
+/// reach IDs to all surviving siblings, and returns both the deterministic
+/// [`BaselineVerificationOutcome`] and the retained [`DiscoveredBaselineTest`] map.
 #[allow(clippy::too_many_arguments)]
-pub fn run_baseline_and_build_reach_graph(
+pub fn run_baseline_with_targets(
     workspace: &TargetWorkspace,
     scratch: &ScratchWorkspace,
     prune_outcome: &PruneBuildOutcome,
@@ -617,7 +627,7 @@ pub fn run_baseline_and_build_reach_graph(
     clock: &dyn Clock,
     config: &BaselineRunConfig,
     cancel: &CancellationToken,
-) -> Result<BaselineVerificationOutcome, ExecError> {
+) -> Result<BaselineExecutionResult, ExecError> {
     let baseline_started_ms = clock.now_ms();
     let discovery = discover_baseline_tests(
         workspace,
@@ -768,12 +778,49 @@ pub fn run_baseline_and_build_reach_graph(
         "baseline verification passed"
     );
 
-    Ok(BaselineVerificationOutcome {
-        summary,
-        active_tests,
-        timings,
-        reach_graph,
+    let discovered_tests = discovery
+        .tests
+        .into_iter()
+        .map(|test| (test.key.clone(), test))
+        .collect();
+
+    Ok(BaselineExecutionResult {
+        outcome: BaselineVerificationOutcome {
+            summary,
+            active_tests,
+            timings,
+            reach_graph,
+        },
+        discovered_tests,
     })
+}
+
+/// Runs baseline test discovery, executes all discovered baseline tests across up
+/// to `config.jobs` worker threads with isolated `0600` reach files, applies
+/// fail-closed or opt-in single-retry flake handling, expands representative
+/// reach IDs to all surviving siblings, and returns a deterministic [`ReachGraph`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_baseline_and_build_reach_graph(
+    workspace: &TargetWorkspace,
+    scratch: &ScratchWorkspace,
+    prune_outcome: &PruneBuildOutcome,
+    max_mutant_id: u32,
+    runner: &dyn BaselineCommandRunner,
+    clock: &dyn Clock,
+    config: &BaselineRunConfig,
+    cancel: &CancellationToken,
+) -> Result<BaselineVerificationOutcome, ExecError> {
+    run_baseline_with_targets(
+        workspace,
+        scratch,
+        prune_outcome,
+        max_mutant_id,
+        runner,
+        clock,
+        config,
+        cancel,
+    )
+    .map(|res| res.outcome)
 }
 
 #[cfg(test)]

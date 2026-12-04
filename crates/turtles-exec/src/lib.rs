@@ -10,6 +10,7 @@ use turtles_model::{
 };
 
 pub mod baseline;
+pub mod execute;
 pub mod ipc;
 pub mod process;
 pub mod prune;
@@ -17,10 +18,14 @@ pub mod scratch;
 pub mod workspace;
 
 pub use baseline::{
-    BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineRunConfig, Clock,
-    DEFAULT_BASELINE_TEST_TIMEOUT_MS, DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest,
+    BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineExecutionResult, BaselineRunConfig,
+    Clock, DEFAULT_BASELINE_TEST_TIMEOUT_MS, DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest,
     ProcessBaselineCommandRunner, SystemClock, compute_test_timeout_ms, discover_baseline_tests,
-    run_baseline_and_build_reach_graph,
+    run_baseline_and_build_reach_graph, run_baseline_with_targets,
+};
+pub use execute::{
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantExecutionOutcome,
+    MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, order_reaching_tests,
 };
 pub use ipc::{
     CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,

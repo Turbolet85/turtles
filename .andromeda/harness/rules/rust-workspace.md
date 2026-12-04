@@ -21,8 +21,8 @@ paths:
 
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure). Opt-in `--exclude-flaky` retries failing baseline tests once only.
-- Record zero-reach sites as native `no_coverage` (0 test runs, exit `2`), mapped to `MissedMutant` only in the `cargo-mutants` adapter.
-- Cache only deterministic verdicts (`caught`, `missed`, `no_coverage`); never cache `timeout` or `declined`.
+- Record zero-reach sites as native `no_coverage` (0 test runs, exit `2`), mapped to `MissedMutant` only in the `cargo-mutants` adapter; run viable mutants via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast, sorted by `MutantId`.
+- Cache only deterministic verdicts (`caught`, `missed`, `no_coverage`); never cache `timeout` (including `output_limit_exceeded`) or `declined`; classify `turtles-runtime:` exit 101 as `ExecError::IpcContract` (exit 1) vs panic 101 as `Caught`.
 - Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags).
 
 ## Session Additions

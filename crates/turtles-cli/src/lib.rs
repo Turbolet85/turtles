@@ -9,17 +9,19 @@ use std::fs;
 use std::io::{self, ErrorKind as IoErrorKind, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
-use turtles_exec::{CancellationToken, ExecError, PruneMetrics, ScratchMetrics};
+use turtles_exec::{CancellationToken, ExecError, ExecMetrics, PruneMetrics, ScratchMetrics};
 use turtles_model::{
     CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
-    ExitCode, Fingerprint, ProjectConfig, ResolvedRunConfig, ShardSpec, TimeoutMultiplier,
-    TurtlesError, WorkspaceRelPath, open_confined_readonly, sanitize_diagnostic_with_paths,
-    scrub_host_path,
+    ExitCode, Fingerprint, FramedHasher, ProjectConfig, ResolvedRunConfig, ShardSpec,
+    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
+    sanitize_diagnostic_with_paths, scrub_host_path,
 };
 use turtles_report::{ReportError, read_report_json};
 use turtles_rewrite::{RewriteError, RewriteMetrics};
@@ -407,6 +409,23 @@ fn execute_command(
     }
 }
 
+fn generate_run_id() -> String {
+    static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_nanos();
+    let mut hasher = FramedHasher::new("turtles:run-id:v1");
+    hasher
+        .update_u32(std::process::id())
+        .update_u64(seq)
+        .update_u64((nanos >> 64) as u64)
+        .update_u64(nanos as u64);
+    let hex = hasher.finalize_hex();
+    hex[..16].to_owned()
+}
+
 fn execute_run(
     args: RunArgs,
     workspace_root: &Path,
@@ -439,11 +458,13 @@ fn execute_run(
     };
     let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
 
+    let run_id = generate_run_id();
     let result = {
         let root_span = tracing::info_span!(
             "cli.run",
             "otel.kind" = "server",
             command = "run",
+            run_id = %run_id,
             output_dir = %resolved.output_dir,
         );
         let _entered = root_span.enter();
@@ -455,6 +476,7 @@ fn execute_run(
         tracing::info!(
             command = "run",
             stage = "stage1_initialized",
+            run_id = %run_id,
             output_dir = %resolved.output_dir,
             "stage1 telemetry initialized"
         );
@@ -464,6 +486,7 @@ fn execute_run(
         let exec_meter = guard.meter("turtles-exec");
         let scratch_metrics = ScratchMetrics::new(&exec_meter);
         let prune_metrics = PruneMetrics::new(&exec_meter);
+        let exec_metrics = ExecMetrics::new(&exec_meter);
 
         match pipeline::prepare_and_prune_workspace(
             workspace_root,
@@ -493,10 +516,28 @@ fn execute_run(
                             duration_ms = verified.baseline.summary.duration_ms,
                             "baseline verification and reach mapping completed"
                         );
-                        Err(ExecError::NotYetImplemented {
-                            operation: "mutant execution",
+                        match pipeline::execute_workspace_mutants(
+                            verified,
+                            &resolved,
+                            &run_id,
+                            &cancel,
+                            Some(&exec_metrics),
+                        ) {
+                            Ok(executed) => {
+                                tracing::info!(
+                                    command = "run",
+                                    stage = "mutant_execution_completed",
+                                    run_id = %run_id,
+                                    execution_mode = "single_build_schemata",
+                                    exit_code = i64::from(executed.execution.exit_code.as_i32()),
+                                    count = executed.execution.outcomes.len() as u64,
+                                    duration_ms = executed.execution.duration_ms,
+                                    "mutant execution completed"
+                                );
+                                Ok(executed.execution.exit_code)
+                            }
+                            Err(err) => Err(err),
                         }
-                        .into())
                     }
                     Err(err) => Err(err),
                 }

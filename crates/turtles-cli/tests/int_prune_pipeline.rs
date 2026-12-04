@@ -548,21 +548,22 @@ mod tests {
         "expected turtles.verdicts_total (status=unviable) metric in diagnostics.jsonl"
     );
 
-    // 2. Without CLI override, `.turtles.toml`'s `max_prune_iterations = 8` allows 2-round convergence,
-    // then fails closed pending Epoch 3 execution (never falsely returning exit 0).
+    // 2. Without CLI override, `.turtles.toml`'s `max_prune_iterations = 8` allows 2-round convergence
+    // and completes real mutant execution cleanly (exit 2 because `impl Mul` bodies are never called
+    // during baseline, yielding native `no_coverage` verdicts with zero exit-1 errors).
     let out_converge = turtles_bin()
         .current_dir(target.path())
         .args(["-q", "run", "--output-dir", "target/turtles/converged"])
         .output()
         .unwrap();
-    assert_eq!(out_converge.status.code(), Some(1));
-    assert!(out_converge.stdout.is_empty());
-    assert_clean_single_line_stderr(&out_converge.stderr);
-    assert!(
-        std::str::from_utf8(&out_converge.stderr)
-            .unwrap()
-            .contains("mutant execution")
+    assert_eq!(
+        out_converge.status.code(),
+        Some(2),
+        "expected exit 2 (native no_coverage on uncalled Mul impls) after converged pruning, stderr={:?}",
+        String::from_utf8_lossy(&out_converge.stderr)
     );
+    assert!(out_converge.stdout.is_empty());
+    assert!(out_converge.stderr.is_empty());
 
     let conv_records = parse_diagnostics_jsonl(
         &target

@@ -1446,6 +1446,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cargo_metadata",
+ "crossbeam-channel",
  "mockall",
  "opentelemetry",
  "opentelemetry_sdk",

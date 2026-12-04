@@ -1,19 +1,21 @@
 //! L3 Epoch-2 pipeline orchestration wiring workspace discovery, scratch mirroring,
 //! workspace schemata rewriting, runtime injection, and iterative single-build pruning.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use turtles_exec::{
-    BaselineRunConfig, CancellationToken, DiscoverOptions, InjectedRuntime,
+    BaselineRunConfig, CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExecError,
+    ExecMetrics, InjectedRuntime, MutantDescriptor, MutantExecutionOutcome, MutantRunConfig,
     ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
     PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace, SystemClock, TargetWorkspace,
-    discover_workspace, prepare_scratch, prune_and_build_workspace,
-    run_baseline_and_build_reach_graph,
+    discover_workspace, execute_mutants, prepare_scratch, prune_and_build_workspace,
+    run_baseline_with_targets,
 };
-use turtles_model::{BaselineVerificationOutcome, MutantId, ResolvedRunConfig};
+use turtles_model::{BaselineVerificationOutcome, CanonicalTestKey, MutantId, ResolvedRunConfig};
 use turtles_rewrite::{
-    RewriteMetrics, RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig,
+    MutantSite, RewriteMetrics, RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig,
     WorkspaceRewriteSummary,
 };
 
@@ -130,6 +132,7 @@ pub fn prepare_and_prune_workspace(
 pub struct VerifiedWorkspaceBaseline {
     pub build: PrunedWorkspaceBuild,
     pub baseline: BaselineVerificationOutcome,
+    pub discovered_tests: BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
 }
 
 /// Runs fail-closed baseline verification and cross-crate reach graph construction
@@ -141,7 +144,7 @@ pub fn verify_baseline_and_build_reach_graph(
 ) -> anyhow::Result<VerifiedWorkspaceBaseline> {
     let config = BaselineRunConfig::from_run_config(resolved);
     let clock = SystemClock::new();
-    let baseline = run_baseline_and_build_reach_graph(
+    let result = run_baseline_with_targets(
         &build.workspace,
         &build.scratch,
         &build.prune,
@@ -151,5 +154,75 @@ pub fn verify_baseline_and_build_reach_graph(
         &config,
         cancel,
     )?;
-    Ok(VerifiedWorkspaceBaseline { build, baseline })
+    Ok(VerifiedWorkspaceBaseline {
+        build,
+        baseline: result.outcome,
+        discovered_tests: result.discovered_tests,
+    })
+}
+
+/// Complete Epoch-3 mutant execution output over a baseline-verified scratch workspace.
+#[derive(Debug)]
+pub struct ExecutedWorkspaceMutants {
+    pub verified: VerifiedWorkspaceBaseline,
+    pub execution: MutantExecutionOutcome,
+}
+
+/// Executes all surviving viable mutants in isolated OS process groups / Job Objects
+/// using reach-filtered fastest-first test scheduling and native `no_coverage` recording.
+pub fn execute_workspace_mutants(
+    verified: VerifiedWorkspaceBaseline,
+    resolved: &ResolvedRunConfig,
+    run_id: impl Into<String>,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+) -> anyhow::Result<ExecutedWorkspaceMutants> {
+    let sites_by_id: BTreeMap<MutantId, &MutantSite> = verified
+        .build
+        .rewrite
+        .sites
+        .iter()
+        .map(|site| (site.id, site))
+        .collect();
+
+    let mut descriptors = Vec::with_capacity(verified.build.prune.active_mutant_ids.len());
+    for &mutant_id in &verified.build.prune.active_mutant_ids {
+        let Some(site) = sites_by_id.get(&mutant_id) else {
+            return Err(ExecError::IpcContract {
+                detail: format!(
+                    "active mutant {} missing from rewrite site metadata",
+                    mutant_id.get()
+                ),
+            }
+            .into());
+        };
+        descriptors.push(MutantDescriptor {
+            mutant_id: site.id,
+            fingerprint: site.fingerprint.clone(),
+            file: site.file.clone(),
+            line: site.location.line,
+            operator: site.operator.source_token().to_owned(),
+            replacement: site.replacement.label.to_owned(),
+        });
+    }
+
+    let config = MutantRunConfig::from_run_config(resolved, run_id);
+    let clock = SystemClock::new();
+    let execution = execute_mutants(
+        &descriptors,
+        &verified.baseline.reach_graph,
+        &verified.baseline.timings,
+        &verified.discovered_tests,
+        &verified.build.scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &config,
+        cancel,
+        exec_metrics,
+    )?;
+
+    Ok(ExecutedWorkspaceMutants {
+        verified,
+        execution,
+    })
 }

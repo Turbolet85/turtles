@@ -76,7 +76,7 @@ fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
 
 #[test]
 fn cli_green_and_red_baseline_verify_exit_codes_diagnostics_and_immutability() {
-    // 1. Green baseline advances past baseline verification to `"mutant execution"`.
+    // 1. Green baseline advances through mutant execution to exit 0 on an all-caught fixture.
     let green_dir = tempfile::tempdir().unwrap();
     fs::create_dir_all(green_dir.path().join("src")).unwrap();
     fs::write(
@@ -108,13 +108,13 @@ mod tests {
         .args(["run", "--output-dir", "target/turtles/green"])
         .output()
         .unwrap();
-    assert_eq!(green_out.status.code(), Some(1));
-    assert!(green_out.stdout.is_empty());
-    assert!(
-        std::str::from_utf8(&green_out.stderr)
-            .unwrap()
-            .contains("mutant execution")
+    assert_eq!(
+        green_out.status.code(),
+        Some(0),
+        "expected exit 0 on all-caught fixture, stderr={:?}",
+        String::from_utf8_lossy(&green_out.stderr)
     );
+    assert!(green_out.stdout.is_empty());
     assert_eq!(snapshot_tree_blake3(green_dir.path()), green_before);
 
     let green_diag = parse_diagnostics_jsonl(
@@ -132,6 +132,9 @@ mod tests {
         "\"cli.run\"",
         "\"exec.baseline_run\"",
         "\"ipc.reach_collect\"",
+        "\"exec.mutant_dispatch\"",
+        "\"exec.worker_dispatch\"",
+        "\"ipc.mutant_exec\"",
     ] {
         assert!(
             trace_blob.contains(span),
@@ -144,20 +147,15 @@ mod tests {
                 == Some(&JsonValue::Bool(true))
     }));
 
-    // Quiet mode verifies strictly single-line sanitized stderr on green advancement.
+    // Quiet mode verifies clean exit 0 with empty stdout and empty stderr on green completion.
     let green_q = turtles_bin()
         .current_dir(green_dir.path())
         .args(["-q", "run", "--output-dir", "target/turtles/green_q"])
         .output()
         .unwrap();
-    assert_eq!(green_q.status.code(), Some(1));
+    assert_eq!(green_q.status.code(), Some(0));
     assert!(green_q.stdout.is_empty());
-    assert_clean_single_line_stderr(&green_q.stderr);
-    assert!(
-        std::str::from_utf8(&green_q.stderr)
-            .unwrap()
-            .contains("mutant execution")
-    );
+    assert!(green_q.stderr.is_empty());
     assert_eq!(snapshot_tree_blake3(green_dir.path()), green_before);
 
     // 2. Red baseline fails closed with exit 4, zero stdout, sanitized single-line stderr,
@@ -277,13 +275,13 @@ mod tests {{
         ])
         .output()
         .unwrap();
-    assert_eq!(out_cli.status.code(), Some(1));
-    assert!(out_cli.stdout.is_empty());
-    assert!(
-        std::str::from_utf8(&out_cli.stderr)
-            .unwrap()
-            .contains("mutant execution")
+    assert_eq!(
+        out_cli.status.code(),
+        Some(0),
+        "expected exit 0 after excluding flaky test, stderr={:?}",
+        String::from_utf8_lossy(&out_cli.stderr)
     );
+    assert!(out_cli.stdout.is_empty());
     let cli_diag = parse_diagnostics_jsonl(
         &target
             .path()
@@ -313,14 +311,9 @@ mod tests {{
         .args(["-q", "run", "--output-dir", "target/turtles/flaky_toml"])
         .output()
         .unwrap();
-    assert_eq!(out_toml.status.code(), Some(1));
+    assert_eq!(out_toml.status.code(), Some(0));
     assert!(out_toml.stdout.is_empty());
-    assert_clean_single_line_stderr(&out_toml.stderr);
-    assert!(
-        std::str::from_utf8(&out_toml.stderr)
-            .unwrap()
-            .contains("mutant execution")
-    );
+    assert!(out_toml.stderr.is_empty());
 
     // 3. Persistent failure under `--exclude-flaky` still exits 4 with exec.flaky_retry traced.
     let persist = tempfile::tempdir().unwrap();

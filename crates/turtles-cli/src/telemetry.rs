@@ -46,18 +46,23 @@ pub const DIAGNOSTICS_FILENAME: &str = "diagnostics.jsonl";
 const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 
 const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
+    "active_workers",
     "baseline.excluded_flaky_tests",
     "baseline.failed_tests",
     "baseline.passed",
     "baseline.ready",
     "baseline_duration_ms",
     "cache_dir",
+    "cache_hits",
+    "cache_written",
     "category",
     "child_exit_signal",
     "command",
+    "completed_mutants",
     "count",
     "deployment.environment.name",
     "duration_ms",
+    "elapsed_ms",
     "error",
     "error.category",
     "error.type",
@@ -78,6 +83,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "output_dir",
     "panic.location",
     "panic.payload",
+    "phase",
     "prune_iteration",
     "pruned_mutant_ids",
     "reach_out_confined",
@@ -97,6 +103,8 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "test_key",
     "timeout_limit_ms",
     "timeout_multiplier",
+    "timeouts",
+    "total_mutants",
     "unattributable_error",
     "worker_id",
 ];
@@ -747,13 +755,14 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         other => other,
     };
 
-    // tracing_panic, turtles_exec::prune, and turtles_exec::baseline fatal errors are rendered
-    // directly as a single sanitized stderr line by the CLI boundary while diagnostics.jsonl
-    // records full structured logs.
+    // tracing_panic, turtles_exec::prune, turtles_exec::baseline, and turtles_exec::execute
+    // fatal errors are rendered directly as a single sanitized stderr line by the CLI boundary
+    // while diagnostics.jsonl records full structured logs and heartbeats.
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
         .with_target("turtles_exec::baseline", LevelFilter::OFF)
+        .with_target("turtles_exec::execute", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
@@ -1127,6 +1136,14 @@ mod tests {
         assert!(is_allowed_telemetry_key("max_prune_iterations"));
         assert!(is_allowed_telemetry_key("prune_iteration"));
         assert!(is_allowed_telemetry_key("pruned_mutant_ids"));
+        assert!(is_allowed_telemetry_key("active_workers"));
+        assert!(is_allowed_telemetry_key("cache_hits"));
+        assert!(is_allowed_telemetry_key("cache_written"));
+        assert!(is_allowed_telemetry_key("completed_mutants"));
+        assert!(is_allowed_telemetry_key("elapsed_ms"));
+        assert!(is_allowed_telemetry_key("phase"));
+        assert!(is_allowed_telemetry_key("timeouts"));
+        assert!(is_allowed_telemetry_key("total_mutants"));
         assert!(is_allowed_telemetry_key("status"));
         assert!(is_allowed_telemetry_key("unattributable_error"));
         assert!(is_allowed_telemetry_key("panic.payload"));
