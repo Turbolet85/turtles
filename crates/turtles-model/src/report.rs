@@ -16,6 +16,7 @@ use crate::path::WorkspaceRelPath;
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const OUTCOME_SCHEMA_VERSION: u32 = 1;
 pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
+pub const SCORE_SERIES_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -305,6 +306,67 @@ impl ScoreSeriesBreak {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScoreSeriesSnapshot {
+    pub schema_version: u32,
+    pub report_schema_version: u32,
+    pub skip_rule_version: u32,
+    pub allow_unsafe: bool,
+    pub operator_pairs: BTreeSet<(String, String)>,
+    pub series_id: Fingerprint,
+}
+
+impl ScoreSeriesSnapshot {
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != SCORE_SERIES_SCHEMA_VERSION {
+            return Err(SchemaError::UnsupportedSchemaVersion {
+                artifact: "score-series.json",
+                found: self.schema_version,
+                expected: SCORE_SERIES_SCHEMA_VERSION,
+            });
+        }
+        if self.report_schema_version == 0 {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_snapshot.report_schema_version must be >= 1".to_owned(),
+            });
+        }
+        if self.skip_rule_version == 0 {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_snapshot.skip_rule_version must be >= 1".to_owned(),
+            });
+        }
+        if self
+            .operator_pairs
+            .iter()
+            .any(|(op, rep)| op.is_empty() || rep.is_empty())
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "score_series_snapshot.operator_pairs entries must be non-empty".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {
+        let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
+        if exceeds_json_depth_limit(&bytes, MAX_JSON_NESTING_DEPTH) {
+            return Err(SchemaError::ParseFailed {
+                detail: format!("recursion limit exceeded (depth > {MAX_JSON_NESTING_DEPTH})"),
+            });
+        }
+        let snapshot: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, SchemaError> {
+        self.validate()?;
+        serde_json::to_string_pretty(self).map_err(map_parse_err)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunReport {
     pub schema_version: u32,
     pub generated_at: Rfc3339Utc,
@@ -420,11 +482,19 @@ pub struct OutcomeRecord {
     pub cache_key: Option<CacheKey>,
     pub file: WorkspaceRelPath,
     pub line: u32,
+    #[serde(default)]
+    pub column: Option<u32>,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    #[serde(default)]
+    pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
     pub verdict: Verdict,
     pub duration_ms: u64,
     pub killing_test: Option<CanonicalTestKey>,
+    #[serde(default)]
+    pub reaching_tests: Vec<CanonicalTestKey>,
     pub cached: bool,
     #[serde(default)]
     pub status_reason: Option<String>,
@@ -442,6 +512,35 @@ impl OutcomeRecord {
         if self.line == 0 {
             return Err(SchemaError::InvariantViolation {
                 detail: "outcome record line must be >= 1".to_owned(),
+            });
+        }
+        if let Some(col) = self.column
+            && col == 0
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "outcome record column must be >= 1".to_owned(),
+            });
+        }
+        if let Some(end_line) = self.end_line
+            && end_line < self.line
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "outcome record end_line must be >= line".to_owned(),
+            });
+        }
+        if let Some(end_col) = self.end_column
+            && end_col == 0
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "outcome record end_column must be >= 1".to_owned(),
+            });
+        }
+        if self.end_line == Some(self.line)
+            && let (Some(start_col), Some(end_col)) = (self.column, self.end_column)
+            && end_col < start_col
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "outcome record end_column must be >= column on the same line".to_owned(),
             });
         }
         if self.mutant_id.is_none()

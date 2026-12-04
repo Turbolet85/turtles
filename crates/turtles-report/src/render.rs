@@ -1,0 +1,383 @@
+//! Plain-text, pipe-safe, ANSI/OSC-free native human audit report renderer and
+//! canonical JSON summary renderer.
+
+use std::fmt::Write as _;
+
+use turtles_model::{
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, ExecutionMode, OutcomeRecord, RunReport, Verdict,
+    sanitize_diagnostic_fragment,
+};
+
+use crate::ReportError;
+
+fn sanitize(raw: &str) -> String {
+    sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
+}
+
+const fn execution_mode_str(mode: ExecutionMode) -> &'static str {
+    match mode {
+        ExecutionMode::SingleBuildSchemata => "single_build_schemata",
+    }
+}
+
+const fn verdict_str(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Caught => "caught",
+        Verdict::Missed => "missed",
+        Verdict::NoCoverage => "no_coverage",
+        Verdict::Timeout => "timeout",
+        Verdict::Unviable => "unviable",
+        Verdict::Equivalent => "equivalent",
+        Verdict::Declined => "declined",
+    }
+}
+
+/// Renders a deterministic, pipe-safe, ANSI/OSC-free plain-text audit summary over a
+/// [`RunReport`] and its [`OutcomeRecord`] slice.
+pub fn render_human_report(report: &RunReport, outcomes: &[OutcomeRecord]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "turtles mutation report (schema v{}, mode: {}, exit: {})",
+        report.schema_version,
+        execution_mode_str(report.execution_mode),
+        report.exit_code.as_i32()
+    );
+
+    let _ = write!(
+        out,
+        "baseline: ready={} passed={} tests={} duration_ms={}",
+        report.baseline.ready,
+        report.baseline.passed,
+        report.baseline.tests_total,
+        report.baseline.duration_ms
+    );
+    if !report.baseline.failed_tests.is_empty() {
+        let _ = write!(out, " failed={}", report.baseline.failed_tests.len());
+    }
+    if !report.baseline.excluded_flaky_tests.is_empty() {
+        let _ = write!(
+            out,
+            " excluded_flaky={}",
+            report.baseline.excluded_flaky_tests.len()
+        );
+    }
+    out.push('\n');
+
+    let packages: Vec<String> = report.scope.packages.iter().map(|p| sanitize(p)).collect();
+    let _ = write!(
+        out,
+        "scope: packages=[{}] diff_scoped={}",
+        packages.join(", "),
+        report.scope.diff_scoped
+    );
+    if let Some(shard) = report.scope.shard {
+        let _ = write!(out, " shard={shard}");
+    }
+    out.push('\n');
+
+    let v = &report.verdicts;
+    let _ = writeln!(
+        out,
+        "verdicts: total={} caught={} missed={} no_coverage={} timeout={} unviable={} equivalent={} declined={}",
+        v.total(),
+        v.caught,
+        v.missed,
+        v.no_coverage,
+        v.timeout,
+        v.unviable,
+        v.equivalent,
+        v.declined
+    );
+
+    let scored = v
+        .caught
+        .saturating_add(v.missed)
+        .saturating_add(v.no_coverage)
+        .saturating_add(v.timeout);
+    if scored > 0 {
+        let pct = (v.caught as f64 / scored as f64) * 100.0;
+        let _ = writeln!(out, "score: {pct:.1}% ({}/{scored})", v.caught);
+    }
+
+    let s = &report.skips_by_category;
+    let _ = writeln!(
+        out,
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={})",
+        s.total(),
+        s.const_context,
+        s.array_length,
+        s.pattern,
+        s.match_guard,
+        s.unsafe_block,
+        s.macro_invocation,
+        s.non_switchable_operator
+    );
+
+    let e = &report.excluded_targets;
+    let _ = writeln!(
+        out,
+        "excluded_targets: total={} (proc_macro={}, custom_build={}, test={}, example={}, bench={}, inline_test_items={})",
+        e.total(),
+        e.proc_macro,
+        e.custom_build,
+        e.test,
+        e.example,
+        e.bench,
+        e.inline_test_items
+    );
+
+    if let Some(series_break) = &report.score_series_break {
+        let reasons: Vec<&str> = series_break.reasons.iter().map(|r| r.as_str()).collect();
+        let _ = writeln!(
+            out,
+            "score_series_break: {} -> {} (reasons: {})",
+            series_break.previous_series_id.as_str(),
+            series_break.current_series_id.as_str(),
+            reasons.join(", ")
+        );
+    }
+
+    if let Some(reason) = &report.declined_reason {
+        let _ = writeln!(out, "declined_reason: {}", sanitize(reason));
+    }
+
+    let mut actionable: Vec<&OutcomeRecord> = outcomes
+        .iter()
+        .filter(|o| {
+            matches!(
+                o.verdict,
+                Verdict::Missed | Verdict::NoCoverage | Verdict::Timeout | Verdict::Declined
+            )
+        })
+        .collect();
+    actionable.sort_by(|a, b| {
+        a.file
+            .as_str()
+            .cmp(b.file.as_str())
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.mutant_id.cmp(&b.mutant_id))
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+
+    if !actionable.is_empty() {
+        out.push_str("findings:\n");
+        for rec in actionable {
+            let file = sanitize(rec.file.as_str());
+            let op = sanitize(&rec.operator);
+            let rep = sanitize(&rec.replacement);
+            let _ = write!(
+                out,
+                "  [{}] {}:{} {} -> {}",
+                verdict_str(rec.verdict),
+                file,
+                rec.line,
+                op,
+                rep
+            );
+            if let Some(col) = rec.column {
+                let _ = write!(out, " (col {col})");
+            }
+            if let Some(reason) = &rec.status_reason {
+                let _ = write!(out, " — {}", sanitize(reason));
+            }
+            out.push('\n');
+        }
+    }
+
+    out
+}
+
+/// Validates and renders a [`RunReport`] as canonical pretty-printed UTF-8 JSON ending with `\n`.
+pub fn render_json_report(report: &RunReport) -> Result<String, ReportError> {
+    let mut json = report.to_json_pretty()?;
+    json.push('\n');
+    Ok(json)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use turtles_model::{
+        BaselineSummary, CanonicalTestKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
+        Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION,
+        Rfc3339Utc, RunReport, RunScope, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec,
+        SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath,
+    };
+
+    use super::{render_human_report, render_json_report, verdict_str};
+    use crate::ReportError;
+
+    fn sample_report() -> RunReport {
+        RunReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::try_from("2026-12-04T08:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::MissedMutant,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 4,
+                failed_tests: vec![CanonicalTestKey::try_from("demo::tests::f1").unwrap()],
+                excluded_flaky_tests: vec![
+                    CanonicalTestKey::try_from("demo::tests::flaky1").unwrap(),
+                ],
+                duration_ms: 42,
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: Some(ShardSpec::new(1, 2).unwrap()),
+                shard_viable_total: None,
+                shard_set_digest: None,
+                packages: vec!["demo\x1b[31m".to_owned()],
+                diff_scoped: true,
+            },
+            verdicts: VerdictSummary {
+                caught: 2,
+                missed: 1,
+                no_coverage: 1,
+                timeout: 1,
+                unviable: 1,
+                equivalent: 1,
+                declined: 1,
+            },
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            score_series_break: Some(ScoreSeriesBreak {
+                previous_series_id: Fingerprint::try_from("1".repeat(64)).unwrap(),
+                current_series_id: Fingerprint::try_from("2".repeat(64)).unwrap(),
+                reasons: vec![ScoreSeriesBreakReason::SkipRuleChanged],
+            }),
+            declined_reason: Some("budget exceeded".to_owned()),
+            equivalent_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn render_human_and_json_cover_all_sections_and_strip_ansi_osc() {
+        let report = sample_report();
+        let outcomes = vec![
+            OutcomeRecord {
+                schema_version: OUTCOME_SCHEMA_VERSION,
+                mutant_id: Some(MutantId::try_from(1).unwrap()),
+                fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
+                cache_key: None,
+                file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+                line: 5,
+                column: Some(9),
+                end_line: Some(5),
+                end_column: Some(14),
+                operator: "+".to_owned(),
+                replacement: "-".to_owned(),
+                verdict: Verdict::Caught,
+                duration_ms: 10,
+                killing_test: None,
+                reaching_tests: vec![],
+                cached: false,
+                status_reason: None,
+            },
+            OutcomeRecord {
+                schema_version: OUTCOME_SCHEMA_VERSION,
+                mutant_id: Some(MutantId::try_from(2).unwrap()),
+                fingerprint: Fingerprint::try_from("b".repeat(64)).unwrap(),
+                cache_key: None,
+                file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+                line: 8,
+                column: Some(4),
+                end_line: Some(8),
+                end_column: Some(9),
+                operator: "\x1b[31m==\x1b[0m".to_owned(),
+                replacement: "!=".to_owned(),
+                verdict: Verdict::Missed,
+                duration_ms: 12,
+                killing_test: None,
+                reaching_tests: vec![],
+                cached: false,
+                status_reason: None,
+            },
+            OutcomeRecord {
+                schema_version: OUTCOME_SCHEMA_VERSION,
+                mutant_id: None,
+                fingerprint: Fingerprint::try_from("c".repeat(64)).unwrap(),
+                cache_key: None,
+                file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+                line: 12,
+                column: None,
+                end_line: None,
+                end_column: None,
+                operator: "*".to_owned(),
+                replacement: "/".to_owned(),
+                verdict: Verdict::Declined,
+                duration_ms: 0,
+                killing_test: None,
+                reaching_tests: vec![],
+                cached: false,
+                status_reason: Some("cap hit".to_owned()),
+            },
+        ];
+
+        let human = render_human_report(&report, &outcomes);
+        assert!(!human.contains('\x1b'));
+        assert!(!human.contains('\x07'));
+        assert!(
+            human.contains(
+                "turtles mutation report (schema v1, mode: single_build_schemata, exit: 2)"
+            )
+        );
+        assert!(human.contains("failed=1 excluded_flaky=1"));
+        assert!(human.contains("shard=1/2"));
+        assert!(human.contains("score: 40.0% (2/5)"));
+        assert!(human.contains("score_series_break:"));
+        assert!(human.contains("declined_reason: budget exceeded"));
+        assert!(human.contains("[missed] src/lib.rs:8 == -> != (col 4)"));
+        assert!(human.contains("[declined] src/lib.rs:12 * -> / — cap hit"));
+
+        // Zero-scored report with no optional sections or findings.
+        let minimal = RunReport {
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 1,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
+                duration_ms: 1,
+            },
+            scope: RunScope {
+                shard: None,
+                ..report.scope.clone()
+            },
+            verdicts: VerdictSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            ..report.clone()
+        };
+        let min_human = render_human_report(&minimal, &[]);
+        assert!(!min_human.contains("score:"));
+        assert!(!min_human.contains("findings:"));
+
+        // JSON rendering + invalid schema rejection.
+        let json = render_json_report(&minimal).unwrap();
+        assert!(json.ends_with('\n'));
+        assert!(json.contains("\"schema_version\": 1"));
+
+        let mut invalid = minimal;
+        invalid.schema_version = 99;
+        assert!(matches!(
+            render_json_report(&invalid),
+            Err(ReportError::Schema(_))
+        ));
+
+        for (v, expected) in [
+            (Verdict::Caught, "caught"),
+            (Verdict::Missed, "missed"),
+            (Verdict::NoCoverage, "no_coverage"),
+            (Verdict::Timeout, "timeout"),
+            (Verdict::Unviable, "unviable"),
+            (Verdict::Equivalent, "equivalent"),
+            (Verdict::Declined, "declined"),
+        ] {
+            assert_eq!(verdict_str(v), expected);
+        }
+    }
+}

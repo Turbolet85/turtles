@@ -54,8 +54,8 @@ pub use report::{
     BaselineSummary, BaselineVerificationOutcome, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry,
     ExcludedTargetsSummary, MAX_JSON_NESTING_DEPTH, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
     OutcomeSink, REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook, RunReport, RunScope,
-    ScoreSeriesBreak, SkipsByCategory, TestBaselineTiming, VerdictSummary,
-    compute_viable_set_digest, exceeds_json_depth_limit,
+    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, SkipsByCategory,
+    TestBaselineTiming, VerdictSummary, compute_viable_set_digest, exceeds_json_depth_limit,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,

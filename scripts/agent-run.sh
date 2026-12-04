@@ -552,7 +552,12 @@ cmd_run() {
 
   if [ "${do_schema}" -eq 1 ]; then
     ran_test_pass=1
-    if ! run_nextest_pass "${log_file}" "${run_id}" "schema" "${filter_expr}" -p turtles-model --features schema --test int_stores_and_schemas; then
+    if ! run_nextest_pass "${log_file}" "${run_id}" "schema_model" "${filter_expr}" -p turtles-model --features schema --test int_stores_and_schemas; then
+      rc=1
+      last_error="schema pass failed"
+    fi
+    total_tests=$(( total_tests + LAST_PASS_TESTS ))
+    if ! run_nextest_pass "${log_file}" "${run_id}" "schema_report" "${filter_expr}" -p turtles-report --test int_exporters_and_schemas; then
       rc=1
       last_error="schema pass failed"
     fi

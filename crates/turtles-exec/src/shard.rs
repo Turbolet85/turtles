@@ -18,6 +18,9 @@ pub struct ShardMutantEntry {
     pub byte_start: usize,
     pub byte_end: usize,
     pub line: u32,
+    pub column: Option<u32>,
+    pub end_line: Option<u32>,
+    pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
 }
@@ -29,6 +32,9 @@ impl ShardMutantEntry {
             fingerprint: self.fingerprint,
             file: self.file,
             line: self.line,
+            column: self.column,
+            end_line: self.end_line,
+            end_column: self.end_column,
             operator: self.operator,
             replacement: self.replacement,
         }
@@ -147,6 +153,9 @@ mod tests {
             byte_start,
             byte_end,
             line,
+            column: Some(1),
+            end_line: Some(line),
+            end_column: Some(4),
             operator: operator.to_owned(),
             replacement: replacement.to_owned(),
         }

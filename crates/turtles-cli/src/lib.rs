@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind as ClapErrorKind;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
 use turtles_exec::{
@@ -24,13 +24,16 @@ use turtles_exec::{
 use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_MAX_DIAGNOSTIC_BYTES,
     DEFAULT_OUTPUT_DIR, EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher,
-    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, ShardSpec,
-    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
-    sanitize_diagnostic_with_paths, scrub_host_path, validate_no_symlink_components,
+    OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
+    ShardSpec, TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
+    sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
+    validate_no_symlink_components,
 };
 use turtles_report::{
-    MergeOutputPaths, ReportError, ReportMetrics, persist_merged_shards, prepare_merged_shards,
-    read_optional_equivalents_ledger, write_equivalents_ledger_atomic,
+    MergeOutputPaths, ReportError, ReportMetrics, build_cargo_mutants_diff, build_v2_report,
+    persist_merged_shards, prepare_merged_shards, read_optional_equivalents_ledger,
+    render_human_report, render_json_report, write_cargo_mutants_diff_atomic,
+    write_equivalents_ledger_atomic, write_v2_export_atomic,
 };
 use turtles_rewrite::{
     DiffScope, RewriteError, RewriteMetrics, RewriteTargetRoot, WorkspaceRewriteConfig,
@@ -71,6 +74,13 @@ pub enum Command {
     Merge(MergeArgs),
 }
 
+/// Explicit stdout summary rendering format for `run` and `merge`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliOutputFormat {
+    Human,
+    Json,
+}
+
 /// Parsed `--in-diff` input source: either piped stdin (`-`) or a workspace-relative file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InDiffArg {
@@ -108,6 +118,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub exclude_flaky: bool,
 
+    /// Opt in to mutating inside unsafe blocks and non-const unsafe functions
+    #[arg(long)]
+    pub allow_unsafe: bool,
+
     /// Maximum parallel worker count
     #[arg(short, long)]
     pub jobs: Option<u32>,
@@ -123,6 +137,18 @@ pub struct RunArgs {
     /// Workspace-relative path to a turtles configuration file
     #[arg(long, value_parser = parse_workspace_rel_path)]
     pub config: Option<WorkspaceRelPath>,
+
+    /// Optional stdout summary format (omitted keeps stdout strictly empty)
+    #[arg(long, value_enum)]
+    pub format: Option<CliOutputFormat>,
+
+    /// Workspace-relative destination path for mutation-testing-report-schema v2.0 JSON export
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub export_v2: Option<WorkspaceRelPath>,
+
+    /// Workspace-relative destination path for cargo-mutants v27.1.0 diff-adapter JSON export
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub export_cargo_mutants_diff: Option<WorkspaceRelPath>,
 }
 
 #[derive(Debug, Args)]
@@ -166,6 +192,22 @@ pub struct MergeArgs {
     /// Workspace-relative output directory for merged report.json and outcomes.jsonl
     #[arg(long, value_parser = parse_workspace_rel_path, conflicts_with = "output")]
     pub output_dir: Option<WorkspaceRelPath>,
+
+    /// Optional stdout summary format (omitted keeps stdout strictly empty)
+    #[arg(long, value_enum)]
+    pub format: Option<CliOutputFormat>,
+
+    /// Workspace-relative destination path for mutation-testing-report-schema v2.0 JSON export
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub export_v2: Option<WorkspaceRelPath>,
+
+    /// Workspace-relative destination path for cargo-mutants v27.1.0 diff-adapter JSON export
+    #[arg(long, value_parser = parse_workspace_rel_path)]
+    pub export_cargo_mutants_diff: Option<WorkspaceRelPath>,
+
+    /// Optional workspace root used to populate files[path].source on --export-v2 during merge
+    #[arg(long)]
+    pub workspace_root: Option<PathBuf>,
 }
 
 fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
@@ -404,6 +446,7 @@ where
         cli,
         workspace_root,
         stdin,
+        stdout,
         telemetry_mode,
         enable_stderr_telemetry,
         cancel,
@@ -465,10 +508,12 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_command(
     cli: Cli,
     workspace_root: &Path,
     stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
     cancel: &CancellationToken,
@@ -484,6 +529,7 @@ fn execute_command(
             args,
             workspace_root,
             stdin,
+            stdout,
             verbosity,
             deployment_env,
             telemetry_mode,
@@ -502,6 +548,7 @@ fn execute_command(
         Command::Merge(args) => execute_merge(
             args,
             workspace_root,
+            stdout,
             verbosity,
             deployment_env,
             telemetry_mode,
@@ -558,11 +605,82 @@ fn validate_cache_dir_confinement(
     }
 }
 
+fn validate_export_target_confinement(
+    workspace_root: &Path,
+    rel_path: &WorkspaceRelPath,
+) -> Result<(), PathContainmentError> {
+    validate_confined_dir_root(workspace_root)?;
+    let segments: Vec<&str> = rel_path.as_str().split('/').collect();
+    let mut current = workspace_root.to_path_buf();
+    let last_idx = segments.len().saturating_sub(1);
+
+    for (idx, seg) in segments.iter().enumerate() {
+        current.push(seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PathContainmentError::SymlinkDetected {
+                        path: rel_path.as_str().to_owned(),
+                    });
+                }
+                if idx < last_idx {
+                    if !meta.file_type().is_dir() {
+                        return Err(PathContainmentError::NotADirectory {
+                            path: rel_path.as_str().to_owned(),
+                        });
+                    }
+                } else if meta.file_type().is_dir() {
+                    return Err(PathContainmentError::NotAFile {
+                        path: rel_path.as_str().to_owned(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == IoErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(PathContainmentError::Io {
+                    path: rel_path.as_str().to_owned(),
+                    kind: err.kind(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_stdout_if_requested(
+    format: Option<CliOutputFormat>,
+    report: &RunReport,
+    outcomes: &[OutcomeRecord],
+    stdout: &mut dyn Write,
+) -> anyhow::Result<()> {
+    match format {
+        Some(CliOutputFormat::Human) => {
+            let rendered = render_human_report(report, outcomes);
+            stdout
+                .write_all(rendered.as_bytes())
+                .map_err(|err| ReportError::Io {
+                    detail: err.kind().to_string(),
+                })?;
+        }
+        Some(CliOutputFormat::Json) => {
+            let rendered = render_json_report(report)?;
+            stdout
+                .write_all(rendered.as_bytes())
+                .map_err(|err| ReportError::Io {
+                    detail: err.kind().to_string(),
+                })?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_run(
     args: RunArgs,
     workspace_root: &Path,
     stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
     verbosity: Verbosity<InfoLevel>,
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
@@ -573,43 +691,69 @@ fn execute_run(
         return Err(ExecError::Cancelled.into());
     }
 
-    let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
-    let overrides = CliConfigOverrides {
-        exclude_flaky: args.exclude_flaky.then_some(true),
-        timeout_multiplier: args.timeout_multiplier,
-        min_timeout_ms: args.min_timeout_ms,
-        max_prune_iterations: args.max_prune_iterations,
-        max_mutants: args.max_mutants,
-        jobs: args.jobs,
-        cache_dir: args.cache_dir,
-        output_dir: args.output_dir,
-        shard: args.shard,
-    };
+    let (resolved, equivalents, diff_scope, diff_source) = {
+        let _validate_span = tracing::info_span!(
+            "cli.validate_inputs",
+            "otel.kind" = "internal",
+            command = "run",
+            input_rejected_reason = tracing::field::Empty,
+        )
+        .entered();
 
-    let resolved =
-        ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides).map_err(TurtlesError::from)?;
+        let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
+        let overrides = CliConfigOverrides {
+            exclude_flaky: args.exclude_flaky.then_some(true),
+            allow_unsafe: args.allow_unsafe.then_some(true),
+            timeout_multiplier: args.timeout_multiplier,
+            min_timeout_ms: args.min_timeout_ms,
+            max_prune_iterations: args.max_prune_iterations,
+            max_mutants: args.max_mutants,
+            jobs: args.jobs,
+            cache_dir: args.cache_dir,
+            output_dir: args.output_dir,
+            shard: args.shard,
+        };
 
-    // Pre-init validation of optional equivalents ledger and --in-diff stream so Vector 1-2
-    // rejections exit 1 with sanitized single-line stderr and zero disk/diagnostics writes.
-    let equivalents_rel =
-        WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
-    let equivalents = read_optional_equivalents_ledger(workspace_root, &equivalents_rel)?;
+        let resolved = ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides)
+            .map_err(TurtlesError::from)?;
 
-    let (diff_scope, diff_source) = match args.in_diff {
-        Some(InDiffArg::Stdin) => (
-            Some(DiffScope::parse_reader(stdin)?),
-            Some("stdin".to_owned()),
-        ),
-        Some(InDiffArg::File(rel_path)) => {
-            let file =
-                open_confined_readonly(workspace_root, &rel_path).map_err(TurtlesError::from)?;
-            (
-                Some(DiffScope::parse_reader(file)?),
-                Some(rel_path.as_str().to_owned()),
-            )
+        if let Some(ref export_v2) = args.export_v2 {
+            validate_export_target_confinement(workspace_root, export_v2)
+                .map_err(TurtlesError::from)?;
         }
-        None => (None, None),
+        if let Some(ref export_diff) = args.export_cargo_mutants_diff {
+            validate_export_target_confinement(workspace_root, export_diff)
+                .map_err(TurtlesError::from)?;
+        }
+
+        // Pre-init validation of optional equivalents ledger and --in-diff stream so Vector 1-2
+        // rejections exit 1 with sanitized single-line stderr and zero disk/diagnostics writes.
+        let equivalents_rel =
+            WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
+        let equivalents = read_optional_equivalents_ledger(workspace_root, &equivalents_rel)?;
+
+        let (diff_scope, diff_source) = match args.in_diff {
+            Some(InDiffArg::Stdin) => (
+                Some(DiffScope::parse_reader(stdin)?),
+                Some("stdin".to_owned()),
+            ),
+            Some(InDiffArg::File(rel_path)) => {
+                let file = open_confined_readonly(workspace_root, &rel_path)
+                    .map_err(TurtlesError::from)?;
+                (
+                    Some(DiffScope::parse_reader(file)?),
+                    Some(rel_path.as_str().to_owned()),
+                )
+            }
+            None => (None, None),
+        };
+
+        (resolved, equivalents, diff_scope, diff_source)
     };
+
+    let output_format = args.format;
+    let export_v2_path = args.export_v2;
+    let export_diff_path = args.export_cargo_mutants_diff;
 
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled.into());
@@ -632,8 +776,19 @@ fn execute_run(
             command = "run",
             run_id = %run_id,
             output_dir = %resolved.output_dir,
+            allow_unsafe = resolved.allow_unsafe,
         );
         let _entered = root_span.enter();
+
+        {
+            let _validated = tracing::info_span!(
+                "cli.validate_inputs",
+                "otel.kind" = "internal",
+                command = "run",
+                allow_unsafe = resolved.allow_unsafe,
+            )
+            .entered();
+        }
 
         guard
             .instruments()
@@ -644,6 +799,7 @@ fn execute_run(
             stage = "stage1_initialized",
             run_id = %run_id,
             output_dir = %resolved.output_dir,
+            allow_unsafe = resolved.allow_unsafe,
             "stage1 telemetry initialized"
         );
 
@@ -672,6 +828,7 @@ fn execute_run(
         let prune_metrics = PruneMetrics::new(&exec_meter);
         let exec_metrics = ExecMetrics::new(&exec_meter);
         let cache_metrics = CacheMetrics::new(&exec_meter);
+        let report_metrics = ReportMetrics::new(&guard.meter("turtles-report"));
 
         let cache_validated =
             validate_cache_dir_confinement(workspace_root, &resolved.cache_dir, &cache_metrics);
@@ -695,13 +852,42 @@ fn execute_run(
                 Some(&prune_metrics),
             ) {
                 Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
-                    match pipeline::emit_declined_workspace_run(
+                    let series_break = pipeline::resolve_score_series_break(
+                        workspace_root,
+                        &resolved,
+                        Some(&rewrite_metrics),
+                    )?
+                    .0;
+                    match pipeline::emit_declined_workspace_run_with_series_break(
                         *declined,
                         workspace_root,
                         &resolved,
                         Some(&exec_metrics),
+                        series_break,
                     ) {
                         Ok(artifacts) => {
+                            if let Some(ref rel_v2) = export_v2_path {
+                                let v2 = build_v2_report(
+                                    &artifacts.report,
+                                    &artifacts.outcomes,
+                                    Some(workspace_root),
+                                    Some(&report_metrics),
+                                )?;
+                                write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+                            }
+                            if let Some(ref rel_diff) = export_diff_path {
+                                let diff = build_cargo_mutants_diff(
+                                    &artifacts.report,
+                                    &artifacts.outcomes,
+                                )?;
+                                write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
+                            }
+                            render_stdout_if_requested(
+                                output_format,
+                                &artifacts.report,
+                                &artifacts.outcomes,
+                                stdout,
+                            )?;
                             let reason_label =
                                 artifacts.report.declined_reason.as_deref().unwrap_or("");
                             tracing::warn!(
@@ -727,7 +913,7 @@ fn execute_run(
                         count = pruned.prune.compiled_test_binaries.len() as u64,
                         "single-build pruning converged"
                     );
-                    match pipeline::execute_sharded_workspace_run(
+                    match pipeline::execute_sharded_workspace_run_with_metrics(
                         *pruned,
                         workspace_root,
                         &resolved,
@@ -735,8 +921,31 @@ fn execute_run(
                         cancel,
                         Some(&exec_metrics),
                         Some(&cache_metrics),
+                        Some(&rewrite_metrics),
                     ) {
                         Ok(artifacts) => {
+                            if let Some(ref rel_v2) = export_v2_path {
+                                let v2 = build_v2_report(
+                                    &artifacts.report,
+                                    &artifacts.outcomes,
+                                    Some(workspace_root),
+                                    Some(&report_metrics),
+                                )?;
+                                write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+                            }
+                            if let Some(ref rel_diff) = export_diff_path {
+                                let diff = build_cargo_mutants_diff(
+                                    &artifacts.report,
+                                    &artifacts.outcomes,
+                                )?;
+                                write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
+                            }
+                            render_stdout_if_requested(
+                                output_format,
+                                &artifacts.report,
+                                &artifacts.outcomes,
+                                stdout,
+                            )?;
                             let scope_shard = resolved.shard.map(|s| s.to_string());
                             tracing::info!(
                                 command = "run",
@@ -1000,6 +1209,7 @@ fn execute_equivalent(
 fn execute_merge(
     args: MergeArgs,
     workspace_root: &Path,
+    stdout: &mut dyn Write,
     verbosity: Verbosity<InfoLevel>,
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
@@ -1021,11 +1231,36 @@ fn execute_merge(
         }
     };
 
+    if let Some(ref export_v2) = args.export_v2 {
+        validate_export_target_confinement(workspace_root, export_v2)
+            .map_err(TurtlesError::from)?;
+    }
+    if let Some(ref export_diff) = args.export_cargo_mutants_diff {
+        validate_export_target_confinement(workspace_root, export_diff)
+            .map_err(TurtlesError::from)?;
+    }
+    if let Some(ref source_root) = args.workspace_root {
+        validate_confined_dir_root(source_root).map_err(TurtlesError::from)?;
+    }
+
     // Execute all loading, schema/depth validation, deduplication, conflict detection, and
     // output-path confinement checks completely in memory BEFORE initializing Stage-1 telemetry
     // or creating any output directory/file so any abort leaves strictly zero filesystem side effects.
     let pre_metrics = ReportMetrics::new(&opentelemetry::global::meter("turtles-report"));
     let merged = prepare_merged_shards(workspace_root, &args.input, &output_paths, &pre_metrics)?;
+    let prebuilt_v2 = match &args.export_v2 {
+        Some(_) => Some(build_v2_report(
+            &merged.report,
+            &merged.outcomes,
+            args.workspace_root.as_deref(),
+            Some(&pre_metrics),
+        )?),
+        None => None,
+    };
+    let prebuilt_diff = match &args.export_cargo_mutants_diff {
+        Some(_) => Some(build_cargo_mutants_diff(&merged.report, &merged.outcomes)?),
+        None => None,
+    };
     let prior_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let telemetry_output_dir = output_paths.telemetry_output_dir();
@@ -1070,6 +1305,20 @@ fn execute_merge(
             &report_metrics,
         ) {
             Ok(outcome) => {
+                if let (Some(rel_v2), Some(v2_report)) = (&args.export_v2, &prebuilt_v2) {
+                    write_v2_export_atomic(workspace_root, rel_v2, v2_report)?;
+                }
+                if let (Some(rel_diff), Some(diff_report)) =
+                    (&args.export_cargo_mutants_diff, &prebuilt_diff)
+                {
+                    write_cargo_mutants_diff_atomic(workspace_root, rel_diff, diff_report)?;
+                }
+                render_stdout_if_requested(
+                    args.format,
+                    &outcome.report,
+                    &outcome.outcomes,
+                    stdout,
+                )?;
                 tracing::info!(
                     command = "merge",
                     stage = "merge_completed",
@@ -1603,11 +1852,15 @@ mod tests {
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(5),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             verdict: Verdict::Caught,
             duration_ms: 5,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
         };
@@ -1618,11 +1871,15 @@ mod tests {
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             line: 2,
+            column: Some(1),
+            end_line: Some(2),
+            end_column: Some(5),
             operator: "-".to_owned(),
             replacement: "+".to_owned(),
             verdict: Verdict::Missed,
             duration_ms: 6,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
         };
@@ -1744,5 +2001,102 @@ mod tests {
             ExitCode::InternalOrUsageError
         );
         assert!(String::from_utf8_lossy(&err).contains("schema parse failed"));
+
+        // Merge with --export-v2, --export-cargo-mutants-diff, and --format human|json.
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "s1",
+                    "--input",
+                    "s2",
+                    "--output-dir",
+                    "merged_exports",
+                    "--export-v2",
+                    "exports/merged.v2.json",
+                    "--export-cargo-mutants-diff",
+                    "exports/merged.cm.json",
+                    "--format",
+                    "human",
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::MissedMutant
+        );
+        assert!(String::from_utf8_lossy(&out).contains("turtles mutation report"));
+        assert!(ws.path().join("exports/merged.v2.json").is_file());
+        assert!(ws.path().join("exports/merged.cm.json").is_file());
+
+        // Export target confinement unit branches: existing regular file, existing directory,
+        // non-directory parent, and Unix symlink traps.
+        fs::create_dir_all(ws.path().join("export_dir")).unwrap();
+        fs::write(ws.path().join("export_file"), "x").unwrap();
+        assert!(
+            super::validate_export_target_confinement(
+                ws.path(),
+                &WorkspaceRelPath::try_from("export_file").unwrap()
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            super::validate_export_target_confinement(
+                ws.path(),
+                &WorkspaceRelPath::try_from("export_dir").unwrap()
+            ),
+            Err(turtles_model::PathContainmentError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            super::validate_export_target_confinement(
+                ws.path(),
+                &WorkspaceRelPath::try_from("export_file/child.json").unwrap()
+            ),
+            Err(turtles_model::PathContainmentError::NotADirectory { .. })
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            symlink(outside.path(), ws.path().join("sym_exp")).unwrap();
+            assert!(matches!(
+                super::validate_export_target_confinement(
+                    ws.path(),
+                    &WorkspaceRelPath::try_from("sym_exp/nested/out.json").unwrap()
+                ),
+                Err(turtles_model::PathContainmentError::SymlinkDetected { .. })
+            ));
+        }
+
+        // Prior report.json fallback detects schema_version_changed when cache snapshot is absent.
+        let fallback_ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(fallback_ws.path().join("target/turtles")).unwrap();
+        fs::write(
+            fallback_ws.path().join("target/turtles/report.json"),
+            r#"{"schema_version": 2}"#,
+        )
+        .unwrap();
+        let resolved_default = turtles_model::ResolvedRunConfig::resolve(
+            None,
+            &turtles_model::CliConfigOverrides::default(),
+        )
+        .unwrap();
+        let (detected_break, _snap) = super::pipeline::resolve_score_series_break(
+            fallback_ws.path(),
+            &resolved_default,
+            None,
+        )
+        .unwrap();
+        let detected =
+            detected_break.expect("expected schema_version_changed break from prior report");
+        assert!(
+            detected
+                .reasons
+                .contains(&turtles_model::ScoreSeriesBreakReason::SchemaVersionChanged)
+        );
     }
 }

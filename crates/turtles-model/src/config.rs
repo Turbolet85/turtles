@@ -29,6 +29,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub exclude_flaky: Option<bool>,
     #[serde(default)]
+    pub allow_unsafe: Option<bool>,
+    #[serde(default)]
     pub timeout_multiplier: Option<TimeoutMultiplier>,
     #[serde(default)]
     pub min_timeout_ms: Option<u64>,
@@ -100,6 +102,7 @@ impl ProjectConfig {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CliConfigOverrides {
     pub exclude_flaky: Option<bool>,
+    pub allow_unsafe: Option<bool>,
     pub timeout_multiplier: Option<TimeoutMultiplier>,
     pub min_timeout_ms: Option<u64>,
     pub max_prune_iterations: Option<u32>,
@@ -113,6 +116,7 @@ pub struct CliConfigOverrides {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedRunConfig {
     pub exclude_flaky: bool,
+    pub allow_unsafe: bool,
     pub timeout_multiplier: TimeoutMultiplier,
     pub min_timeout_ms: u64,
     pub max_prune_iterations: u32,
@@ -135,6 +139,11 @@ impl ResolvedRunConfig {
         let exclude_flaky = cli
             .exclude_flaky
             .or_else(|| file_cfg.and_then(|c| c.exclude_flaky))
+            .unwrap_or(false);
+
+        let allow_unsafe = cli
+            .allow_unsafe
+            .or_else(|| file_cfg.and_then(|c| c.allow_unsafe))
             .unwrap_or(false);
 
         let timeout_multiplier = cli
@@ -188,6 +197,7 @@ impl ResolvedRunConfig {
 
         Ok(Self {
             exclude_flaky,
+            allow_unsafe,
             timeout_multiplier,
             min_timeout_ms,
             max_prune_iterations,

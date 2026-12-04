@@ -18,8 +18,8 @@ use opentelemetry::metrics::{Counter, Gauge, Meter};
 use tracing::{Span, error, info, info_span, warn};
 use turtles_model::{
     CacheKey, CanonicalTestKey, ExecutionMode, ExitCode, Fingerprint, MAX_BUILD_STDERR_BYTES,
-    MAX_BUILD_STDOUT_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, ReachGraph,
-    ResolvedRunConfig, TestBaselineTiming, Verdict, VerdictSummary, WorkspaceRelPath,
+    MAX_BUILD_STDOUT_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
+    ReachGraph, ResolvedRunConfig, TestBaselineTiming, Verdict, VerdictSummary, WorkspaceRelPath,
 };
 
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest, build_child_test_env};
@@ -68,6 +68,9 @@ pub struct MutantDescriptor {
     pub fingerprint: Fingerprint,
     pub file: WorkspaceRelPath,
     pub line: u32,
+    pub column: Option<u32>,
+    pub end_line: Option<u32>,
+    pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
 }
@@ -281,11 +284,18 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 cache_key: None,
                 file: descriptor.file.clone(),
                 line: descriptor.line,
+                column: descriptor.column,
+                end_line: descriptor.end_line,
+                end_column: descriptor.end_column,
                 operator: descriptor.operator.clone(),
                 replacement: descriptor.replacement.clone(),
                 verdict,
                 duration_ms,
                 killing_test,
+                reaching_tests: self
+                    .reach_graph
+                    .tests_for_mutant(descriptor.mutant_id)
+                    .to_vec(),
                 cached: false,
                 status_reason: None,
             },
@@ -627,6 +637,17 @@ pub fn execute_mutants(
     )
 }
 
+fn emit_to_sink(
+    sink: &mut Option<&mut dyn OutcomeSink>,
+    record: &OutcomeRecord,
+) -> Result<(), ExecError> {
+    if let Some(sink) = sink.as_deref_mut() {
+        sink.record_outcome(record)?;
+        sink.flush()?;
+    }
+    Ok(())
+}
+
 /// Same as [`execute_mutants`], optionally consulting and populating a persistent
 /// [`VerdictCacheSession`] for deterministic verdicts (`caught`, `missed`, `no_coverage`)
 /// while never caching `timeout`, `declined`, `ExecError::IpcContract`, or cancelled runs.
@@ -642,7 +663,41 @@ pub fn execute_mutants_with_cache(
     config: &MutantRunConfig,
     cancel: &CancellationToken,
     metrics: Option<&ExecMetrics>,
+    cache: Option<&mut VerdictCacheSession>,
+) -> Result<MutantExecutionOutcome, ExecError> {
+    execute_mutants_with_cache_and_sink(
+        mutants,
+        reach_graph,
+        timings,
+        discovered_tests,
+        scratch_workspace_root,
+        runner,
+        clock,
+        config,
+        cancel,
+        metrics,
+        cache,
+        None,
+    )
+}
+
+/// Same as [`execute_mutants_with_cache`], optionally streaming each settled [`OutcomeRecord`]
+/// into an [`OutcomeSink`] (flushed immediately after each cache hit, zero-reach `no_coverage`,
+/// or completed worker mutant).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mutants_with_cache_and_sink(
+    mutants: &[MutantDescriptor],
+    reach_graph: &ReachGraph,
+    timings: &BTreeMap<CanonicalTestKey, TestBaselineTiming>,
+    discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    scratch_workspace_root: &Path,
+    runner: &dyn BaselineCommandRunner,
+    clock: &dyn Clock,
+    config: &MutantRunConfig,
+    cancel: &CancellationToken,
+    metrics: Option<&ExecMetrics>,
     mut cache: Option<&mut VerdictCacheSession>,
+    mut sink: Option<&mut dyn OutcomeSink>,
 ) -> Result<MutantExecutionOutcome, ExecError> {
     let started_ms = clock.now_ms();
     if cancel.is_cancelled() {
@@ -740,21 +795,27 @@ pub fn execute_mutants_with_cache(
                 if let Some(m) = metrics {
                     m.record_verdict(cached_entry.verdict);
                 }
-                outcomes.push(OutcomeRecord {
+                let record = OutcomeRecord {
                     schema_version: OUTCOME_SCHEMA_VERSION,
                     mutant_id: Some(descriptor.mutant_id),
                     fingerprint: descriptor.fingerprint.clone(),
                     cache_key: Some(key),
                     file: descriptor.file.clone(),
                     line: descriptor.line,
+                    column: descriptor.column,
+                    end_line: descriptor.end_line,
+                    end_column: descriptor.end_column,
                     operator: descriptor.operator.clone(),
                     replacement: descriptor.replacement.clone(),
                     verdict: cached_entry.verdict,
                     duration_ms: cached_entry.duration_ms,
                     killing_test: cached_entry.killing_test,
+                    reaching_tests: reach_graph.tests_for_mutant(descriptor.mutant_id).to_vec(),
                     cached: true,
                     status_reason: None,
-                });
+                };
+                emit_to_sink(&mut sink, &record)?;
+                outcomes.push(record);
                 cache_hits += 1;
                 completed_mutants += 1;
                 continue;
@@ -796,21 +857,27 @@ pub fn execute_mutants_with_cache(
             } else {
                 key_info.map(|(_, key)| key)
             };
-        outcomes.push(OutcomeRecord {
+        let record = OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(descriptor.mutant_id),
             fingerprint: descriptor.fingerprint.clone(),
             cache_key,
             file: descriptor.file.clone(),
             line: descriptor.line,
+            column: descriptor.column,
+            end_line: descriptor.end_line,
+            end_column: descriptor.end_column,
             operator: descriptor.operator.clone(),
             replacement: descriptor.replacement.clone(),
             verdict: Verdict::NoCoverage,
             duration_ms: 0,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
-        });
+        };
+        emit_to_sink(&mut sink, &record)?;
+        outcomes.push(record);
         completed_mutants += 1;
     }
 
@@ -953,6 +1020,16 @@ pub fn execute_mutants_with_cache(
                             }
                             total_test_invocations += tests_run;
                             completed_mutants += 1;
+                            if first_fatal_err.is_none()
+                                && let Err(err) = emit_to_sink(&mut sink, &outcome)
+                            {
+                                local_cancel.cancel();
+                                record_fatal_error(
+                                    &mut first_fatal_err,
+                                    err,
+                                    cancel.is_cancelled(),
+                                );
+                            }
                             outcomes.push(outcome);
                             if cancel.is_cancelled() {
                                 local_cancel.cancel();
@@ -1156,6 +1233,9 @@ mod tests {
             fingerprint: fp(id as u8),
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             line,
+            column: Some(1),
+            end_line: Some(line),
+            end_column: Some(6),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
         }
@@ -2592,5 +2672,135 @@ mod tests {
                 .entries
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn execute_mutants_with_cache_and_sink_streams_all_paths_and_propagates_sink_errors() {
+        use turtles_model::{OutcomeRecord, OutcomeSink, SchemaError, TurtlesError};
+
+        struct RecordingSink {
+            seen: Vec<OutcomeRecord>,
+            flushes: usize,
+            fail_on: Option<usize>,
+        }
+
+        impl OutcomeSink for RecordingSink {
+            fn record_outcome(&mut self, record: &OutcomeRecord) -> Result<(), TurtlesError> {
+                if self.fail_on == Some(self.seen.len()) {
+                    return Err(TurtlesError::Schema(SchemaError::InvariantViolation {
+                        detail: "synthetic sink write failure".to_owned(),
+                    }));
+                }
+                self.seen.push(record.clone());
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), TurtlesError> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let t1 = key("demo::tests::t1");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3)],
+            BTreeMap::from([(t1.clone(), BTreeSet::from([mid(1), mid(2)]))]),
+        );
+        let timings = BTreeMap::from([(t1.clone(), timing(&t1, 10, 5_000))]);
+        let targets = BTreeMap::from([(t1.clone(), discovered(&t1, "tests::t1"))]);
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            heartbeat_interval: Duration::from_secs(60),
+            run_id: "sink-test".to_owned(),
+            ..MutantRunConfig::default()
+        };
+
+        // 1. Cold run populates cache + streams zero-reach and worker completions.
+        let ws = tempfile::tempdir().unwrap();
+        let mut runner = MockMutantCommandRunner::new();
+        runner
+            .expect_run_command()
+            .times(2)
+            .returning(|_, _| Ok(cmd_out(Some(101), b"killed")));
+        let mut session = make_test_cache_session(ws.path(), &[1, 2, 3], None);
+        let mut sink = RecordingSink {
+            seen: Vec::new(),
+            flushes: 0,
+            fail_on: None,
+        };
+        let cold = super::execute_mutants_with_cache_and_sink(
+            &[descriptor(1, 10), descriptor(2, 20), descriptor(3, 30)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &FakeClock::new([0, 5, 10, 15, 20]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut session),
+            Some(&mut sink),
+        )
+        .unwrap();
+        assert_eq!(cold.outcomes.len(), 3);
+        assert_eq!(sink.seen.len(), 3);
+        assert_eq!(sink.flushes, 3);
+
+        // 2. Warm run streams cache hits through sink.
+        let mut hit_runner = MockMutantCommandRunner::new();
+        hit_runner.expect_run_command().times(0);
+        let mut warm_session = make_test_cache_session(ws.path(), &[1, 2, 3], None);
+        let mut warm_sink = RecordingSink {
+            seen: Vec::new(),
+            flushes: 0,
+            fail_on: None,
+        };
+        let warm = super::execute_mutants_with_cache_and_sink(
+            &[descriptor(1, 10), descriptor(3, 30)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &hit_runner,
+            &FakeClock::new([0, 5]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut warm_session),
+            Some(&mut warm_sink),
+        )
+        .unwrap();
+        assert_eq!(warm.cache_hits, 2);
+        assert_eq!(warm_sink.seen.len(), 2);
+        assert_eq!(warm_sink.flushes, 2);
+
+        // 3. Sink error on worker completion fails closed cleanly.
+        let mut err_runner = MockMutantCommandRunner::new();
+        err_runner
+            .expect_run_command()
+            .times(1)
+            .returning(|_, _| Ok(cmd_out(Some(101), b"killed")));
+        let mut err_sink = RecordingSink {
+            seen: Vec::new(),
+            flushes: 0,
+            fail_on: Some(0),
+        };
+        let err = super::execute_mutants_with_cache_and_sink(
+            &[descriptor(1, 10)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &err_runner,
+            &FakeClock::new([0, 5, 10]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            None,
+            Some(&mut err_sink),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::Model(_)));
     }
 }

@@ -15,8 +15,23 @@ use turtles_model::{
     validate_parent_no_symlink_components,
 };
 
+pub mod export;
 pub mod ledger;
 pub mod merge;
+pub mod render;
+pub mod series;
+pub mod stream;
+
+pub use export::{
+    CARGO_MUTANTS_COMPAT_VERSION, CARGO_MUTANTS_DIFF_SCHEMA_VERSION,
+    CARGO_MUTANTS_SCORE_SERIES_NOTE, CargoMutantsDiffExport, CargoMutantsDiffOutcome,
+    CargoMutantsNativeMetadata, CargoMutantsOutcomeSummary, ExternalCargoMutantsOutcome,
+    MUTATION_TESTING_SCHEMA_V2_VERSION, MutationTestingV2Report, NonExecutedDiffOutcome,
+    ParityComparison, V2FileResult, V2FrameworkInfo, V2Location, V2MutantResult, V2MutantStatus,
+    V2PerformanceStats, V2Position, V2ReportConfig, V2Thresholds, build_cargo_mutants_diff,
+    build_v2_report, compare_cargo_mutants_parity, parse_cargo_mutants_outcomes_json,
+    write_cargo_mutants_diff_atomic, write_v2_export_atomic,
+};
 
 pub use ledger::{
     read_optional_equivalents_ledger, write_declined_run_artifacts_atomic,
@@ -28,6 +43,15 @@ pub use merge::{
     ShardInputData, merge_shard_inputs, merge_shards_in_memory, persist_merged_shards,
     prepare_merged_shards,
 };
+
+pub use render::{render_human_report, render_json_report};
+
+pub use series::{
+    PriorReportMetadata, SCORE_SERIES_FILENAME, read_optional_prior_report_metadata,
+    read_optional_score_series_snapshot, score_series_rel_path, write_score_series_snapshot_atomic,
+};
+
+pub use stream::StreamingOutcomesWriter;
 
 fn clean(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
@@ -47,6 +71,11 @@ pub enum ReportError {
     DepthLimitExceeded {
         artifact: &'static str,
         max_depth: usize,
+    },
+    #[error("schema validation failed for '{artifact}': {}", clean(.detail))]
+    SchemaValidation {
+        artifact: &'static str,
+        detail: String,
     },
     #[error("merge aborted: {}", clean(.detail))]
     MergeAborted { detail: String },
@@ -245,6 +274,42 @@ pub fn write_run_artifacts_atomic(
     Ok(())
 }
 
+/// Atomically finalizes an already-streamed [`StreamingOutcomesWriter`] into canonical
+/// deterministic `outcomes.jsonl` order alongside `report.json` under the canonical
+/// `report.write_summary` span and structured event.
+pub fn finalize_streamed_run_artifacts_atomic(
+    workspace_root: &Path,
+    output_dir: &WorkspaceRelPath,
+    report: &RunReport,
+    outcomes: &[OutcomeRecord],
+    stream_writer: StreamingOutcomesWriter,
+) -> Result<(), ReportError> {
+    let count = outcomes.len() as u64;
+    let span = info_span!(
+        "report.write_summary",
+        "otel.kind" = "internal",
+        output_dir = output_dir.as_str(),
+        count,
+        exit_code = i64::from(report.exit_code.as_i32()),
+    );
+    let _enter = span.enter();
+
+    let outcomes_rel =
+        WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", output_dir.as_str()))?;
+    let report_rel = WorkspaceRelPath::try_from(format!("{}/report.json", output_dir.as_str()))?;
+    stream_writer.finish()?;
+    write_outcomes_jsonl_atomic(workspace_root, &outcomes_rel, outcomes)?;
+    write_report_json_atomic(workspace_root, &report_rel, report)?;
+
+    info!(
+        output_dir = output_dir.as_str(),
+        count,
+        exit_code = i64::from(report.exit_code.as_i32()),
+        "persisted run report and outcomes artifacts"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -306,11 +371,15 @@ mod tests {
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             line: 7,
+            column: Some(5),
+            end_line: Some(7),
+            end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             verdict: Verdict::Caught,
             duration_ms: 12,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
         };

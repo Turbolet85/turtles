@@ -12,19 +12,28 @@ use turtles_exec::{
     PruneBuildOutcome, PruneConfig, PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace,
     ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
     discover_baseline_tests, discover_workspace, execute_mutants_with_cache,
-    hash_effective_rustflags, partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
-    query_rustc_version_verbose, run_baseline_with_targets, shard_for_workspace_file,
+    execute_mutants_with_cache_and_sink, hash_effective_rustflags, partition_viable_mutants,
+    prepare_scratch, prune_and_build_workspace, query_rustc_version_verbose,
+    run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
     ExecutionMode, ExitCode, Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, ShardSpec,
-    SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
+    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
+    Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
 };
-use turtles_report::{write_declined_run_artifacts_atomic, write_run_artifacts_atomic};
+use turtles_report::{
+    StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic,
+    read_optional_prior_report_metadata, read_optional_score_series_snapshot,
+    write_declined_run_artifacts_atomic, write_run_artifacts_atomic,
+    write_score_series_snapshot_atomic,
+};
 use turtles_rewrite::{
-    DiffScope, EquivalentSiteMatch, MutantSite, RewriteMetrics, RewriteTargetRoot, WorkspaceFilter,
+    DiffScope, EquivalentSiteMatch, MutantSite, OperatorRegistry, RewriteMetrics,
+    RewriteTargetRoot, SKIP_RULE_VERSION, ScoreSeriesDescriptor, WorkspaceFilter,
     WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteOutcome, WorkspaceRewriteSummary,
+    detect_and_record_score_series_breaks,
 };
 
 const DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS: u64 = 600;
@@ -179,10 +188,15 @@ pub fn prepare_and_prune_workspace_filtered(
         max_mutants: resolved.max_mutants,
     };
 
+    let rewrite_cfg = WorkspaceRewriteConfig {
+        allow_unsafe: resolved.allow_unsafe,
+        ..WorkspaceRewriteConfig::default()
+    };
+
     let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
         &scratch.workspace_root(),
         &targets,
-        &WorkspaceRewriteConfig::default(),
+        &rewrite_cfg,
         &ws_filter,
         rewrite_metrics,
     )?;
@@ -386,6 +400,9 @@ pub fn execute_workspace_mutants(
             fingerprint: site.fingerprint.clone(),
             file: site.file.clone(),
             line: site.location.line,
+            column: Some(site.location.column),
+            end_line: Some(site.end_location.line),
+            end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
         });
@@ -475,11 +492,15 @@ pub fn resolve_workspace_unviable_outcomes(
             cache_key: None,
             file: site.file.clone(),
             line: site.location.line,
+            column: Some(site.location.column),
+            end_line: Some(site.end_location.line),
+            end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
             verdict: Verdict::Unviable,
             duration_ms: 0,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
         });
@@ -501,15 +522,76 @@ pub fn resolve_workspace_equivalent_outcomes(build: &PrunedWorkspaceBuild) -> Ve
             cache_key: None,
             file: matched.site.file.clone(),
             line: matched.site.location.line,
+            column: Some(matched.site.location.column),
+            end_line: Some(matched.site.end_location.line),
+            end_column: Some(matched.site.end_location.column),
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: Some(matched.reason.clone()),
         })
         .collect()
+}
+
+/// Computes the current [`ScoreSeriesSnapshot`] and compares it against prior confined cache
+/// metadata (`<cache_dir>/score-series.json`) or fallback prior `<output_dir>/report.json`
+/// metadata, emitting `turtles.rewrite.score_series_break_total` when a break is detected.
+pub fn resolve_score_series_break(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    rewrite_metrics: Option<&RewriteMetrics>,
+) -> anyhow::Result<(Option<ScoreSeriesBreak>, ScoreSeriesSnapshot)> {
+    let registry = OperatorRegistry::default_v1();
+    let current_desc = ScoreSeriesDescriptor::new(
+        REPORT_SCHEMA_VERSION,
+        SKIP_RULE_VERSION,
+        resolved.allow_unsafe,
+        &registry,
+    );
+    let current_snapshot = ScoreSeriesSnapshot {
+        schema_version: SCORE_SERIES_SCHEMA_VERSION,
+        report_schema_version: current_desc.schema_version(),
+        skip_rule_version: current_desc.skip_rule_version(),
+        allow_unsafe: current_desc.allow_unsafe(),
+        operator_pairs: current_desc.operator_pairs().clone(),
+        series_id: current_desc.series_id().clone(),
+    };
+
+    let previous_desc = if let Some(prev_snap) =
+        read_optional_score_series_snapshot(workspace_root, &resolved.cache_dir)?
+    {
+        Some(ScoreSeriesDescriptor::from_parts(
+            prev_snap.report_schema_version,
+            prev_snap.skip_rule_version,
+            prev_snap.allow_unsafe,
+            prev_snap.operator_pairs,
+        ))
+    } else if let Some(prior_report) =
+        read_optional_prior_report_metadata(workspace_root, &resolved.output_dir)?
+    {
+        if prior_report.report_schema_version != current_desc.schema_version() {
+            Some(ScoreSeriesDescriptor::from_parts(
+                prior_report.report_schema_version,
+                current_desc.skip_rule_version(),
+                current_desc.allow_unsafe(),
+                current_desc.operator_pairs().clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let series_break = previous_desc.as_ref().and_then(|previous| {
+        detect_and_record_score_series_breaks(previous, &current_desc, rewrite_metrics)
+    });
+
+    Ok((series_break, current_snapshot))
 }
 
 /// Persists declined-run artifacts (`exit_code: 5`, `declined_reason`, unspliced `declined` and
@@ -519,6 +601,25 @@ pub fn emit_declined_workspace_run(
     workspace_root: &Path,
     resolved: &ResolvedRunConfig,
     exec_metrics: Option<&ExecMetrics>,
+) -> anyhow::Result<ShardedRunArtifacts> {
+    emit_declined_workspace_run_with_series_break(
+        declined,
+        workspace_root,
+        resolved,
+        exec_metrics,
+        None,
+    )
+}
+
+/// Same as [`emit_declined_workspace_run`], recording an optional pre-detected
+/// [`ScoreSeriesBreak`] on the persisted declined `report.json` while leaving `.turtles/cache/`
+/// strictly untouched.
+pub fn emit_declined_workspace_run_with_series_break(
+    declined: DeclinedWorkspaceRun,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    exec_metrics: Option<&ExecMetrics>,
+    score_series_break: Option<ScoreSeriesBreak>,
 ) -> anyhow::Result<ShardedRunArtifacts> {
     let mut outcomes =
         Vec::with_capacity(declined.equivalent_matches.len() + declined.candidate_sites.len());
@@ -533,11 +634,15 @@ pub fn emit_declined_workspace_run(
             cache_key: None,
             file: matched.site.file.clone(),
             line: matched.site.location.line,
+            column: Some(matched.site.location.column),
+            end_line: Some(matched.site.end_location.line),
+            end_column: Some(matched.site.end_location.column),
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: Some(matched.reason.clone()),
         });
@@ -553,11 +658,15 @@ pub fn emit_declined_workspace_run(
             cache_key: None,
             file: site.file.clone(),
             line: site.location.line,
+            column: Some(site.location.column),
+            end_line: Some(site.end_location.line),
+            end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
             verdict: Verdict::Declined,
             duration_ms: 0,
             killing_test: None,
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: Some(declined.reason.clone()),
         });
@@ -614,7 +723,7 @@ pub fn emit_declined_workspace_run(
         verdicts,
         skips_by_category: declined.skips_by_category,
         excluded_targets,
-        score_series_break: None,
+        score_series_break,
         declined_reason: Some(declined.reason),
         equivalent_ids,
     };
@@ -662,6 +771,9 @@ pub fn partition_build_viable_mutants(
             byte_start: site.span.start,
             byte_end: site.span.end,
             line: site.location.line,
+            column: Some(site.location.column),
+            end_line: Some(site.end_location.line),
+            end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
         });
@@ -678,6 +790,27 @@ pub fn build_run_report(
     baseline: BaselineSummary,
     outcomes: &[OutcomeRecord],
     baseline_failed: bool,
+) -> RunReport {
+    build_run_report_with_series_break(
+        build,
+        resolved,
+        partition,
+        baseline,
+        outcomes,
+        baseline_failed,
+        None,
+    )
+}
+
+/// Same as [`build_run_report`], attaching an optional detected [`ScoreSeriesBreak`].
+pub fn build_run_report_with_series_break(
+    build: &PrunedWorkspaceBuild,
+    resolved: &ResolvedRunConfig,
+    partition: &ShardPartition,
+    baseline: BaselineSummary,
+    outcomes: &[OutcomeRecord],
+    baseline_failed: bool,
+    score_series_break: Option<ScoreSeriesBreak>,
 ) -> RunReport {
     let packages: Vec<String> = build
         .workspace
@@ -734,7 +867,7 @@ pub fn build_run_report(
         verdicts,
         skips_by_category: build.rewrite.skips_by_category,
         excluded_targets,
-        score_series_break: None,
+        score_series_break,
         declined_reason: None,
         equivalent_ids,
     }
@@ -767,7 +900,36 @@ pub fn execute_sharded_workspace_run(
     exec_metrics: Option<&ExecMetrics>,
     cache_metrics: Option<&CacheMetrics>,
 ) -> anyhow::Result<ShardedRunArtifacts> {
+    execute_sharded_workspace_run_with_metrics(
+        pruned,
+        workspace_root,
+        resolved,
+        run_id,
+        cancel,
+        exec_metrics,
+        cache_metrics,
+        None,
+    )
+}
+
+/// Same as [`execute_sharded_workspace_run`], wiring prior score-series metadata detection
+/// (`turtles.rewrite.score_series_break_total`), per-mutant streaming `outcomes.jsonl` via
+/// [`StreamingOutcomesWriter`], and atomic persistence of `report.json` + `<cache_dir>/score-series.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sharded_workspace_run_with_metrics(
+    pruned: PrunedWorkspaceBuild,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    run_id: impl Into<String>,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
+    rewrite_metrics: Option<&RewriteMetrics>,
+) -> anyhow::Result<ShardedRunArtifacts> {
     check_cancelled(cancel)?;
+    let (score_series_break, current_series_snapshot) =
+        resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
+
     let mut outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
     let equivalent_outcomes = resolve_workspace_equivalent_outcomes(&pruned);
     if let Some(m) = exec_metrics {
@@ -787,8 +949,21 @@ pub fn execute_sharded_workspace_run(
             excluded_flaky_tests: Vec::new(),
             duration_ms: 0,
         };
-        let report = build_run_report(&pruned, resolved, &partition, baseline, &outcomes, false);
+        let report = build_run_report_with_series_break(
+            &pruned,
+            resolved,
+            &partition,
+            baseline,
+            &outcomes,
+            false,
+            score_series_break,
+        );
         persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+        write_score_series_snapshot_atomic(
+            workspace_root,
+            &resolved.cache_dir,
+            &current_series_snapshot,
+        )?;
         return Ok(ShardedRunArtifacts {
             report,
             outcomes,
@@ -834,8 +1009,15 @@ pub fn execute_sharded_workspace_run(
                     excluded_flaky_tests: Vec::new(),
                     duration_ms: 0,
                 };
-                let report =
-                    build_run_report(&pruned, resolved, &partition, baseline, &outcomes, true);
+                let report = build_run_report_with_series_break(
+                    &pruned,
+                    resolved,
+                    &partition,
+                    baseline,
+                    &outcomes,
+                    true,
+                    score_series_break,
+                );
                 let _ =
                     persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes);
             }
@@ -884,8 +1066,16 @@ pub fn execute_sharded_workspace_run(
     )?;
 
     check_cancelled(cancel)?;
+    let outcomes_rel =
+        WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", resolved.output_dir.as_str()))
+            .map_err(turtles_model::TurtlesError::from)?;
+    let mut stream_writer = StreamingOutcomesWriter::open(workspace_root, &outcomes_rel)?;
+    for record in &outcomes {
+        stream_writer.write_record(record)?;
+    }
+
     let run_config = MutantRunConfig::from_run_config(resolved, run_id);
-    let execution = execute_mutants_with_cache(
+    let execution = execute_mutants_with_cache_and_sink(
         &descriptors,
         &baseline_result.outcome.reach_graph,
         &baseline_result.outcome.timings,
@@ -897,18 +1087,31 @@ pub fn execute_sharded_workspace_run(
         cancel,
         exec_metrics,
         Some(&mut cache_session),
+        Some(&mut stream_writer),
     )?;
 
     outcomes.extend(execution.outcomes);
-    let report = build_run_report(
+    let report = build_run_report_with_series_break(
         &pruned,
         resolved,
         &partition,
         baseline_result.outcome.summary,
         &outcomes,
         false,
+        score_series_break,
     );
-    persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+    finalize_streamed_run_artifacts_atomic(
+        workspace_root,
+        &resolved.output_dir,
+        &report,
+        &outcomes,
+        stream_writer,
+    )?;
+    write_score_series_snapshot_atomic(
+        workspace_root,
+        &resolved.cache_dir,
+        &current_series_snapshot,
+    )?;
 
     Ok(ShardedRunArtifacts {
         report,

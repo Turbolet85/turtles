@@ -154,6 +154,7 @@ pub struct MutantSite {
     pub replacement: OperatorReplacement,
     pub span: SourceSpan,
     pub location: SourceLocation,
+    pub end_location: SourceLocation,
     pub site_occurrence_index: u32,
     pub normalized_ast_context: String,
 }
@@ -1638,6 +1639,11 @@ fn register_planned_node(
             detail: "expression start does not map to a valid line/column".to_owned(),
         });
     };
+    let Some(end_location) = line_index.location_of_byte(span.end) else {
+        return Err(RewriteError::InvalidSpan {
+            detail: "expression end does not map to a valid line/column".to_owned(),
+        });
+    };
 
     let replacements = config.registry.replacements(operator);
     let mut arms = Vec::with_capacity(replacements.len());
@@ -1682,6 +1688,7 @@ fn register_planned_node(
             replacement,
             span,
             location,
+            end_location,
             site_occurrence_index,
             normalized_ast_context: normalized_ast_context.clone(),
         });

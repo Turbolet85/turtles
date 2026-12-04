@@ -16,11 +16,13 @@ use turtles_exec::{
     BaselineRunConfig, CancellationToken, DiscoverOptions, ExecError, ExecMetrics,
     MutantDescriptor, MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner,
     PruneConfig, ScratchOptions, SystemClock, discover_workspace, execute_mutants,
-    order_reaching_tests, prepare_scratch, prune_and_build_workspace, run_baseline_with_targets,
+    execute_mutants_with_cache_and_sink, order_reaching_tests, prepare_scratch,
+    prune_and_build_workspace, run_baseline_with_targets,
 };
 use turtles_model::{
-    AttributionSpan, ExitCode, Fingerprint, MutantId, MutantSpanKind, PruneResplicer,
-    RespliceResult, TurtlesError, Verdict, WorkspaceAttributionMap, WorkspaceRelPath,
+    AttributionSpan, ExitCode, Fingerprint, MutantId, MutantSpanKind, OutcomeRecord, OutcomeSink,
+    PruneResplicer, RespliceResult, TurtlesError, Verdict, WorkspaceAttributionMap,
+    WorkspaceRelPath,
 };
 
 #[derive(Debug, Clone)]
@@ -327,6 +329,9 @@ mod tests {{
             fingerprint: fp(4),
             file: rel("src/lib.rs"),
             line: 20,
+            column: Some(5),
+            end_line: Some(20),
+            end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
         },
@@ -335,6 +340,9 @@ mod tests {{
             fingerprint: fp(3),
             file: rel("src/lib.rs"),
             line: 12,
+            column: Some(5),
+            end_line: Some(12),
+            end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
         },
@@ -343,6 +351,9 @@ mod tests {{
             fingerprint: fp(2),
             file: rel("src/lib.rs"),
             line: 5,
+            column: Some(5),
+            end_line: Some(5),
+            end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "*".to_owned(),
         },
@@ -351,6 +362,9 @@ mod tests {{
             fingerprint: fp(1),
             file: rel("src/lib.rs"),
             line: 4,
+            column: Some(5),
+            end_line: Some(4),
+            end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
         },
@@ -363,7 +377,29 @@ mod tests {{
     let meter = provider.meter("turtles-exec");
     let metrics = ExecMetrics::new(&meter);
 
-    let exec_out = execute_mutants(
+    struct RecordingSink {
+        records: Vec<OutcomeRecord>,
+        flushes: usize,
+    }
+
+    impl OutcomeSink for RecordingSink {
+        fn record_outcome(&mut self, record: &OutcomeRecord) -> Result<(), TurtlesError> {
+            self.records.push(record.clone());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), TurtlesError> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let mut sink = RecordingSink {
+        records: Vec::new(),
+        flushes: 0,
+    };
+
+    let exec_out = execute_mutants_with_cache_and_sink(
         &descriptors,
         &baseline.outcome.reach_graph,
         &baseline.outcome.timings,
@@ -378,8 +414,26 @@ mod tests {{
         },
         &cancel,
         Some(&metrics),
+        None,
+        Some(&mut sink),
     )
     .expect("mutant execution must succeed");
+
+    // Every settled mutant is delivered and flushed immediately through OutcomeSink.
+    assert_eq!(sink.records.len(), 4);
+    assert_eq!(sink.flushes, 4);
+    assert_eq!(sink.records[0].verdict, Verdict::NoCoverage);
+    assert!(sink.records[0].reaching_tests.is_empty());
+    assert_eq!(sink.records[0].column, Some(5));
+    assert_eq!(sink.records[0].end_line, Some(20));
+    assert_eq!(sink.records[0].end_column, Some(10));
+    assert!(
+        exec_out
+            .outcomes
+            .iter()
+            .filter(|o| o.verdict != Verdict::NoCoverage)
+            .all(|o| !o.reaching_tests.is_empty())
+    );
 
     // Deterministic MutantId-sorted outcomes regardless of parallel completion order.
     assert_eq!(
@@ -587,6 +641,9 @@ mod tests {
         fingerprint: fp(id as u8),
         file: rel("src/lib.rs"),
         line,
+        column: Some(1),
+        end_line: Some(line),
+        end_column: Some(5),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
     };

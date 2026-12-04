@@ -2332,6 +2332,9 @@ dependencies = [
             fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
             line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(5),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
         };

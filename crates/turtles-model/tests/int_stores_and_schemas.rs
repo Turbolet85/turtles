@@ -10,12 +10,13 @@ use turtles_model::{
     ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
     MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES,
     MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId,
-    OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
-    RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec,
-    SiteFingerprintInput, SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict,
-    VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
-    create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
-    open_confined_lock_file, open_confined_truncate_writable,
+    OutcomeRecord, PathContainmentError, ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
+    Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak,
+    ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory,
+    SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary, WorkspaceRelPath,
+    compute_site_fingerprint, compute_viable_set_digest, create_confined_dir_all,
+    exceeds_json_depth_limit, open_confined_append, open_confined_lock_file,
+    open_confined_truncate_writable,
 };
 #[cfg(unix)]
 use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
@@ -25,6 +26,7 @@ fn project_config_parses_resolves_precedence_and_enforces_bounds() {
     let raw = r#"
 schema_version = 1
 exclude_flaky = true
+allow_unsafe = true
 timeout_multiplier = 7.5
 min_timeout_ms = 9000
 max_prune_iterations = 4
@@ -37,8 +39,10 @@ shard = "1/4"
 
     let file_cfg = ProjectConfig::from_toml_reader(raw.as_bytes()).unwrap();
     assert_eq!(file_cfg.max_mutants, Some(250));
+    assert_eq!(file_cfg.allow_unsafe, Some(true));
     let cli = CliConfigOverrides {
         exclude_flaky: Some(false),
+        allow_unsafe: Some(false),
         timeout_multiplier: Some(TimeoutMultiplier::try_from(3.0).unwrap()),
         max_mutants: Some(50),
         jobs: Some(8),
@@ -48,6 +52,7 @@ shard = "1/4"
 
     let resolved = ResolvedRunConfig::resolve(Some(&file_cfg), &cli).unwrap();
     assert!(!resolved.exclude_flaky);
+    assert!(!resolved.allow_unsafe);
     assert_eq!(resolved.timeout_multiplier.get(), 3.0);
     assert_eq!(resolved.min_timeout_ms, 9000);
     assert_eq!(resolved.max_prune_iterations, 4);
@@ -60,9 +65,21 @@ shard = "1/4"
     let from_file_only =
         ResolvedRunConfig::resolve(Some(&file_cfg), &CliConfigOverrides::default()).unwrap();
     assert_eq!(from_file_only.max_mutants, Some(250));
+    assert!(from_file_only.allow_unsafe);
+
+    let cli_enables_unsafe = ResolvedRunConfig::resolve(
+        None,
+        &CliConfigOverrides {
+            allow_unsafe: Some(true),
+            ..CliConfigOverrides::default()
+        },
+    )
+    .unwrap();
+    assert!(cli_enables_unsafe.allow_unsafe);
 
     let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
     assert!(!defaults.exclude_flaky);
+    assert!(!defaults.allow_unsafe);
     assert_eq!(defaults.timeout_multiplier.get(), 5.0);
     assert_eq!(defaults.min_timeout_ms, 5_000);
     assert_eq!(defaults.max_prune_iterations, 8);
@@ -312,21 +329,76 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         cache_key: None,
         file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
         line: 10,
+        column: Some(5),
+        end_line: Some(10),
+        end_column: Some(12),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         verdict: Verdict::Caught,
         duration_ms: 42,
         killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
         cached: false,
         status_reason: None,
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"cache_key\":null"));
     assert!(line.contains("\"status_reason\":null"));
+    assert!(line.contains("\"column\":5"));
+    assert!(line.contains("\"end_line\":10"));
+    assert!(line.contains("\"end_column\":12"));
+    assert!(line.contains("\"reaching_tests\":[\"demo::tests::adds\"]"));
     assert_eq!(
         OutcomeRecord::from_json_line(line.as_bytes()).unwrap(),
         outcome
     );
+
+    // Backwards-compatible deserialization when column/end_line/end_column/reaching_tests are omitted.
+    let legacy_outcome_json = format!(
+        r#"{{"schema_version":1,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
+        fp.as_str()
+    );
+    let legacy_parsed = OutcomeRecord::from_json_line(legacy_outcome_json.as_bytes()).unwrap();
+    assert_eq!(legacy_parsed.column, None);
+    assert_eq!(legacy_parsed.end_line, None);
+    assert_eq!(legacy_parsed.end_column, None);
+    assert!(legacy_parsed.reaching_tests.is_empty());
+
+    // Invalid 1-based coordinate invariants must fail closed.
+    for bad_coord in [
+        OutcomeRecord {
+            column: Some(0),
+            ..outcome.clone()
+        },
+        OutcomeRecord {
+            end_line: Some(9),
+            ..outcome.clone()
+        },
+        OutcomeRecord {
+            end_column: Some(0),
+            ..outcome.clone()
+        },
+        OutcomeRecord {
+            column: Some(8),
+            end_line: Some(10),
+            end_column: Some(7),
+            ..outcome.clone()
+        },
+    ] {
+        assert!(matches!(
+            bad_coord.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+    // Multi-line span with end_column < column is valid when end_line > line.
+    let multiline = OutcomeRecord {
+        line: 10,
+        column: Some(12),
+        end_line: Some(11),
+        end_column: Some(3),
+        ..outcome.clone()
+    };
+    assert!(multiline.validate().is_ok());
 
     // Unspliced outcomes (mutant_id: null) allowed strictly for Equivalent and Declined.
     let eq_outcome = OutcomeRecord {
@@ -924,11 +996,15 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         cache_key: Some(ck),
         file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
         line: 0,
+        column: None,
+        end_line: None,
+        end_column: None,
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         verdict: Verdict::Caught,
         duration_ms: 1,
         killing_test: None,
+        reaching_tests: Vec::new(),
         cached: false,
         status_reason: None,
     };
@@ -1211,6 +1287,149 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
     }
 }
 
+#[test]
+fn score_series_snapshot_round_trips_and_validates_offline_vendored_v2_schema() {
+    let series_id = Fingerprint::try_from("7".repeat(64)).unwrap();
+    let mut pairs = BTreeSet::new();
+    pairs.insert(("+".to_owned(), "-".to_owned()));
+    pairs.insert(("==".to_owned(), "!=".to_owned()));
+
+    let snap = ScoreSeriesSnapshot {
+        schema_version: SCORE_SERIES_SCHEMA_VERSION,
+        report_schema_version: REPORT_SCHEMA_VERSION,
+        skip_rule_version: 1,
+        allow_unsafe: false,
+        operator_pairs: pairs,
+        series_id: series_id.clone(),
+    };
+    let encoded = snap.to_json_pretty().unwrap();
+    assert_eq!(
+        ScoreSeriesSnapshot::from_json_reader(encoded.as_bytes()).unwrap(),
+        snap
+    );
+
+    // Unknown field, excessive JSON depth, bad schema version, and invariant violations fail closed.
+    let unknown_snap = encoded.replacen(
+        "\"allow_unsafe\": false",
+        "\"allow_unsafe\": false, \"extra\": 1",
+        1,
+    );
+    assert!(matches!(
+        ScoreSeriesSnapshot::from_json_reader(unknown_snap.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
+    assert!(matches!(
+        ScoreSeriesSnapshot::from_json_reader(deep.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let bad_ver = ScoreSeriesSnapshot {
+        schema_version: 9,
+        ..snap.clone()
+    };
+    assert!(matches!(
+        bad_ver.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "score-series.json",
+            found: 9,
+            expected: 1,
+        })
+    ));
+
+    let bad_report_ver = ScoreSeriesSnapshot {
+        report_schema_version: 0,
+        ..snap.clone()
+    };
+    assert!(matches!(
+        bad_report_ver.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let bad_skip_ver = ScoreSeriesSnapshot {
+        skip_rule_version: 0,
+        ..snap.clone()
+    };
+    assert!(matches!(
+        bad_skip_ver.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let bad_pairs = ScoreSeriesSnapshot {
+        operator_pairs: BTreeSet::from([(String::new(), "-".to_owned())]),
+        ..snap.clone()
+    };
+    assert!(matches!(
+        bad_pairs.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let bad_rep_pairs = ScoreSeriesSnapshot {
+        operator_pairs: BTreeSet::from([("+".to_owned(), String::new())]),
+        ..snap
+    };
+    assert!(matches!(
+        bad_rep_pairs.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Unconditional offline jsonschema validation against the vendored Stryker v2.0 schema
+    // (keeps jsonschema unconditionally exercised across default builds for cargo-shear parity).
+    let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/schemas/mutation-testing-report-schema-v2.0.json");
+    let schema_text = fs::read_to_string(&schema_path).expect("read vendored v2.0 schema");
+    let schema_json: serde_json::Value =
+        serde_json::from_str(&schema_text).expect("parse vendored v2.0 schema");
+    let validator =
+        jsonschema::validator_for(&schema_json).expect("compile vendored v2.0 schema offline");
+
+    let valid_doc = serde_json::json!({
+        "schemaVersion": "2.0",
+        "thresholds": { "high": 80, "low": 60 },
+        "files": {
+            "src/lib.rs": {
+                "language": "rust",
+                "source": "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+                "mutants": [{
+                    "id": "1",
+                    "mutatorName": "+",
+                    "replacement": "-",
+                    "location": {
+                        "start": { "line": 1, "column": 37 },
+                        "end": { "line": 1, "column": 42 }
+                    },
+                    "status": "Killed"
+                }]
+            }
+        }
+    });
+    assert!(
+        validator.is_valid(&valid_doc),
+        "expected minimal v2.0 report to validate offline"
+    );
+
+    let invalid_doc = serde_json::json!({
+        "schemaVersion": "2.0",
+        "thresholds": { "high": 80, "low": 60 },
+        "files": {
+            "src/lib.rs": {
+                "language": "rust",
+                "source": "",
+                "mutants": [{
+                    "id": "1",
+                    "mutatorName": "+",
+                    "location": {
+                        "start": { "line": 0, "column": 1 },
+                        "end": { "line": 1, "column": 2 }
+                    },
+                    "status": "NotAValidStatus"
+                }]
+            }
+        }
+    });
+    assert!(!validator.is_valid(&invalid_doc));
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn draft_2020_12_json_schemas_generate_cleanly() {
@@ -1278,7 +1497,18 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         .get("properties")
         .and_then(|v| v.as_object())
         .expect("OutcomeRecord schema must declare properties");
-    assert!(outcome_props.contains_key("status_reason"));
+    for prop in [
+        "status_reason",
+        "column",
+        "end_line",
+        "end_column",
+        "reaching_tests",
+    ] {
+        assert!(
+            outcome_props.contains_key(prop),
+            "OutcomeRecord schema missing property {prop}"
+        );
+    }
 
     let config_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
     let config_props = config_schema
@@ -1286,29 +1516,112 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         .and_then(|v| v.as_object())
         .expect("ProjectConfig schema must declare properties");
     assert!(config_props.contains_key("max_mutants"));
+    assert!(config_props.contains_key("allow_unsafe"));
 
     let ledger_schema = serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap();
     let ledger_schema_text = serde_json::to_string(&ledger_schema).unwrap();
     assert!(ledger_schema_text.contains("package"));
     assert!(ledger_schema_text.contains("operator"));
 
+    let series_schema = serde_json::to_value(schemars::schema_for!(ScoreSeriesSnapshot)).unwrap();
+    let series_props = series_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("ScoreSeriesSnapshot schema must declare properties");
+    assert!(series_props.contains_key("series_id"));
+    assert!(series_props.contains_key("operator_pairs"));
+
     let schemas = [
-        config_schema,
-        ledger_schema,
-        report_schema,
-        outcome_schema,
-        cache_schema,
+        ("ProjectConfig", &config_schema),
+        ("EquivalentsLedger", &ledger_schema),
+        ("RunReport", &report_schema),
+        ("OutcomeRecord", &outcome_schema),
+        ("CacheEntry", &cache_schema),
+        ("ScoreSeriesSnapshot", &series_schema),
     ];
 
-    for schema in schemas {
+    for (name, schema) in schemas {
         let meta_schema = schema
             .get("$schema")
             .and_then(|v| v.as_str())
             .expect("generated schema must declare $schema");
         assert!(
             meta_schema.contains("2020-12"),
-            "expected Draft 2020-12 schema URI, got {meta_schema}"
+            "expected Draft 2020-12 schema URI for {name}, got {meta_schema}"
         );
         assert!(schema.get("properties").is_some());
+        let compiled = jsonschema::draft202012::new(schema)
+            .unwrap_or_else(|e| panic!("offline Draft 2020-12 compile failed for {name}: {e}"));
+        assert!(
+            !compiled.is_valid(&serde_json::json!({"unexpected": true})),
+            "{name} schema must reject unknown properties"
+        );
     }
+
+    // Validate real serialized instances against their compiled Draft 2020-12 schemas offline.
+    let fp = Fingerprint::try_from("a".repeat(64)).unwrap();
+    let ts = Rfc3339Utc::try_from("2026-12-04T08:00:00Z").unwrap();
+    let sample_report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: ts.clone(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 1,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 10,
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: vec!["demo".to_owned()],
+            diff_scoped: false,
+        },
+        verdicts: VerdictSummary::default(),
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
+    };
+    let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+    assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
+
+    let sample_outcome = OutcomeRecord {
+        schema_version: 1,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp.clone(),
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 3,
+        column: Some(5),
+        end_line: Some(3),
+        end_column: Some(10),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 4,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
+        cached: false,
+        status_reason: None,
+    };
+    let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+    assert!(outcome_validator.is_valid(&serde_json::to_value(&sample_outcome).unwrap()));
+
+    let sample_series = ScoreSeriesSnapshot {
+        schema_version: SCORE_SERIES_SCHEMA_VERSION,
+        report_schema_version: REPORT_SCHEMA_VERSION,
+        skip_rule_version: 1,
+        allow_unsafe: true,
+        operator_pairs: BTreeSet::from([("+".to_owned(), "-".to_owned())]),
+        series_id: fp,
+    };
+    let series_validator = jsonschema::draft202012::new(&series_schema).unwrap();
+    assert!(series_validator.is_valid(&serde_json::to_value(&sample_series).unwrap()));
 }

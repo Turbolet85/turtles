@@ -47,6 +47,7 @@ const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 
 const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "active_workers",
+    "allow_unsafe",
     "artifact",
     "baseline.excluded_flaky_tests",
     "baseline.failed_tests",
@@ -59,6 +60,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "cache_key",
     "cache_written",
     "category",
+    "caught_count",
     "chaos.type",
     "child_exit_signal",
     "command",
@@ -79,9 +81,12 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "exclude_flaky",
     "execution_mode",
     "exit_code",
+    "exporter",
+    "false_caught_count",
     "fault",
     "file",
     "fingerprint",
+    "input_rejected_reason",
     "invalidation_reason",
     "jobs",
     "lines_after",
@@ -103,6 +108,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "package",
     "panic.location",
     "panic.payload",
+    "parity_workspace",
     "path",
     "phase",
     "prune_iteration",
@@ -132,6 +138,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "timeouts",
     "total_mutants",
     "unattributable_error",
+    "unviable_count",
     "worker_id",
 ];
 
@@ -796,8 +803,12 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::shard", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
+        .with_target("turtles_report::export", LevelFilter::OFF)
         .with_target("turtles_report::ledger", LevelFilter::OFF)
         .with_target("turtles_report::merge", LevelFilter::OFF)
+        .with_target("turtles_report::render", LevelFilter::OFF)
+        .with_target("turtles_report::series", LevelFilter::OFF)
+        .with_target("turtles_report::stream", LevelFilter::OFF)
         .with_target("turtles_report", other_crates)
         .with_target("turtles_model", other_crates)
         .with_target("tracing_panic", LevelFilter::OFF)
@@ -1186,6 +1197,13 @@ mod tests {
         assert!(is_allowed_telemetry_key("operator"));
         assert!(is_allowed_telemetry_key("package"));
         assert!(is_allowed_telemetry_key("pruned_count"));
+        assert!(is_allowed_telemetry_key("allow_unsafe"));
+        assert!(is_allowed_telemetry_key("caught_count"));
+        assert!(is_allowed_telemetry_key("exporter"));
+        assert!(is_allowed_telemetry_key("false_caught_count"));
+        assert!(is_allowed_telemetry_key("input_rejected_reason"));
+        assert!(is_allowed_telemetry_key("parity_workspace"));
+        assert!(is_allowed_telemetry_key("unviable_count"));
         assert!(is_allowed_telemetry_key("panic.payload"));
         assert!(is_allowed_telemetry_key("panic.location"));
         assert!(!is_allowed_telemetry_key("panic.backtrace"));

@@ -496,9 +496,12 @@ function Invoke-Run {
     }
     if ($doSchema) {
         $ranTestPass = $true
-        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'schema' -FilterExpr $filterExpr -ExtraArgs @('-p', 'turtles-model', '--features', 'schema', '--test', 'int_stores_and_schemas')
-        $totalTests += $res.Count
-        if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'schema pass failed' }
+        $resModel = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'schema_model' -FilterExpr $filterExpr -ExtraArgs @('-p', 'turtles-model', '--features', 'schema', '--test', 'int_stores_and_schemas')
+        $totalTests += $resModel.Count
+        if ($resModel.ExitCode -ne 0) { $rc = 1; $lastError = 'schema pass failed' }
+        $resReport = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'schema_report' -FilterExpr $filterExpr -ExtraArgs @('-p', 'turtles-report', '--test', 'int_exporters_and_schemas')
+        $totalTests += $resReport.Count
+        if ($resReport.ExitCode -ne 0) { $rc = 1; $lastError = 'schema pass failed' }
     }
     if ($doE2e) {
         $ranTestPass = $true

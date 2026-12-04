@@ -37,7 +37,7 @@ pub use cache::{
 pub use execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantExecutionOutcome,
     MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
-    order_reaching_tests,
+    execute_mutants_with_cache_and_sink, order_reaching_tests,
 };
 pub use ipc::{
     CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,

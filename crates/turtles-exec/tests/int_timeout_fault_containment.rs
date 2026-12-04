@@ -118,6 +118,9 @@ fn desc(id: u32, line: u32) -> MutantDescriptor {
         fingerprint: fp(id as u8),
         file: rel("src/lib.rs"),
         line,
+        column: Some(1),
+        end_line: Some(line),
+        end_column: Some(5),
         operator: "bool".to_owned(),
         replacement: "false".to_owned(),
     }

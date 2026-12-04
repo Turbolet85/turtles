@@ -35,6 +35,8 @@ pub struct ReportMetrics {
     pub merge_abort_total: Counter<u64>,
     pub json_depth_limit_rejected_total: Counter<u64>,
     pub storage_confinement_rejected_total: Counter<u64>,
+    pub schema_validation_error_total: Counter<u64>,
+    pub parity_false_caught_total: Counter<u64>,
 }
 
 impl ReportMetrics {
@@ -57,12 +59,22 @@ impl ReportMetrics {
             .u64_counter("storage.confinement.rejected_total")
             .with_description("Total storage confinement rejections by artifact")
             .build();
+        let schema_validation_error_total = meter
+            .u64_counter("report.schema_validation.error_total")
+            .with_description("Total report or exporter schema validation errors by artifact")
+            .build();
+        let parity_false_caught_total = meter
+            .u64_counter("turtles.parity.false_caught_total")
+            .with_description("Total false-caught verdicts detected during parity comparison")
+            .build();
 
         Self {
             merge_duration_ms,
             merge_abort_total,
             json_depth_limit_rejected_total,
             storage_confinement_rejected_total,
+            schema_validation_error_total,
+            parity_false_caught_total,
         }
     }
 
@@ -83,6 +95,16 @@ impl ReportMetrics {
     pub fn record_confinement_rejected(&self, artifact: &'static str) {
         self.storage_confinement_rejected_total
             .add(1, &[KeyValue::new("artifact", artifact)]);
+    }
+
+    pub fn record_schema_validation_error(&self, artifact: &'static str) {
+        self.schema_validation_error_total
+            .add(1, &[KeyValue::new("artifact", artifact)]);
+    }
+
+    pub fn record_false_caught(&self, exporter: &'static str, count: u64) {
+        self.parity_false_caught_total
+            .add(count, &[KeyValue::new("exporter", exporter)]);
     }
 }
 
@@ -695,9 +717,13 @@ fn deduplicate_and_verify_outcomes(
                     && existing.mutant_id == outcome.mutant_id
                     && existing.file == outcome.file
                     && existing.line == outcome.line
+                    && existing.column == outcome.column
+                    && existing.end_line == outcome.end_line
+                    && existing.end_column == outcome.end_column
                     && existing.operator == outcome.operator
                     && existing.replacement == outcome.replacement
                     && existing.killing_test == outcome.killing_test
+                    && existing.reaching_tests == outcome.reaching_tests
                     && existing.status_reason == outcome.status_reason;
 
                 if compatible_workspace_wide {
@@ -1088,13 +1114,17 @@ mod tests {
     }
 
     fn outcome(id: Option<u32>, seed: u64, verdict: Verdict) -> OutcomeRecord {
+        let line = id.unwrap_or(1);
         OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: id.map(|n| MutantId::try_from(n).unwrap()),
             fingerprint: fp(seed),
             cache_key: None,
             file: rel("src/lib.rs"),
-            line: id.unwrap_or(1),
+            line,
+            column: Some(1),
+            end_line: Some(line),
+            end_column: Some(5),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             verdict,
@@ -1102,6 +1132,7 @@ mod tests {
             killing_test: (verdict == Verdict::Caught).then(|| {
                 CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::kill").unwrap()
             }),
+            reaching_tests: Vec::new(),
             cached: false,
             status_reason: (verdict == Verdict::Equivalent).then(|| "equiv".to_owned()),
         }

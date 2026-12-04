@@ -16,14 +16,14 @@ paths:
 ## 2. Line-Preserving Mutant Rewriting
 - Splice switchable mutations directly by `proc_macro2` byte/line spans so every original line stays on its exact line number (`line!()`, `file!()`, snapshots).
 - Evaluate operands once, preserve short-circuiting (`&&`, `||`), borrow-check both arms, and preserve control flow (`return`, `break`, `?`).
-- Skip `unsafe` blocks by default along with `const`, `static`, `const fn`, array lengths, patterns, match guards, macro invocations, `#[cfg(test)]`/`#[test]`, proc-macro crates, and `build.rs` — always count and report every skipped site in `skips_by_category`.
+- Skip `unsafe` (`allow_unsafe=false`; CLI overrides `.turtles.toml`), `const`/`static`/`const fn`, array lengths, patterns, guards, macros, `#[cfg(test)]`/`#[test]`, proc-macros, and `build.rs` — report `skips_by_category` and `excluded_targets`.
 - Use pure-Rust `DiffScope` for `--in-diff` (never `git`) with `MAX_DIFF_BYTES` `Read::take(LIMIT+1)`, strict hunks, and `WorkspaceRelPath`; filter via `WorkspaceFilter` leaving equivalent sites unspliced.
 
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()`, preserve non-`Cancelled` fatal errors, and skip baseline when `N > |viable|`.
 - Record zero-reach sites as `no_coverage` (0 runs, exit `2`; `MissedMutant` only in `cargo-mutants`); shard via `partition_viable_mutants` (`<= MAX_SHARDS`) and run via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast by `MutantId`.
 - Cache deterministic verdicts via `VerdictCacheSession` (confined `.lock`, never `timeout`/`declined`); pre-flight `validate_cache_dir_confinement` non-creatingly; check `turtles-runtime:` exit 101 before `classify_child_fault` + `checked_add`.
-- Use length-framed BLAKE3 over conservative inputs (sources, lockfile excl. runtime, sibling deps, tests, flags); validate merges in memory (`shard_set_digest`, 128-depth) and confine report/declined/`.turtles/equivalents.toml` atomic I/O in `turtles-report`.
+- Frame BLAKE3 over conservative inputs; validate merges in memory (`shard_set_digest`, 128-depth); confine `turtles-report` atomic I/O (reports/ledger/`score-series.json`/exports), 128 MiB streamed `outcomes.jsonl`, 4 MiB v2 source readback; filter `FnValue` parity.
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).
