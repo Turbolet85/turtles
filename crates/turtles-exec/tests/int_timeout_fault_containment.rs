@@ -376,10 +376,10 @@ mod tests {
     )
     .expect("mutant execution must succeed");
 
-    assert_eq!(res.outcomes[0].mutant_id, mid(1));
+    assert_eq!(res.outcomes[0].mutant_id, Some(mid(1)));
     assert_eq!(res.outcomes[0].verdict, Verdict::Timeout);
     assert!(!res.outcomes[0].cached);
-    assert_eq!(res.outcomes[1].mutant_id, mid(2));
+    assert_eq!(res.outcomes[1].mutant_id, Some(mid(2)));
     assert_eq!(res.outcomes[1].verdict, Verdict::Caught);
     assert_eq!(res.outcomes[1].killing_test, Some(slow_key));
     assert_eq!(res.exit_code, ExitCode::Timeout);

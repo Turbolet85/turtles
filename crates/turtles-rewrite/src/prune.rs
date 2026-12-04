@@ -5,19 +5,22 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use tracing::info_span;
 use turtles_model::{
-    MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError, PruneResplicer, RespliceResult,
-    SkipsByCategory, TurtlesError, UnviableBuildError, WorkspaceAttributionMap, WorkspaceRelPath,
-    is_symlink_or_reparse, validate_no_symlink_components,
+    EquivalentsLedger, Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError,
+    PruneResplicer, RespliceResult, SkipsByCategory, TurtlesError, UnviableBuildError,
+    WorkspaceAttributionMap, WorkspaceRelPath, is_symlink_or_reparse,
+    validate_no_symlink_components,
 };
 
 use crate::RewriteError;
+use crate::diff::DiffScope;
 use crate::exclusions::SKIP_RULE_VERSION;
 use crate::operators::OperatorRegistry;
 use crate::schemata::{
-    MutantSite, OutOfLineModDecl, RewriteConfig, RewriteMetrics, RewritePlan, rewrite_file,
+    MutantSite, OutOfLineModDecl, RewriteConfig, RewriteMetrics, RewritePlan, plan_file_mutations,
     rewrite_file_with_disabled,
 };
 use crate::source::SourceFile;
@@ -49,6 +52,21 @@ impl Default for WorkspaceRewriteConfig {
     }
 }
 
+/// Optional pre-splice filtering parameters for workspace rewriting.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFilter {
+    pub diff_scope: Option<DiffScope>,
+    pub equivalents: Option<EquivalentsLedger>,
+    pub max_mutants: Option<u32>,
+}
+
+/// An in-scope mutant site suppressed pre-splice by an `.turtles/equivalents.toml` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquivalentSiteMatch {
+    pub site: MutantSite,
+    pub reason: String,
+}
+
 /// Aggregate summary of an initial workspace schemata rewrite pass.
 #[derive(Debug, Clone)]
 pub struct WorkspaceRewriteSummary {
@@ -58,6 +76,37 @@ pub struct WorkspaceRewriteSummary {
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
     pub attribution_map: WorkspaceAttributionMap,
+    pub equivalent_matches: Vec<EquivalentSiteMatch>,
+    pub out_of_diff_count: u64,
+}
+
+/// Result of a filtered workspace rewrite pass, distinguishing normal splicing from
+/// pre-splice `max_mutants` declining.
+#[derive(Debug, Clone)]
+pub enum WorkspaceRewriteOutcome {
+    Ready {
+        resplicer: WorkspaceResplicer,
+        summary: WorkspaceRewriteSummary,
+    },
+    Declined {
+        reason: String,
+        max_mutants: u32,
+        candidate_sites: Vec<MutantSite>,
+        equivalent_matches: Vec<EquivalentSiteMatch>,
+        out_of_diff_count: u64,
+        skips_by_category: SkipsByCategory,
+        excluded_inline_test_items: u64,
+    },
+}
+
+/// Result of a read-only workspace AST scan for active mutant sites and fingerprints.
+#[derive(Debug, Clone)]
+pub struct WorkspaceScanSummary {
+    pub sites: Vec<MutantSite>,
+    pub fingerprints: BTreeSet<Fingerprint>,
+    pub scanned_files: Vec<WorkspaceRelPath>,
+    pub skips_by_category: SkipsByCategory,
+    pub excluded_inline_test_items: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +114,135 @@ struct PlannedFileEntry {
     source: SourceFile,
     plan: RewritePlan,
     active_ids: Vec<MutantId>,
+}
+
+struct PlannedWorkspaceFile {
+    source: SourceFile,
+    plan: RewritePlan,
+    plan_elapsed_ms: f64,
+}
+
+fn plan_workspace_files(
+    workspace_root: &Path,
+    targets: &[RewriteTargetRoot],
+    config: &WorkspaceRewriteConfig,
+    metrics: Option<&RewriteMetrics>,
+) -> Result<(Vec<PlannedWorkspaceFile>, SkipsByCategory, u64), RewriteError> {
+    let mut queue: VecDeque<(String, WorkspaceRelPath, bool)> = VecDeque::new();
+    for target in targets {
+        queue.push_back((target.package_name.clone(), target.root_file.clone(), true));
+    }
+
+    let mut visited: BTreeSet<WorkspaceRelPath> = BTreeSet::new();
+    let mut next_id = 1u32;
+    let mut skips_by_category = SkipsByCategory::default();
+    let mut excluded_inline_test_items = 0u64;
+    let mut planned_files: Vec<PlannedWorkspaceFile> = Vec::new();
+
+    while let Some((package_name, rel_path, is_crate_root)) = queue.pop_front() {
+        if !visited.insert(rel_path.clone()) {
+            continue;
+        }
+
+        let started = Instant::now();
+        let source = SourceFile::load_confined(workspace_root, rel_path.clone())?;
+        let file_cfg = RewriteConfig {
+            package_name: package_name.clone(),
+            registry: config.registry.clone(),
+            max_workspace_sites: config.max_workspace_sites,
+            allow_unsafe: config.allow_unsafe,
+            skip_rule_version: config.skip_rule_version,
+        };
+
+        let plan = plan_file_mutations(&source, &file_cfg, &mut next_id)?;
+        let plan_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        for decl in plan.out_of_line_mods() {
+            if let Some(child_rel) =
+                resolve_out_of_line_mod(workspace_root, &rel_path, is_crate_root, decl)?
+                && !visited.contains(&child_rel)
+            {
+                queue.push_back((package_name.clone(), child_rel, false));
+            }
+        }
+
+        merge_skips(&mut skips_by_category, plan.skips());
+        excluded_inline_test_items =
+            excluded_inline_test_items.saturating_add(plan.excluded_test_items());
+        if let Some(metrics) = metrics {
+            metrics.record_skips(plan.skip_breakdown());
+        }
+
+        planned_files.push(PlannedWorkspaceFile {
+            source,
+            plan,
+            plan_elapsed_ms,
+        });
+    }
+
+    Ok((planned_files, skips_by_category, excluded_inline_test_items))
+}
+
+fn site_line_range(source: &SourceFile, site: &MutantSite) -> (u32, u32) {
+    let start_line = site.location.line;
+    let text = source.text();
+    let end_offset = site.span.end.min(text.len());
+    let last_char_offset = if end_offset > site.span.start {
+        text[..end_offset]
+            .char_indices()
+            .next_back()
+            .map(|(idx, _)| idx)
+            .unwrap_or(site.span.start)
+    } else {
+        site.span.start
+    };
+    let end_line = source
+        .line_index()
+        .location_of_byte(last_char_offset)
+        .map(|loc| loc.line)
+        .unwrap_or(start_line)
+        .max(start_line);
+    (start_line, end_line)
+}
+
+/// Scans all non-test production source files reachable from `targets` strictly read-only
+/// (confined no-follow reads, zero disk writes) and returns all active `MutantSite`s and their
+/// fingerprints for `turtles equivalent prune`.
+pub fn scan_workspace_active_sites(
+    workspace_root: &Path,
+    targets: &[RewriteTargetRoot],
+    config: &WorkspaceRewriteConfig,
+) -> Result<WorkspaceScanSummary, RewriteError> {
+    let span = info_span!(
+        "rewrite.scan_active_sites",
+        "otel.kind" = "internal",
+        count = tracing::field::Empty,
+    );
+    let _entered = span.enter();
+
+    let (planned_files, skips_by_category, excluded_inline_test_items) =
+        plan_workspace_files(workspace_root, targets, config, None)?;
+
+    let mut sites = Vec::new();
+    let mut fingerprints = BTreeSet::new();
+    let mut scanned_files = Vec::with_capacity(planned_files.len());
+    for entry in planned_files {
+        scanned_files.push(entry.source.rel_path().clone());
+        for site in entry.plan.sites() {
+            fingerprints.insert(site.fingerprint.clone());
+            sites.push(site.clone());
+        }
+    }
+
+    span.record("count", sites.len() as u64);
+
+    Ok(WorkspaceScanSummary {
+        sites,
+        fingerprints,
+        scanned_files,
+        skips_by_category,
+        excluded_inline_test_items,
+    })
 }
 
 /// Stateful workspace rewriter and resplicer for iterative single-build pruning.
@@ -89,51 +267,137 @@ impl WorkspaceResplicer {
         config: &WorkspaceRewriteConfig,
         metrics: Option<&RewriteMetrics>,
     ) -> Result<(Self, WorkspaceRewriteSummary), RewriteError> {
-        let mut queue: VecDeque<(String, WorkspaceRelPath, bool)> = VecDeque::new();
-        for target in targets {
-            queue.push_back((target.package_name.clone(), target.root_file.clone(), true));
-        }
-
-        let mut visited: BTreeSet<WorkspaceRelPath> = BTreeSet::new();
-        let mut next_id = 1u32;
-        let mut sites: Vec<MutantSite> = Vec::new();
-        let mut rewritten_files: Vec<WorkspaceRelPath> = Vec::new();
-        let mut skips_by_category = SkipsByCategory::default();
-        let mut excluded_inline_test_items = 0u64;
-        let mut attribution_map = WorkspaceAttributionMap::new();
-        let mut entries: Vec<PlannedFileEntry> = Vec::new();
-
-        while let Some((package_name, rel_path, is_crate_root)) = queue.pop_front() {
-            if !visited.insert(rel_path.clone()) {
-                continue;
+        match Self::rewrite_workspace_filtered(
+            scratch_workspace_root,
+            targets,
+            config,
+            &WorkspaceFilter::default(),
+            metrics,
+        )? {
+            WorkspaceRewriteOutcome::Ready { resplicer, summary } => Ok((resplicer, summary)),
+            WorkspaceRewriteOutcome::Declined { .. } => {
+                unreachable!("unfiltered rewrite_workspace has max_mutants = None")
             }
+        }
+    }
 
-            let source = SourceFile::load_confined(scratch_workspace_root, rel_path.clone())?;
-            let file_cfg = RewriteConfig {
-                package_name: package_name.clone(),
-                registry: config.registry.clone(),
-                max_workspace_sites: config.max_workspace_sites,
-                allow_unsafe: config.allow_unsafe,
-                skip_rule_version: config.skip_rule_version,
-            };
+    /// Plans every production target file first (keeping AST `site_occurrence_index` and
+    /// line-independent BLAKE3 fingerprints invariant), applies `--in-diff` scoping and
+    /// `.turtles/equivalents.toml` suppression, enforces `max_mutants` BEFORE splicing any
+    /// scratch file, and finally splices only the remaining active candidate mutants.
+    pub fn rewrite_workspace_filtered(
+        scratch_workspace_root: &Path,
+        targets: &[RewriteTargetRoot],
+        config: &WorkspaceRewriteConfig,
+        filter: &WorkspaceFilter,
+        metrics: Option<&RewriteMetrics>,
+    ) -> Result<WorkspaceRewriteOutcome, RewriteError> {
+        let (planned_files, skips_by_category, excluded_inline_test_items) =
+            plan_workspace_files(scratch_workspace_root, targets, config, metrics)?;
 
-            let output = rewrite_file(&source, &file_cfg, &mut next_id, metrics)?;
+        let mut disabled_ids: BTreeSet<MutantId> = BTreeSet::new();
+        let mut out_of_diff_count = 0u64;
 
-            for decl in output.plan.out_of_line_mods() {
-                if let Some(child_rel) =
-                    resolve_out_of_line_mod(scratch_workspace_root, &rel_path, is_crate_root, decl)?
-                    && !visited.contains(&child_rel)
-                {
-                    queue.push_back((package_name.clone(), child_rel, false));
+        if let Some(diff_scope) = &filter.diff_scope {
+            let span = info_span!(
+                "rewrite.filter_diff_scope",
+                "otel.kind" = "internal",
+                count = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            for entry in &planned_files {
+                for site in entry.plan.sites() {
+                    let (start_line, end_line) = site_line_range(&entry.source, site);
+                    if !diff_scope.matches_line_range(&site.file, start_line, end_line) {
+                        disabled_ids.insert(site.id);
+                        out_of_diff_count = out_of_diff_count.saturating_add(1);
+                    }
                 }
             }
+            span.record("count", out_of_diff_count);
+        }
 
-            merge_skips(&mut skips_by_category, output.skips());
-            excluded_inline_test_items =
-                excluded_inline_test_items.saturating_add(output.excluded_test_items());
+        let mut equivalent_matches: Vec<EquivalentSiteMatch> = Vec::new();
+        if let Some(equivalents) = &filter.equivalents {
+            let span = info_span!(
+                "ledger.match_equivalents",
+                "otel.kind" = "internal",
+                count = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            for entry in &planned_files {
+                for site in entry.plan.sites() {
+                    if disabled_ids.contains(&site.id) {
+                        continue;
+                    }
+                    if let Some(ledger_entry) = equivalents.get(&site.fingerprint) {
+                        disabled_ids.insert(site.id);
+                        equivalent_matches.push(EquivalentSiteMatch {
+                            site: site.clone(),
+                            reason: ledger_entry.reason.clone(),
+                        });
+                    }
+                }
+            }
+            span.record("count", equivalent_matches.len() as u64);
+        }
+
+        let candidate_sites: Vec<MutantSite> = planned_files
+            .iter()
+            .flat_map(|entry| entry.plan.sites().iter())
+            .filter(|site| !disabled_ids.contains(&site.id))
+            .cloned()
+            .collect();
+
+        if let Some(cap) = filter.max_mutants
+            && candidate_sites.len() > cap as usize
+        {
+            let reason = format!(
+                "candidate mutant count {} exceeds max_mutants {cap}",
+                candidate_sites.len()
+            );
+            return Ok(WorkspaceRewriteOutcome::Declined {
+                reason,
+                max_mutants: cap,
+                candidate_sites,
+                equivalent_matches,
+                out_of_diff_count,
+                skips_by_category,
+                excluded_inline_test_items,
+            });
+        }
+
+        let mut sites: Vec<MutantSite> = Vec::new();
+        let mut rewritten_files: Vec<WorkspaceRelPath> = Vec::new();
+        let mut attribution_map = WorkspaceAttributionMap::new();
+        let mut entries: Vec<PlannedFileEntry> = Vec::with_capacity(planned_files.len());
+
+        for planned in planned_files {
+            let splice_started = Instant::now();
+            let span = info_span!(
+                "rewrite.file",
+                "otel.kind" = "internal",
+                count = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+
+            let rel_path = planned.source.rel_path().clone();
+            let output = rewrite_file_with_disabled(&planned.source, &planned.plan, &disabled_ids)?;
+            span.record("count", output.active_sites.len() as u64);
+
+            if let Some(metrics) = metrics {
+                let kloc = (planned.source.line_index().line_count().max(1) as f64) / 1000.0;
+                let total_ms =
+                    planned.plan_elapsed_ms + (splice_started.elapsed().as_secs_f64() * 1000.0);
+                metrics.record_per_kloc_ms(total_ms / kloc);
+            }
 
             if !output.edits.is_empty() {
-                source.write_spliced_confined(scratch_workspace_root, &output.edits, None)?;
+                planned.source.write_spliced_confined(
+                    scratch_workspace_root,
+                    &output.edits,
+                    None,
+                )?;
                 rewritten_files.push(rel_path.clone());
             }
 
@@ -142,7 +406,7 @@ impl WorkspaceResplicer {
             sites.extend(output.active_sites);
 
             entries.push(PlannedFileEntry {
-                source,
+                source: planned.source,
                 plan: output.plan,
                 active_ids,
             });
@@ -156,14 +420,16 @@ impl WorkspaceResplicer {
             skips_by_category,
             excluded_inline_test_items,
             attribution_map: attribution_map.clone(),
+            equivalent_matches,
+            out_of_diff_count,
         };
         let resplicer = Self {
             scratch_workspace_root: scratch_workspace_root.to_path_buf(),
             entries,
-            disabled_ids: BTreeSet::new(),
+            disabled_ids,
             attribution_map,
         };
-        Ok((resplicer, summary))
+        Ok(WorkspaceRewriteOutcome::Ready { resplicer, summary })
     }
 }
 

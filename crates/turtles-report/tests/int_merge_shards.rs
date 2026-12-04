@@ -109,7 +109,7 @@ fn fp_for(seed: u64) -> Fingerprint {
 fn make_outcome(id: u32, seed: u64, verdict: Verdict, duration_ms: u64) -> OutcomeRecord {
     OutcomeRecord {
         schema_version: OUTCOME_SCHEMA_VERSION,
-        mutant_id: MutantId::try_from(id).unwrap(),
+        mutant_id: Some(MutantId::try_from(id).unwrap()),
         fingerprint: fp_for(seed),
         cache_key: None,
         file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -121,6 +121,25 @@ fn make_outcome(id: u32, seed: u64, verdict: Verdict, duration_ms: u64) -> Outco
         killing_test: (verdict == Verdict::Caught)
             .then(|| CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::kill").unwrap()),
         cached: false,
+        status_reason: None,
+    }
+}
+
+fn make_unspliced_outcome(line: u32, seed: u64, verdict: Verdict, reason: &str) -> OutcomeRecord {
+    OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: None,
+        fingerprint: fp_for(seed),
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line,
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict,
+        duration_ms: 0,
+        killing_test: None,
+        cached: false,
+        status_reason: Some(reason.to_owned()),
     }
 }
 
@@ -159,6 +178,13 @@ fn make_shard_data(
 ) -> ShardInputData {
     let verdicts = summarize(&outcomes);
     let exit_code = exit_for_verdicts(&verdicts, baseline_failed);
+    let mut equivalent_ids: Vec<Fingerprint> = outcomes
+        .iter()
+        .filter(|o| o.verdict == Verdict::Equivalent)
+        .map(|o| o.fingerprint.clone())
+        .collect();
+    equivalent_ids.sort();
+    equivalent_ids.dedup();
     let report = RunReport {
         schema_version: REPORT_SCHEMA_VERSION,
         generated_at: Rfc3339Utc::try_from("2026-12-04T00:00:00Z").unwrap(),
@@ -177,6 +203,8 @@ fn make_shard_data(
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         score_series_break: None,
+        declined_reason: None,
+        equivalent_ids,
     };
     ShardInputData { report, outcomes }
 }
@@ -219,10 +247,10 @@ fn lossless_shard_merge_dir_and_file_inputs_deduplicates_deterministically_and_r
     let v4 = make_outcome(4, 4, Verdict::Timeout, 500);
 
     let digest = compute_viable_set_digest([
-        (v1.mutant_id, &v1.fingerprint),
-        (v2.mutant_id, &v2.fingerprint),
-        (v3.mutant_id, &v3.fingerprint),
-        (v4.mutant_id, &v4.fingerprint),
+        (v1.mutant_id.unwrap(), &v1.fingerprint),
+        (v2.mutant_id.unwrap(), &v2.fingerprint),
+        (v3.mutant_id.unwrap(), &v3.fingerprint),
+        (v4.mutant_id.unwrap(), &v4.fingerprint),
     ]);
 
     let s1 = make_shard_data(
@@ -341,7 +369,7 @@ fn non_baseline_empty_shards_and_exit_code_precedence_aggregate_cleanly() {
 
     // Case 1: 0-viable shard alongside passing baseline shard -> baseline.passed == true, exit 0.
     let v1 = make_outcome(1, 1, Verdict::Caught, 10);
-    let digest = compute_viable_set_digest([(v1.mutant_id, &v1.fingerprint)]);
+    let digest = compute_viable_set_digest([(v1.mutant_id.unwrap(), &v1.fingerprint)]);
     let s1 = make_shard_data(
         ShardSpec::new(1, 2).unwrap(),
         1,
@@ -395,7 +423,7 @@ fn non_baseline_empty_shards_and_exit_code_precedence_aggregate_cleanly() {
     let fl_a = CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::a_flaky").unwrap();
 
     let v_missed = make_outcome(1, 1, Verdict::Missed, 5);
-    let d_exit4 = compute_viable_set_digest([(v_missed.mutant_id, &v_missed.fingerprint)]);
+    let d_exit4 = compute_viable_set_digest([(v_missed.mutant_id.unwrap(), &v_missed.fingerprint)]);
     let mut b_pass = passing_baseline(4, 30);
     b_pass.excluded_flaky_tests = vec![fl_b.clone()];
     let b_fail = BaselineSummary {
@@ -437,9 +465,9 @@ fn non_baseline_empty_shards_and_exit_code_precedence_aggregate_cleanly() {
     let d_miss = make_outcome(2, 11, Verdict::Missed, 2);
     let d_to = make_outcome(3, 12, Verdict::Timeout, 3);
     let dig5 = compute_viable_set_digest([
-        (d_dec.mutant_id, &d_dec.fingerprint),
-        (d_miss.mutant_id, &d_miss.fingerprint),
-        (d_to.mutant_id, &d_to.fingerprint),
+        (d_dec.mutant_id.unwrap(), &d_dec.fingerprint),
+        (d_miss.mutant_id.unwrap(), &d_miss.fingerprint),
+        (d_to.mutant_id.unwrap(), &d_to.fingerprint),
     ]);
     let s5_1 = make_shard_data(
         ShardSpec::new(1, 2).unwrap(),
@@ -462,7 +490,7 @@ fn non_baseline_empty_shards_and_exit_code_precedence_aggregate_cleanly() {
 
     // Case 5: Timeout alone -> exit 3.
     let t_only = make_outcome(1, 20, Verdict::Timeout, 50);
-    let dig3 = compute_viable_set_digest([(t_only.mutant_id, &t_only.fingerprint)]);
+    let dig3 = compute_viable_set_digest([(t_only.mutant_id.unwrap(), &t_only.fingerprint)]);
     let st = make_shard_data(
         ShardSpec::new(1, 1).unwrap(),
         1,
@@ -484,8 +512,8 @@ fn vector2_fail_closed_aborts_create_zero_output_and_record_metrics() {
     let v2 = make_outcome(2, 2, Verdict::Missed, 12);
     let unv = make_outcome(50, 50, Verdict::Unviable, 0);
     let digest = compute_viable_set_digest([
-        (v1.mutant_id, &v1.fingerprint),
-        (v2.mutant_id, &v2.fingerprint),
+        (v1.mutant_id.unwrap(), &v1.fingerprint),
+        (v2.mutant_id.unwrap(), &v2.fingerprint),
     ]);
 
     let valid_s1 = make_shard_data(
@@ -933,7 +961,11 @@ fn merge_latency_budget() {
         };
         viable.push(make_outcome(idx, u64::from(idx), verdict, 5));
     }
-    let digest = compute_viable_set_digest(viable.iter().map(|o| (o.mutant_id, &o.fingerprint)));
+    let digest = compute_viable_set_digest(
+        viable
+            .iter()
+            .map(|o| (o.mutant_id.unwrap(), &o.fingerprint)),
+    );
 
     let unviable: Vec<OutcomeRecord> = (1_001..=1_020u32)
         .map(|idx| make_outcome(idx, u64::from(idx), Verdict::Unviable, 0))
@@ -1017,7 +1049,7 @@ proptest! {
                 make_outcome(i, u64::from(i), v, u64::from(i))
             })
             .collect();
-        let digest = compute_viable_set_digest(viable.iter().map(|o| (o.mutant_id, &o.fingerprint)));
+        let digest = compute_viable_set_digest(viable.iter().map(|o| (o.mutant_id.unwrap(), &o.fingerprint)));
 
         let mut shards = Vec::with_capacity(shard_total as usize);
         for k in 1..=shard_total {
@@ -1064,4 +1096,91 @@ proptest! {
             fs::read(ws.path().join("b/outcomes.jsonl")).unwrap()
         );
     }
+}
+
+#[test]
+fn unspliced_equivalent_and_declined_outcomes_collapse_and_preserve_report_fields() {
+    let (_provider, _reader, metrics) = new_metrics();
+
+    // 1. Unspliced Equivalent (mutant_id: None) replicated across both shards collapses cleanly
+    //    without perturbing shard_viable_total or shard_set_digest, and populates sorted equivalent_ids.
+    let eq_a = make_unspliced_outcome(10, 500, Verdict::Equivalent, "symmetric branch");
+    let eq_b = make_unspliced_outcome(14, 501, Verdict::Equivalent, "dead fallback");
+    let v1 = make_outcome(1, 1, Verdict::Caught, 10);
+    let v2 = make_outcome(2, 2, Verdict::Caught, 12);
+    let digest = compute_viable_set_digest([
+        (v1.mutant_id.unwrap(), &v1.fingerprint),
+        (v2.mutant_id.unwrap(), &v2.fingerprint),
+    ]);
+
+    let s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![eq_a.clone(), eq_b.clone(), v1],
+        passing_baseline(2, 10),
+        false,
+    );
+    let s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![eq_a.clone(), eq_b.clone(), v2],
+        passing_baseline(2, 15),
+        false,
+    );
+
+    let merged = merge_shards_in_memory(vec![s2, s1], &metrics).unwrap();
+    assert_eq!(merged.dedup_count, 2);
+    assert_eq!(merged.report.exit_code, ExitCode::Success);
+    assert_eq!(merged.report.verdicts.caught, 2);
+    assert_eq!(merged.report.verdicts.equivalent, 2);
+    assert_eq!(merged.report.declined_reason, None);
+    let mut expected_eq_ids = vec![eq_a.fingerprint.clone(), eq_b.fingerprint.clone()];
+    expected_eq_ids.sort();
+    assert_eq!(merged.report.equivalent_ids, expected_eq_ids);
+    assert!(
+        merged
+            .outcomes
+            .iter()
+            .filter(|o| o.verdict == Verdict::Equivalent)
+            .all(|o| o.mutant_id.is_none() && o.status_reason.is_some())
+    );
+
+    // 2. Unspliced pre-splice Declined outcomes collapse across shards and preserve/join declined_reason.
+    let dec = make_unspliced_outcome(
+        20,
+        600,
+        Verdict::Declined,
+        "candidate mutant count 5 exceeds max_mutants 2",
+    );
+    let empty_digest = compute_viable_set_digest(std::iter::empty());
+    let mut d1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        0,
+        empty_digest.clone(),
+        vec![dec.clone(), eq_a.clone()],
+        skipped_baseline(),
+        false,
+    );
+    d1.report.declined_reason = Some("shard 1 cap exceeded".to_owned());
+    let mut d2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        0,
+        empty_digest,
+        vec![dec, eq_a],
+        skipped_baseline(),
+        false,
+    );
+    d2.report.declined_reason = Some("shard 2 cap exceeded".to_owned());
+
+    let merged_declined = merge_shards_in_memory(vec![d2, d1], &metrics).unwrap();
+    assert_eq!(merged_declined.dedup_count, 2);
+    assert_eq!(merged_declined.report.exit_code, ExitCode::Declined);
+    assert_eq!(merged_declined.report.verdicts.declined, 1);
+    assert_eq!(merged_declined.report.verdicts.equivalent, 1);
+    assert_eq!(
+        merged_declined.report.declined_reason.as_deref(),
+        Some("shard 1 cap exceeded; shard 2 cap exceeded")
+    );
 }

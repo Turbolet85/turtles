@@ -16,14 +16,15 @@ use turtles_exec::{
     query_rustc_version_verbose, run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
-    BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, ExecutionMode, ExitCode,
-    MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
-    Rfc3339Utc, RunReport, RunScope, ShardSpec, Verdict, VerdictSummary, WorkspaceRelPath,
+    BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
+    ExecutionMode, ExitCode, Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, ShardSpec,
+    SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
 };
-use turtles_report::write_run_artifacts_atomic;
+use turtles_report::{write_declined_run_artifacts_atomic, write_run_artifacts_atomic};
 use turtles_rewrite::{
-    MutantSite, RewriteMetrics, RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig,
-    WorkspaceRewriteSummary,
+    DiffScope, EquivalentSiteMatch, MutantSite, RewriteMetrics, RewriteTargetRoot, WorkspaceFilter,
+    WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteOutcome, WorkspaceRewriteSummary,
 };
 
 const DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS: u64 = 600;
@@ -55,6 +56,14 @@ impl Default for PipelineOptions {
     }
 }
 
+/// Optional `--in-diff` and `.turtles/equivalents.toml` run-time filtering inputs.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceRunFilter {
+    pub diff_scope: Option<DiffScope>,
+    pub diff_source: Option<String>,
+    pub equivalents: Option<EquivalentsLedger>,
+}
+
 /// Complete Epoch-2 output ready for Epoch-3 baseline and parallel mutant execution.
 #[derive(Debug)]
 pub struct PrunedWorkspaceBuild {
@@ -63,6 +72,27 @@ pub struct PrunedWorkspaceBuild {
     pub rewrite: WorkspaceRewriteSummary,
     pub injected_runtime: InjectedRuntime,
     pub prune: PruneBuildOutcome,
+    pub diff_scoped: bool,
+}
+
+/// Pre-splice declined workspace summary emitted when candidate mutants exceed `max_mutants`.
+#[derive(Debug)]
+pub struct DeclinedWorkspaceRun {
+    pub workspace: TargetWorkspace,
+    pub reason: String,
+    pub max_mutants: u32,
+    pub candidate_sites: Vec<MutantSite>,
+    pub equivalent_matches: Vec<EquivalentSiteMatch>,
+    pub diff_scoped: bool,
+    pub skips_by_category: SkipsByCategory,
+    pub excluded_inline_test_items: u64,
+}
+
+/// Result of filtered workspace preparation, distinguishing ready builds from pre-splice declines.
+#[derive(Debug)]
+pub enum PreparedWorkspaceOutcome {
+    Ready(Box<PrunedWorkspaceBuild>),
+    Declined(Box<DeclinedWorkspaceRun>),
 }
 
 /// Discovers the target workspace, mirrors it into a confined scratch tree, rewrites
@@ -78,6 +108,39 @@ pub fn prepare_and_prune_workspace(
     scratch_metrics: Option<&ScratchMetrics>,
     prune_metrics: Option<&PruneMetrics>,
 ) -> anyhow::Result<PrunedWorkspaceBuild> {
+    match prepare_and_prune_workspace_filtered(
+        workspace_root,
+        resolved,
+        options,
+        &WorkspaceRunFilter::default(),
+        cancel,
+        rewrite_metrics,
+        scratch_metrics,
+        prune_metrics,
+    )? {
+        PreparedWorkspaceOutcome::Ready(build) => Ok(*build),
+        PreparedWorkspaceOutcome::Declined(declined) => Err(turtles_model::TurtlesError::from(
+            turtles_model::DeclinedError {
+                detail: declined.reason,
+            },
+        )
+        .into()),
+    }
+}
+
+/// Filtered variant of [`prepare_and_prune_workspace`] supporting `--in-diff`,
+/// `.turtles/equivalents.toml` suppression, and pre-splice `max_mutants` declining.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_and_prune_workspace_filtered(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    options: &PipelineOptions,
+    filter: &WorkspaceRunFilter,
+    cancel: &CancellationToken,
+    rewrite_metrics: Option<&RewriteMetrics>,
+    scratch_metrics: Option<&ScratchMetrics>,
+    prune_metrics: Option<&PruneMetrics>,
+) -> anyhow::Result<PreparedWorkspaceOutcome> {
     check_cancelled(cancel)?;
     let workspace = discover_workspace(
         workspace_root,
@@ -107,15 +170,108 @@ pub fn prepare_and_prune_workspace(
         }
     }
 
-    let (mut resplicer, rewrite) = WorkspaceResplicer::rewrite_workspace(
+    let diff_scoped = filter.diff_scope.is_some();
+    let diff_was_empty = filter.diff_scope.as_ref().is_some_and(DiffScope::is_empty);
+
+    let ws_filter = WorkspaceFilter {
+        diff_scope: filter.diff_scope.clone(),
+        equivalents: filter.equivalents.clone(),
+        max_mutants: resolved.max_mutants,
+    };
+
+    let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
         &scratch.workspace_root(),
         &targets,
         &WorkspaceRewriteConfig::default(),
+        &ws_filter,
         rewrite_metrics,
     )?;
 
+    let (mut resplicer, rewrite) = match outcome {
+        WorkspaceRewriteOutcome::Declined {
+            reason,
+            max_mutants,
+            candidate_sites,
+            equivalent_matches,
+            skips_by_category,
+            excluded_inline_test_items,
+            ..
+        } => {
+            let _precond = tracing::info_span!(
+                "exec.check_preconditions",
+                "otel.kind" = "internal",
+                max_mutants = u64::from(max_mutants),
+                count = candidate_sites.len() as u64,
+                declined_reason = %reason,
+            )
+            .entered();
+            return Ok(PreparedWorkspaceOutcome::Declined(Box::new(
+                DeclinedWorkspaceRun {
+                    workspace,
+                    reason,
+                    max_mutants,
+                    candidate_sites,
+                    equivalent_matches,
+                    diff_scoped,
+                    skips_by_category,
+                    excluded_inline_test_items,
+                },
+            )));
+        }
+        WorkspaceRewriteOutcome::Ready { resplicer, summary } => {
+            let _precond = tracing::info_span!(
+                "exec.check_preconditions",
+                "otel.kind" = "internal",
+                max_mutants = resolved.max_mutants.map(u64::from),
+                count = summary.sites.len() as u64,
+            )
+            .entered();
+            (resplicer, summary)
+        }
+    };
+
     check_cancelled(cancel)?;
     let injected_runtime = scratch.inject_runtime(&workspace, rewrite.max_mutant_id)?;
+
+    if diff_scoped && rewrite.sites.is_empty() && rewrite.equivalent_matches.is_empty() {
+        if diff_was_empty {
+            tracing::info!(
+                command = "run",
+                stage = "diff_scope_empty",
+                diff_source = filter.diff_source.as_deref().unwrap_or(""),
+                count = 0_u64,
+                "unified diff is empty; completing with zero mutants"
+            );
+        } else {
+            tracing::warn!(
+                command = "run",
+                stage = "diff_scope_zero_intersection",
+                diff_source = filter.diff_source.as_deref().unwrap_or(""),
+                count = 0_u64,
+                "unified diff intersected zero production mutation sites; completing with exit 0"
+            );
+        }
+    }
+
+    if rewrite.sites.is_empty() {
+        let prune = PruneBuildOutcome {
+            iterations: 0,
+            pruned_mutant_ids: BTreeSet::new(),
+            active_mutant_ids: Vec::new(),
+            compiled_test_binaries: Vec::new(),
+            attribution_map: rewrite.attribution_map.clone(),
+        };
+        return Ok(PreparedWorkspaceOutcome::Ready(Box::new(
+            PrunedWorkspaceBuild {
+                workspace,
+                scratch,
+                rewrite,
+                injected_runtime,
+                prune,
+                diff_scoped,
+            },
+        )));
+    }
 
     check_cancelled(cancel)?;
     let active_ids: Vec<MutantId> = rewrite.sites.iter().map(|s| s.id).collect();
@@ -137,13 +293,16 @@ pub fn prepare_and_prune_workspace(
         prune_metrics,
     )?;
 
-    Ok(PrunedWorkspaceBuild {
-        workspace,
-        scratch,
-        rewrite,
-        injected_runtime,
-        prune,
-    })
+    Ok(PreparedWorkspaceOutcome::Ready(Box::new(
+        PrunedWorkspaceBuild {
+            workspace,
+            scratch,
+            rewrite,
+            injected_runtime,
+            prune,
+            diff_scoped,
+        },
+    )))
 }
 
 /// Complete Epoch-3 baseline-verified workspace ready for parallel mutant execution.
@@ -311,7 +470,7 @@ pub fn resolve_workspace_unviable_outcomes(
         };
         unviable.push(OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
-            mutant_id: site.id,
+            mutant_id: Some(site.id),
             fingerprint: site.fingerprint.clone(),
             cache_key: None,
             file: site.file.clone(),
@@ -322,9 +481,154 @@ pub fn resolve_workspace_unviable_outcomes(
             duration_ms: 0,
             killing_test: None,
             cached: false,
+            status_reason: None,
         });
     }
     Ok(unviable)
+}
+
+/// Resolves workspace-wide unspliced `Verdict::Equivalent` outcome records suppressed pre-splice
+/// by `.turtles/equivalents.toml`.
+pub fn resolve_workspace_equivalent_outcomes(build: &PrunedWorkspaceBuild) -> Vec<OutcomeRecord> {
+    build
+        .rewrite
+        .equivalent_matches
+        .iter()
+        .map(|matched| OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: None,
+            fingerprint: matched.site.fingerprint.clone(),
+            cache_key: None,
+            file: matched.site.file.clone(),
+            line: matched.site.location.line,
+            operator: matched.site.operator.source_token().to_owned(),
+            replacement: matched.site.replacement.label.to_owned(),
+            verdict: Verdict::Equivalent,
+            duration_ms: 0,
+            killing_test: None,
+            cached: false,
+            status_reason: Some(matched.reason.clone()),
+        })
+        .collect()
+}
+
+/// Persists declined-run artifacts (`exit_code: 5`, `declined_reason`, unspliced `declined` and
+/// `equivalent` outcomes) without touching `.turtles/cache/v1/`.
+pub fn emit_declined_workspace_run(
+    declined: DeclinedWorkspaceRun,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    exec_metrics: Option<&ExecMetrics>,
+) -> anyhow::Result<ShardedRunArtifacts> {
+    let mut outcomes =
+        Vec::with_capacity(declined.equivalent_matches.len() + declined.candidate_sites.len());
+    for matched in &declined.equivalent_matches {
+        if let Some(m) = exec_metrics {
+            m.record_verdict(Verdict::Equivalent);
+        }
+        outcomes.push(OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: None,
+            fingerprint: matched.site.fingerprint.clone(),
+            cache_key: None,
+            file: matched.site.file.clone(),
+            line: matched.site.location.line,
+            operator: matched.site.operator.source_token().to_owned(),
+            replacement: matched.site.replacement.label.to_owned(),
+            verdict: Verdict::Equivalent,
+            duration_ms: 0,
+            killing_test: None,
+            cached: false,
+            status_reason: Some(matched.reason.clone()),
+        });
+    }
+    for site in &declined.candidate_sites {
+        if let Some(m) = exec_metrics {
+            m.record_verdict(Verdict::Declined);
+        }
+        outcomes.push(OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: None,
+            fingerprint: site.fingerprint.clone(),
+            cache_key: None,
+            file: site.file.clone(),
+            line: site.location.line,
+            operator: site.operator.source_token().to_owned(),
+            replacement: site.replacement.label.to_owned(),
+            verdict: Verdict::Declined,
+            duration_ms: 0,
+            killing_test: None,
+            cached: false,
+            status_reason: Some(declined.reason.clone()),
+        });
+    }
+
+    let packages: Vec<String> = declined
+        .workspace
+        .members
+        .iter()
+        .map(|m| m.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut excluded_targets = declined.workspace.excluded_targets_summary();
+    excluded_targets.inline_test_items = excluded_targets
+        .inline_test_items
+        .saturating_add(declined.excluded_inline_test_items);
+
+    let mut verdicts = VerdictSummary::default();
+    let mut equivalent_set = BTreeSet::<Fingerprint>::new();
+    for outcome in &outcomes {
+        verdicts.record(outcome.verdict);
+        if outcome.verdict == Verdict::Equivalent {
+            equivalent_set.insert(outcome.fingerprint.clone());
+        }
+    }
+    let equivalent_ids: Vec<Fingerprint> = equivalent_set.into_iter().collect();
+
+    let empty_digest = compute_viable_set_digest(std::iter::empty());
+    let exit_code = ExitCode::Success.combine(ExitCode::Declined);
+
+    let report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: Rfc3339Utc::now_utc(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code,
+        baseline: BaselineSummary {
+            ready: false,
+            passed: false,
+            tests_total: 0,
+            failed_tests: Vec::new(),
+            excluded_flaky_tests: Vec::new(),
+            duration_ms: 0,
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: resolved.shard,
+            shard_viable_total: resolved.shard.map(|_| 0),
+            shard_set_digest: resolved.shard.map(|_| empty_digest),
+            packages,
+            diff_scoped: declined.diff_scoped,
+        },
+        verdicts,
+        skips_by_category: declined.skips_by_category,
+        excluded_targets,
+        score_series_break: None,
+        declined_reason: Some(declined.reason),
+        equivalent_ids,
+    };
+
+    write_declined_run_artifacts_atomic(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+
+    Ok(ShardedRunArtifacts {
+        report,
+        outcomes,
+        cache_hits: 0,
+        duration_ms: 0,
+        total_viable: 0,
+        selected_viable: 0,
+    })
 }
 
 /// Partitions all surviving viable workspace mutants deterministically for `shard`.
@@ -390,9 +694,14 @@ pub fn build_run_report(
         .saturating_add(build.rewrite.excluded_inline_test_items);
 
     let mut verdicts = VerdictSummary::default();
+    let mut equivalent_set = BTreeSet::<Fingerprint>::new();
     for outcome in outcomes {
         verdicts.record(outcome.verdict);
+        if outcome.verdict == Verdict::Equivalent {
+            equivalent_set.insert(outcome.fingerprint.clone());
+        }
     }
+    let equivalent_ids: Vec<Fingerprint> = equivalent_set.into_iter().collect();
 
     let mut exit_code = ExitCode::Success;
     if baseline_failed {
@@ -420,12 +729,14 @@ pub fn build_run_report(
             shard_viable_total: resolved.shard.map(|_| partition.total_viable as u64),
             shard_set_digest: resolved.shard.map(|_| partition.viable_set_digest.clone()),
             packages,
-            diff_scoped: false,
+            diff_scoped: build.diff_scoped,
         },
         verdicts,
         skips_by_category: build.rewrite.skips_by_category,
         excluded_targets,
         score_series_break: None,
+        declined_reason: None,
+        equivalent_ids,
     }
 }
 
@@ -458,9 +769,16 @@ pub fn execute_sharded_workspace_run(
 ) -> anyhow::Result<ShardedRunArtifacts> {
     check_cancelled(cancel)?;
     let mut outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
+    let equivalent_outcomes = resolve_workspace_equivalent_outcomes(&pruned);
+    if let Some(m) = exec_metrics {
+        for _ in &equivalent_outcomes {
+            m.record_verdict(Verdict::Equivalent);
+        }
+    }
+    outcomes.extend(equivalent_outcomes);
     let partition = partition_build_viable_mutants(&pruned, resolved.shard)?;
 
-    if resolved.shard.is_some() && partition.selected.is_empty() {
+    if partition.selected.is_empty() {
         let baseline = BaselineSummary {
             ready: false,
             passed: false,

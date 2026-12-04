@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use tracing::{info, info_span};
 use turtles_model::{
-    CacheEntry, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CACHE_SHARD_BYTES,
+    CacheEntry, ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CACHE_SHARD_BYTES,
     MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES,
     OutcomeRecord, PathContainmentError, ReadBoundedError, RunReport, SchemaError,
     WorkspaceRelPath, create_confined_dir_all, exceeds_json_depth_limit, read_bounded,
@@ -15,7 +15,13 @@ use turtles_model::{
     validate_parent_no_symlink_components,
 };
 
+pub mod ledger;
 pub mod merge;
+
+pub use ledger::{
+    read_optional_equivalents_ledger, write_declined_run_artifacts_atomic,
+    write_equivalents_ledger_atomic,
+};
 
 pub use merge::{
     MERGE_DURATION_MS_BUCKETS, MergeOutcome, MergeOutputPaths, MergedInMemory, ReportMetrics,
@@ -29,6 +35,8 @@ fn clean(raw: &str) -> String {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReportError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
     #[error(transparent)]
     Schema(#[from] SchemaError),
     #[error(transparent)]
@@ -285,13 +293,15 @@ mod tests {
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: vec![],
         };
         let encoded = report.to_json_pretty().unwrap();
         assert_eq!(read_report_json(encoded.as_bytes()).unwrap(), report);
 
         let record = OutcomeRecord {
             schema_version: 1,
-            mutant_id: MutantId::try_from(1).unwrap(),
+            mutant_id: Some(MutantId::try_from(1).unwrap()),
             fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -302,6 +312,7 @@ mod tests {
             duration_ms: 12,
             killing_test: None,
             cached: false,
+            status_reason: None,
         };
         let line = format!("{}\n", record.to_json_line().unwrap());
         let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
@@ -436,6 +447,8 @@ mod tests {
             skips_by_category: skips,
             excluded_targets: excluded,
             score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: vec![],
         };
 
         // 1. Atomic persist + bounded read with explicit `"score_series_break": null`.

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 #[cfg(unix)]
 use std::io::Read;
@@ -5,10 +6,12 @@ use std::io::Write;
 
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
-    EquivalentsLedger, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
-    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES,
-    MutantId, OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc,
-    RunReport, RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec,
+    DEFAULT_EQUIVALENTS_REL_PATH, EquivalentEntry, EquivalentsLedger, ExcludedTargetsSummary,
+    ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
+    MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES,
+    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId,
+    OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
+    RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec,
     SiteFingerprintInput, SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict,
     VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
     create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
@@ -25,6 +28,7 @@ exclude_flaky = true
 timeout_multiplier = 7.5
 min_timeout_ms = 9000
 max_prune_iterations = 4
+max_mutants = 250
 jobs = 4
 cache_dir = ".turtles/custom-cache"
 output_dir = ".turtles/custom-out"
@@ -32,9 +36,11 @@ shard = "1/4"
 "#;
 
     let file_cfg = ProjectConfig::from_toml_reader(raw.as_bytes()).unwrap();
+    assert_eq!(file_cfg.max_mutants, Some(250));
     let cli = CliConfigOverrides {
         exclude_flaky: Some(false),
         timeout_multiplier: Some(TimeoutMultiplier::try_from(3.0).unwrap()),
+        max_mutants: Some(50),
         jobs: Some(8),
         shard: Some(ShardSpec::new(2, 4).unwrap()),
         ..CliConfigOverrides::default()
@@ -45,18 +51,25 @@ shard = "1/4"
     assert_eq!(resolved.timeout_multiplier.get(), 3.0);
     assert_eq!(resolved.min_timeout_ms, 9000);
     assert_eq!(resolved.max_prune_iterations, 4);
+    assert_eq!(resolved.max_mutants, Some(50));
     assert_eq!(resolved.jobs, Some(8));
     assert_eq!(resolved.cache_dir.as_str(), ".turtles/custom-cache");
     assert_eq!(resolved.output_dir.as_str(), ".turtles/custom-out");
     assert_eq!(resolved.shard, Some(ShardSpec::new(2, 4).unwrap()));
+
+    let from_file_only =
+        ResolvedRunConfig::resolve(Some(&file_cfg), &CliConfigOverrides::default()).unwrap();
+    assert_eq!(from_file_only.max_mutants, Some(250));
 
     let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
     assert!(!defaults.exclude_flaky);
     assert_eq!(defaults.timeout_multiplier.get(), 5.0);
     assert_eq!(defaults.min_timeout_ms, 5_000);
     assert_eq!(defaults.max_prune_iterations, 8);
+    assert_eq!(defaults.max_mutants, None);
     assert_eq!(defaults.cache_dir.as_str(), ".turtles/cache");
     assert_eq!(defaults.output_dir.as_str(), "target/turtles");
+    assert_eq!(DEFAULT_EQUIVALENTS_REL_PATH, ".turtles/equivalents.toml");
 }
 
 #[test]
@@ -162,6 +175,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         skips_by_category: skips,
         excluded_targets: excluded,
         score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
     };
 
     let json = report.to_json_pretty().unwrap();
@@ -169,6 +184,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(json.contains("\"shard_viable_total\": null"));
     assert!(json.contains("\"shard_set_digest\": null"));
     assert!(json.contains("\"score_series_break\": null"));
+    assert!(json.contains("\"declined_reason\": null"));
+    assert!(json.contains("\"equivalent_ids\": []"));
     assert!(json.contains("\"const_context\": 1"));
     assert!(json.contains("\"non_switchable_operator\": 0"));
     assert!(json.contains("\"inline_test_items\": 4"));
@@ -290,7 +307,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
 
     let outcome = OutcomeRecord {
         schema_version: 1,
-        mutant_id: MutantId::try_from(1).unwrap(),
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
         fingerprint: fp.clone(),
         cache_key: None,
         file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -301,13 +318,117 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         duration_ms: 42,
         killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
         cached: false,
+        status_reason: None,
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"cache_key\":null"));
+    assert!(line.contains("\"status_reason\":null"));
     assert_eq!(
         OutcomeRecord::from_json_line(line.as_bytes()).unwrap(),
         outcome
     );
+
+    // Unspliced outcomes (mutant_id: null) allowed strictly for Equivalent and Declined.
+    let eq_outcome = OutcomeRecord {
+        mutant_id: None,
+        verdict: Verdict::Equivalent,
+        duration_ms: 0,
+        killing_test: None,
+        status_reason: Some("idempotent loop".to_owned()),
+        ..outcome.clone()
+    };
+    let eq_line = eq_outcome.to_json_line().unwrap();
+    assert!(eq_line.contains("\"mutant_id\":null"));
+    assert_eq!(
+        OutcomeRecord::from_json_line(eq_line.as_bytes()).unwrap(),
+        eq_outcome
+    );
+
+    let declined_outcome = OutcomeRecord {
+        mutant_id: None,
+        verdict: Verdict::Declined,
+        duration_ms: 0,
+        killing_test: None,
+        status_reason: Some("candidate count 5 exceeds max_mutants 2".to_owned()),
+        ..outcome.clone()
+    };
+    assert!(declined_outcome.to_json_line().is_ok());
+
+    for disallowed in [
+        Verdict::Caught,
+        Verdict::Missed,
+        Verdict::NoCoverage,
+        Verdict::Timeout,
+        Verdict::Unviable,
+    ] {
+        let bad_null = OutcomeRecord {
+            mutant_id: None,
+            verdict: disallowed,
+            ..outcome.clone()
+        };
+        assert!(matches!(
+            bad_null.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+
+    for bad_status_reason in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "bad\x1b[31m".to_owned(),
+        "x".repeat(MAX_EQUIVALENT_REASON_BYTES + 1),
+    ] {
+        let bad_outcome = OutcomeRecord {
+            status_reason: Some(bad_status_reason),
+            ..eq_outcome.clone()
+        };
+        assert!(matches!(
+            bad_outcome.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+
+    // RunReport declined_reason & equivalent_ids validation.
+    let fp_a = Fingerprint::try_from("1".repeat(64)).unwrap();
+    let fp_b = Fingerprint::try_from("2".repeat(64)).unwrap();
+    let report_with_eq_and_declined = RunReport {
+        exit_code: ExitCode::Declined,
+        declined_reason: Some("candidate count 4 exceeds max_mutants 2".to_owned()),
+        equivalent_ids: vec![fp_a.clone(), fp_b.clone()],
+        ..report.clone()
+    };
+    let report_eq_json = report_with_eq_and_declined.to_json_pretty().unwrap();
+    assert_eq!(
+        RunReport::from_json_reader(report_eq_json.as_bytes()).unwrap(),
+        report_with_eq_and_declined
+    );
+
+    let unsorted_eq_report = RunReport {
+        equivalent_ids: vec![fp_b.clone(), fp_a.clone()],
+        ..report.clone()
+    };
+    assert!(matches!(
+        unsorted_eq_report.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let dup_eq_report = RunReport {
+        equivalent_ids: vec![fp_a.clone(), fp_a],
+        ..report.clone()
+    };
+    assert!(matches!(
+        dup_eq_report.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let bad_declined_report = RunReport {
+        declined_reason: Some("line\nbreak".to_owned()),
+        ..report.clone()
+    };
+    assert!(matches!(
+        bad_declined_report.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
 
     let uncacheable = CacheEntry {
         schema_version: 1,
@@ -798,7 +919,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
     ));
     let bad_line_outcome = OutcomeRecord {
         schema_version: 1,
-        mutant_id: MutantId::try_from(1).unwrap(),
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
         fingerprint: fp.clone(),
         cache_key: Some(ck),
         file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -809,6 +930,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         duration_ms: 1,
         killing_test: None,
         cached: false,
+        status_reason: None,
     };
     assert!(matches!(
         bad_line_outcome.to_json_line(),
@@ -859,6 +981,8 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         skips_by_category: skips_a,
         excluded_targets: excl_a,
         score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
     };
     assert!(matches!(
         bad_report.to_json_pretty(),
@@ -890,16 +1014,34 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
     assert_eq!(resolved.output_dir.as_str(), "custom/out");
 
     for bad_cfg in [
-        "schema_version = 1\nmin_timeout_ms = 0\n",
-        "schema_version = 1\nmax_prune_iterations = 0\n",
-        "schema_version = 1\njobs = 0\n",
-        "schema_version = 1\njobs = 9999\n",
+        "schema_version = 1\nmin_timeout_ms = 0\n".to_owned(),
+        "schema_version = 1\nmax_prune_iterations = 0\n".to_owned(),
+        "schema_version = 1\nmax_mutants = 0\n".to_owned(),
+        format!(
+            "schema_version = 1\nmax_mutants = {}\n",
+            MAX_WORKSPACE_MUTANT_SITES + 1
+        ),
+        "schema_version = 1\njobs = 0\n".to_owned(),
+        "schema_version = 1\njobs = 9999\n".to_owned(),
     ] {
         assert!(matches!(
             ProjectConfig::from_toml_reader(bad_cfg.as_bytes()),
             Err(ConfigError::InvalidField { .. })
         ));
     }
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                max_mutants: Some(0),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField {
+            field: "max_mutants",
+            ..
+        })
+    ));
     assert!(matches!(
         ResolvedRunConfig::resolve(
             None,
@@ -950,6 +1092,108 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         })
     ));
 
+    // Duplicate fingerprints, optional package/operator validation, upsert, prune_against, to_toml_string.
+    let dup_eq = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{0}\"\nreason = \"first\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n\n[[entries]]\nfingerprint = \"{0}\"\nreason = \"second\"\nmarked_at = \"2026-12-02T12:00:01Z\"\n",
+        fp.as_str()
+    );
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(dup_eq.as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "entries.fingerprint",
+            ..
+        })
+    ));
+
+    let bad_pkg_eq = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{}\"\nreason = \"proved\"\nmarked_at = \"2026-12-02T12:00:00Z\"\npackage = \"\"\n",
+        fp.as_str()
+    );
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(bad_pkg_eq.as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "entries.package",
+            ..
+        })
+    ));
+
+    let bad_op_eq = format!(
+        "schema_version = 1\n\n[[entries]]\nfingerprint = \"{}\"\nreason = \"proved\"\nmarked_at = \"2026-12-02T12:00:00Z\"\noperator = \"{}\"\n",
+        fp.as_str(),
+        "o".repeat(MAX_EQUIVALENT_META_BYTES + 1)
+    );
+    assert!(matches!(
+        EquivalentsLedger::from_toml_reader(bad_op_eq.as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "entries.operator",
+            ..
+        })
+    ));
+
+    let mut mut_ledger = EquivalentsLedger::empty();
+    let fp1 = Fingerprint::try_from("1".repeat(64)).unwrap();
+    let fp2 = Fingerprint::try_from("2".repeat(64)).unwrap();
+    let ts_mark = Rfc3339Utc::try_from("2026-12-04T00:00:00Z").unwrap();
+    assert!(!mut_ledger.contains(&fp1));
+    assert!(
+        !mut_ledger
+            .upsert(EquivalentEntry {
+                fingerprint: fp2.clone(),
+                reason: "second".to_owned(),
+                marked_at: ts_mark.clone(),
+                file: Some(WorkspaceRelPath::try_from("src/b.rs").unwrap()),
+                package: Some("demo".to_owned()),
+                operator: Some("==".to_owned()),
+            })
+            .unwrap()
+    );
+    assert!(
+        !mut_ledger
+            .upsert(EquivalentEntry {
+                fingerprint: fp1.clone(),
+                reason: "first".to_owned(),
+                marked_at: ts_mark.clone(),
+                file: None,
+                package: None,
+                operator: None,
+            })
+            .unwrap()
+    );
+    assert_eq!(mut_ledger.entries[0].fingerprint, fp1);
+    assert_eq!(mut_ledger.entries[1].fingerprint, fp2);
+    assert!(mut_ledger.contains(&fp2));
+    assert_eq!(
+        mut_ledger.get(&fp2).unwrap().package.as_deref(),
+        Some("demo")
+    );
+
+    // Upsert existing updates in place.
+    assert!(
+        mut_ledger
+            .upsert(EquivalentEntry {
+                fingerprint: fp1.clone(),
+                reason: "updated first".to_owned(),
+                marked_at: ts_mark,
+                file: None,
+                package: None,
+                operator: Some("+".to_owned()),
+            })
+            .unwrap()
+    );
+    assert_eq!(mut_ledger.get(&fp1).unwrap().reason, "updated first");
+
+    let rendered_toml = mut_ledger.to_toml_string().unwrap();
+    assert!(rendered_toml.contains("marked_at = \"2026-12-04T00:00:00Z\""));
+    let reparsed_ledger = EquivalentsLedger::from_toml_reader(rendered_toml.as_bytes()).unwrap();
+    assert_eq!(reparsed_ledger, mut_ledger);
+
+    let active: BTreeSet<Fingerprint> = [fp1.clone()].into_iter().collect();
+    let pruned = mut_ledger.prune_against(&active);
+    assert_eq!(pruned, 1);
+    assert_eq!(mut_ledger.entries.len(), 1);
+    assert!(mut_ledger.contains(&fp1));
+    assert!(!mut_ledger.contains(&fp2));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -979,6 +1223,8 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         "skips_by_category",
         "excluded_targets",
         "score_series_break",
+        "declined_reason",
+        "equivalent_ids",
     ] {
         assert!(
             report_props.contains_key(required_prop),
@@ -1027,11 +1273,30 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         "CacheEntry schema missing duration_ms"
     );
 
+    let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+    let outcome_props = outcome_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("OutcomeRecord schema must declare properties");
+    assert!(outcome_props.contains_key("status_reason"));
+
+    let config_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+    let config_props = config_schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("ProjectConfig schema must declare properties");
+    assert!(config_props.contains_key("max_mutants"));
+
+    let ledger_schema = serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap();
+    let ledger_schema_text = serde_json::to_string(&ledger_schema).unwrap();
+    assert!(ledger_schema_text.contains("package"));
+    assert!(ledger_schema_text.contains("operator"));
+
     let schemas = [
-        serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap(),
-        serde_json::to_value(schemars::schema_for!(EquivalentsLedger)).unwrap(),
+        config_schema,
+        ledger_schema,
         report_schema,
-        serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap(),
+        outcome_schema,
         cache_schema,
     ];
 

@@ -403,8 +403,8 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
     let dir = tempfile::tempdir().unwrap();
     let valid_fp = "a".repeat(64);
 
-    // 1. `equivalent mark` with valid fingerprint (quiet mode keeps stderr strictly single-line;
-    // default verbosity emits sanitized Stage-1 INFO + error lines)
+    // 1. `equivalent mark` with valid fingerprint succeeds atomically with zero stdout;
+    //    control characters / invalid fingerprint fail closed exit 1 with sanitized single-line stderr.
     let mark_out = turtles_bin()
         .current_dir(dir.path())
         .args([
@@ -419,14 +419,29 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         .env("RUST_BACKTRACE", "1")
         .output()
         .unwrap();
-    assert_eq!(mark_out.status.code(), Some(1));
+    assert_eq!(mark_out.status.code(), Some(0));
     assert!(mark_out.stdout.is_empty());
-    assert_clean_sanitized_stderr(&mark_out.stderr);
-    assert!(
-        std::str::from_utf8(&mark_out.stderr)
-            .unwrap()
-            .contains("equivalent mark")
-    );
+    assert!(mark_out.stderr.is_empty());
+    assert!(dir.path().join(".turtles/equivalents.toml").is_file());
+
+    // `equivalent mark` with ANSI-injected reason fails closed with sanitized stderr.
+    let dirty_mark = turtles_bin()
+        .current_dir(dir.path())
+        .args([
+            "-q",
+            "equivalent",
+            "mark",
+            "--fingerprint",
+            &valid_fp,
+            "--reason",
+            "\x1b[31mbad\x1b[0m",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(dirty_mark.status.code(), Some(1));
+    assert!(dirty_mark.stdout.is_empty());
+    assert_clean_sanitized_stderr(&dirty_mark.stderr);
 
     // `equivalent mark` with invalid fingerprint
     let bad_mark = turtles_bin()
@@ -445,7 +460,7 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
     assert!(bad_mark.stdout.is_empty());
     assert_clean_sanitized_stderr(&bad_mark.stderr);
 
-    // 2. `equivalent prune` without ledger and with valid ledger
+    // 2. `equivalent prune` outside a Cargo workspace fails closed with sanitized stderr.
     let prune_out = turtles_bin()
         .current_dir(dir.path())
         .args(["-q", "equivalent", "prune", "--max-iterations", "4"])
@@ -458,25 +473,23 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
     assert!(
         std::str::from_utf8(&prune_out.stderr)
             .unwrap()
-            .contains("equivalent prune")
+            .contains("workspace discovery failed")
     );
 
     fs::create_dir_all(dir.path().join(".turtles")).unwrap();
     fs::write(
         dir.path().join(".turtles/equivalents.toml"),
-        format!(
-            "schema_version = 1\n\n[[entries]]\nfingerprint = \"{valid_fp}\"\nreason = \"dead code\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n"
-        ),
+        "schema_version = 1\nunknown_field = true\n",
     )
     .unwrap();
-    let prune_with_ledger = turtles_bin()
+    let prune_with_corrupt_ledger = turtles_bin()
         .current_dir(dir.path())
         .args(["-q", "equivalent", "prune"])
         .output()
         .unwrap();
-    assert_eq!(prune_with_ledger.status.code(), Some(1));
-    assert!(prune_with_ledger.stdout.is_empty());
-    assert_clean_sanitized_stderr(&prune_with_ledger.stderr);
+    assert_eq!(prune_with_corrupt_ledger.status.code(), Some(1));
+    assert!(prune_with_corrupt_ledger.stdout.is_empty());
+    assert_clean_sanitized_stderr(&prune_with_corrupt_ledger.stderr);
 
     // 3. `merge` with valid report input + explicit output and invalid report input
     let report = RunReport {
@@ -504,6 +517,8 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
     };
     fs::write(
         dir.path().join("shard-1.json"),

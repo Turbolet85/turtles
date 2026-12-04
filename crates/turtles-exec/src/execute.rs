@@ -276,7 +276,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         Ok((
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
-                mutant_id: descriptor.mutant_id,
+                mutant_id: Some(descriptor.mutant_id),
                 fingerprint: descriptor.fingerprint.clone(),
                 cache_key: None,
                 file: descriptor.file.clone(),
@@ -287,6 +287,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 duration_ms,
                 killing_test,
                 cached: false,
+                status_reason: None,
             },
             tests_run,
         ))
@@ -741,7 +742,7 @@ pub fn execute_mutants_with_cache(
                 }
                 outcomes.push(OutcomeRecord {
                     schema_version: OUTCOME_SCHEMA_VERSION,
-                    mutant_id: descriptor.mutant_id,
+                    mutant_id: Some(descriptor.mutant_id),
                     fingerprint: descriptor.fingerprint.clone(),
                     cache_key: Some(key),
                     file: descriptor.file.clone(),
@@ -752,6 +753,7 @@ pub fn execute_mutants_with_cache(
                     duration_ms: cached_entry.duration_ms,
                     killing_test: cached_entry.killing_test,
                     cached: true,
+                    status_reason: None,
                 });
                 cache_hits += 1;
                 completed_mutants += 1;
@@ -796,7 +798,7 @@ pub fn execute_mutants_with_cache(
             };
         outcomes.push(OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
-            mutant_id: descriptor.mutant_id,
+            mutant_id: Some(descriptor.mutant_id),
             fingerprint: descriptor.fingerprint.clone(),
             cache_key,
             file: descriptor.file.clone(),
@@ -807,6 +809,7 @@ pub fn execute_mutants_with_cache(
             duration_ms: 0,
             killing_test: None,
             cached: false,
+            status_reason: None,
         });
         completed_mutants += 1;
     }
@@ -919,7 +922,9 @@ pub fn execute_mutants_with_cache(
                 select! {
                     recv(result_rx) -> msg => match msg {
                         Ok(WorkerMessage::Completed { mut outcome, tests_run }) => {
-                            if let Some((shard, key)) = runnable_keys.get(&outcome.mutant_id) {
+                            if let Some(id) = outcome.mutant_id
+                                && let Some((shard, key)) = runnable_keys.get(&id)
+                            {
                                 outcome.cache_key = Some(key.clone());
                                 outcome.cached = false;
                                 if outcome.verdict.is_cacheable()
@@ -1354,11 +1359,11 @@ mod tests {
         assert_eq!(res.exit_code, ExitCode::MissedMutant);
         assert_eq!(res.outcomes.len(), 2);
         // Outcomes sorted ascending by MutantId regardless of input order.
-        assert_eq!(res.outcomes[0].mutant_id, mid(1));
+        assert_eq!(res.outcomes[0].mutant_id, Some(mid(1)));
         assert_eq!(res.outcomes[0].verdict, Verdict::Caught);
         assert_eq!(res.outcomes[0].killing_test, Some(t_fast));
         assert!(!res.outcomes[0].cached);
-        assert_eq!(res.outcomes[1].mutant_id, mid(2));
+        assert_eq!(res.outcomes[1].mutant_id, Some(mid(2)));
         assert_eq!(res.outcomes[1].verdict, Verdict::NoCoverage);
         assert_eq!(res.outcomes[1].duration_ms, 0);
         assert_eq!(res.outcomes[1].killing_test, None);
@@ -1803,7 +1808,7 @@ mod tests {
         assert_eq!(res.outcomes.len(), 4);
         assert_eq!(
             res.outcomes.iter().map(|o| o.mutant_id).collect::<Vec<_>>(),
-            vec![mid(1), mid(2), mid(3), mid(4)]
+            vec![Some(mid(1)), Some(mid(2)), Some(mid(3)), Some(mid(4))]
         );
         assert_eq!(res.summary.caught, 2);
         assert_eq!(res.summary.missed, 1);

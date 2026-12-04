@@ -84,7 +84,7 @@ fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
 
 type CanonicalOutcomeProjection = (
     u32,
-    u32,
+    Option<u32>,
     String,
     Verdict,
     String,
@@ -100,7 +100,7 @@ fn project_outcomes(outcomes: &[OutcomeRecord]) -> Vec<CanonicalOutcomeProjectio
         .map(|o| {
             (
                 o.schema_version,
-                o.mutant_id.get(),
+                o.mutant_id.map(|id| id.get()),
                 o.fingerprint.as_str().to_owned(),
                 o.verdict,
                 o.file.as_str().to_owned(),

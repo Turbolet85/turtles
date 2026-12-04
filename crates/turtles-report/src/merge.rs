@@ -12,11 +12,12 @@ use opentelemetry::metrics::{Counter, Histogram, Meter};
 use tempfile::NamedTempFile;
 use tracing::{info, info_span};
 use turtles_model::{
-    BaselineSummary, CanonicalTestKey, DEFAULT_OUTPUT_DIR, ExitCode, Fingerprint, MAX_SHARDS,
-    MutantId, OutcomeRecord, PathContainmentError, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport,
-    RunScope, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
-    create_confined_dir_all, open_confined_readonly, validate_confined_dir_root,
-    validate_no_symlink_components, validate_parent_no_symlink_components,
+    BaselineSummary, CanonicalTestKey, DEFAULT_OUTPUT_DIR, ExitCode, Fingerprint,
+    MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId, OutcomeRecord, PathContainmentError,
+    REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
+    WorkspaceRelPath, compute_viable_set_digest, create_confined_dir_all, open_confined_readonly,
+    validate_confined_dir_root, validate_no_symlink_components,
+    validate_parent_no_symlink_components,
 };
 
 use crate::{
@@ -161,12 +162,13 @@ fn join_rel(dir: &WorkspaceRelPath, child: &str) -> Result<WorkspaceRelPath, Rep
     WorkspaceRelPath::try_from(format!("{}/{child}", dir.as_str())).map_err(ReportError::from)
 }
 
-const fn is_workspace_wide_verdict(verdict: Verdict) -> bool {
-    matches!(verdict, Verdict::Unviable | Verdict::Equivalent)
+const fn is_workspace_wide_outcome(record: &OutcomeRecord) -> bool {
+    matches!(record.verdict, Verdict::Unviable | Verdict::Equivalent)
+        || (matches!(record.verdict, Verdict::Declined) && record.mutant_id.is_none())
 }
 
-const fn is_viable_verdict(verdict: Verdict) -> bool {
-    !is_workspace_wide_verdict(verdict)
+const fn is_spliced_viable_outcome(record: &OutcomeRecord) -> bool {
+    !is_workspace_wide_outcome(record)
 }
 
 const fn is_baseline_running_shard(report: &RunReport) -> bool {
@@ -393,7 +395,13 @@ pub fn merge_shards_in_memory(
         metrics,
     )?;
 
-    let merged_report = recompute_merged_report(&shards, verdicts, expected_total, dedup_count)?;
+    let merged_report = recompute_merged_report(
+        &shards,
+        &merged_by_fp,
+        verdicts,
+        expected_total,
+        dedup_count,
+    )?;
     let outcomes: Vec<OutcomeRecord> = merged_by_fp.into_values().collect();
 
     Ok(MergedInMemory {
@@ -656,42 +664,41 @@ fn deduplicate_and_verify_outcomes(
                     detail: format!("duplicate fingerprint within shard {spec}"),
                 });
             }
-            if !shard_ids.insert(outcome.mutant_id) {
-                span.record("conflict_detected", true);
-                metrics.record_abort("outcome_conflict");
-                return Err(ReportError::MergeAborted {
-                    detail: format!(
-                        "duplicate mutant_id {} within shard {spec}",
-                        outcome.mutant_id
-                    ),
-                });
-            }
-
-            if let Some(existing_fp) = mutant_id_to_fp.get(&outcome.mutant_id) {
-                if existing_fp != &outcome.fingerprint {
+            if let Some(mutant_id) = outcome.mutant_id {
+                if !shard_ids.insert(mutant_id) {
                     span.record("conflict_detected", true);
                     metrics.record_abort("outcome_conflict");
                     return Err(ReportError::MergeAborted {
-                        detail: format!(
-                            "mutant_id {} maps to conflicting fingerprints across shards",
-                            outcome.mutant_id
-                        ),
+                        detail: format!("duplicate mutant_id {mutant_id} within shard {spec}"),
                     });
                 }
-            } else {
-                mutant_id_to_fp.insert(outcome.mutant_id, outcome.fingerprint.clone());
+
+                if let Some(existing_fp) = mutant_id_to_fp.get(&mutant_id) {
+                    if existing_fp != &outcome.fingerprint {
+                        span.record("conflict_detected", true);
+                        metrics.record_abort("outcome_conflict");
+                        return Err(ReportError::MergeAborted {
+                            detail: format!(
+                                "mutant_id {mutant_id} maps to conflicting fingerprints across shards"
+                            ),
+                        });
+                    }
+                } else {
+                    mutant_id_to_fp.insert(mutant_id, outcome.fingerprint.clone());
+                }
             }
 
             if let Some(existing) = merged_by_fp.get(&outcome.fingerprint) {
-                let compatible_workspace_wide = is_workspace_wide_verdict(existing.verdict)
-                    && is_workspace_wide_verdict(outcome.verdict)
+                let compatible_workspace_wide = is_workspace_wide_outcome(existing)
+                    && is_workspace_wide_outcome(outcome)
                     && existing.verdict == outcome.verdict
                     && existing.mutant_id == outcome.mutant_id
                     && existing.file == outcome.file
                     && existing.line == outcome.line
                     && existing.operator == outcome.operator
                     && existing.replacement == outcome.replacement
-                    && existing.killing_test == outcome.killing_test;
+                    && existing.killing_test == outcome.killing_test
+                    && existing.status_reason == outcome.status_reason;
 
                 if compatible_workspace_wide {
                     // Retain the earlier (lower shard index) record deterministically.
@@ -699,10 +706,12 @@ fn deduplicate_and_verify_outcomes(
                 } else {
                     span.record("conflict_detected", true);
                     metrics.record_abort("outcome_conflict");
+                    let id_label = outcome
+                        .mutant_id
+                        .map_or_else(|| "null".to_owned(), |id| id.to_string());
                     return Err(ReportError::MergeAborted {
                         detail: format!(
-                            "conflicting or overlapping outcome for mutant {} in shard {spec}",
-                            outcome.mutant_id
+                            "conflicting or overlapping outcome for mutant {id_label} in shard {spec}"
                         ),
                     });
                 }
@@ -722,11 +731,12 @@ fn deduplicate_and_verify_outcomes(
         .any(|s| matches!(s.report.exit_code, ExitCode::BaselineFailure));
 
     if !any_baseline_failure {
-        let merged_viable_count = verdicts.caught
-            + verdicts.missed
-            + verdicts.no_coverage
-            + verdicts.timeout
-            + verdicts.declined;
+        let spliced_viable: Vec<(MutantId, &Fingerprint)> = merged_by_fp
+            .values()
+            .filter(|r| is_spliced_viable_outcome(r))
+            .filter_map(|r| r.mutant_id.map(|id| (id, &r.fingerprint)))
+            .collect();
+        let merged_viable_count = spliced_viable.len() as u64;
         if merged_viable_count != expected_viable_total {
             span.record("conflict_detected", true);
             metrics.record_abort("viable_set");
@@ -737,12 +747,7 @@ fn deduplicate_and_verify_outcomes(
             });
         }
 
-        let recomputed_digest = compute_viable_set_digest(
-            merged_by_fp
-                .values()
-                .filter(|r| is_viable_verdict(r.verdict))
-                .map(|r| (r.mutant_id, &r.fingerprint)),
-        );
+        let recomputed_digest = compute_viable_set_digest(spliced_viable);
         if &recomputed_digest != expected_set_digest {
             span.record("conflict_detected", true);
             metrics.record_abort("viable_set");
@@ -758,8 +763,33 @@ fn deduplicate_and_verify_outcomes(
     Ok((merged_by_fp, verdicts, dedup_count))
 }
 
+fn join_declined_reasons(shards: &[ShardInputData]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for shard in shards {
+        if let Some(reason) = shard.report.declined_reason.as_deref()
+            && !unique.contains(&reason)
+        {
+            unique.push(reason);
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let joined = unique.join("; ");
+    if joined.len() <= MAX_EQUIVALENT_REASON_BYTES {
+        Some(joined)
+    } else {
+        let mut end = MAX_EQUIVALENT_REASON_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(joined[..end].to_owned())
+    }
+}
+
 fn recompute_merged_report(
     shards: &[ShardInputData],
+    merged_by_fp: &BTreeMap<Fingerprint, OutcomeRecord>,
     verdicts: VerdictSummary,
     expected_total: u32,
     dedup_count: u64,
@@ -815,6 +845,19 @@ fn recompute_merged_report(
         }
     };
 
+    let declined_reason = join_declined_reasons(shards);
+
+    let mut equivalent_id_set = BTreeSet::<Fingerprint>::new();
+    for shard in shards {
+        equivalent_id_set.extend(shard.report.equivalent_ids.iter().cloned());
+    }
+    for record in merged_by_fp.values() {
+        if record.verdict == Verdict::Equivalent {
+            equivalent_id_set.insert(record.fingerprint.clone());
+        }
+    }
+    let equivalent_ids: Vec<Fingerprint> = equivalent_id_set.into_iter().collect();
+
     let mut exit_code = ExitCode::Success;
     for shard in shards {
         if matches!(
@@ -824,7 +867,7 @@ fn recompute_merged_report(
             exit_code = exit_code.combine(shard.report.exit_code);
         }
     }
-    if verdicts.declined > 0 {
+    if verdicts.declined > 0 || declined_reason.is_some() {
         exit_code = exit_code.combine(ExitCode::Declined);
     }
     if verdicts.missed > 0 || verdicts.no_coverage > 0 {
@@ -854,6 +897,8 @@ fn recompute_merged_report(
         skips_by_category: first.skips_by_category,
         excluded_targets: first.excluded_targets,
         score_series_break: first.score_series_break.clone(),
+        declined_reason,
+        equivalent_ids,
     };
     merged_report.validate()?;
     Ok(merged_report)

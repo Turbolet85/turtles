@@ -66,8 +66,10 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "completed_mutants",
     "conflict_detected",
     "count",
+    "declined_reason",
     "dedup_count",
     "deployment.environment.name",
+    "diff_source",
     "duration_ms",
     "elapsed_ms",
     "encoded_rustflags_blake3",
@@ -78,6 +80,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "execution_mode",
     "exit_code",
     "fault",
+    "file",
     "fingerprint",
     "invalidation_reason",
     "jobs",
@@ -85,9 +88,11 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "lines_before",
     "live_keys",
     "lock_wait_ms",
+    "max_mutants",
     "max_prune_iterations",
     "min_timeout_ms",
     "mutant_id",
+    "operator",
     "os.type",
     "otel.kind",
     "otel.name",
@@ -95,11 +100,13 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "otel.status_description",
     "outcome",
     "output_dir",
+    "package",
     "panic.location",
     "panic.payload",
     "path",
     "phase",
     "prune_iteration",
+    "pruned_count",
     "pruned_mutant_ids",
     "reach_out_confined",
     "reach_out_mode_ok",
@@ -789,6 +796,7 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::shard", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
+        .with_target("turtles_report::ledger", LevelFilter::OFF)
         .with_target("turtles_report::merge", LevelFilter::OFF)
         .with_target("turtles_report", other_crates)
         .with_target("turtles_model", other_crates)
@@ -1171,6 +1179,13 @@ mod tests {
         assert!(is_allowed_telemetry_key("total_mutants"));
         assert!(is_allowed_telemetry_key("status"));
         assert!(is_allowed_telemetry_key("unattributable_error"));
+        assert!(is_allowed_telemetry_key("declined_reason"));
+        assert!(is_allowed_telemetry_key("diff_source"));
+        assert!(is_allowed_telemetry_key("file"));
+        assert!(is_allowed_telemetry_key("max_mutants"));
+        assert!(is_allowed_telemetry_key("operator"));
+        assert!(is_allowed_telemetry_key("package"));
+        assert!(is_allowed_telemetry_key("pruned_count"));
         assert!(is_allowed_telemetry_key("panic.payload"));
         assert!(is_allowed_telemetry_key("panic.location"));
         assert!(!is_allowed_telemetry_key("panic.backtrace"));

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
@@ -7,7 +8,7 @@ use crate::error::{ConfigError, TurtlesError};
 use crate::ids::{Fingerprint, Rfc3339Utc, ShardSpec, TimeoutMultiplier};
 use crate::limits::{
     DEFAULT_MAX_PRUNE_ITERATIONS, DEFAULT_MIN_TIMEOUT_MS, MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES,
-    MAX_MIN_TIMEOUT_MS, MAX_PRUNE_ITERATIONS, read_bounded_utf8,
+    MAX_MIN_TIMEOUT_MS, MAX_PRUNE_ITERATIONS, MAX_WORKSPACE_MUTANT_SITES, read_bounded_utf8,
 };
 use crate::path::{WorkspaceRelPath, open_confined_readonly};
 
@@ -15,8 +16,10 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const EQUIVALENTS_SCHEMA_VERSION: u32 = 1;
 pub const MAX_JOBS: u32 = 1024;
 pub const MAX_EQUIVALENT_REASON_BYTES: usize = 1024;
+pub const MAX_EQUIVALENT_META_BYTES: usize = 256;
 pub const DEFAULT_CACHE_DIR: &str = ".turtles/cache";
 pub const DEFAULT_OUTPUT_DIR: &str = "target/turtles";
+pub const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +35,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub max_prune_iterations: Option<u32>,
     #[serde(default)]
+    pub max_mutants: Option<u32>,
+    #[serde(default)]
     pub jobs: Option<u32>,
     #[serde(default)]
     pub cache_dir: Option<WorkspaceRelPath>,
@@ -42,6 +47,12 @@ pub struct ProjectConfig {
 }
 
 fn map_toml_parse_err(err: toml::de::Error) -> ConfigError {
+    ConfigError::ParseFailed {
+        detail: err.to_string(),
+    }
+}
+
+fn map_toml_ser_err(err: toml::ser::Error) -> ConfigError {
     ConfigError::ParseFailed {
         detail: err.to_string(),
     }
@@ -76,6 +87,9 @@ impl ProjectConfig {
         if let Some(iters) = self.max_prune_iterations {
             validate_max_prune_iterations(iters)?;
         }
+        if let Some(max_mutants) = self.max_mutants {
+            validate_max_mutants(max_mutants)?;
+        }
         if let Some(jobs) = self.jobs {
             validate_jobs(jobs)?;
         }
@@ -89,6 +103,7 @@ pub struct CliConfigOverrides {
     pub timeout_multiplier: Option<TimeoutMultiplier>,
     pub min_timeout_ms: Option<u64>,
     pub max_prune_iterations: Option<u32>,
+    pub max_mutants: Option<u32>,
     pub jobs: Option<u32>,
     pub cache_dir: Option<WorkspaceRelPath>,
     pub output_dir: Option<WorkspaceRelPath>,
@@ -101,6 +116,7 @@ pub struct ResolvedRunConfig {
     pub timeout_multiplier: TimeoutMultiplier,
     pub min_timeout_ms: u64,
     pub max_prune_iterations: u32,
+    pub max_mutants: Option<u32>,
     pub jobs: Option<u32>,
     pub cache_dir: WorkspaceRelPath,
     pub output_dir: WorkspaceRelPath,
@@ -138,6 +154,13 @@ impl ResolvedRunConfig {
             .unwrap_or(DEFAULT_MAX_PRUNE_ITERATIONS);
         validate_max_prune_iterations(max_prune_iterations)?;
 
+        let max_mutants = cli
+            .max_mutants
+            .or_else(|| file_cfg.and_then(|c| c.max_mutants));
+        if let Some(cap) = max_mutants {
+            validate_max_mutants(cap)?;
+        }
+
         let jobs = cli.jobs.or_else(|| file_cfg.and_then(|c| c.jobs));
         if let Some(j) = jobs {
             validate_jobs(j)?;
@@ -168,6 +191,7 @@ impl ResolvedRunConfig {
             timeout_multiplier,
             min_timeout_ms,
             max_prune_iterations,
+            max_mutants,
             jobs,
             cache_dir,
             output_dir,
@@ -194,9 +218,20 @@ pub struct EquivalentEntry {
     pub marked_at: Rfc3339Utc,
     #[serde(default)]
     pub file: Option<WorkspaceRelPath>,
+    #[serde(default)]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub operator: Option<String>,
 }
 
 impl EquivalentsLedger {
+    pub fn empty() -> Self {
+        Self {
+            schema_version: EQUIVALENTS_SCHEMA_VERSION,
+            entries: Vec::new(),
+        }
+    }
+
     pub fn from_toml_reader<R: Read>(reader: R) -> Result<Self, ConfigError> {
         let text = read_bounded_utf8(reader, MAX_EQUIVALENTS_BYTES)?;
         let ledger: Self = toml::from_str(&text).map_err(map_toml_parse_err)?;
@@ -212,6 +247,59 @@ impl EquivalentsLedger {
         Ok(Self::from_toml_reader(file)?)
     }
 
+    pub fn contains(&self, fingerprint: &Fingerprint) -> bool {
+        self.get(fingerprint).is_some()
+    }
+
+    pub fn get(&self, fingerprint: &Fingerprint) -> Option<&EquivalentEntry> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.fingerprint == fingerprint)
+    }
+
+    pub fn upsert(&mut self, entry: EquivalentEntry) -> Result<bool, ConfigError> {
+        validate_equivalent_entry(&entry)?;
+        let replaced = if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|existing| existing.fingerprint == entry.fingerprint)
+        {
+            *existing = entry;
+            true
+        } else {
+            self.entries.push(entry);
+            false
+        };
+        self.entries
+            .sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        self.validate()?;
+        Ok(replaced)
+    }
+
+    pub fn prune_against(&mut self, active_fingerprints: &BTreeSet<Fingerprint>) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| active_fingerprints.contains(&entry.fingerprint));
+        self.entries
+            .sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        before.saturating_sub(self.entries.len())
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        let mut canonical = self.clone();
+        canonical
+            .entries
+            .sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        let rendered = toml::to_string_pretty(&canonical).map_err(map_toml_ser_err)?;
+        if rendered.len() > MAX_EQUIVALENTS_BYTES {
+            return Err(ConfigError::InputTooLarge {
+                limit_bytes: MAX_EQUIVALENTS_BYTES,
+            });
+        }
+        Ok(rendered)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.schema_version != EQUIVALENTS_SCHEMA_VERSION {
             return Err(ConfigError::UnsupportedSchemaVersion {
@@ -219,25 +307,61 @@ impl EquivalentsLedger {
                 expected: EQUIVALENTS_SCHEMA_VERSION,
             });
         }
+        let mut seen = BTreeSet::new();
         for entry in &self.entries {
-            if entry.reason.trim().is_empty()
-                || entry.reason.len() > MAX_EQUIVALENT_REASON_BYTES
-                || entry.reason.chars().any(|c| {
-                    u32::from(c) < 0x20
-                        || u32::from(c) == 0x7f
-                        || (0x80..=0x9f).contains(&u32::from(c))
-                })
-            {
+            if !seen.insert(&entry.fingerprint) {
                 return Err(ConfigError::InvalidField {
-                    field: "entries.reason",
-                    detail: format!(
-                        "reason must be non-empty, <= {MAX_EQUIVALENT_REASON_BYTES} bytes, and free of control characters"
-                    ),
+                    field: "entries.fingerprint",
+                    detail: "duplicate equivalent fingerprint".to_owned(),
                 });
             }
+            validate_equivalent_entry(entry)?;
         }
         Ok(())
     }
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        let code = u32::from(c);
+        code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+    })
+}
+
+fn validate_equivalent_entry(entry: &EquivalentEntry) -> Result<(), ConfigError> {
+    if entry.reason.trim().is_empty()
+        || entry.reason.len() > MAX_EQUIVALENT_REASON_BYTES
+        || has_control_chars(&entry.reason)
+    {
+        return Err(ConfigError::InvalidField {
+            field: "entries.reason",
+            detail: format!(
+                "reason must be non-empty, <= {MAX_EQUIVALENT_REASON_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    if let Some(package) = &entry.package {
+        validate_equivalent_meta_field("entries.package", package)?;
+    }
+    if let Some(operator) = &entry.operator {
+        validate_equivalent_meta_field("entries.operator", operator)?;
+    }
+    Ok(())
+}
+
+fn validate_equivalent_meta_field(field: &'static str, value: &str) -> Result<(), ConfigError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_EQUIVALENT_META_BYTES
+        || has_control_chars(value)
+    {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!(
+                "must be non-empty, <= {MAX_EQUIVALENT_META_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_min_timeout_ms(value: u64) -> Result<(), ConfigError> {
@@ -255,6 +379,16 @@ fn validate_max_prune_iterations(value: u32) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidField {
             field: "max_prune_iterations",
             detail: format!("must be in 1..={MAX_PRUNE_ITERATIONS}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_max_mutants(value: u32) -> Result<(), ConfigError> {
+    if value == 0 || value > MAX_WORKSPACE_MUTANT_SITES {
+        return Err(ConfigError::InvalidField {
+            field: "max_mutants",
+            detail: format!("must be in 1..={MAX_WORKSPACE_MUTANT_SITES}"),
         });
     }
     Ok(())

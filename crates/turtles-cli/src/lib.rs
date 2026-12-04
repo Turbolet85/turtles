@@ -7,7 +7,7 @@ pub mod telemetry;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind as IoErrorKind, Write};
+use std::io::{self, ErrorKind as IoErrorKind, Read, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,19 +18,24 @@ use clap::{Args, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
 use turtles_exec::{
-    CacheMetrics, CancellationToken, ExecError, ExecMetrics, PruneMetrics, ScratchMetrics,
-    VerdictCacheStore,
+    CacheMetrics, CancellationToken, DiscoverOptions, ExecError, ExecMetrics, PruneMetrics,
+    ScratchMetrics, discover_workspace,
 };
 use turtles_model::{
-    CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
-    ExitCode, Fingerprint, FramedHasher, ProjectConfig, ResolvedRunConfig, ShardSpec,
-    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, sanitize_diagnostic_with_paths,
-    scrub_host_path,
+    CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_MAX_DIAGNOSTIC_BYTES,
+    DEFAULT_OUTPUT_DIR, EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher,
+    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, ShardSpec,
+    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
+    sanitize_diagnostic_with_paths, scrub_host_path, validate_no_symlink_components,
 };
 use turtles_report::{
     MergeOutputPaths, ReportError, ReportMetrics, persist_merged_shards, prepare_merged_shards,
+    read_optional_equivalents_ledger, write_equivalents_ledger_atomic,
 };
-use turtles_rewrite::{RewriteError, RewriteMetrics};
+use turtles_rewrite::{
+    DiffScope, RewriteError, RewriteMetrics, RewriteTargetRoot, WorkspaceRewriteConfig,
+    scan_workspace_active_sites,
+};
 
 pub use signal::SignalCancellationGuard;
 pub use telemetry::{
@@ -41,7 +46,6 @@ pub use telemetry::{
 
 const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 const DEFAULT_CONFIG_REL_PATH: &str = ".turtles.toml";
-const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
 
 #[derive(Debug, Parser)]
 #[command(name = "turtles", version, about = "Fast Rust mutation testing")]
@@ -67,6 +71,13 @@ pub enum Command {
     Merge(MergeArgs),
 }
 
+/// Parsed `--in-diff` input source: either piped stdin (`-`) or a workspace-relative file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InDiffArg {
+    Stdin,
+    File(WorkspaceRelPath),
+}
+
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Shard specification in '<index>/<total>' form (1-indexed)
@@ -84,6 +95,14 @@ pub struct RunArgs {
     /// Maximum single-build pruning iterations (1..=128)
     #[arg(long)]
     pub max_prune_iterations: Option<u32>,
+
+    /// Maximum in-scope candidate mutants before declining pre-splice (exit 5)
+    #[arg(long)]
+    pub max_mutants: Option<u32>,
+
+    /// Unified diff file path relative to workspace root, or '-' to read from stdin
+    #[arg(long, value_parser = parse_in_diff_arg)]
+    pub in_diff: Option<InDiffArg>,
 
     /// Opt in to retrying failing baseline tests once to exclude flaky tests
     #[arg(long)]
@@ -120,6 +139,12 @@ pub enum EquivalentCommand {
         fingerprint: Fingerprint,
         #[arg(long)]
         reason: String,
+        #[arg(long, value_parser = parse_workspace_rel_path)]
+        file: Option<WorkspaceRelPath>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        operator: Option<String>,
     },
     /// Prune stale entries from the equivalent-mutant ledger
     Prune {
@@ -162,6 +187,13 @@ fn parse_workspace_rel_path(raw: &str) -> Result<WorkspaceRelPath, String> {
         Ok(val) => Ok(val),
         Err(err) => Err(err.to_string()),
     }
+}
+
+fn parse_in_diff_arg(raw: &str) -> Result<InDiffArg, String> {
+    if raw == "-" {
+        return Ok(InDiffArg::Stdin);
+    }
+    parse_workspace_rel_path(raw).map(InDiffArg::File)
 }
 
 fn parse_fingerprint(raw: &str) -> Result<Fingerprint, String> {
@@ -307,9 +339,26 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let mut empty = io::empty();
+    run_from_args_with_io(args, workspace_root, &mut empty, stdout, stderr, cancel)
+}
+
+pub fn run_from_args_with_io<I, T>(
+    args: I,
+    workspace_root: &Path,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    cancel: &CancellationToken,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
     run_from_args_with_mode(
         args,
         workspace_root,
+        stdin,
         stdout,
         stderr,
         TelemetryInitMode::Scoped,
@@ -318,9 +367,11 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_from_args_with_mode<I, T>(
     args: I,
     workspace_root: &Path,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
     telemetry_mode: TelemetryInitMode,
@@ -352,6 +403,7 @@ where
     match execute_command(
         cli,
         workspace_root,
+        stdin,
         telemetry_mode,
         enable_stderr_telemetry,
         cancel,
@@ -377,11 +429,13 @@ pub fn run_from_env() -> ExitCode {
     let cancel = CancellationToken::new();
     let _signal_guard = SignalCancellationGuard::install(cancel.clone());
     let workspace_root = current_workspace_root();
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_from_args_with_mode(
         std::env::args_os(),
         &workspace_root,
+        &mut stdin,
         &mut stdout,
         &mut stderr,
         TelemetryInitMode::Global,
@@ -396,11 +450,13 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
     let _signal_guard = SignalCancellationGuard::install(cancel.clone());
     let args = strip_cargo_subcommand_arg(std::env::args_os().collect());
     let workspace_root = current_workspace_root();
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_from_args_with_mode(
         args,
         &workspace_root,
+        &mut stdin,
         &mut stdout,
         &mut stderr,
         TelemetryInitMode::Global,
@@ -412,6 +468,7 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
 fn execute_command(
     cli: Cli,
     workspace_root: &Path,
+    stdin: &mut dyn Read,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
     cancel: &CancellationToken,
@@ -426,6 +483,7 @@ fn execute_command(
         Command::Run(args) => execute_run(
             args,
             workspace_root,
+            stdin,
             verbosity,
             deployment_env,
             telemetry_mode,
@@ -439,6 +497,7 @@ fn execute_command(
             deployment_env,
             telemetry_mode,
             enable_stderr_telemetry,
+            cancel,
         ),
         Command::Merge(args) => execute_merge(
             args,
@@ -468,21 +527,59 @@ fn generate_run_id() -> String {
     hex[..16].to_owned()
 }
 
+fn validate_cache_dir_confinement(
+    workspace_root: &Path,
+    cache_dir: &WorkspaceRelPath,
+    metrics: &CacheMetrics,
+) -> Result<(), ExecError> {
+    match validate_no_symlink_components(workspace_root, cache_dir) {
+        Ok(resolved) => match fs::symlink_metadata(&resolved) {
+            Ok(meta) if meta.file_type().is_dir() => Ok(()),
+            Ok(_) => {
+                metrics.record_confinement_rejected("cache_dir");
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::NotADirectory {
+                        path: cache_dir.as_str().to_owned(),
+                    },
+                )))
+            }
+            Err(err) => Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::Io {
+                    path: cache_dir.as_str().to_owned(),
+                    kind: err.kind(),
+                },
+            ))),
+        },
+        Err(PathContainmentError::NotFound { .. }) => Ok(()),
+        Err(err) => {
+            metrics.record_confinement_rejected("cache_dir");
+            Err(ExecError::Model(TurtlesError::PathContainment(err)))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_run(
     args: RunArgs,
     workspace_root: &Path,
+    stdin: &mut dyn Read,
     verbosity: Verbosity<InfoLevel>,
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<ExitCode> {
+    if cancel.is_cancelled() {
+        return Err(ExecError::Cancelled.into());
+    }
+
     let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
     let overrides = CliConfigOverrides {
         exclude_flaky: args.exclude_flaky.then_some(true),
         timeout_multiplier: args.timeout_multiplier,
         min_timeout_ms: args.min_timeout_ms,
         max_prune_iterations: args.max_prune_iterations,
+        max_mutants: args.max_mutants,
         jobs: args.jobs,
         cache_dir: args.cache_dir,
         output_dir: args.output_dir,
@@ -491,6 +588,32 @@ fn execute_run(
 
     let resolved =
         ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides).map_err(TurtlesError::from)?;
+
+    // Pre-init validation of optional equivalents ledger and --in-diff stream so Vector 1-2
+    // rejections exit 1 with sanitized single-line stderr and zero disk/diagnostics writes.
+    let equivalents_rel =
+        WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
+    let equivalents = read_optional_equivalents_ledger(workspace_root, &equivalents_rel)?;
+
+    let (diff_scope, diff_source) = match args.in_diff {
+        Some(InDiffArg::Stdin) => (
+            Some(DiffScope::parse_reader(stdin)?),
+            Some("stdin".to_owned()),
+        ),
+        Some(InDiffArg::File(rel_path)) => {
+            let file =
+                open_confined_readonly(workspace_root, &rel_path).map_err(TurtlesError::from)?;
+            (
+                Some(DiffScope::parse_reader(file)?),
+                Some(rel_path.as_str().to_owned()),
+            )
+        }
+        None => (None, None),
+    };
+
+    if cancel.is_cancelled() {
+        return Err(ExecError::Cancelled.into());
+    }
 
     let telemetry_cfg = TelemetryConfig {
         workspace_root: workspace_root.to_path_buf(),
@@ -524,6 +647,25 @@ fn execute_run(
             "stage1 telemetry initialized"
         );
 
+        if let Some(ref scope) = diff_scope {
+            let source_label = diff_source.as_deref().unwrap_or("");
+            let _diff_span = tracing::info_span!(
+                "cli.parse_in_diff",
+                "otel.kind" = "internal",
+                diff_source = source_label,
+                count = scope.changed_line_count() as u64,
+            )
+            .entered();
+            tracing::info!(
+                command = "run",
+                stage = "diff_parsed",
+                run_id = %run_id,
+                diff_source = source_label,
+                count = scope.changed_line_count() as u64,
+                "parsed unified diff scope"
+            );
+        }
+
         let rewrite_metrics = RewriteMetrics::new(&guard.meter("turtles-rewrite"));
         let exec_meter = guard.meter("turtles-exec");
         let scratch_metrics = ScratchMetrics::new(&exec_meter);
@@ -531,24 +673,53 @@ fn execute_run(
         let exec_metrics = ExecMetrics::new(&exec_meter);
         let cache_metrics = CacheMetrics::new(&exec_meter);
 
-        let cache_validated = VerdictCacheStore::open(
-            workspace_root,
-            &resolved.cache_dir,
-            Some(cache_metrics.clone()),
-        );
+        let cache_validated =
+            validate_cache_dir_confinement(workspace_root, &resolved.cache_dir, &cache_metrics);
+
+        let run_filter = pipeline::WorkspaceRunFilter {
+            diff_scope,
+            diff_source,
+            equivalents,
+        };
 
         let run_result = match cache_validated {
             Err(err) => Err(err.into()),
-            Ok(_) => match pipeline::prepare_and_prune_workspace(
+            Ok(()) => match pipeline::prepare_and_prune_workspace_filtered(
                 workspace_root,
                 &resolved,
                 &pipeline::PipelineOptions::default(),
+                &run_filter,
                 cancel,
                 Some(&rewrite_metrics),
                 Some(&scratch_metrics),
                 Some(&prune_metrics),
             ) {
-                Ok(pruned) => {
+                Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
+                    match pipeline::emit_declined_workspace_run(
+                        *declined,
+                        workspace_root,
+                        &resolved,
+                        Some(&exec_metrics),
+                    ) {
+                        Ok(artifacts) => {
+                            let reason_label =
+                                artifacts.report.declined_reason.as_deref().unwrap_or("");
+                            tracing::warn!(
+                                command = "run",
+                                stage = "run_declined",
+                                run_id = %run_id,
+                                max_mutants = resolved.max_mutants.map(u64::from),
+                                declined_reason = reason_label,
+                                exit_code = i64::from(artifacts.report.exit_code.as_i32()),
+                                count = artifacts.outcomes.len() as u64,
+                                "mutation run declined pre-splice"
+                            );
+                            Ok(artifacts.report.exit_code)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Ok(pipeline::PreparedWorkspaceOutcome::Ready(pruned)) => {
                     tracing::info!(
                         command = "run",
                         stage = "prune_converged",
@@ -557,7 +728,7 @@ fn execute_run(
                         "single-build pruning converged"
                     );
                     match pipeline::execute_sharded_workspace_run(
-                        pruned,
+                        *pruned,
                         workspace_root,
                         &resolved,
                         &run_id,
@@ -622,81 +793,208 @@ fn execute_equivalent(
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<ExitCode> {
-    let default_rel =
-        WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
-    let default_path = default_rel.to_confined_path(workspace_root);
-    match fs::symlink_metadata(&default_path) {
-        Ok(_) => {
-            let _ledger = EquivalentsLedger::from_confined_file(workspace_root, &default_rel)?;
-        }
-        Err(err) if err.kind() == IoErrorKind::NotFound => {}
-        Err(_) => {
-            let _ledger = EquivalentsLedger::from_confined_file(workspace_root, &default_rel)?;
-        }
+    if cancel.is_cancelled() {
+        return Err(ExecError::Cancelled.into());
     }
 
-    let output_dir = WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR).map_err(TurtlesError::from)?;
-    let telemetry_cfg = TelemetryConfig {
-        workspace_root: workspace_root.to_path_buf(),
-        output_dir,
-        deployment_env,
-        verbosity,
-        enable_stderr: enable_stderr_telemetry,
-    };
-    let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
+    let default_rel =
+        WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
+    let existing_ledger = read_optional_equivalents_ledger(workspace_root, &default_rel)?;
 
-    let result = match args.command {
-        EquivalentCommand::Mark { .. } => {
-            let root_span = tracing::info_span!(
-                "cli.equivalent_mark",
-                "otel.kind" = "server",
-                command = "equivalent",
-                subcommand = "mark",
-            );
-            let _entered = root_span.enter();
-            guard
-                .instruments()
-                .cli_invocations_total
-                .add(1, &[KeyValue::new("command", "equivalent_mark")]);
-            tracing::info!(
-                command = "equivalent",
-                subcommand = "mark",
-                stage = "stage1_initialized",
-                "stage1 telemetry initialized"
-            );
-            Err(RewriteError::NotYetImplemented {
-                operation: "equivalent mark",
-            }
-            .into())
-        }
-        EquivalentCommand::Prune { .. } => {
-            let root_span = tracing::info_span!(
-                "cli.equivalent_prune",
-                "otel.kind" = "server",
-                command = "equivalent",
-                subcommand = "prune",
-            );
-            let _entered = root_span.enter();
-            guard
-                .instruments()
-                .cli_invocations_total
-                .add(1, &[KeyValue::new("command", "equivalent_prune")]);
-            tracing::info!(
-                command = "equivalent",
-                subcommand = "prune",
-                stage = "stage1_initialized",
-                "stage1 telemetry initialized"
-            );
-            Err(RewriteError::NotYetImplemented {
-                operation: "equivalent prune",
-            }
-            .into())
-        }
-    };
+    match args.command {
+        EquivalentCommand::Mark {
+            fingerprint,
+            reason,
+            file,
+            package,
+            operator,
+        } => {
+            let mut ledger = existing_ledger.unwrap_or_else(EquivalentsLedger::empty);
+            let entry = EquivalentEntry {
+                fingerprint: fingerprint.clone(),
+                reason,
+                marked_at: Rfc3339Utc::now_utc(),
+                file: file.clone(),
+                package: package.clone(),
+                operator: operator.clone(),
+            };
+            ledger.upsert(entry).map_err(TurtlesError::from)?;
+            // Pre-validate size and serialization bounds before initializing Stage-1 telemetry.
+            let _ = ledger.to_toml_string().map_err(TurtlesError::from)?;
 
-    guard.shutdown();
-    result
+            if cancel.is_cancelled() {
+                return Err(ExecError::Cancelled.into());
+            }
+
+            let output_dir =
+                WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR).map_err(TurtlesError::from)?;
+            let telemetry_cfg = TelemetryConfig {
+                workspace_root: workspace_root.to_path_buf(),
+                output_dir,
+                deployment_env,
+                verbosity,
+                enable_stderr: enable_stderr_telemetry,
+            };
+            let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
+
+            let result = {
+                let file_str = file.as_ref().map(WorkspaceRelPath::as_str);
+                let root_span = tracing::info_span!(
+                    "cli.equivalent_mark",
+                    "otel.kind" = "server",
+                    command = "equivalent",
+                    subcommand = "mark",
+                    fingerprint = fingerprint.as_str(),
+                    file = file_str,
+                    package = package.as_deref(),
+                    operator = operator.as_deref(),
+                );
+                let _entered = root_span.enter();
+                guard
+                    .instruments()
+                    .cli_invocations_total
+                    .add(1, &[KeyValue::new("command", "equivalent_mark")]);
+                tracing::info!(
+                    command = "equivalent",
+                    subcommand = "mark",
+                    stage = "stage1_initialized",
+                    "stage1 telemetry initialized"
+                );
+
+                write_equivalents_ledger_atomic(workspace_root, &default_rel, &ledger)?;
+                tracing::info!(
+                    command = "equivalent",
+                    subcommand = "mark",
+                    stage = "ledger_marked",
+                    fingerprint = fingerprint.as_str(),
+                    file = file_str,
+                    package = package.as_deref(),
+                    operator = operator.as_deref(),
+                    count = ledger.entries.len() as u64,
+                    "marked equivalent mutant in ledger"
+                );
+                Ok(ExitCode::Success)
+            };
+
+            guard.shutdown();
+            result
+        }
+        EquivalentCommand::Prune { max_iterations } => {
+            if max_iterations == Some(0) {
+                return Err(TurtlesError::from(ConfigError::InvalidField {
+                    field: "max_iterations",
+                    detail: "must be >= 1".to_owned(),
+                })
+                .into());
+            }
+            if cancel.is_cancelled() {
+                return Err(ExecError::Cancelled.into());
+            }
+
+            let workspace = discover_workspace(workspace_root, &DiscoverOptions::default())?;
+            if cancel.is_cancelled() {
+                return Err(ExecError::Cancelled.into());
+            }
+
+            let mut targets: Vec<RewriteTargetRoot> = Vec::new();
+            for member in &workspace.members {
+                for target in &member.targets {
+                    targets.push(RewriteTargetRoot {
+                        package_name: member.name.clone(),
+                        root_file: target.rel_path.clone(),
+                    });
+                }
+            }
+
+            let output_dir =
+                WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR).map_err(TurtlesError::from)?;
+            let telemetry_cfg = TelemetryConfig {
+                workspace_root: workspace_root.to_path_buf(),
+                output_dir,
+                deployment_env,
+                verbosity,
+                enable_stderr: enable_stderr_telemetry,
+            };
+            let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
+
+            let result = {
+                let root_span = tracing::info_span!(
+                    "cli.equivalent_prune",
+                    "otel.kind" = "server",
+                    command = "equivalent",
+                    subcommand = "prune",
+                );
+                let _entered = root_span.enter();
+                guard
+                    .instruments()
+                    .cli_invocations_total
+                    .add(1, &[KeyValue::new("command", "equivalent_prune")]);
+                tracing::info!(
+                    command = "equivalent",
+                    subcommand = "prune",
+                    stage = "stage1_initialized",
+                    "stage1 telemetry initialized"
+                );
+
+                let scan = scan_workspace_active_sites(
+                    &workspace.root,
+                    &targets,
+                    &WorkspaceRewriteConfig::default(),
+                )?;
+                if cancel.is_cancelled() {
+                    return Err(ExecError::Cancelled.into());
+                }
+
+                let (pruned_count, remaining_count) = match existing_ledger {
+                    Some(mut ledger) => {
+                        let pruned = {
+                            let prune_span = tracing::info_span!(
+                                "ledger.prune_stale",
+                                "otel.kind" = "internal",
+                                pruned_count = tracing::field::Empty,
+                                count = tracing::field::Empty,
+                            );
+                            let _p = prune_span.enter();
+                            let pruned = ledger.prune_against(&scan.fingerprints);
+                            prune_span.record("pruned_count", pruned as u64);
+                            prune_span.record("count", ledger.entries.len() as u64);
+                            pruned
+                        };
+                        if cancel.is_cancelled() {
+                            return Err(ExecError::Cancelled.into());
+                        }
+                        write_equivalents_ledger_atomic(workspace_root, &default_rel, &ledger)?;
+                        (pruned, ledger.entries.len())
+                    }
+                    None => {
+                        let prune_span = tracing::info_span!(
+                            "ledger.prune_stale",
+                            "otel.kind" = "internal",
+                            pruned_count = 0_u64,
+                            count = 0_u64,
+                        );
+                        let _p = prune_span.enter();
+                        (0, 0)
+                    }
+                };
+
+                tracing::info!(
+                    command = "equivalent",
+                    subcommand = "prune",
+                    stage = "ledger_pruned",
+                    pruned_count = pruned_count as u64,
+                    count = remaining_count as u64,
+                    "pruned stale entries from equivalents ledger"
+                );
+                Ok(ExitCode::Success)
+            };
+
+            guard.shutdown();
+            result
+        }
+    }
 }
 
 fn execute_merge(
@@ -1059,7 +1357,9 @@ mod tests {
         let missing_cfg = WorkspaceRelPath::try_from("missing.toml").unwrap();
         assert!(load_optional_project_config(ws.path(), Some(&missing_cfg)).is_err());
 
-        // `equivalent mark` & `equivalent prune` without ledger, with valid ledger, and malformed ledger
+        // `equivalent mark` succeeds atomically with zero stdout; `equivalent prune` fails closed
+        // without Cargo.toml; malformed ledger fails closed on both.
+        out.clear();
         err.clear();
         assert_eq!(
             run_from_args(
@@ -1070,7 +1370,36 @@ mod tests {
                     "--fingerprint",
                     &valid_fp,
                     "--reason",
-                    "equivalent"
+                    "equivalent",
+                    "--file",
+                    "src/lib.rs",
+                    "--package",
+                    "demo",
+                    "--operator",
+                    "+",
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::Success
+        );
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+        assert!(ws.path().join(".turtles/equivalents.toml").is_file());
+
+        // Invalid reason (empty / control chars) fails closed exit 1.
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "equivalent",
+                    "mark",
+                    "--fingerprint",
+                    &valid_fp,
+                    "--reason",
+                    "   ",
                 ],
                 ws.path(),
                 &mut out,
@@ -1078,7 +1407,19 @@ mod tests {
             ),
             ExitCode::InternalOrUsageError
         );
-        assert!(String::from_utf8_lossy(&err).contains("equivalent mark"));
+        assert!(String::from_utf8_lossy(&err).contains("entries.reason"));
+
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "equivalent", "prune", "--max-iterations", "0"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("max_iterations"));
 
         err.clear();
         assert_eq!(
@@ -1090,27 +1431,7 @@ mod tests {
             ),
             ExitCode::InternalOrUsageError
         );
-        assert!(String::from_utf8_lossy(&err).contains("equivalent prune"));
-
-        fs::create_dir_all(ws.path().join(".turtles")).unwrap();
-        fs::write(
-            ws.path().join(".turtles/equivalents.toml"),
-            format!(
-                "schema_version = 1\n\n[[entries]]\nfingerprint = \"{valid_fp}\"\nreason = \"proved\"\nmarked_at = \"2026-12-02T12:00:00Z\"\n"
-            ),
-        )
-        .unwrap();
-        err.clear();
-        assert_eq!(
-            run_from_args(
-                ["turtles", "equivalent", "prune"],
-                ws.path(),
-                &mut out,
-                &mut err
-            ),
-            ExitCode::InternalOrUsageError
-        );
-        assert!(String::from_utf8_lossy(&err).contains("equivalent prune"));
+        assert!(String::from_utf8_lossy(&err).contains("workspace discovery failed"));
 
         fs::write(ws.path().join(".turtles/equivalents.toml"), "bad = [toml").unwrap();
         err.clear();
@@ -1124,6 +1445,54 @@ mod tests {
             ExitCode::InternalOrUsageError
         );
         assert!(String::from_utf8_lossy(&err).contains("configuration parse failed"));
+
+        // Malformed --in-diff on stdin fails closed pre-init exit 1.
+        let mut bad_diff = std::io::Cursor::new(b"not a unified diff\n");
+        let cancel = turtles_exec::CancellationToken::new();
+        err.clear();
+        assert_eq!(
+            super::run_from_args_with_io(
+                ["turtles", "run", "--in-diff", "-"],
+                ws.path(),
+                &mut bad_diff,
+                &mut out,
+                &mut err,
+                &cancel
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(
+            String::from_utf8_lossy(&err).contains("configuration parse failed")
+                || String::from_utf8_lossy(&err).contains("invalid unified diff")
+        );
+        fs::remove_file(ws.path().join(".turtles/equivalents.toml")).unwrap();
+        let mut bad_diff2 = std::io::Cursor::new(b"not a unified diff\n");
+        err.clear();
+        assert_eq!(
+            super::run_from_args_with_io(
+                ["turtles", "run", "--in-diff", "-"],
+                ws.path(),
+                &mut bad_diff2,
+                &mut out,
+                &mut err,
+                &cancel
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("invalid unified diff"));
+
+        // Invalid --max-mutants 0 fails closed pre-init exit 1.
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "run", "--max-mutants", "0"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(String::from_utf8_lossy(&err).contains("max_mutants"));
 
         // `merge` with unsharded report (must abort without creating output), valid sharded pair,
         // --output-dir, --output sibling outcomes.jsonl, self-collision, flag conflict, and invalid JSON.
@@ -1152,6 +1521,8 @@ mod tests {
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: vec![],
         };
         fs::write(
             ws.path().join("shard1.json"),
@@ -1227,7 +1598,7 @@ mod tests {
         let digest = compute_viable_set_digest([(id1, &fp1), (id2, &fp2)]);
         let o1 = OutcomeRecord {
             schema_version: 1,
-            mutant_id: id1,
+            mutant_id: Some(id1),
             fingerprint: fp1,
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -1238,10 +1609,11 @@ mod tests {
             duration_ms: 5,
             killing_test: None,
             cached: false,
+            status_reason: None,
         };
         let o2 = OutcomeRecord {
             schema_version: 1,
-            mutant_id: id2,
+            mutant_id: Some(id2),
             fingerprint: fp2,
             cache_key: None,
             file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
@@ -1252,6 +1624,7 @@ mod tests {
             duration_ms: 6,
             killing_test: None,
             cached: false,
+            status_reason: None,
         };
         let s1 = RunReport {
             exit_code: ExitCode::Success,

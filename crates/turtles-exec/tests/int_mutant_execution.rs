@@ -388,7 +388,7 @@ mod tests {{
             .iter()
             .map(|o| o.mutant_id)
             .collect::<Vec<_>>(),
-        vec![mid(1), mid(2), mid(3), mid(4)]
+        vec![Some(mid(1)), Some(mid(2)), Some(mid(3)), Some(mid(4))]
     );
     assert_eq!(exec_out.outcomes[0].verdict, Verdict::Caught);
     assert_eq!(exec_out.outcomes[0].killing_test, Some(fast_key.clone()));

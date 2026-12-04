@@ -6,6 +6,7 @@ use turtles_model::{
     MAX_SOURCE_FILE_BYTES, TurtlesError, sanitize_diagnostic_fragment,
 };
 
+pub mod diff;
 pub mod exclusions;
 pub mod fingerprint;
 pub mod operators;
@@ -13,6 +14,7 @@ pub mod prune;
 pub mod schemata;
 pub mod source;
 
+pub use diff::DiffScope;
 pub use exclusions::{
     SKIP_RULE_VERSION, ScoreSeriesDescriptor, SkipBreakdown, detect_score_series_breaks,
 };
@@ -24,7 +26,9 @@ pub use operators::{
     OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement, operator_pairs_digest,
 };
 pub use prune::{
-    RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteSummary,
+    EquivalentSiteMatch, RewriteTargetRoot, WorkspaceFilter, WorkspaceResplicer,
+    WorkspaceRewriteConfig, WorkspaceRewriteOutcome, WorkspaceRewriteSummary, WorkspaceScanSummary,
+    scan_workspace_active_sites,
 };
 pub use schemata::{
     MutantSite, OutOfLineModDecl, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS,
@@ -78,6 +82,12 @@ pub enum RewriteError {
     },
     #[error("Rust syntax parse failed: {}", clean(.detail))]
     SyntaxParse { detail: String },
+    #[error("unified diff exceeded maximum size of {limit_bytes} bytes")]
+    DiffTooLarge { limit_bytes: usize },
+    #[error("invalid unified diff: {}", clean(.detail))]
+    InvalidDiff { detail: String },
+    #[error("invalid path in unified diff: {}", clean(.detail))]
+    InvalidDiffPath { detail: String },
     #[error("workspace mutant site limit exceeded (max {max_sites})")]
     SiteLimitExceeded { max_sites: u32 },
     #[error("rewrite operation '{operation}' is not implemented in this build")]
@@ -101,6 +111,9 @@ impl RewriteError {
             | Self::LineCountMismatch { .. }
             | Self::SourceIo { .. }
             | Self::SyntaxParse { .. }
+            | Self::DiffTooLarge { .. }
+            | Self::InvalidDiff { .. }
+            | Self::InvalidDiffPath { .. }
             | Self::SiteLimitExceeded { .. }
             | Self::NotYetImplemented { .. } => ExitCode::InternalOrUsageError,
         }

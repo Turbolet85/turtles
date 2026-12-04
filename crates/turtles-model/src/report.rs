@@ -3,6 +3,7 @@ use std::io::Read;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::MAX_EQUIVALENT_REASON_BYTES;
 use crate::enums::{ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, Verdict};
 use crate::error::{SchemaError, TurtlesError};
 use crate::hash::FramedHasher;
@@ -315,12 +316,33 @@ pub struct RunReport {
     pub skips_by_category: SkipsByCategory,
     pub excluded_targets: ExcludedTargetsSummary,
     pub score_series_break: Option<ScoreSeriesBreak>,
+    #[serde(default)]
+    pub declined_reason: Option<String>,
+    #[serde(default)]
+    pub equivalent_ids: Vec<Fingerprint>,
 }
 
 fn map_parse_err(err: serde_json::Error) -> SchemaError {
     SchemaError::ParseFailed {
         detail: err.to_string(),
     }
+}
+
+fn validate_bounded_reason(field: &str, value: &str) -> Result<(), SchemaError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_EQUIVALENT_REASON_BYTES
+        || value.chars().any(|c| {
+            let code = u32::from(c);
+            code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+        })
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!(
+                "{field} must be non-empty, <= {MAX_EQUIVALENT_REASON_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl RunReport {
@@ -355,6 +377,18 @@ impl RunReport {
         if let Some(series_break) = &self.score_series_break {
             series_break.validate()?;
         }
+        if let Some(reason) = &self.declined_reason {
+            validate_bounded_reason("declined_reason", reason)?;
+        }
+        if self
+            .equivalent_ids
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "equivalent_ids must be strictly sorted and unique".to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -381,7 +415,7 @@ impl RunReport {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OutcomeRecord {
     pub schema_version: u32,
-    pub mutant_id: MutantId,
+    pub mutant_id: Option<MutantId>,
     pub fingerprint: Fingerprint,
     pub cache_key: Option<CacheKey>,
     pub file: WorkspaceRelPath,
@@ -392,6 +426,8 @@ pub struct OutcomeRecord {
     pub duration_ms: u64,
     pub killing_test: Option<CanonicalTestKey>,
     pub cached: bool,
+    #[serde(default)]
+    pub status_reason: Option<String>,
 }
 
 impl OutcomeRecord {
@@ -407,6 +443,18 @@ impl OutcomeRecord {
             return Err(SchemaError::InvariantViolation {
                 detail: "outcome record line must be >= 1".to_owned(),
             });
+        }
+        if self.mutant_id.is_none()
+            && !matches!(self.verdict, Verdict::Equivalent | Verdict::Declined)
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail:
+                    "outcome record mutant_id may be null only for equivalent or declined verdicts"
+                        .to_owned(),
+            });
+        }
+        if let Some(reason) = &self.status_reason {
+            validate_bounded_reason("status_reason", reason)?;
         }
         Ok(())
     }
