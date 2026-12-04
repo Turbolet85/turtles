@@ -10,7 +10,7 @@ paths:
 - Keep the 6-crate DAG acyclic (`runtime`->`model`->`rewrite`/`exec`/`report`->`cli`); 5 crates `publish = true` (offline `cargo package`), `turtles-runtime` `publish/release = false`, `[profile.dist]` `lto = "thin"`, canonical `binstall`, `global-min-publish-age = "7 days"`.
 - `turtles-runtime` keeps 0 normal/build deps and 0-dep `runtime_template/Cargo.toml.tmpl` (`std`-only; `loom` 0.7.3 strictly under `cfg(loom)` dev-deps, `check-cfg=['cfg(loom)']`, `#[cfg(not(loom))] pub const fn ReachBitset::new()`).
 - Enforce `unsafe_code = "forbid"`; 0 C/C++ `-sys` crates (`deny.toml` `cc` wrappers `["blake3","generator"]` for dev-only `cfg(loom)`, 0 normal/release `cc`/`loom`/`generator`/`faultkit` edges), 0 async runtimes, `ctrlc` (`build=false`) in `turtles-cli`.
-- Separate errors cleanly: typed `thiserror` enums in domain crates, `anyhow` boundary wrapping only in `turtles-cli`, zero default backtraces.
+- Separate errors/L1 scrubbing: typed `thiserror` enums in domain crates; `anyhow` + `format_clap_error`/`format_sanitized_error` (`<=256B`, zero writes/backtraces) in `turtles-cli`; `anstyle-parse` strictly in `turtles-model` (zero `std::env::vars()`).
 - Gate optional `faultkit` (`dep:faultkit`) strictly on `turtles-exec` behind opt-in `chaos-failpoints` (`default = []`); never enable it in `turtles-cli`, default features, or release profiles.
 
 ## 2. Line-Preserving Mutant Rewriting
@@ -20,7 +20,7 @@ paths:
 - Use pure-Rust `DiffScope` for `--in-diff` (never `git`) with `MAX_DIFF_BYTES` `Read::take(LIMIT+1)`, strict hunks, and `WorkspaceRelPath`; apply `WorkspaceFilter.files` pre-splice (before `--in-diff`/equivalents/`max_mutants`) leaving equivalent sites unspliced.
 
 ## 3. Execution, Caching & Equivalent Ledger
-- Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()`, preserve non-`Cancelled` fatal errors, and skip baseline when `N > |viable|`.
+- Baseline fails closed (`exclude_flaky=false`, exit 4); use `run_baseline_checked` (`<=256B` excerpts, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`, no re-discovery); abort via `CancellationToken::child()`, keep non-`Cancelled` errors, skip if `N>|viable|`.
 - Record zero-reach sites as `no_coverage` (0 runs, exit `2`; `MissedMutant` only in `cargo-mutants`); shard via `partition_viable_mutants` (`<= MAX_SHARDS`) and run via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast by `MutantId`.
 - Cache verdicts via `VerdictCacheSession` (`.lock`, never `timeout`/`declined`); pre-flight cache confinement & `resolve_workspace_scope` (`-p`/`-f`, CLI>`.turtles.toml`, `open_confined_readonly`); check `turtles-runtime:` 101 before `classify_child_fault`+`checked_add`.
 - Frame BLAKE3 inputs (incl. `build_packages`); validate merges in memory (`scope.files`, `shard_set_digest`, 128-depth); confine `turtles-report` atomic I/O (reports/ledger/series/exports), 128 MiB `outcomes.jsonl`, 4 MiB v2 readback; filter `FnValue` parity.

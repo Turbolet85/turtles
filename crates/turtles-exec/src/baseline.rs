@@ -19,6 +19,9 @@ use turtles_model::{
     TestBaselineTiming, TimeoutMultiplier, sanitize_diagnostic_with_paths,
 };
 
+use crate::baseline_excerpt::{
+    extract_baseline_failure_summary, format_baseline_failure_detail, is_generic_fallback_summary,
+};
 use crate::ipc::{
     ChildIpcEnv, ReachDir, ensure_reach_dir, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure,
 };
@@ -115,6 +118,25 @@ pub struct BaselineExecutionResult {
     pub discovered_tests: BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
 }
 
+/// Concise sanitized failure metadata recorded for each failing baseline test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineTestFailure {
+    pub test_key: CanonicalTestKey,
+    pub failure_summary: String,
+}
+
+/// Structured outcome of baseline verification distinguishing passing suites from
+/// fail-closed exit-4 baseline failures with populated [`BaselineSummary`] metadata.
+#[derive(Debug)]
+pub enum BaselineCheckOutcome {
+    Passed(BaselineExecutionResult),
+    Failed {
+        summary: BaselineSummary,
+        failures: Vec<BaselineTestFailure>,
+        error: ExecError,
+    },
+}
+
 /// Monotonic millisecond clock seam for deterministic timing and timeout math tests.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
@@ -190,7 +212,9 @@ pub(crate) fn build_child_test_env(
     member_dir: &Path,
     package_name: &str,
 ) -> (Vec<(OsString, OsString)>, Vec<OsString>) {
-    let (mut env_set, env_remove) = ipc_env.to_isolated_env();
+    let (mut env_set, mut env_remove) = ipc_env.to_isolated_env();
+    env_remove.push(OsString::from("RUST_BACKTRACE"));
+    env_remove.push(OsString::from("RUST_LIB_BACKTRACE"));
     env_set.push((
         OsString::from("CARGO_MANIFEST_DIR"),
         member_dir.as_os_str().to_os_string(),
@@ -429,6 +453,7 @@ enum SingleTestOutcome {
     },
     Failed {
         test_key: CanonicalTestKey,
+        failure_summary: String,
     },
 }
 
@@ -438,6 +463,7 @@ fn run_single_baseline_test(
     test: &DiscoveredBaselineTest,
     reach_dir: &ReachDir,
     scratch_ws_root: &Path,
+    workspace_root: &Path,
     prune_outcome: &PruneBuildOutcome,
     active_set: &BTreeSet<MutantId>,
     max_mutant_id: u32,
@@ -552,9 +578,14 @@ fn run_single_baseline_test(
         });
     }
 
+    let workspace_roots = [scratch_ws_root, workspace_root];
+
     if !config.exclude_flaky {
+        let failure_summary =
+            extract_baseline_failure_summary(&test.test_name, &out, &workspace_roots);
         return Ok(SingleTestOutcome::Failed {
             test_key: test.key.clone(),
+            failure_summary,
         });
     }
 
@@ -612,8 +643,22 @@ fn run_single_baseline_test(
             test_key: test.key.clone(),
         })
     } else {
+        let retry_summary =
+            extract_baseline_failure_summary(&test.test_name, &retry_out, &workspace_roots);
+        let failure_summary = if is_generic_fallback_summary(&retry_summary) {
+            let initial_summary =
+                extract_baseline_failure_summary(&test.test_name, &out, &workspace_roots);
+            if is_generic_fallback_summary(&initial_summary) {
+                retry_summary
+            } else {
+                initial_summary
+            }
+        } else {
+            retry_summary
+        };
         Ok(SingleTestOutcome::Failed {
             test_key: test.key.clone(),
+            failure_summary,
         })
     }
 }
@@ -643,10 +688,11 @@ fn record_baseline_fatal_error(
 /// Runs baseline test discovery, executes all discovered baseline tests across up
 /// to `config.jobs` worker threads with isolated `0600` reach files, applies
 /// fail-closed or opt-in single-retry flake handling, expands representative
-/// reach IDs to all surviving siblings, and returns both the deterministic
-/// [`BaselineVerificationOutcome`] and the retained [`DiscoveredBaselineTest`] map.
+/// reach IDs to all surviving siblings, and returns either [`BaselineCheckOutcome::Passed`]
+/// or [`BaselineCheckOutcome::Failed`] carrying the populated [`BaselineSummary`] and
+/// sanitized per-test failure summaries.
 #[allow(clippy::too_many_arguments)]
-pub fn run_baseline_with_targets(
+pub fn run_baseline_checked(
     workspace: &TargetWorkspace,
     scratch: &ScratchWorkspace,
     prune_outcome: &PruneBuildOutcome,
@@ -655,7 +701,7 @@ pub fn run_baseline_with_targets(
     clock: &dyn Clock,
     config: &BaselineRunConfig,
     cancel: &CancellationToken,
-) -> Result<BaselineExecutionResult, ExecError> {
+) -> Result<BaselineCheckOutcome, ExecError> {
     let baseline_started_ms = clock.now_ms();
     let discovery = discover_baseline_tests(
         workspace,
@@ -668,6 +714,7 @@ pub fn run_baseline_with_targets(
 
     let reach_dir = ensure_reach_dir(scratch)?;
     let scratch_ws_root = scratch.workspace_root();
+    let workspace_root = workspace.root.as_path();
     let active_set: BTreeSet<MutantId> = prune_outcome.active_mutant_ids.iter().copied().collect();
 
     let total = discovery.tests.len();
@@ -708,6 +755,7 @@ pub fn run_baseline_with_targets(
                                 &tests_ref[idx],
                                 reach_dir_ref,
                                 scratch_ws_root_ref,
+                                workspace_root,
                                 prune_outcome,
                                 active_set_ref,
                                 max_mutant_id,
@@ -752,7 +800,7 @@ pub fn run_baseline_with_targets(
     let mut active_tests = Vec::new();
     let mut timings = BTreeMap::new();
     let mut test_to_mutants = BTreeMap::new();
-    let mut failed_tests = Vec::new();
+    let mut failed_entries = Vec::new();
     let mut excluded_flaky_tests = Vec::new();
 
     for outcome in parsed_outcomes {
@@ -769,33 +817,70 @@ pub fn run_baseline_with_targets(
             SingleTestOutcome::ExcludedFlaky { test_key } => {
                 excluded_flaky_tests.push(test_key);
             }
-            SingleTestOutcome::Failed { test_key } => {
-                failed_tests.push(test_key);
+            SingleTestOutcome::Failed {
+                test_key,
+                failure_summary,
+            } => {
+                failed_entries.push(BaselineTestFailure {
+                    test_key,
+                    failure_summary,
+                });
             }
         }
     }
 
+    failed_entries.sort_by(|a, b| a.test_key.cmp(&b.test_key));
+    excluded_flaky_tests.sort();
+
     let duration_ms = clock.now_ms().saturating_sub(baseline_started_ms);
-    let failed_csv = format_test_keys_csv(&failed_tests);
     let flaky_csv = format_test_keys_csv(&excluded_flaky_tests);
 
-    if !failed_tests.is_empty() {
+    if !failed_entries.is_empty() {
+        for failure in &failed_entries {
+            error!(
+                test_key = %failure.test_key,
+                "baseline.failure_summary" = %failure.failure_summary,
+                exclude_flaky = config.exclude_flaky,
+                exit_code = 4_i64,
+                "baseline test failed"
+            );
+        }
+
+        let failed_tests: Vec<CanonicalTestKey> =
+            failed_entries.iter().map(|f| f.test_key.clone()).collect();
+        let failed_csv = format_test_keys_csv(&failed_tests);
+        let aggregate_summary = failed_entries[0].failure_summary.as_str();
         error!(
             "baseline.ready" = true,
             "baseline.passed" = false,
             "baseline.failed_tests" = %failed_csv,
             "baseline.excluded_flaky_tests" = %flaky_csv,
+            "baseline.failure_summary" = %aggregate_summary,
             exclude_flaky = config.exclude_flaky,
             exit_code = 4_i64,
             duration_ms,
             "baseline verification failed closed"
         );
-        let detail = format!("baseline tests failed: {failed_csv}");
-        return if config.exclude_flaky {
-            Err(ExecError::FlakyBaseline(FlakyBaselineError { detail }))
+
+        let detail = format_baseline_failure_detail(&failed_entries);
+        let error = if config.exclude_flaky {
+            ExecError::FlakyBaseline(FlakyBaselineError { detail })
         } else {
-            Err(ExecError::BaselineFailed(BaselineFailureError { detail }))
+            ExecError::BaselineFailed(BaselineFailureError { detail })
         };
+        let summary = BaselineSummary {
+            ready: true,
+            passed: false,
+            tests_total: total as u64,
+            failed_tests,
+            excluded_flaky_tests,
+            duration_ms,
+        };
+        return Ok(BaselineCheckOutcome::Failed {
+            summary,
+            failures: failed_entries,
+            error,
+        });
     }
 
     let reach_graph =
@@ -804,7 +889,7 @@ pub fn run_baseline_with_targets(
         ready: true,
         passed: true,
         tests_total: total as u64,
-        failed_tests,
+        failed_tests: Vec::new(),
         excluded_flaky_tests,
         duration_ms,
     };
@@ -825,7 +910,7 @@ pub fn run_baseline_with_targets(
         .map(|test| (test.key.clone(), test))
         .collect();
 
-    Ok(BaselineExecutionResult {
+    Ok(BaselineCheckOutcome::Passed(BaselineExecutionResult {
         outcome: BaselineVerificationOutcome {
             summary,
             active_tests,
@@ -833,7 +918,38 @@ pub fn run_baseline_with_targets(
             reach_graph,
         },
         discovered_tests,
-    })
+    }))
+}
+
+/// Runs baseline test discovery, executes all discovered baseline tests across up
+/// to `config.jobs` worker threads with isolated `0600` reach files, applies
+/// fail-closed or opt-in single-retry flake handling, expands representative
+/// reach IDs to all surviving siblings, and returns both the deterministic
+/// [`BaselineVerificationOutcome`] and the retained [`DiscoveredBaselineTest`] map.
+#[allow(clippy::too_many_arguments)]
+pub fn run_baseline_with_targets(
+    workspace: &TargetWorkspace,
+    scratch: &ScratchWorkspace,
+    prune_outcome: &PruneBuildOutcome,
+    max_mutant_id: u32,
+    runner: &dyn BaselineCommandRunner,
+    clock: &dyn Clock,
+    config: &BaselineRunConfig,
+    cancel: &CancellationToken,
+) -> Result<BaselineExecutionResult, ExecError> {
+    match run_baseline_checked(
+        workspace,
+        scratch,
+        prune_outcome,
+        max_mutant_id,
+        runner,
+        clock,
+        config,
+        cancel,
+    )? {
+        BaselineCheckOutcome::Passed(result) => Ok(result),
+        BaselineCheckOutcome::Failed { error, .. } => Err(error),
+    }
 }
 
 /// Runs baseline test discovery, executes all discovered baseline tests across up
@@ -1824,5 +1940,151 @@ harness = false
         drop(ext_runner);
         canceller.join().unwrap();
         assert!(matches!(ext_err, ExecError::Cancelled));
+    }
+
+    #[test]
+    fn baseline_checked_strips_backtrace_envs_populates_summary_and_propagates_excerpts() {
+        let (_dir, ws, scratch) = make_workspace_and_scratch();
+        let cancel = CancellationToken::new();
+        let prune = sample_prune_outcome(vec![lib_binary(&scratch)]);
+
+        // 1. Fail-closed run_baseline_checked verifies RUST_BACKTRACE/RUST_LIB_BACKTRACE stripping,
+        //    populated BaselineSummary, sanitized per-test excerpt, and non-duplicated Display.
+        let cfg = BaselineRunConfig {
+            exclude_flaky: false,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        };
+        let clock = FakeClock::new([100, 110, 130, 145]);
+        let mut runner = MockBaselineCommandRunner::new();
+        let mut call = 0usize;
+        let scratch_file = scratch.workspace_root().join("src/lib.rs");
+        runner
+            .expect_run_command()
+            .times(3)
+            .returning(move |spec, _| {
+                assert!(spec.env_remove.contains(&OsString::from("RUST_BACKTRACE")));
+                assert!(spec.env_remove.contains(&OsString::from("RUST_LIB_BACKTRACE")));
+                call += 1;
+                match call {
+                    1 => Ok(ok_output("red_excerpt: test\n")),
+                    2 => Ok(ok_output("")),
+                    3 => Ok(IsolatedCommandOutput {
+                        exit_code: Some(101),
+                        exit_signal: None,
+                        stdout: format!(
+                            "---- red_excerpt stdout ----\nthread 'red_excerpt' panicked at {}:10:5:\nassertion failed: expected 2\nstack backtrace:\n  0: rust_begin_unwind\n",
+                            scratch_file.display()
+                        )
+                        .into_bytes(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                        cancelled: false,
+                        output_limit_exceeded: None,
+                        duration_ms: 20,
+                    }),
+                    _ => unreachable!(),
+                }
+            });
+
+        let checked =
+            super::run_baseline_checked(&ws, &scratch, &prune, 3, &runner, &clock, &cfg, &cancel)
+                .unwrap();
+        match checked {
+            super::BaselineCheckOutcome::Failed {
+                summary,
+                failures,
+                error,
+            } => {
+                assert!(summary.ready);
+                assert!(!summary.passed);
+                assert_eq!(summary.tests_total, 1);
+                assert_eq!(summary.duration_ms, 45);
+                assert_eq!(summary.failed_tests.len(), 1);
+                assert_eq!(failures.len(), 1);
+                assert!(failures[0].failure_summary.contains("src/lib.rs:10:5"));
+                assert!(
+                    failures[0]
+                        .failure_summary
+                        .contains("assertion failed: expected 2")
+                );
+                assert!(!failures[0].failure_summary.contains("stack backtrace:"));
+                let rendered = error.to_string();
+                assert!(rendered.starts_with(
+                    "baseline test suite failed: mini-pkg::lib::mini_pkg::red_excerpt:"
+                ));
+                assert!(!rendered.contains("baseline tests failed:"));
+            }
+            super::BaselineCheckOutcome::Passed(_) => panic!("expected baseline failure"),
+        }
+
+        // 2. Persistent flaky retry falls back to initial attempt summary when retry has empty output,
+        //    and preserves generic summary when both attempts lack diagnostics.
+        for (initial_stdout, expected_substr) in [
+            (
+                "thread 'sticky' panicked at src/lib.rs:7:2:\ninitial panic detail\n",
+                "initial panic detail",
+            ),
+            ("", "exited with status 101"),
+        ] {
+            let (_d2, ws2, scratch2) = make_workspace_and_scratch();
+            let prune2 = sample_prune_outcome(vec![lib_binary(&scratch2)]);
+            let cfg_flaky = BaselineRunConfig {
+                exclude_flaky: true,
+                jobs: 1,
+                ..BaselineRunConfig::default()
+            };
+            let clock2 = FakeClock::new([0, 5, 10, 25]);
+            let mut runner2 = MockBaselineCommandRunner::new();
+            let mut c2 = 0usize;
+            runner2
+                .expect_run_command()
+                .times(4)
+                .returning(move |_, _| {
+                    c2 += 1;
+                    match c2 {
+                        1 => Ok(ok_output("sticky: test\n")),
+                        2 => Ok(ok_output("")),
+                        3 => Ok(IsolatedCommandOutput {
+                            exit_code: Some(101),
+                            exit_signal: None,
+                            stdout: initial_stdout.as_bytes().to_vec(),
+                            stderr: Vec::new(),
+                            timed_out: false,
+                            cancelled: false,
+                            output_limit_exceeded: None,
+                            duration_ms: 5,
+                        }),
+                        4 => Ok(IsolatedCommandOutput {
+                            exit_code: Some(101),
+                            exit_signal: None,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            timed_out: false,
+                            cancelled: false,
+                            output_limit_exceeded: None,
+                            duration_ms: 5,
+                        }),
+                        _ => unreachable!(),
+                    }
+                });
+            let res = super::run_baseline_checked(
+                &ws2, &scratch2, &prune2, 3, &runner2, &clock2, &cfg_flaky, &cancel,
+            )
+            .unwrap();
+            match res {
+                super::BaselineCheckOutcome::Failed {
+                    summary,
+                    failures,
+                    error,
+                } => {
+                    assert!(summary.ready && !summary.passed);
+                    assert_eq!(summary.tests_total, 1);
+                    assert!(failures[0].failure_summary.contains(expected_substr));
+                    assert!(matches!(error, ExecError::FlakyBaseline(_)));
+                }
+                super::BaselineCheckOutcome::Passed(_) => panic!("expected flaky baseline failure"),
+            }
+        }
     }
 }

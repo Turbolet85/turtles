@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use turtles_exec::{
-    BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken, DiscoverOptions,
-    DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantRunConfig,
-    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
-    PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions, ScratchWorkspace,
-    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
-    discover_baseline_tests, discover_workspace, execute_mutants_with_cache_and_sink,
+    BaselineCheckOutcome, BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken,
+    DiscoverOptions, DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime,
+    MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome,
+    PruneConfig, PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions,
+    ScratchWorkspace, ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace,
+    VerdictCacheSession, discover_workspace, execute_mutants_with_cache_and_sink,
     hash_effective_rustflags, partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
-    query_rustc_version_verbose, resolve_workspace_scope, run_baseline_with_targets,
-    shard_for_workspace_file,
+    query_rustc_version_verbose, resolve_workspace_scope, run_baseline_checked,
+    run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
@@ -833,7 +833,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
 
     let baseline_cfg = BaselineRunConfig::from_run_config(resolved);
     let clock = SystemClock::new();
-    let baseline_result = match run_baseline_with_targets(
+    let baseline_result = match run_baseline_checked(
         &pruned.workspace,
         &pruned.scratch,
         &pruned.prune,
@@ -842,43 +842,20 @@ pub fn execute_sharded_workspace_run_with_metrics(
         &clock,
         &baseline_cfg,
         cancel,
-    ) {
-        Ok(res) => res,
-        Err(err) => {
-            if err.exit_code() == ExitCode::BaselineFailure {
-                // Re-query test discovery cleanly so exit-4 shards record the exact same
-                // `baseline.tests_total` as passing shards without modifying `baseline.rs`.
-                let tests_total = discover_baseline_tests(
-                    &pruned.workspace,
-                    &pruned.scratch,
-                    &pruned.prune.compiled_test_binaries,
-                    &ProcessBaselineCommandRunner,
-                    &baseline_cfg,
-                    cancel,
-                )
-                .map(|discovery| discovery.tests.len() as u64)
-                .unwrap_or(0);
-                let baseline = BaselineSummary {
-                    ready: true,
-                    passed: false,
-                    tests_total,
-                    failed_tests: Vec::new(),
-                    excluded_flaky_tests: Vec::new(),
-                    duration_ms: 0,
-                };
-                let report = build_run_report_with_series_break(
-                    &pruned,
-                    resolved,
-                    &partition,
-                    baseline,
-                    &outcomes,
-                    true,
-                    score_series_break,
-                );
-                let _ =
-                    persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes);
-            }
-            return Err(err.into());
+    )? {
+        BaselineCheckOutcome::Passed(res) => res,
+        BaselineCheckOutcome::Failed { summary, error, .. } => {
+            let report = build_run_report_with_series_break(
+                &pruned,
+                resolved,
+                &partition,
+                summary,
+                &outcomes,
+                true,
+                score_series_break,
+            );
+            let _ = persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes);
+            return Err(error.into());
         }
     };
 

@@ -10,6 +10,7 @@ use turtles_model::{
 };
 
 pub mod baseline;
+pub mod baseline_excerpt;
 pub mod cache;
 pub mod execute;
 pub mod ipc;
@@ -21,11 +22,13 @@ pub mod shard;
 pub mod workspace;
 
 pub use baseline::{
-    BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineExecutionResult, BaselineRunConfig,
-    Clock, DEFAULT_BASELINE_TEST_TIMEOUT_MS, DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest,
-    ProcessBaselineCommandRunner, SystemClock, compute_test_timeout_ms, discover_baseline_tests,
-    run_baseline_and_build_reach_graph, run_baseline_with_targets,
+    BaselineCheckOutcome, BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineExecutionResult,
+    BaselineRunConfig, BaselineTestFailure, Clock, DEFAULT_BASELINE_TEST_TIMEOUT_MS,
+    DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest, ProcessBaselineCommandRunner,
+    SystemClock, compute_test_timeout_ms, discover_baseline_tests,
+    run_baseline_and_build_reach_graph, run_baseline_checked, run_baseline_with_targets,
 };
+pub use baseline_excerpt::{extract_baseline_failure_summary, format_baseline_failure_detail};
 pub use cache::{
     AppendResult, CACHE_FORMAT_VERSION, CACHE_V1_SUBDIR, CARGO_BUILD_RUSTFLAGS_ENV,
     COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheKeyEnvironment, CacheMetrics,

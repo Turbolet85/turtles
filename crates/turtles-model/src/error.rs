@@ -8,6 +8,32 @@ fn clean(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
 }
 
+fn format_baseline_error(prefix: &str, raw_detail: &str) -> String {
+    let cleaned = clean(raw_detail);
+    let mut detail = cleaned.as_str();
+    loop {
+        let lower = detail.to_ascii_lowercase();
+        let stripped = if lower.starts_with("baseline test suite failed:") {
+            Some(&detail["baseline test suite failed:".len()..])
+        } else if lower.starts_with("baseline tests failed:") {
+            Some(&detail["baseline tests failed:".len()..])
+        } else if lower.starts_with("flaky baseline detected:") {
+            Some(&detail["flaky baseline detected:".len()..])
+        } else {
+            None
+        };
+        match stripped {
+            Some(rest) => detail = rest.trim_start(),
+            None => break,
+        }
+    }
+    if detail.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}: {detail}")
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("configuration input exceeded {limit_bytes} byte limit")]
@@ -87,13 +113,13 @@ pub struct UnviableBuildError {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("baseline test suite failed: {}", clean(.detail))]
+#[error("{}", format_baseline_error("baseline test suite failed", .detail))]
 pub struct BaselineFailureError {
     pub detail: String,
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("flaky baseline detected: {}", clean(.detail))]
+#[error("{}", format_baseline_error("flaky baseline detected", .detail))]
 pub struct FlakyBaselineError {
     pub detail: String,
 }
@@ -274,5 +300,42 @@ mod tests {
                 kind: io::ErrorKind::UnexpectedEof,
             }
         ));
+    }
+
+    #[test]
+    fn baseline_error_display_avoids_duplicated_prefixes_and_empty_colons() {
+        let dup_suite = BaselineFailureError {
+            detail: "baseline test suite failed: pkg::lib::boom: assert failed".to_owned(),
+        };
+        assert_eq!(
+            dup_suite.to_string(),
+            "baseline test suite failed: pkg::lib::boom: assert failed"
+        );
+
+        let dup_tests = BaselineFailureError {
+            detail: "baseline tests failed: \x1b[31mpkg::lib::boom\x1b[0m".to_owned(),
+        };
+        assert_eq!(
+            dup_tests.to_string(),
+            "baseline test suite failed: pkg::lib::boom"
+        );
+
+        let empty = BaselineFailureError {
+            detail: "   ".to_owned(),
+        };
+        assert_eq!(empty.to_string(), "baseline test suite failed");
+
+        let dup_flaky = FlakyBaselineError {
+            detail: "flaky baseline detected: pkg::lib::flaky".to_owned(),
+        };
+        assert_eq!(
+            dup_flaky.to_string(),
+            "flaky baseline detected: pkg::lib::flaky"
+        );
+
+        let empty_flaky = FlakyBaselineError {
+            detail: "baseline tests failed:   ".to_owned(),
+        };
+        assert_eq!(empty_flaky.to_string(), "flaky baseline detected");
     }
 }

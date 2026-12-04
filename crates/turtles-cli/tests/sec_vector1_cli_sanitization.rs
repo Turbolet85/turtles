@@ -24,7 +24,7 @@ fn cargo_turtles_bin() -> AssertCommand {
 
 fn assert_clean_sanitized_stderr(stderr_bytes: &[u8]) {
     let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be valid UTF-8");
-    let trimmed = stderr.trim_end_matches('\n');
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
     assert!(!trimmed.is_empty(), "expected non-empty stderr diagnostic");
     assert_eq!(
         trimmed.lines().count(),
@@ -54,6 +54,45 @@ fn assert_clean_sanitized_stderr(stderr_bytes: &[u8]) {
             && !trimmed.contains("std::panicking")
             && !trimmed.contains("RUST_BACKTRACE"),
         "stderr leaked backtrace information: {trimmed:?}"
+    );
+}
+
+fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
+    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be valid UTF-8");
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
+    assert!(!trimmed.is_empty(), "expected non-empty clap stderr");
+    assert!(
+        trimmed.starts_with("turtles: error: "),
+        "clap stderr must start with a single turtles: error: prefix, got: {trimmed:?}"
+    );
+    assert!(
+        !trimmed.contains("turtles: error: error:") && !trimmed.contains("error: error:"),
+        "clap stderr must never duplicate error prefixes, got: {trimmed:?}"
+    );
+    assert!(
+        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
+        "clap stderr must preserve structured usage guidance, got: {trimmed:?}"
+    );
+    assert!(
+        !trimmed
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
+        "clap stderr contained raw control or escape bytes: {trimmed:?}"
+    );
+    assert!(
+        !trimmed.chars().any(|c| {
+            let code = u32::from(c);
+            (0x80..=0x9f).contains(&code)
+                || (0x202a..=0x202e).contains(&code)
+                || (0x2066..=0x2069).contains(&code)
+        }),
+        "clap stderr contained C1 or Bidi control characters: {trimmed:?}"
+    );
+    assert!(
+        !trimmed.contains("stack backtrace:")
+            && !trimmed.contains("std::panicking")
+            && !trimmed.contains("RUST_BACKTRACE"),
+        "clap stderr leaked backtrace information: {trimmed:?}"
     );
 }
 
@@ -104,7 +143,7 @@ fn malformed_flags_and_unknown_options_fail_closed_with_exit_1_and_zero_stdout()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "args={args:?}");
         assert!(out.stdout.is_empty(), "stdout must be empty for {args:?}");
-        assert_clean_sanitized_stderr(&out.stderr);
+        assert_clean_clap_stderr(&out.stderr);
 
         let mut cargo_args = vec!["turtles"];
         cargo_args.extend_from_slice(args);
@@ -120,7 +159,7 @@ fn malformed_flags_and_unknown_options_fail_closed_with_exit_1_and_zero_stdout()
             "cargo args={cargo_args:?}"
         );
         assert!(cargo_out.stdout.is_empty());
-        assert_clean_sanitized_stderr(&cargo_out.stderr);
+        assert_clean_clap_stderr(&cargo_out.stderr);
     }
 }
 
@@ -151,7 +190,7 @@ fn ansi_osc_injection_oversized_args_external_paths_and_ambient_env_are_scrubbed
 
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
-        assert_clean_sanitized_stderr(&out.stderr);
+        assert_clean_clap_stderr(&out.stderr);
 
         let stderr = std::str::from_utf8(&out.stderr).unwrap();
         assert!(!stderr.contains(sentinel));
@@ -170,10 +209,86 @@ fn ansi_osc_injection_oversized_args_external_paths_and_ambient_env_are_scrubbed
 
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
-    assert_clean_sanitized_stderr(&out.stderr);
+    assert_clean_clap_stderr(&out.stderr);
     let stderr = std::str::from_utf8(&out.stderr).unwrap();
     assert!(!stderr.contains("/home/secret-user"));
     assert!(!stderr.contains(sentinel));
+}
+
+#[test]
+fn v1_02_dual_cli_clean_errors_usage_guidance_and_zero_pre_init_writes() {
+    let ws = tempfile::tempdir().unwrap();
+    let sentinel = "TURTLES_V102_SECRET_SENTINEL_55555";
+    let spoof_flag = "--\x1b[31mflag\x1b[0m\x1b]8;;https://evil.invalid\x07\nUsage: spoofed";
+    let oversized_utf8 = format!(
+        "\x1b[31m{}\x1b[0m /etc/passwd ghp_1234567890abcdef API_TOKEN=secret_val_999",
+        "🦀".repeat(70)
+    );
+    let win_ext_path = r"C:\Users\secret-user\private.toml";
+
+    let cases: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["equivalent"],
+        vec!["--no-such-flag"],
+        vec!["bogus-subcommand"],
+        vec!["merge", "--output", "a.json", "--output-dir", "b"],
+        vec!["equivalent", "mark"],
+        vec![spoof_flag],
+        vec!["run", "--format", &oversized_utf8],
+        vec!["run", "--config", win_ext_path],
+    ];
+
+    for use_cargo in [false, true] {
+        for args in &cases {
+            let mut cmd = if use_cargo {
+                let mut c = cargo_turtles_bin();
+                c.arg("turtles");
+                c
+            } else {
+                turtles_bin()
+            };
+
+            let out = cmd
+                .current_dir(ws.path())
+                .args(args)
+                .env("RUST_BACKTRACE", "1")
+                .env("RUST_LIB_BACKTRACE", "1")
+                .env("TURTLES_TEST_SECRET", sentinel)
+                .output()
+                .unwrap();
+
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "use_cargo={use_cargo} args={args:?}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "stdout must stay empty for use_cargo={use_cargo} args={args:?}"
+            );
+            assert_clean_clap_stderr(&out.stderr);
+
+            let stderr = std::str::from_utf8(&out.stderr).unwrap();
+            assert!(!stderr.contains(sentinel));
+            assert!(!stderr.contains("/etc/passwd"));
+            assert!(!stderr.contains("secret-user"));
+            assert!(!stderr.contains("ghp_1234567890abcdef"));
+            assert!(!stderr.contains("secret_val_999"));
+            assert!(
+                !stderr
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("Usage: spoofed")),
+                "untrusted newline must not spoof Usage line: {stderr:?}"
+            );
+
+            // Pre-init rejection must leave strictly zero files or directories in the workspace.
+            assert_eq!(
+                fs::read_dir(ws.path()).unwrap().count(),
+                0,
+                "pre-init CLI rejection created unexpected filesystem entries for args={args:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -458,7 +573,7 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         .unwrap();
     assert_eq!(bad_mark.status.code(), Some(1));
     assert!(bad_mark.stdout.is_empty());
-    assert_clean_sanitized_stderr(&bad_mark.stderr);
+    assert_clean_clap_stderr(&bad_mark.stderr);
 
     // 2. `equivalent prune` outside a Cargo workspace fails closed with sanitized stderr.
     let prune_out = turtles_bin()

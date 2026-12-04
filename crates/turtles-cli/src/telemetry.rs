@@ -50,6 +50,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "artifact",
     "baseline.excluded_flaky_tests",
     "baseline.failed_tests",
+    "baseline.failure_summary",
     "baseline.passed",
     "baseline.ready",
     "baseline_duration_ms",
@@ -1271,6 +1272,8 @@ mod tests {
                 .all(|pair| pair[0] < pair[1]),
             "ALLOWED_TELEMETRY_KEYS must stay strictly sorted in ascending ASCII order for binary_search"
         );
+        assert!(is_allowed_telemetry_key("baseline.failed_tests"));
+        assert!(is_allowed_telemetry_key("baseline.failure_summary"));
         assert!(is_allowed_telemetry_key("command"));
         assert!(is_allowed_telemetry_key("category"));
         assert!(is_allowed_telemetry_key("score_series_break"));
@@ -1387,6 +1390,43 @@ mod tests {
         assert_eq!(log_rec["fields"]["command"], "run");
         assert_eq!(log_rec["fields"]["reason"], "click <external-path>");
         assert!(log_rec["fields"].get("unrecognized_key").is_none());
+
+        // Verify baseline.failure_summary is allowlisted, scrubbed, and 256-byte capped.
+        let workspace2 = tempfile::tempdir().unwrap();
+        let cfg2 = TelemetryConfig {
+            workspace_root: workspace2.path().to_path_buf(),
+            output_dir: WorkspaceRelPath::try_from("target/turtles-baseline").unwrap(),
+            deployment_env: DeploymentEnvironment::Local,
+            verbosity: Verbosity::<InfoLevel>::new(0, 0),
+            enable_stderr: false,
+        };
+        let scoped2 = init_stage1_scoped(&cfg2).expect("init stage1 scoped for baseline summary");
+        let diag2 = scoped2.diagnostics_path().to_path_buf();
+        let oversized_summary = format!(
+            "\x1b[31mpanicked at /etc/passwd ghp_1234567890abcdef {}\x1b[0m",
+            "🦀".repeat(70)
+        );
+        tracing::error!(
+            test_key = "demo::lib::demo::red",
+            "baseline.failure_summary" = %oversized_summary,
+            exit_code = 4_i64,
+            "baseline test failed"
+        );
+        scoped2.shutdown();
+        let recs2 = parse_jsonl(&diag2);
+        let bl_rec = recs2
+            .iter()
+            .find(|r| r.get("message").and_then(JsonValue::as_str) == Some("baseline test failed"))
+            .expect("baseline failure log record");
+        let summary_val = bl_rec["fields"]["baseline.failure_summary"]
+            .as_str()
+            .expect("allowlisted baseline.failure_summary string");
+        assert!(summary_val.len() <= turtles_model::DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(summary_val.contains("<external-path>"));
+        assert!(summary_val.contains("<redacted>"));
+        assert!(!summary_val.contains("/etc/passwd"));
+        assert!(!summary_val.contains("ghp_1234567890abcdef"));
+        assert!(!summary_val.contains('\x1b'));
 
         let has_trace = records.iter().any(|r| r.get("resourceSpans").is_some());
         let has_metrics = records.iter().any(|r| r.get("resourceMetrics").is_some());

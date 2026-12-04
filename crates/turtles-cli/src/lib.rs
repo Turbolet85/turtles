@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod cli_error;
 pub mod pipeline;
 pub mod signal;
 pub mod stand;
@@ -23,10 +24,10 @@ use turtles_exec::{
     ScratchMetrics, discover_workspace,
 };
 use turtles_model::{
-    CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_MAX_DIAGNOSTIC_BYTES,
-    DEFAULT_OUTPUT_DIR, EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher,
-    OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
-    ShardSpec, TimeoutMultiplier, TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
+    CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_OUTPUT_DIR,
+    EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher, OutcomeRecord,
+    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, ShardSpec,
+    TimeoutMultiplier, TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
     sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
     validate_no_symlink_components, validate_package_name,
 };
@@ -41,6 +42,7 @@ use turtles_rewrite::{
     scan_workspace_active_sites,
 };
 
+pub use cli_error::{MAX_STDERR_LINE_BYTES, format_clap_error, format_sanitized_error};
 pub use signal::SignalCancellationGuard;
 pub use telemetry::{
     DIAGNOSTICS_FILENAME, DeploymentEnvironment, ScopedTelemetryGuard, TelemetryConfig,
@@ -48,7 +50,6 @@ pub use telemetry::{
     install_stage0_panic_hook,
 };
 
-const MAX_STDERR_LINE_BYTES: usize = DEFAULT_MAX_DIAGNOSTIC_BYTES - 1;
 const DEFAULT_CONFIG_REL_PATH: &str = ".turtles.toml";
 
 #[derive(Debug, Parser)]
@@ -320,12 +321,6 @@ pub fn map_error_to_exit_code(err: &anyhow::Error) -> ExitCode {
     ExitCode::InternalOrUsageError
 }
 
-pub fn format_sanitized_error(err: &anyhow::Error, workspace_root: Option<&Path>) -> String {
-    // Format strictly via `{err:#}` (never `{err:?}`) so default backtraces are never emitted.
-    let raw = format!("turtles: error: {err:#}");
-    sanitize_diagnostic_with_paths(&raw, workspace_root, MAX_STDERR_LINE_BYTES)
-}
-
 #[derive(Debug, Clone, Copy)]
 enum TelemetryInitMode {
     Global,
@@ -449,10 +444,8 @@ where
                 let _ = write!(stdout, "{}", clap_err.render());
                 return ExitCode::Success;
             }
-            let raw = format!("turtles: error: {clap_err}");
-            let line =
-                sanitize_diagnostic_with_paths(&raw, Some(workspace_root), MAX_STDERR_LINE_BYTES);
-            let _ = writeln!(stderr, "{line}");
+            let rendered = format_clap_error(clap_err, Some(workspace_root));
+            let _ = writeln!(stderr, "{rendered}");
             return ExitCode::InternalOrUsageError;
         }
     };

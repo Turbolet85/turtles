@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use turtles_exec::{
-    BaselineCommandRunner, BaselineRunConfig, CancellationToken, DiscoverOptions, ExecError,
-    IsolatedCommandOutput, IsolatedCommandSpec, MUTANT_ID_ENV, ProcessBaselineCommandRunner,
-    ProcessCargoBuildRunner, PruneConfig, ScratchOptions, SystemClock, discover_baseline_tests,
-    discover_workspace, prepare_scratch, prune_and_build_workspace,
-    run_baseline_and_build_reach_graph, run_isolated_command,
+    BaselineCheckOutcome, BaselineCommandRunner, BaselineRunConfig, CancellationToken,
+    DiscoverOptions, ExecError, IsolatedCommandOutput, IsolatedCommandSpec, MUTANT_ID_ENV,
+    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneConfig, ScratchOptions,
+    SystemClock, discover_baseline_tests, discover_workspace, prepare_scratch,
+    prune_and_build_workspace, run_baseline_and_build_reach_graph, run_baseline_checked,
+    run_isolated_command,
 };
 use turtles_model::{
-    AttributionSpan, CanonicalTestKey, ExitCode, MutantId, MutantSpanKind, PruneResplicer,
-    RespliceResult, TimeoutMultiplier, TurtlesError, WorkspaceAttributionMap, WorkspaceRelPath,
+    AttributionSpan, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MutantId,
+    MutantSpanKind, PruneResplicer, RespliceResult, TimeoutMultiplier, TurtlesError,
+    WorkspaceAttributionMap, WorkspaceRelPath,
 };
 
 fn cargo_bin() -> PathBuf {
@@ -727,4 +729,288 @@ mod tests {
     );
     assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
     assert!(err.to_string().contains("turtles-runtime:"));
+}
+
+#[test]
+fn v1_03_baseline_excerpt_normalizes_paths_strips_backtraces_and_caps_utf8() {
+    struct BacktraceVerifyingRunner {
+        force_backtrace_in_child: bool,
+    }
+
+    impl BaselineCommandRunner for BacktraceVerifyingRunner {
+        fn run_command(
+            &self,
+            spec: &IsolatedCommandSpec,
+            cancel: &CancellationToken,
+        ) -> Result<IsolatedCommandOutput, ExecError> {
+            assert!(
+                spec.env_remove.contains(&OsString::from("RUST_BACKTRACE")),
+                "build_child_test_env must remove RUST_BACKTRACE"
+            );
+            assert!(
+                spec.env_remove
+                    .contains(&OsString::from("RUST_LIB_BACKTRACE")),
+                "build_child_test_env must remove RUST_LIB_BACKTRACE"
+            );
+            if self.force_backtrace_in_child && spec.args.iter().any(|a| a == "--exact") {
+                let mut forced = spec.clone();
+                forced
+                    .env_remove
+                    .retain(|k| k != "RUST_BACKTRACE" && k != "RUST_LIB_BACKTRACE");
+                forced
+                    .env_set
+                    .push((OsString::from("RUST_BACKTRACE"), OsString::from("1")));
+                forced
+                    .env_set
+                    .push((OsString::from("RUST_LIB_BACKTRACE"), OsString::from("1")));
+                return run_isolated_command(&forced, cancel);
+            }
+            run_isolated_command(spec, cancel)
+        }
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let ext_file = outside.path().join("host_secret.pem");
+    let ext_file_str = ext_file.to_string_lossy().into_owned();
+    let ws_root = base.path().join("excerpt_ws");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"excerptpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        &format!(
+            r#"pub fn calc(a: i32, b: i32) -> i32 {{
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {{
+        1 => a - b,
+        _ => a + b,
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn passing_sibling() {{
+        assert_eq!(super::calc(2, 3), 5);
+    }}
+
+    #[test]
+    fn noisy_failing_assertion() {{
+        assert_eq!(
+            super::calc(2, 3),
+            42,
+            "\x1b[31mdirty\x1b[0m\x1b]8;;https://evil.invalid\x07osc\x1b]8;;\x07 {{}} ghp_1234567890abcdef {{}}",
+            {ext_file_str:?},
+            "🦀".repeat(80)
+        );
+    }}
+}}
+"#
+        ),
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    let scratch_root_str = scratch.workspace_root().to_string_lossy().into_owned();
+    scratch.inject_runtime(&ws, 1).unwrap();
+    let mut resplicer = NoopResplicer(WorkspaceAttributionMap::new(), vec![mid(1)]);
+    let cancel = CancellationToken::new();
+    let prune = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        WorkspaceAttributionMap::new(),
+        vec![mid(1)],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    // 1. Default fail-closed with verified RUST_BACKTRACE/RUST_LIB_BACKTRACE removal AND
+    //    defense-in-depth stripping even when child output includes a real Rust stack backtrace.
+    for force_bt in [false, true] {
+        let _ = fs::remove_dir_all(scratch.scratch_root().join("reach"));
+        let outcome = run_baseline_checked(
+            &ws,
+            &scratch,
+            &prune,
+            1,
+            &BacktraceVerifyingRunner {
+                force_backtrace_in_child: force_bt,
+            },
+            &SystemClock::new(),
+            &BaselineRunConfig {
+                exclude_flaky: false,
+                jobs: 1,
+                ..BaselineRunConfig::default()
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        let BaselineCheckOutcome::Failed {
+            summary,
+            failures,
+            error,
+        } = outcome
+        else {
+            panic!("expected BaselineCheckOutcome::Failed (force_bt={force_bt})");
+        };
+
+        assert!(summary.ready && !summary.passed);
+        assert_eq!(summary.tests_total, 2);
+        assert_eq!(summary.failed_tests.len(), 1);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(error.exit_code(), ExitCode::BaselineFailure);
+
+        let excerpt = &failures[0].failure_summary;
+        assert!(excerpt.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(
+            excerpt.contains("src/lib.rs:"),
+            "expected POSIX normalized path in excerpt (force_bt={force_bt}): {excerpt:?}"
+        );
+        assert!(excerpt.contains("<external-path>"), "excerpt={excerpt:?}");
+        assert!(excerpt.contains("<redacted>"), "excerpt={excerpt:?}");
+        assert!(!excerpt.contains(&scratch_root_str));
+        assert!(!excerpt.contains(&ext_file_str));
+        assert!(!excerpt.contains("ghp_1234567890abcdef"));
+        assert!(!excerpt.contains('\x1b'));
+        assert!(!excerpt.contains('\x07'));
+        assert!(!excerpt.contains('\n'));
+        assert!(!excerpt.contains("stack backtrace:"));
+        assert!(!excerpt.contains("rust_begin_unwind"));
+        assert!(!excerpt.contains("RUST_BACKTRACE"));
+
+        let err_text = error.to_string();
+        assert!(err_text.starts_with(
+            "baseline test suite failed: excerptpkg::lib::excerptpkg::tests::noisy_failing_assertion:"
+        ));
+        assert!(!err_text.contains("baseline tests failed:"));
+    }
+
+    // 2. Persistent flaky failure under exclude_flaky = true preserves sanitized excerpt.
+    let _ = fs::remove_dir_all(scratch.scratch_root().join("reach"));
+    let flaky_outcome = run_baseline_checked(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &BacktraceVerifyingRunner {
+            force_backtrace_in_child: false,
+        },
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: true,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    match flaky_outcome {
+        BaselineCheckOutcome::Failed {
+            summary,
+            failures,
+            error,
+        } => {
+            assert!(summary.ready && !summary.passed);
+            assert_eq!(summary.tests_total, 2);
+            assert_eq!(failures.len(), 1);
+            assert!(failures[0].failure_summary.contains("src/lib.rs:"));
+            assert!(matches!(error, ExecError::FlakyBaseline(_)));
+            assert!(error.to_string().starts_with("flaky baseline detected: "));
+        }
+        BaselineCheckOutcome::Passed(_) => panic!("expected persistent flaky baseline failure"),
+    }
+
+    // 3. Timed-out baseline test produces concise timeout excerpt.
+    let slow_ws = base.path().join("slow_excerpt_ws");
+    write_file(
+        &slow_ws.join("Cargo.toml"),
+        "[package]\nname = \"slowexcerpt\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &slow_ws.join("src/lib.rs"),
+        r#"pub fn v() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn slow_case() {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
+"#,
+    );
+    let ws2 = discover_workspace(
+        &slow_ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch2 = prepare_scratch(&ws2, &ScratchOptions::default(), None).unwrap();
+    scratch2.inject_runtime(&ws2, 1).unwrap();
+    let mut resplicer2 = NoopResplicer(WorkspaceAttributionMap::new(), vec![]);
+    let prune2 = prune_and_build_workspace(
+        &scratch2,
+        &mut resplicer2,
+        WorkspaceAttributionMap::new(),
+        vec![],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+    let timeout_outcome = run_baseline_checked(
+        &ws2,
+        &scratch2,
+        &prune2,
+        1,
+        &ProcessBaselineCommandRunner,
+        &SystemClock::new(),
+        &BaselineRunConfig {
+            exclude_flaky: false,
+            baseline_test_timeout: Duration::from_millis(200),
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    match timeout_outcome {
+        BaselineCheckOutcome::Failed {
+            summary,
+            failures,
+            error,
+        } => {
+            assert!(summary.ready && !summary.passed);
+            assert_eq!(summary.tests_total, 1);
+            assert!(
+                failures[0].failure_summary.starts_with("timed out after "),
+                "unexpected timeout summary: {:?}",
+                failures[0].failure_summary
+            );
+            assert_eq!(error.exit_code(), ExitCode::BaselineFailure);
+        }
+        BaselineCheckOutcome::Passed(_) => panic!("expected baseline timeout failure"),
+    }
 }

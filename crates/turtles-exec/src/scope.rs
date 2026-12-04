@@ -78,10 +78,18 @@ fn validate_requested_packages(
     for package in requested_packages {
         if !known.contains(package.as_str()) {
             let safe = sanitize_diagnostic_fragment(package, DEFAULT_MAX_DIAGNOSTIC_BYTES);
+            let detail = format!("unknown workspace package '{safe}'");
+            tracing::error!(
+                input_rejected_reason = "invalid_flag",
+                package = %safe,
+                exit_code = 1_i64,
+                error = %detail,
+                "workspace package scope validation rejected"
+            );
             return Err(ExecError::Model(TurtlesError::Config(
                 ConfigError::InvalidField {
                     field: "packages",
-                    detail: format!("unknown workspace package '{safe}'"),
+                    detail,
                 },
             )));
         }
@@ -274,6 +282,13 @@ mod tests {
                 ..
             }))
         ));
+
+        let dirty_pkg = "\x1b[31mghost-pkg\x1b[0m\nspoof";
+        let dirty_err = resolve_workspace_scope(&ws, &[dirty_pkg.to_owned()], &[]).unwrap_err();
+        let rendered = dirty_err.to_string();
+        assert!(rendered.contains("unknown workspace package 'ghost-pkg spoof'"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\n'));
     }
 
     #[test]

@@ -4,10 +4,15 @@ use std::path::Path;
 
 use assert_cmd::Command as AssertCommand;
 use serde_json::Value as JsonValue;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, FramedHasher};
+use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, FramedHasher};
+use turtles_report::{read_outcomes_jsonl, read_report_json};
 
 fn turtles_bin() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
+}
+
+fn cargo_turtles_bin() -> AssertCommand {
+    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
 }
 
 fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
@@ -46,7 +51,7 @@ fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
 
 fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
     let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches('\n');
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
     assert!(!trimmed.is_empty(), "expected non-empty stderr");
     assert_eq!(
         trimmed.lines().count(),
@@ -423,4 +428,264 @@ mod tests {
             .contains("turtles-runtime:")
     );
     assert_eq!(snapshot_tree_blake3(target.path()), before);
+}
+
+#[test]
+fn v1_03_dual_cli_baseline_failure_excerpts_scrubbed_and_uncontaminated() {
+    let outside = tempfile::tempdir().unwrap();
+    let ext_secret = outside.path().join("credentials.pem");
+    let ext_secret_str = ext_secret.to_string_lossy().into_owned();
+    let ambient_sentinel = "TURTLES_V103_AMBIENT_SECRET_991122";
+
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"v103_red\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        format!(
+            r#"pub fn add(a: i32, b: i32) -> i32 {{
+    a + b
+}}
+
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn passing_case() {{
+        assert_eq!(super::add(2, 3), 5);
+    }}
+
+    #[test]
+    fn failing_case() {{
+        assert_eq!(
+            super::add(2, 3),
+            99,
+            "\x1b[31mboom\x1b[0m\x1b]8;;https://evil.invalid\x07link\x1b]8;;\x07 {{}} ghp_1234567890abcdef API_TOKEN=secret_val_999 {{}}",
+            {ext_secret_str:?},
+            "🦀".repeat(70),
+        );
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let before = snapshot_tree_blake3(ws.path());
+
+    // 1. Direct `turtles` with `--format json` (stdout MUST stay 0 bytes on exit 4)
+    let direct = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "-q",
+            "run",
+            "--format",
+            "json",
+            "--output-dir",
+            "target/turtles/v103-direct",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .env("TURTLES_TEST_SECRET", ambient_sentinel)
+        .output()
+        .unwrap();
+
+    // 2. `cargo-turtles turtles` default stdout
+    let via_cargo = cargo_turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "turtles",
+            "-q",
+            "run",
+            "--output-dir",
+            "target/turtles/v103-cargo",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .env("TURTLES_TEST_SECRET", ambient_sentinel)
+        .output()
+        .unwrap();
+
+    // 3. Persistent failure under `--exclude-flaky`
+    let flaky_persist = cargo_turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "turtles",
+            "-q",
+            "run",
+            "--exclude-flaky",
+            "--output-dir",
+            "target/turtles/v103-flaky",
+        ])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .env("TURTLES_TEST_SECRET", ambient_sentinel)
+        .output()
+        .unwrap();
+
+    let expected_key = "v103_red::lib::v103_red::tests::failing_case";
+
+    for (label, out, out_dir, expected_prefix) in [
+        (
+            "turtles --format json",
+            &direct,
+            "target/turtles/v103-direct",
+            "turtles: error: baseline test suite failed: ",
+        ),
+        (
+            "cargo-turtles",
+            &via_cargo,
+            "target/turtles/v103-cargo",
+            "turtles: error: baseline test suite failed: ",
+        ),
+        (
+            "cargo-turtles --exclude-flaky",
+            &flaky_persist,
+            "target/turtles/v103-flaky",
+            "turtles: error: flaky baseline detected: ",
+        ),
+    ] {
+        assert_eq!(out.status.code(), Some(4), "{label} must exit 4");
+        assert!(
+            out.stdout.is_empty(),
+            "{label} stdout must stay 0 bytes and uncontaminated on exit 4, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_clean_single_line_stderr(&out.stderr);
+
+        let stderr = std::str::from_utf8(&out.stderr).unwrap();
+        assert!(
+            stderr.starts_with(expected_prefix),
+            "{label} stderr must start with {expected_prefix:?}, got: {stderr:?}"
+        );
+        assert!(!stderr.contains("baseline tests failed:"));
+        assert!(stderr.contains(expected_key), "{label} stderr={stderr:?}");
+        assert!(
+            stderr.contains("src/lib.rs:"),
+            "{label} stderr must contain normalized POSIX path: {stderr:?}"
+        );
+        assert!(!stderr.contains(&ext_secret_str));
+        assert!(!stderr.contains("ghp_1234567890abcdef"));
+        assert!(!stderr.contains("secret_val_999"));
+        assert!(!stderr.contains(ambient_sentinel));
+        assert!(!stderr.contains("stack backtrace:"));
+        assert!(!stderr.contains("RUST_BACKTRACE"));
+
+        // Verify persisted report.json and uncontaminated outcomes.jsonl.
+        let report_path = ws.path().join(out_dir).join("report.json");
+        let report = read_report_json(fs::File::open(&report_path).unwrap()).unwrap();
+        assert_eq!(report.exit_code, ExitCode::BaselineFailure);
+        assert!(report.baseline.ready);
+        assert!(!report.baseline.passed);
+        assert_eq!(report.baseline.tests_total, 2);
+        assert_eq!(
+            report
+                .baseline
+                .failed_tests
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_key]
+        );
+
+        let outcomes_path = ws.path().join(out_dir).join("outcomes.jsonl");
+        let outcomes_raw = fs::read_to_string(&outcomes_path).unwrap();
+        assert!(!outcomes_raw.contains("failing_case"));
+        assert!(!outcomes_raw.contains("stack backtrace:"));
+        let outcomes = read_outcomes_jsonl(fs::File::open(&outcomes_path).unwrap()).unwrap();
+        assert!(
+            outcomes.iter().all(|o| o.status_reason.is_none()),
+            "outcomes.jsonl must remain uncontaminated by baseline failure excerpts"
+        );
+
+        // Verify diagnostics.jsonl allowlisted single-line UTF-8 records.
+        let diag_path = ws.path().join(out_dir).join("diagnostics.jsonl");
+        let diag_raw = fs::read_to_string(&diag_path).unwrap();
+        for line in diag_raw.lines() {
+            let _: JsonValue = serde_json::from_str(line).expect("single-line JSON record");
+        }
+        assert!(!diag_raw.contains(&ext_secret_str));
+        assert!(!diag_raw.contains("ghp_1234567890abcdef"));
+        assert!(!diag_raw.contains("secret_val_999"));
+        assert!(!diag_raw.contains(ambient_sentinel));
+        assert!(!diag_raw.contains("stack backtrace:"));
+        assert!(!diag_raw.contains("RUST_BACKTRACE"));
+
+        let diag = parse_diagnostics_jsonl(&diag_path);
+        let per_test = diag
+            .iter()
+            .find(|r| {
+                r.get("message").and_then(JsonValue::as_str) == Some("baseline test failed")
+                    && r.get("fields")
+                        .and_then(|f| f.get("test_key"))
+                        .and_then(JsonValue::as_str)
+                        == Some(expected_key)
+            })
+            .expect("expected per-test baseline failure diagnostics record");
+        let summary = per_test["fields"]["baseline.failure_summary"]
+            .as_str()
+            .expect("baseline.failure_summary string");
+        assert!(summary.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(summary.contains("src/lib.rs:"));
+        assert!(summary.contains("<external-path>"));
+        assert!(summary.contains("<redacted>"));
+
+        let agg = diag
+            .iter()
+            .find(|r| {
+                r.get("message").and_then(JsonValue::as_str)
+                    == Some("baseline verification failed closed")
+            })
+            .expect("expected aggregate baseline failure diagnostics record");
+        assert_eq!(agg["fields"]["baseline.failed_tests"], expected_key);
+        assert!(
+            agg["fields"]["baseline.failure_summary"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES)
+        );
+    }
+
+    assert_eq!(
+        snapshot_tree_blake3(ws.path()),
+        before,
+        "target workspace must remain BLAKE3-immutable on exit-4 baseline failures"
+    );
+
+    // 4. Runtime IPC exit-101 still exits 1 (not 4) via cargo-turtles as well.
+    let ipc_ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ipc_ws.path().join("src")).unwrap();
+    fs::write(
+        ipc_ws.path().join("Cargo.toml"),
+        "[package]\nname = \"v103_ipc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ipc_ws.path().join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 { a + b }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bad_ipc() {
+        std::env::set_var("TURTLES_MUTANT_ID", "corrupt");
+        assert_eq!(super::add(1, 2), 3);
+    }
+}
+"#,
+    )
+    .unwrap();
+    let ipc_out = cargo_turtles_bin()
+        .current_dir(ipc_ws.path())
+        .args(["turtles", "-q", "run", "--output-dir", "target/turtles/ipc"])
+        .output()
+        .unwrap();
+    assert_eq!(ipc_out.status.code(), Some(1));
+    assert!(ipc_out.stdout.is_empty());
+    assert_clean_single_line_stderr(&ipc_out.stderr);
+    assert!(
+        std::str::from_utf8(&ipc_out.stderr)
+            .unwrap()
+            .contains("turtles-runtime:")
+    );
 }

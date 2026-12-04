@@ -25,9 +25,30 @@ fn cargo_turtles_bin() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
 }
 
+fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
+    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
+    assert!(!trimmed.is_empty(), "expected non-empty stderr");
+    assert!(
+        trimmed.starts_with("turtles: error: "),
+        "clap stderr must start with single prefix, got: {trimmed:?}"
+    );
+    assert!(!trimmed.contains("turtles: error: error:"));
+    assert!(
+        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
+        "expected Usage or help guidance: {trimmed:?}"
+    );
+    assert!(
+        !trimmed
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
+        "stderr contained control/escape bytes: {trimmed:?}"
+    );
+}
+
 fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
     let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches('\n');
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
     assert!(!trimmed.is_empty(), "expected non-empty stderr");
     assert_eq!(
         trimmed.lines().count(),
@@ -993,8 +1014,9 @@ fn vector_1_2_security_boundaries_malformed_inputs_symlinks_and_cancellation() {
         );
     }
 
-    // Bad CLI path flags on --in-diff fail closed pre-init.
-    for bad_path in ["../outside.diff", "/etc/passwd", "missing.diff"] {
+    // Bad CLI path flags on --in-diff fail closed pre-init (clap rejects traversal/absolute with
+    // multi-line usage guidance; missing workspace-relative file fails post-parse single-line).
+    for bad_path in ["../outside.diff", "/etc/passwd"] {
         let res = turtles_bin()
             .current_dir(ws.path())
             .args([
@@ -1009,9 +1031,25 @@ fn vector_1_2_security_boundaries_malformed_inputs_symlinks_and_cancellation() {
             .unwrap();
         assert_eq!(res.status.code(), Some(1));
         assert!(res.stdout.is_empty());
-        assert_clean_single_line_stderr(&res.stderr);
+        assert_clean_clap_stderr(&res.stderr);
         assert!(!ws.path().join("target/turtles/bad-path").exists());
     }
+    let missing_res = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "-q",
+            "run",
+            "--in-diff",
+            "missing.diff",
+            "--output-dir",
+            "target/turtles/bad-path",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_res.status.code(), Some(1));
+    assert!(missing_res.stdout.is_empty());
+    assert_clean_single_line_stderr(&missing_res.stderr);
+    assert!(!ws.path().join("target/turtles/bad-path").exists());
 
     // 2. Corrupt equivalents.toml (unknown field, bad schema_version, duplicate fingerprint) fails closed.
     let fp = "a".repeat(64);

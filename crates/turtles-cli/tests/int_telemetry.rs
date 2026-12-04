@@ -19,6 +19,10 @@ fn turtles_bin() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
 }
 
+fn cargo_turtles_bin() -> AssertCommand {
+    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
+}
+
 fn parse_diagnostics_stream(path: &Path) -> Vec<JsonValue> {
     let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
     assert!(
@@ -969,5 +973,173 @@ fn obs_pyramid_end_to_end_cold_and_warm_runs_verify_traces_metrics_heartbeats_sc
         sum_metric_counter(&bad_records, "config.schema.rejected_total", None),
         1,
         "post-init schema rejection must increment config.schema.rejected_total"
+    );
+}
+
+#[test]
+fn v1_02_post_init_unknown_package_emits_structured_error_log() {
+    // 1. Stage-0 pre-init CLI rejections leave zero disk/diagnostics writes on both binaries.
+    let empty_ws = tempfile::tempdir().unwrap();
+    for use_cargo in [false, true] {
+        let mut cmd = if use_cargo {
+            let mut c = cargo_turtles_bin();
+            c.arg("turtles");
+            c
+        } else {
+            turtles_bin()
+        };
+        let out = cmd
+            .current_dir(empty_ws.path())
+            .args(["run", "--definitely-unknown-flag"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(!empty_ws.path().join("target").exists());
+    }
+
+    // 2. Post-init `-p nonexistent-pkg` on a real workspace emits structured single-line UTF-8
+    //    ERROR record into diagnostics.jsonl + increments cli.input.rejected_total even under -q/-qq.
+    let ws = tempfile::tempdir().unwrap();
+    seed_obs_multi_crate_workspace(ws.path());
+
+    for (quiet_flag, out_dir) in [
+        ("-q", "target/turtles/pkg-q"),
+        ("-qq", "target/turtles/pkg-qq"),
+    ] {
+        let out = turtles_bin()
+            .current_dir(ws.path())
+            .args([
+                quiet_flag,
+                "run",
+                "-p",
+                "nonexistent-pkg",
+                "--output-dir",
+                out_dir,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+
+        let stderr = std::str::from_utf8(&out.stderr).expect("UTF-8 stderr");
+        let trimmed = stderr.trim_end_matches(['\n', '\r']);
+        assert_eq!(
+            trimmed.lines().count(),
+            1,
+            "post-init scope rejection must emit a single stderr line without duplicate tracing stderr: {trimmed:?}"
+        );
+        assert!(stderr.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(trimmed.contains("unknown workspace package 'nonexistent-pkg'"));
+        assert!(!trimmed.contains('\x1b'));
+
+        let diag_path = ws.path().join(out_dir).join("diagnostics.jsonl");
+        let raw = fs::read_to_string(&diag_path).expect("read diagnostics.jsonl");
+        for line in raw.lines() {
+            let _: JsonValue = serde_json::from_str(line)
+                .expect("every diagnostics.jsonl line must be single-line UTF-8 JSON");
+        }
+        let records = parse_diagnostics_stream(&diag_path);
+
+        let scope_err = records
+            .iter()
+            .find(|r| {
+                r.get("module").and_then(JsonValue::as_str) == Some("turtles_exec::scope")
+                    && r.get("level").and_then(JsonValue::as_str) == Some("ERROR")
+            })
+            .expect("expected structured ERROR log from turtles_exec::scope");
+        assert_eq!(scope_err["fields"]["input_rejected_reason"], "invalid_flag");
+        assert_eq!(scope_err["fields"]["package"], "nonexistent-pkg");
+        assert_eq!(scope_err["fields"]["exit_code"], 1);
+        assert!(
+            scope_err["fields"]["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("unknown workspace package 'nonexistent-pkg'"))
+        );
+
+        assert_eq!(
+            sum_metric_counter(
+                &records,
+                "cli.input.rejected_total",
+                Some(("reason", "invalid_flag")),
+            ),
+            1,
+            "post-init unknown package must increment cli.input.rejected_total"
+        );
+    }
+
+    // 3. Exit-4 baseline failure records scrubbed <=256-byte baseline.failure_summary in logs
+    //    and keeps dynamic failure text strictly out of OTel resourceMetrics labels.
+    let outside = tempfile::tempdir().unwrap();
+    let ext_secret_path = outside.path().join("private.key");
+    let ext_path_literal = ext_secret_path.to_string_lossy().into_owned();
+    let red_ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(red_ws.path().join("src")).unwrap();
+    fs::write(
+        red_ws.path().join("Cargo.toml"),
+        "[package]\nname = \"red_obs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        red_ws.path().join("src/lib.rs"),
+        format!(
+            r#"pub fn add(a: i32, b: i32) -> i32 {{ a + b }}
+#[cfg(test)]
+mod tests {{
+    #[test]
+    fn noisy_red_test() {{
+        panic!("\x1b[31mUNIQUE_NOISY_FAIL_MARKER\x1b[0m {{}} ghp_1234567890abcdef {{}}", {ext_path_literal:?}, "🦀".repeat(70));
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let red_out = turtles_bin()
+        .current_dir(red_ws.path())
+        .args(["-q", "run", "--output-dir", "target/turtles/red-obs"])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(red_out.status.code(), Some(4));
+    assert!(red_out.stdout.is_empty());
+
+    let red_diag_path = red_ws
+        .path()
+        .join("target/turtles/red-obs/diagnostics.jsonl");
+    let red_raw = fs::read_to_string(&red_diag_path).unwrap();
+    assert!(!red_raw.contains('\x1b'));
+    assert!(!red_raw.contains(&ext_path_literal));
+    assert!(!red_raw.contains("ghp_1234567890abcdef"));
+    assert!(!red_raw.contains("stack backtrace:"));
+
+    let red_records = parse_diagnostics_stream(&red_diag_path);
+    let per_test_err = red_records
+        .iter()
+        .find(|r| {
+            r.get("level").and_then(JsonValue::as_str) == Some("ERROR")
+                && r.get("message").and_then(JsonValue::as_str) == Some("baseline test failed")
+        })
+        .expect("expected per-test baseline failure ERROR log");
+    let summary = per_test_err["fields"]["baseline.failure_summary"]
+        .as_str()
+        .expect("allowlisted baseline.failure_summary field");
+    assert!(summary.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES);
+    assert!(summary.contains("UNIQUE_NOISY_FAIL_MARKER"));
+    assert!(summary.contains("<external-path>"));
+    assert!(summary.contains("<redacted>"));
+
+    let metrics_blob: String = red_records
+        .iter()
+        .filter(|r| r.get("resourceMetrics").is_some())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !metrics_blob.contains("baseline.failure_summary")
+            && !metrics_blob.contains("UNIQUE_NOISY_FAIL_MARKER"),
+        "dynamic baseline failure summary must never leak into OTel metric labels"
     );
 }

@@ -59,6 +59,9 @@ pub use report::{
     TestBaselineTiming, VerdictSummary, compute_viable_set_digest, exceeds_json_depth_limit,
 };
 pub use sanitize::{
-    REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,
-    sanitize_diagnostic_with_paths, scrub_host_path, scrub_host_paths_in_text,
+    REDACTED_EXTERNAL_PATH, REDACTED_SECRET, normalize_relative_posix_paths_in_text,
+    sanitize_diagnostic_default, sanitize_diagnostic_fragment, sanitize_diagnostic_with_paths,
+    sanitize_diagnostic_with_roots, sanitize_multiline_diagnostic_with_paths, scrub_host_path,
+    scrub_host_paths_in_text, scrub_host_paths_in_text_with_roots, scrub_secret_patterns,
+    strip_backtrace_lines,
 };

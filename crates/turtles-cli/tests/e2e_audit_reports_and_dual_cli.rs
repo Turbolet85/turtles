@@ -481,10 +481,45 @@ fn negative_cli_rejects_export_traversal_absolute_and_symlink_escapes_with_zero_
             assert!(out.stdout.is_empty());
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(!stderr.contains('\x1b'));
-            assert_eq!(stderr.lines().count(), 1);
+            assert!(stderr.starts_with("turtles: error: "), "stderr={stderr:?}");
+            assert!(!stderr.contains("turtles: error: error:"));
+            assert!(
+                stderr.contains("Usage:") || stderr.contains("For more information, try '--help'."),
+                "stderr={stderr:?}"
+            );
+            assert!(!stderr.contains("stack backtrace:"));
             assert!(!abs_escape.exists());
             assert!(!ws.join("target/turtles").exists());
         }
+    }
+
+    // Dual-CLI parity on pre-init clean CLI errors (`turtles` vs `cargo-turtles turtles`).
+    for args in [&["--unknown-e2e-flag"][..], &[][..]] {
+        let direct = AssertCommand::new(turtles_bin())
+            .current_dir(&ws)
+            .args(args)
+            .output()
+            .expect("run turtles negative parity");
+        let mut cargo_args = vec!["turtles"];
+        cargo_args.extend_from_slice(args);
+        let via_cargo = AssertCommand::new(cargo_turtles_bin())
+            .current_dir(&ws)
+            .args(&cargo_args)
+            .output()
+            .expect("run cargo-turtles negative parity");
+        assert_eq!(direct.status.code(), Some(1));
+        assert_eq!(via_cargo.status.code(), Some(1));
+        assert!(direct.stdout.is_empty() && via_cargo.stdout.is_empty());
+        for out in [&direct, &via_cargo] {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.starts_with("turtles: error: "), "stderr={stderr:?}");
+            assert!(!stderr.contains("turtles: error: error:"));
+            assert!(
+                stderr.contains("Usage:") || stderr.contains("For more information, try '--help'.")
+            );
+            assert!(!stderr.contains('\x1b'));
+        }
+        assert!(!ws.join("target/turtles").exists());
     }
 
     #[cfg(unix)]
@@ -727,4 +762,68 @@ fn live_cargo_mutants_27_1_0_parity_on_temp_fixture() {
         parity.turtles_unviable, parity.turtles_caught
     );
     assert!(parity.is_healthy());
+}
+
+#[test]
+fn dual_cli_exit4_baseline_failure_excerpt_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("red_parity_ws");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"red_parity\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn red_parity_case() {
+        assert_eq!(super::add(1, 2), 99);
+    }
+}
+"#,
+    );
+
+    let direct = AssertCommand::new(turtles_bin())
+        .current_dir(&ws_root)
+        .args(["-q", "run", "--output-dir", "out/direct"])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .expect("run turtles on red baseline");
+    let via_cargo = AssertCommand::new(cargo_turtles_bin())
+        .current_dir(&ws_root)
+        .args(["turtles", "-q", "run", "--output-dir", "out/cargo"])
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .expect("run cargo-turtles on red baseline");
+
+    for (label, out, out_dir) in [
+        ("turtles", &direct, "out/direct"),
+        ("cargo-turtles", &via_cargo, "out/cargo"),
+    ] {
+        assert_eq!(out.status.code(), Some(4), "{label} must exit 4");
+        assert!(out.stdout.is_empty(), "{label} stdout must stay empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("turtles: error: baseline test suite failed: "),
+            "{label} stderr={stderr:?}"
+        );
+        assert!(!stderr.contains("baseline tests failed:"));
+        assert!(stderr.contains("red_parity::lib::red_parity::tests::red_parity_case"));
+        assert!(stderr.contains("src/lib.rs:"));
+        assert!(!stderr.contains("stack backtrace:"));
+        assert!(!stderr.contains('\x1b'));
+        let rep =
+            read_report_json(fs::File::open(ws_root.join(out_dir).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(rep.exit_code, ExitCode::BaselineFailure);
+        assert!(rep.baseline.ready && !rep.baseline.passed);
+        assert_eq!(rep.baseline.failed_tests.len(), 1);
+    }
 }

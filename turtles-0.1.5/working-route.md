@@ -8,7 +8,7 @@
 ### Epoch 2 — Multi-Crate Targeting & CLI Ergonomics
 
 [2026-12-04-multi-crate-package-and-file-scope-targeting] Multi-crate package and file scope targeting — repeatable package and workspace-relative file selectors with config defaults for scoped compilation and scoring
-Clean CLI errors and baseline failure excerpts — de-duplicated validation diagnostics and concise sanitized failure summaries for baseline aborts
+[2026-12-04-clean-cli-errors-and-baseline-failure-excerp] Clean CLI errors and baseline failure excerpts — de-duplicated validation diagnostics and concise sanitized failure summaries for baseline aborts
 Run summary metrics and self-hosting reach isolation — clear prune, build, and cache reporting plus isolated inner reach recording during self-mutation
 
 ### Epoch 3 — Fast Warm Runs & Clean Cache Keying

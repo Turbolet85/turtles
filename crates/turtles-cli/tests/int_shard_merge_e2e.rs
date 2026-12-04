@@ -49,9 +49,30 @@ fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
     map
 }
 
+fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
+    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
+    assert!(!trimmed.is_empty(), "expected non-empty stderr");
+    assert!(
+        trimmed.starts_with("turtles: error: "),
+        "clap stderr must start with single prefix, got: {trimmed:?}"
+    );
+    assert!(!trimmed.contains("turtles: error: error:"));
+    assert!(
+        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
+        "expected Usage or help guidance: {trimmed:?}"
+    );
+    assert!(
+        !trimmed
+            .bytes()
+            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
+        "stderr contained control/escape bytes: {trimmed:?}"
+    );
+}
+
 fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
     let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches('\n');
+    let trimmed = stderr.trim_end_matches(['\n', '\r']);
     assert!(!trimmed.is_empty(), "expected non-empty stderr");
     assert_eq!(
         trimmed.lines().count(),
@@ -512,7 +533,7 @@ fn shard_edge_cases_n_gt_viable_invalid_specs_exit4_parity_and_zero_output_merge
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "bad shard={bad}");
         assert!(out.stdout.is_empty());
-        assert_clean_single_line_stderr(&out.stderr);
+        assert_clean_clap_stderr(&out.stderr);
         assert!(!target.path().join("target/turtles/never_created").exists());
     }
 
@@ -724,6 +745,18 @@ fn shard_edge_cases_n_gt_viable_invalid_specs_exit4_parity_and_zero_output_merge
         red_report.baseline.tests_total, 3,
         "exit-4 shard report must record exact discovered tests_total for merge parity"
     );
+    assert_eq!(
+        red_report
+            .baseline
+            .failed_tests
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>(),
+        vec!["shard_demo::lib::shard_demo::tests::baseline_red"]
+    );
+    let red_stderr = std::str::from_utf8(&red_out.stderr).unwrap();
+    assert!(red_stderr.contains("shard_demo::lib::shard_demo::tests::baseline_red"));
+    assert!(!red_stderr.contains("baseline tests failed:"));
     assert_eq!(red_report.scope.shard.unwrap().to_string(), "1/2");
     assert!(red_report.scope.shard_viable_total.is_some());
     assert!(red_report.scope.shard_set_digest.is_some());

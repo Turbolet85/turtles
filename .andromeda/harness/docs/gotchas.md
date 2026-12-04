@@ -7,4 +7,4 @@
 - **Windows file handles:** Close all open file handles before `NamedTempFile::persist()` on Windows or atomic swaps fail with sharing violations.
 - **No `Path::canonicalize()` for security:** Canonicalize-then-open is a TOCTOU race; always walk components with `symlink_metadata()` and open with `O_NOFOLLOW` / Windows reparse checks.
 - **No external `git` binary:** `--in-diff` MUST parse unified diffs in pure Rust so diff-scoped runs work with `git` absent from `PATH`.
-- **No ambient telemetry leaks:** Ignore `RUST_LOG` and `OTEL_*`, never inject `traceparent` into child test processes, and keep `outcomes.jsonl` untouched by obs fields.
+- **No ambient telemetry leaks:** Ignore `RUST_LOG` and `OTEL_*`, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE` and never inject `traceparent` in child test processes, and keep `outcomes.jsonl` untouched by obs fields.
