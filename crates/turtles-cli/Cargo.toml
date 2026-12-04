@@ -20,6 +20,7 @@ path = "src/bin/cargo-turtles.rs"
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
 clap-verbosity-flag = { workspace = true }
+ctrlc = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
@@ -38,6 +39,7 @@ turtles-rewrite = { workspace = true }
 [dev-dependencies]
 assert_cmd = { workspace = true }
 predicates = { workspace = true }
+process-wrap = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
 

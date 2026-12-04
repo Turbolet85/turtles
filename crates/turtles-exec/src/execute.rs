@@ -24,7 +24,9 @@ use turtles_model::{
 
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest, build_child_test_env};
 use crate::ipc::{ChildIpcEnv, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure};
-use crate::process::{IsolatedCommandSpec, termination_mechanism_label};
+use crate::process::{
+    ChildFaultKind, IsolatedCommandSpec, classify_child_fault, termination_mechanism_label,
+};
 use crate::{
     CancellationToken, ExecError, ExecutionBackend, ExecutionOutcome, ExecutionRequest,
     os_type_label,
@@ -132,6 +134,7 @@ pub struct MutantExecutionOutcome {
 pub struct ExecMetrics {
     verdicts_total: Counter<u64>,
     active_workers: Gauge<u64>,
+    child_faults_isolated: Counter<u64>,
 }
 
 impl ExecMetrics {
@@ -144,9 +147,14 @@ impl ExecMetrics {
             .u64_gauge("turtles.exec.active_workers")
             .with_description("Current number of active mutant execution workers")
             .build();
+        let child_faults_isolated = meter
+            .u64_counter("exec.child.fault_isolated_total")
+            .with_description("Total mutant child faults isolated by mechanism and fault class")
+            .build();
         Self {
             verdicts_total,
             active_workers,
+            child_faults_isolated,
         }
     }
 
@@ -158,6 +166,17 @@ impl ExecMetrics {
     pub fn set_active_workers(&self, count: u64) {
         self.active_workers
             .record(count, &[KeyValue::new("os.type", os_type_label())]);
+    }
+
+    pub fn record_child_fault(&self, fault: ChildFaultKind) {
+        self.child_faults_isolated.add(
+            1,
+            &[
+                KeyValue::new("os.type", os_type_label()),
+                KeyValue::new("termination_mechanism", termination_mechanism_label()),
+                KeyValue::new("fault", fault.as_str()),
+            ],
+        );
     }
 }
 
@@ -205,6 +224,7 @@ pub struct SingleBuildExecutionBackend<'a> {
     runner: &'a dyn BaselineCommandRunner,
     clock: &'a dyn Clock,
     config: &'a MutantRunConfig,
+    metrics: Option<&'a ExecMetrics>,
 }
 
 impl<'a> SingleBuildExecutionBackend<'a> {
@@ -226,7 +246,13 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             runner,
             clock,
             config,
+            metrics: None,
         }
+    }
+
+    pub fn with_metrics(mut self, metrics: Option<&'a ExecMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Executes one mutant and returns its complete [`OutcomeRecord`] plus the number
@@ -335,6 +361,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 baseline_duration_ms = timing.baseline_duration_ms,
                 timeout_limit_ms = effective_timeout_ms,
                 termination_mechanism = termination_mechanism_label(),
+                fault = tracing::field::Empty,
                 child_exit_signal = tracing::field::Empty,
                 duration_ms = tracing::field::Empty,
                 status = tracing::field::Empty,
@@ -376,14 +403,18 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             }
 
             if let Some(stream) = out.output_limit_exceeded {
-                exec_span.record("termination_mechanism", "output_limit_exceeded");
+                exec_span.record("fault", ChildFaultKind::Timeout.as_str());
                 exec_span.record("status", "timeout");
+                if let Some(m) = self.metrics {
+                    m.record_child_fault(ChildFaultKind::Timeout);
+                }
                 warn!(
                     run_id = %self.config.run_id,
                     worker_id = worker_id,
                     mutant_id = u64::from(mutant_id.get()),
                     test_key = %test_key,
-                    termination_mechanism = "output_limit_exceeded",
+                    termination_mechanism = termination_mechanism_label(),
+                    fault = ChildFaultKind::Timeout.as_str(),
                     status = "timeout",
                     reason = %format!("mutant test exceeded {stream} capture cap"),
                     "mutant test output limit exceeded; classified as timeout"
@@ -393,8 +424,22 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             }
 
             if out.timed_out {
-                exec_span.record("termination_mechanism", "timeout");
+                exec_span.record("fault", ChildFaultKind::Timeout.as_str());
                 exec_span.record("status", "timeout");
+                if let Some(m) = self.metrics {
+                    m.record_child_fault(ChildFaultKind::Timeout);
+                }
+                warn!(
+                    run_id = %self.config.run_id,
+                    worker_id = worker_id,
+                    mutant_id = u64::from(mutant_id.get()),
+                    test_key = %test_key,
+                    termination_mechanism = termination_mechanism_label(),
+                    fault = ChildFaultKind::Timeout.as_str(),
+                    status = "timeout",
+                    reason = "mutant test exceeded baseline-relative timeout budget",
+                    "mutant test timed out; process tree terminated"
+                );
                 let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
                 return Ok((Verdict::Timeout, None, total_ms, tests_run));
             }
@@ -402,6 +447,24 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             if out.exit_code == Some(0) {
                 exec_span.record("status", "passed");
                 continue;
+            }
+
+            if let Some(fault) = classify_child_fault(&out) {
+                exec_span.record("fault", fault.as_str());
+                if let Some(m) = self.metrics {
+                    m.record_child_fault(fault);
+                }
+                warn!(
+                    run_id = %self.config.run_id,
+                    worker_id = worker_id,
+                    mutant_id = u64::from(mutant_id.get()),
+                    test_key = %test_key,
+                    termination_mechanism = termination_mechanism_label(),
+                    fault = fault.as_str(),
+                    status = "caught",
+                    reason = "mutant child fault isolated and contained",
+                    "mutant child fault isolated; classified as caught"
+                );
             }
 
             exec_span.record("status", "caught");
@@ -651,7 +714,7 @@ pub fn execute_mutants(
         let queue_cap = worker_count.saturating_mul(2).max(1);
         let (job_tx, job_rx) = bounded::<WorkerJob<'_>>(queue_cap);
         let (result_tx, result_rx) = bounded::<WorkerMessage>(queue_cap);
-        let local_cancel = CancellationToken::new();
+        let local_cancel = cancel.child();
         let backend = SingleBuildExecutionBackend::new(
             reach_graph,
             timings,
@@ -660,9 +723,11 @@ pub fn execute_mutants(
             runner,
             clock,
             config,
-        );
+        )
+        .with_metrics(metrics);
         let heartbeat_interval = config.heartbeat_interval.max(Duration::from_millis(1));
         let tick_rx = tick(heartbeat_interval);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
         thread::scope(|scope| {
             for worker_idx in 0..worker_count {
@@ -670,53 +735,56 @@ pub fn execute_mutants(
                 let rx = job_rx.clone();
                 let tx = result_tx.clone();
                 let worker_cancel = local_cancel.clone();
+                let worker_dispatch = dispatch.clone();
                 let backend_ref = &backend;
                 let active_ref = &active_workers;
                 let run_id = &config.run_id;
                 let mode_label = execution_mode_label(config.execution_mode);
 
                 scope.spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        if cancel.is_cancelled() || worker_cancel.is_cancelled() {
-                            break;
-                        }
-                        let _active_guard = ActiveWorkerGuard::enter(active_ref, metrics);
-                        let res = job.span.in_scope(|| {
-                            let _worker_span = info_span!(
-                                "exec.worker_dispatch",
-                                "otel.kind" = "internal",
-                                "os.type" = os_type_label(),
-                                worker_id,
-                                run_id = %run_id,
-                                mutant_id = u64::from(job.descriptor.mutant_id.get()),
-                                fingerprint = %job.descriptor.fingerprint,
-                                execution_mode = mode_label,
-                            )
-                            .entered();
-                            backend_ref.execute_mutant_detailed(
-                                job.descriptor,
-                                worker_id,
-                                &worker_cancel,
-                            )
-                        });
-                        drop(_active_guard);
+                    tracing::dispatcher::with_default(&worker_dispatch, || {
+                        while let Ok(job) = rx.recv() {
+                            if worker_cancel.is_cancelled() {
+                                break;
+                            }
+                            let _active_guard = ActiveWorkerGuard::enter(active_ref, metrics);
+                            let res = job.span.in_scope(|| {
+                                let _worker_span = info_span!(
+                                    "exec.worker_dispatch",
+                                    "otel.kind" = "internal",
+                                    "os.type" = os_type_label(),
+                                    worker_id,
+                                    run_id = %run_id,
+                                    mutant_id = u64::from(job.descriptor.mutant_id.get()),
+                                    fingerprint = %job.descriptor.fingerprint,
+                                    execution_mode = mode_label,
+                                )
+                                .entered();
+                                backend_ref.execute_mutant_detailed(
+                                    job.descriptor,
+                                    worker_id,
+                                    &worker_cancel,
+                                )
+                            });
+                            drop(_active_guard);
 
-                        match res {
-                            Ok((outcome, tests_run)) => {
-                                if tx
-                                    .send(WorkerMessage::Completed { outcome, tests_run })
-                                    .is_err()
-                                {
+                            match res {
+                                Ok((outcome, tests_run)) => {
+                                    if tx
+                                        .send(WorkerMessage::Completed { outcome, tests_run })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    worker_cancel.cancel();
+                                    let _ = tx.send(WorkerMessage::Failed(err));
                                     break;
                                 }
                             }
-                            Err(err) => {
-                                worker_cancel.cancel();
-                                let _ = tx.send(WorkerMessage::Failed(err));
-                                break;
-                            }
                         }
-                    }
+                    });
                 });
             }
 
@@ -729,7 +797,7 @@ pub fn execute_mutants(
             let dispatch_span_for_feeder = dispatch_span.clone();
             scope.spawn(move || {
                 for descriptor in runnable {
-                    if cancel.is_cancelled() || feeder_cancel.is_cancelled() {
+                    if feeder_cancel.is_cancelled() {
                         break;
                     }
                     let job = WorkerJob {
@@ -1848,5 +1916,294 @@ mod tests {
         canceller.join().unwrap();
 
         assert!(matches!(err, ExecError::Cancelled));
+    }
+
+    #[test]
+    fn external_cancellation_propagates_immediately_under_15s_heartbeat_carry_ijwrc2e2() {
+        let t1 = key("demo::lib::demo::tests::t1");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2)],
+            BTreeMap::from([(t1.clone(), BTreeSet::from([mid(1), mid(2)]))]),
+        );
+        let timings = BTreeMap::from([(t1.clone(), timing(&t1, 10, 5_000))]);
+        let targets = BTreeMap::from([(t1.clone(), discovered(&t1, "tests::t1"))]);
+
+        let (started_tx, started_rx) = bounded::<()>(2);
+
+        struct ImmediateCancelRunner {
+            started_tx: crossbeam_channel::Sender<()>,
+        }
+
+        impl BaselineCommandRunner for ImmediateCancelRunner {
+            fn run_command(
+                &self,
+                _spec: &IsolatedCommandSpec,
+                cancel: &CancellationToken,
+            ) -> Result<IsolatedCommandOutput, ExecError> {
+                let _ = self.started_tx.send(());
+                while !cancel.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                Ok(IsolatedCommandOutput {
+                    cancelled: true,
+                    ..cmd_out(None, b"")
+                })
+            }
+        }
+
+        let runner = ImmediateCancelRunner { started_tx };
+        let clock = FakeClock::new([0, 10, 20, 30]);
+        let cfg = MutantRunConfig {
+            jobs: 2,
+            heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS),
+            run_id: "run-carry-ijwrc2e2".to_owned(),
+            ..MutantRunConfig::default()
+        };
+        let external_cancel = CancellationToken::new();
+        let trigger_cancel = external_cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            let _ = started_rx.recv();
+            trigger_cancel.cancel();
+        });
+
+        let wall = std::time::Instant::now();
+        let err = execute_mutants(
+            &[descriptor(1, 10), descriptor(2, 20)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+            &external_cancel,
+            None,
+        )
+        .unwrap_err();
+        canceller.join().unwrap();
+
+        assert!(matches!(err, ExecError::Cancelled));
+        assert!(
+            wall.elapsed() < Duration::from_secs(1),
+            "external cancel must stop workers immediately without waiting for 15s heartbeat, took {:?}",
+            wall.elapsed()
+        );
+    }
+
+    #[test]
+    fn child_fault_metrics_record_timeout_output_cap_abort_oom_and_preserve_ipc_fail_closed() {
+        let t1 = key("demo::lib::demo::tests::t1");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3), mid(4), mid(5), mid(6)],
+            BTreeMap::from([(
+                t1.clone(),
+                BTreeSet::from([mid(1), mid(2), mid(3), mid(4), mid(5), mid(6)]),
+            )]),
+        );
+        let timings = BTreeMap::from([(t1.clone(), timing(&t1, 10, 500))]);
+        let targets = BTreeMap::from([(t1.clone(), discovered(&t1, "tests::t1"))]);
+
+        let mut runner = MockMutantCommandRunner::new();
+        runner.expect_run_command().times(6).returning(|spec, _| {
+            let mutant = spec
+                .env_set
+                .iter()
+                .find(|(k, _)| k == &OsString::from(MUTANT_ID_ENV))
+                .unwrap()
+                .1
+                .to_string_lossy()
+                .into_owned();
+            match mutant.as_str() {
+                "1" => Ok(IsolatedCommandOutput {
+                    timed_out: true,
+                    ..cmd_out(None, b"")
+                }),
+                "2" => Ok(IsolatedCommandOutput {
+                    output_limit_exceeded: Some("stderr"),
+                    ..cmd_out(None, b"")
+                }),
+                "3" => Ok(IsolatedCommandOutput {
+                    exit_signal: Some(6),
+                    ..cmd_out(None, b"")
+                }),
+                "4" => Ok(IsolatedCommandOutput {
+                    exit_signal: Some(9),
+                    ..cmd_out(None, b"")
+                }),
+                "5" => Ok(cmd_out(
+                    Some(101),
+                    b"memory allocation of 1000000000000 bytes failed\n",
+                )),
+                "6" => Ok(cmd_out(
+                    Some(101),
+                    b"turtles-runtime: out of range mutant id\n",
+                )),
+                other => panic!("unexpected mutant {other}"),
+            }
+        });
+
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = provider.meter("turtles-exec");
+        let metrics = ExecMetrics::new(&meter);
+
+        let clock = FakeClock::new(0..100);
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            run_id: "run-fault-metrics".to_owned(),
+            ..MutantRunConfig::default()
+        };
+
+        let res = execute_mutants(
+            &[
+                descriptor(1, 10),
+                descriptor(2, 20),
+                descriptor(3, 30),
+                descriptor(4, 40),
+                descriptor(5, 50),
+            ],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+            &CancellationToken::new(),
+            Some(&metrics),
+        )
+        .unwrap();
+
+        assert_eq!(res.outcomes[0].verdict, Verdict::Timeout);
+        assert_eq!(res.outcomes[1].verdict, Verdict::Timeout);
+        assert_eq!(res.outcomes[2].verdict, Verdict::Caught);
+        assert_eq!(res.outcomes[3].verdict, Verdict::Caught);
+        assert_eq!(res.outcomes[4].verdict, Verdict::Caught);
+        assert_eq!(res.outcomes[2].killing_test, Some(t1.clone()));
+        assert_eq!(res.outcomes[3].killing_test, Some(t1.clone()));
+        assert_eq!(res.outcomes[4].killing_test, Some(t1.clone()));
+
+        // Mutant 6: turtles-runtime: exit 101 must fail closed as IpcContract (never Caught / never fault metric).
+        let ipc_err = execute_mutants(
+            &[descriptor(6, 60)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+            &CancellationToken::new(),
+            Some(&metrics),
+        )
+        .unwrap_err();
+        assert!(matches!(ipc_err, ExecError::IpcContract { .. }));
+
+        let mut rm = ResourceMetrics::default();
+        reader.collect(&mut rm).unwrap();
+        let mut fault_counts: BTreeMap<String, u64> = BTreeMap::new();
+        for scope in rm.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() == "exec.child.fault_isolated_total"
+                    && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
+                {
+                    for dp in sum.data_points() {
+                        let mut fault_label = None;
+                        let mut mech_label = None;
+                        let mut os_label = None;
+                        for kv in dp.attributes() {
+                            match kv.key.as_str() {
+                                "fault" => fault_label = Some(kv.value.as_str().into_owned()),
+                                "termination_mechanism" => {
+                                    mech_label = Some(kv.value.as_str().into_owned())
+                                }
+                                "os.type" => os_label = Some(kv.value.as_str().into_owned()),
+                                other => panic!("unexpected fault metric label: {other}"),
+                            }
+                        }
+                        assert_eq!(
+                            mech_label.as_deref(),
+                            Some(crate::termination_mechanism_label())
+                        );
+                        assert_eq!(os_label.as_deref(), Some(crate::os_type_label()));
+                        fault_counts.insert(fault_label.expect("fault label"), dp.value());
+                    }
+                }
+            }
+        }
+        assert_eq!(fault_counts.get("timeout"), Some(&2));
+        assert_eq!(fault_counts.get("abort"), Some(&1));
+        assert_eq!(fault_counts.get("oom"), Some(&2));
+    }
+
+    #[test]
+    fn per_test_baseline_relative_timeout_scaling_applies_independently_per_test() {
+        let t_fast = key("demo::lib::demo::tests::fast_floor");
+        let t_slow = key("demo::lib::demo::tests::slow_scaled");
+        let mult = turtles_model::TimeoutMultiplier::try_from(2.0).unwrap();
+        let fast_limit = crate::compute_test_timeout_ms(10, mult, 500);
+        let slow_limit = crate::compute_test_timeout_ms(400, mult, 500);
+        assert_eq!(fast_limit, 500);
+        assert_eq!(slow_limit, 800);
+
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1)],
+            BTreeMap::from([
+                (t_fast.clone(), BTreeSet::from([mid(1)])),
+                (t_slow.clone(), BTreeSet::from([mid(1)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t_fast.clone(), timing(&t_fast, 10, fast_limit)),
+            (t_slow.clone(), timing(&t_slow, 400, slow_limit)),
+        ]);
+        let targets = BTreeMap::from([
+            (t_fast.clone(), discovered(&t_fast, "tests::fast_floor")),
+            (t_slow.clone(), discovered(&t_slow, "tests::slow_scaled")),
+        ]);
+
+        let observed_timeouts = Arc::new(Mutex::new(Vec::<(String, Duration)>::new()));
+        let observed_ref = Arc::clone(&observed_timeouts);
+
+        let mut runner = MockMutantCommandRunner::new();
+        runner
+            .expect_run_command()
+            .times(2)
+            .returning(move |spec, _| {
+                let test_name = spec.args[1].to_string_lossy().into_owned();
+                observed_ref.lock().unwrap().push((test_name, spec.timeout));
+                Ok(cmd_out(Some(0), b""))
+            });
+
+        let clock = FakeClock::new([0, 10, 20, 30, 40, 50]);
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            run_id: "run-per-test-timeout".to_owned(),
+            ..MutantRunConfig::default()
+        };
+
+        let res = execute_mutants(
+            &[descriptor(1, 10)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.outcomes[0].verdict, Verdict::Missed);
+        assert_eq!(
+            *observed_timeouts.lock().unwrap(),
+            vec![
+                ("tests::fast_floor".to_owned(), Duration::from_millis(500)),
+                ("tests::slow_scaled".to_owned(), Duration::from_millis(800)),
+            ]
+        );
     }
 }

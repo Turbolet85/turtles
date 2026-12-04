@@ -1,7 +1,7 @@
 # Technology Stack — turtles
 
 - **Language & Toolchain:** Stable Rust `1.100.1` (MSRV `1.89.0`), zero nightly features, zero `rustc-dev`, zero C/C++ `-sys` crates, zero external runtime binaries.
-- **Process Orchestration:** Synchronous `std::thread`, `crossbeam-channel`, `process-wrap` (process-group / Windows Job Object isolation), `wait-timeout`.
+- **Process Orchestration:** Synchronous `std::thread`, `crossbeam-channel`, `process-wrap` (process-group / Windows Job Object isolation, `try_wait()` polling), and `ctrlc` (`turtles-cli` only, signal cancellation).
 - **AST & Workspace Rewriting:** `syn`, `proc-macro2` (`span-locations`), `cargo_metadata` (`--offline`/`--locked`).
 - **CLI & Serialization:** `clap` (`derive`, minimal features), `serde` (`deny_unknown_fields`), `toml`, `serde_json`, optional `schemars` (`--features schema`), `blake3`, `tempfile`.
 - **Errors & Observability:** `thiserror` (domain crates), `anyhow` (`turtles-cli` only), local-only `tracing`/`tracing-subscriber` + `opentelemetry` OTLP/JSON + `SharedManualReader` + `tracing-panic` + `anstyle-parse` scrubbing.

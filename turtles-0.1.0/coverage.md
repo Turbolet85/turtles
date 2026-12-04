@@ -1,13 +1,12 @@
 # Coverage — turtles-0.1.0
 
-verified 6/19 · deferred 0 · planned 13 · implemented 0 · unclaimed 13
+verified 7/19 · deferred 0 · planned 12 · implemented 0 · unclaimed 12
 
-## planned, unclaimed (13)
+## planned, unclaimed (12)
 - v1-01 · Stable-Rust zero-side-dependency build
 - v1-02 · Modular workspace and fail-closed boundaries
 - v1-03 · Static security, supply-chain, and diagnostic hygiene
 - v1-04 · Single-build mutant schemata
-- v1-11 · Baseline-relative timeouts, cancellation, and fault containment
 - v1-12 · Sound persistent verdict cache and fault recovery
 - v1-13 · Bounded scratch disk and contention-free parallelism
 - v1-14 · Deterministic sharding and fail-closed lossless merge
@@ -17,10 +16,11 @@ verified 6/19 · deferred 0 · planned 13 · implemented 0 · unclaimed 13
 - v1-18 · Opt-in real-workspace stand and parity proof
 - v1-19 · Release integrity, CI least-privilege, and trust boundaries
 
-## verified (6)
+## verified (7)
 - v1-05 · Bounded fail-closed unviable-mutant pruning · 2026-12-02-iterative-single-build-pruning
 - v1-06 · Line-preserving sound rewriting · 2026-12-02-switch-native-ast-mutant-generation
 - v1-07 · Explicit safety exclusions and denominator accounting · 2026-12-02-safety-exclusions-and-skip-accounting
 - v1-08 · Built-in cross-crate reach mapping and fail-closed IPC · 2026-12-02-minimal-runtime-switch-and-reach-recorder
 - v1-09 · Fail-closed baseline verification and opt-in flake handling · 2026-12-03-baseline-verification-and-reach-mapping
 - v1-10 · Reach-filtered fastest-first execution and native no-coverage · 2026-12-03-isolated-mutant-execution-engine
+- v1-11 · Baseline-relative timeouts, cancellation, and fault containment · 2026-12-04-baseline-relative-timeouts-and-fault-contain

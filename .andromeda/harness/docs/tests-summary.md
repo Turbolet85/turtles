@@ -7,5 +7,5 @@
   - Flakiness: `retries = 0` in `.config/nextest.toml`; zero retry-once on turtles' own tests.
   - Schemas & Parity: offline Draft 2020-12 v2.0 validation (`jsonschema`), `--features schema`, synthetic `cargo-mutants` parity with **0 false `caught`** and self-mutation `unviable <= caught`.
   - Concurrency & Chaos: `loom` (`turtles-runtime`), `shuttle` (`turtles-exec`), `proptest` (committed regressions), `faultkit` interrupted persist rollback (`chaos-failpoints` excluded from default/release builds).
-  - Perf & Disk (`criterion` `raw.csv` / `hyperfine`): rewrite `<= 15/25/35 ms/kloc`, cache compact `<= 10/20/30 ms`, merge `<= 25/40/60 ms`, warm cache `<= 1.5/2.5/3.5 s`, cold overhead `<= 2.0x`, break-even `<= 0.75x/0.85x/1.0x`, scratch disk `<= 1.0x`.
+  - Perf & Disk (`criterion` `sample.json` / `hyperfine`): rewrite `<= 15/25/35 ms/kloc`, cache compact `<= 10/20/30 ms`, merge `<= 25/40/60 ms`, warm cache `<= 1.5/2.5/3.5 s`, cold overhead `<= 1.5x/1.75x/2.0x`, break-even `<= 0.75x/0.85x/1.0x`, scratch disk `<= 1.0x`.
 - **Cross-OS & Stand:** 3-OS (`ubuntu`, `macos`, `windows`) + MSRV `1.89.0` PR CI matrix; opt-in `TURTLES_REAL_WORKSPACES_DIR` real-workspace stand (`escher-driver`, Viola, `blitz-dom`).

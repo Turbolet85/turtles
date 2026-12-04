@@ -69,6 +69,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "exclude_flaky",
     "execution_mode",
     "exit_code",
+    "fault",
     "fingerprint",
     "jobs",
     "max_prune_iterations",
@@ -755,14 +756,16 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         other => other,
     };
 
-    // tracing_panic, turtles_exec::prune, turtles_exec::baseline, and turtles_exec::execute
-    // fatal errors are rendered directly as a single sanitized stderr line by the CLI boundary
-    // while diagnostics.jsonl records full structured logs and heartbeats.
+    // tracing_panic, turtles_exec::prune, turtles_exec::baseline, turtles_exec::execute,
+    // and turtles_exec::process fatal/diagnostic events are rendered directly as a single
+    // sanitized stderr line by the CLI boundary while diagnostics.jsonl records full
+    // structured logs and heartbeats.
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
         .with_target("turtles_exec::baseline", LevelFilter::OFF)
         .with_target("turtles_exec::execute", LevelFilter::OFF)
+        .with_target("turtles_exec::process", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
@@ -1133,6 +1136,7 @@ mod tests {
         assert!(is_allowed_telemetry_key("score_series_break_reason"));
         assert!(is_allowed_telemetry_key("skips_by_category"));
         assert!(is_allowed_telemetry_key("error"));
+        assert!(is_allowed_telemetry_key("fault"));
         assert!(is_allowed_telemetry_key("max_prune_iterations"));
         assert!(is_allowed_telemetry_key("prune_iteration"));
         assert!(is_allowed_telemetry_key("pruned_mutant_ids"));

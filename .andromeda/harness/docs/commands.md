@@ -17,7 +17,7 @@
 - `scripts/agent-run.sh cleanup` — clean harness state and temp directories
 
 ## Static Security & Supply-Chain Gates
-- `cargo deny check --locked`
+- `cargo deny --locked check`
 - `cargo audit --deny warnings --file Cargo.lock`
 - `cargo shear`
 - `cargo vet`

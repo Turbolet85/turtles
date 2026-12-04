@@ -34,7 +34,8 @@ pub use ipc::{
     hash_ambient_rustflags, hash_rustflags_pair, is_runtime_ipc_failure, read_reach_file,
 };
 pub use process::{
-    IsolatedCommandOutput, IsolatedCommandSpec, run_isolated_command, termination_mechanism_label,
+    ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, classify_child_fault,
+    run_isolated_command, termination_mechanism_label,
 };
 pub use prune::{
     AttributionOutcome, CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
@@ -123,6 +124,7 @@ impl ExecError {
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
     cancelled: Arc<AtomicBool>,
+    parent: Option<Arc<CancellationToken>>,
 }
 
 impl CancellationToken {
@@ -130,12 +132,29 @@ impl CancellationToken {
         Self::default()
     }
 
+    pub fn child(&self) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent: Some(Arc::new(self.clone())),
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut ancestor = self.parent.as_deref();
+        while let Some(parent) = ancestor {
+            if parent.cancelled.load(Ordering::Acquire) {
+                return true;
+            }
+            ancestor = parent.parent.as_deref();
+        }
+        false
     }
 }
 
@@ -217,6 +236,37 @@ mod tests {
             backend.execute_mutant(&req, &clone),
             Err(ExecError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn linked_child_cancellation_propagates_downward_without_mutating_parent() {
+        let root = CancellationToken::new();
+        let child = root.child();
+        let child_clone = child.clone();
+        let grandchild = child.child();
+
+        assert!(!root.is_cancelled());
+        assert!(!child.is_cancelled());
+        assert!(!child_clone.is_cancelled());
+        assert!(!grandchild.is_cancelled());
+
+        // Cancelling child cancels clones and descendants, leaving root uncancelled.
+        child.cancel();
+        assert!(!root.is_cancelled());
+        assert!(child.is_cancelled());
+        assert!(child_clone.is_cancelled());
+        assert!(grandchild.is_cancelled());
+
+        // Cancelling root propagates immediately across multiple generations.
+        let sibling = root.child();
+        let sibling_grandchild = sibling.child();
+        assert!(!sibling.is_cancelled());
+        assert!(!sibling_grandchild.is_cancelled());
+
+        root.cancel();
+        assert!(root.is_cancelled());
+        assert!(sibling.is_cancelled());
+        assert!(sibling_grandchild.is_cancelled());
     }
 
     #[test]

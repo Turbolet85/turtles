@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -528,6 +528,19 @@ fn run_single_baseline_test(
             config.timeout_multiplier,
             config.min_timeout_ms,
         );
+        {
+            let _timeout_span = info_span!(
+                "exec.compute_test_timeout",
+                "otel.kind" = "internal",
+                "os.type" = os_type_label(),
+                test_key = %test.key,
+                baseline_duration_ms,
+                timeout_multiplier = config.timeout_multiplier.get(),
+                min_timeout_ms = config.min_timeout_ms,
+                timeout_limit_ms,
+            )
+            .entered();
+        }
         baseline_span.record("timeout_limit_ms", timeout_limit_ms);
         return Ok(SingleTestOutcome::Passed {
             timing: TestBaselineTiming {
@@ -612,6 +625,21 @@ fn format_test_keys_csv(keys: &[CanonicalTestKey]) -> String {
         .join(",")
 }
 
+fn record_baseline_fatal_error(
+    first_fatal_err: &mut Option<ExecError>,
+    err: ExecError,
+    externally_cancelled: bool,
+) {
+    let replace = match first_fatal_err {
+        None => true,
+        Some(ExecError::Cancelled) => !matches!(err, ExecError::Cancelled) && !externally_cancelled,
+        Some(_) => false,
+    };
+    if replace {
+        *first_fatal_err = Some(err);
+    }
+}
+
 /// Runs baseline test discovery, executes all discovered baseline tests across up
 /// to `config.jobs` worker threads with isolated `0600` reach files, applies
 /// fail-closed or opt-in single-retry flake handling, expands representative
@@ -649,40 +677,53 @@ pub fn run_baseline_with_targets(
     if total > 0 {
         let worker_count = config.jobs.max(1).min(total).max(1);
         let next_idx = AtomicUsize::new(0);
-        let fatal_abort = AtomicBool::new(false);
+        let local_cancel = cancel.child();
         let parent_span = tracing::Span::current();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
         thread::scope(|scope| {
             for _ in 0..worker_count {
-                scope.spawn(|| {
-                    let _span_guard = parent_span.enter();
-                    loop {
-                        if cancel.is_cancelled() || fatal_abort.load(Ordering::Acquire) {
-                            break;
+                let worker_dispatch = dispatch.clone();
+                let worker_span = parent_span.clone();
+                let worker_cancel = &local_cancel;
+                let next_idx_ref = &next_idx;
+                let tests_ref = &discovery.tests;
+                let reach_dir_ref = &reach_dir;
+                let scratch_ws_root_ref = &scratch_ws_root;
+                let active_set_ref = &active_set;
+                let slots_ref = &slots;
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(&worker_dispatch, || {
+                        let _span_guard = worker_span.enter();
+                        loop {
+                            if worker_cancel.is_cancelled() {
+                                break;
+                            }
+                            let idx = next_idx_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= total {
+                                break;
+                            }
+                            let res = run_single_baseline_test(
+                                idx,
+                                &tests_ref[idx],
+                                reach_dir_ref,
+                                scratch_ws_root_ref,
+                                prune_outcome,
+                                active_set_ref,
+                                max_mutant_id,
+                                runner,
+                                clock,
+                                config,
+                                worker_cancel,
+                            );
+                            if res.is_err() {
+                                worker_cancel.cancel();
+                            }
+                            let mut guard =
+                                slots_ref[idx].lock().unwrap_or_else(|p| p.into_inner());
+                            *guard = Some(res);
                         }
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= total {
-                            break;
-                        }
-                        let res = run_single_baseline_test(
-                            idx,
-                            &discovery.tests[idx],
-                            &reach_dir,
-                            &scratch_ws_root,
-                            prune_outcome,
-                            &active_set,
-                            max_mutant_id,
-                            runner,
-                            clock,
-                            config,
-                            cancel,
-                        );
-                        if res.is_err() {
-                            fatal_abort.store(true, Ordering::Release);
-                        }
-                        let mut guard = slots[idx].lock().unwrap_or_else(|p| p.into_inner());
-                        *guard = Some(res);
-                    }
+                    });
                 });
             }
         });
@@ -698,10 +739,10 @@ pub fn run_baseline_with_targets(
         let entry = slot.into_inner().unwrap_or_else(|p| p.into_inner());
         match entry {
             Some(Ok(outcome)) => parsed_outcomes.push(outcome),
-            Some(Err(err)) if first_fatal_err.is_none() => {
-                first_fatal_err = Some(err);
+            Some(Err(err)) => {
+                record_baseline_fatal_error(&mut first_fatal_err, err, cancel.is_cancelled());
             }
-            Some(Err(_)) | None => {}
+            None => {}
         }
     }
     if let Some(err) = first_fatal_err {
@@ -1616,5 +1657,172 @@ harness = false
             }
             assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
         }
+    }
+
+    #[test]
+    fn linked_baseline_cancel_preserves_originating_ipc_error_over_sibling_cancelled() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Direct helper precedence matrix (sibling Cancelled vs originating non-Cancelled vs external cancel).
+        let mut slot = None;
+        super::record_baseline_fatal_error(&mut slot, ExecError::Cancelled, false);
+        super::record_baseline_fatal_error(
+            &mut slot,
+            ExecError::IpcContract {
+                detail: "originating baseline ipc".to_owned(),
+            },
+            false,
+        );
+        assert!(matches!(slot, Some(ExecError::IpcContract { .. })));
+
+        let mut ext_slot = None;
+        super::record_baseline_fatal_error(&mut ext_slot, ExecError::Cancelled, true);
+        super::record_baseline_fatal_error(
+            &mut ext_slot,
+            ExecError::IpcContract {
+                detail: "late ipc after external cancel".to_owned(),
+            },
+            true,
+        );
+        assert!(matches!(ext_slot, Some(ExecError::Cancelled)));
+
+        // 2. Parallel baseline workers: slot 0 (`a_waiter`) is cancelled by slot 1 (`b_ipc_fail`)
+        //    via `local_cancel = cancel.child()`, and `IpcContract` wins over slot 0's `Cancelled`.
+        let (_dir, ws, scratch) = make_workspace_and_scratch();
+        let prune = sample_prune_outcome(vec![lib_binary(&scratch)]);
+        let cfg = BaselineRunConfig {
+            jobs: 2,
+            ..BaselineRunConfig::default()
+        };
+        let clock = FakeClock::new([0, 10, 20, 30, 40]);
+
+        struct ParallelIpcRaceRunner {
+            barrier: Arc<Barrier>,
+        }
+
+        impl BaselineCommandRunner for ParallelIpcRaceRunner {
+            fn run_command(
+                &self,
+                spec: &IsolatedCommandSpec,
+                cancel: &CancellationToken,
+            ) -> Result<IsolatedCommandOutput, ExecError> {
+                if spec.args.iter().any(|a| a == "--list") {
+                    if spec.args.iter().any(|a| a == "--ignored") {
+                        return Ok(ok_output(""));
+                    }
+                    return Ok(ok_output("a_waiter: test\nb_ipc_fail: test\n"));
+                }
+                self.barrier.wait();
+                if spec.args.iter().any(|a| a == "b_ipc_fail") {
+                    Ok(IsolatedCommandOutput {
+                        exit_code: Some(101),
+                        exit_signal: None,
+                        stdout: vec![],
+                        stderr: b"turtles-runtime: fatal baseline ipc\n".to_vec(),
+                        timed_out: false,
+                        cancelled: false,
+                        output_limit_exceeded: None,
+                        duration_ms: 2,
+                    })
+                } else {
+                    while !cancel.is_cancelled() {
+                        std::thread::yield_now();
+                    }
+                    Ok(IsolatedCommandOutput {
+                        exit_code: None,
+                        exit_signal: None,
+                        stdout: vec![],
+                        stderr: vec![],
+                        timed_out: false,
+                        cancelled: true,
+                        output_limit_exceeded: None,
+                        duration_ms: 2,
+                    })
+                }
+            }
+        }
+
+        let external_cancel = CancellationToken::new();
+        let runner = ParallelIpcRaceRunner {
+            barrier: Arc::new(Barrier::new(2)),
+        };
+        let err = run_baseline_and_build_reach_graph(
+            &ws,
+            &scratch,
+            &prune,
+            3,
+            &runner,
+            &clock,
+            &cfg,
+            &external_cancel,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecError::IpcContract { .. }),
+            "expected originating IpcContract to beat sibling Cancelled, got {err:?}"
+        );
+        assert!(
+            !external_cancel.is_cancelled(),
+            "internal sibling abort must not mutate caller external CancellationToken"
+        );
+
+        // 3. External cancellation propagates immediately through `cancel.child()` into in-flight workers.
+        let (_dir_ext, ws_ext, scratch_ext) = make_workspace_and_scratch();
+        let prune_ext = sample_prune_outcome(vec![lib_binary(&scratch_ext)]);
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(2);
+        struct ExternalCancelRunner {
+            started_tx: crossbeam_channel::Sender<()>,
+        }
+        impl BaselineCommandRunner for ExternalCancelRunner {
+            fn run_command(
+                &self,
+                spec: &IsolatedCommandSpec,
+                cancel: &CancellationToken,
+            ) -> Result<IsolatedCommandOutput, ExecError> {
+                if spec.args.iter().any(|a| a == "--list") {
+                    if spec.args.iter().any(|a| a == "--ignored") {
+                        return Ok(ok_output(""));
+                    }
+                    return Ok(ok_output("t_hang_1: test\nt_hang_2: test\n"));
+                }
+                let _ = self.started_tx.send(());
+                while !cancel.is_cancelled() {
+                    std::thread::yield_now();
+                }
+                Ok(IsolatedCommandOutput {
+                    exit_code: None,
+                    exit_signal: None,
+                    stdout: vec![],
+                    stderr: vec![],
+                    timed_out: false,
+                    cancelled: true,
+                    output_limit_exceeded: None,
+                    duration_ms: 2,
+                })
+            }
+        }
+
+        let ext_cancel = CancellationToken::new();
+        let trigger = ext_cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            if started_rx.recv().is_ok() {
+                trigger.cancel();
+            }
+        });
+        let ext_runner = ExternalCancelRunner { started_tx };
+        let ext_err = run_baseline_and_build_reach_graph(
+            &ws_ext,
+            &scratch_ext,
+            &prune_ext,
+            3,
+            &ext_runner,
+            &clock,
+            &cfg,
+            &ext_cancel,
+        )
+        .unwrap_err();
+        drop(ext_runner);
+        canceller.join().unwrap();
+        assert!(matches!(ext_err, ExecError::Cancelled));
     }
 }

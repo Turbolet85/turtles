@@ -9,7 +9,7 @@ paths:
 ## 1. Crate DAG & Dependencies
 - Keep the 6-crate workspace strictly acyclic: `turtles-runtime` -> `turtles-model` -> (`turtles-rewrite`, `turtles-exec`, `turtles-report`) -> `turtles-cli`.
 - `turtles-runtime` MUST have zero third-party runtime dependencies (strictly `std`-only; `loom` allowed only under `#[cfg(loom)]` dev-deps).
-- Enforce `#![forbid(unsafe_code)]` (`unsafe_code = "forbid"` in workspace lints); zero C/C++ `-sys` crates and zero async runtimes (`tokio`, `async-std`).
+- Enforce `#![forbid(unsafe_code)]` (`unsafe_code = "forbid"` in workspace lints); zero C/C++ `-sys` crates, zero async runtimes (`tokio`, `async-std`), and confine `ctrlc` (`build = false`) strictly to `turtles-cli`.
 - Separate errors cleanly: typed `thiserror` enums in domain crates, `anyhow` boundary wrapping only in `turtles-cli`, zero default backtraces.
 - Keep `chaos-failpoints` strictly opt-in; never enable failpoints in default features or release profiles.
 
@@ -20,9 +20,9 @@ paths:
 - Use pure-Rust unified-diff parsing for `--in-diff`; never shell out to an external `git` binary.
 
 ## 3. Execution, Caching & Equivalent Ledger
-- Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure). Opt-in `--exclude-flaky` retries failing baseline tests once only.
+- Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()` and preserve non-`Cancelled` fatal errors.
 - Record zero-reach sites as native `no_coverage` (0 test runs, exit `2`), mapped to `MissedMutant` only in the `cargo-mutants` adapter; run viable mutants via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast, sorted by `MutantId`.
-- Cache only deterministic verdicts (`caught`, `missed`, `no_coverage`); never cache `timeout` (including `output_limit_exceeded`) or `declined`; classify `turtles-runtime:` exit 101 as `ExecError::IpcContract` (exit 1) vs panic 101 as `Caught`.
+- Cache only deterministic verdicts (`caught`, `missed`, `no_coverage`); never cache `timeout` or `declined`; check `turtles-runtime:` exit 101 (`IpcContract` exit 1) before `classify_child_fault` (`Timeout`/`Oom`/`Abort`) and use `checked_add` deadlines.
 - Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags).
 
 ## Session Additions

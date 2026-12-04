@@ -11,11 +11,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use process_wrap::std::CommandWrap;
+use tracing::info_span;
 use turtles_model::{ReadBoundedError, read_bounded};
 
-use crate::{CancellationToken, ExecError};
+use crate::{CancellationToken, ExecError, os_type_label};
 
 const POLL_SLICE: Duration = Duration::from_millis(15);
+const UNIX_SIGKILL: i32 = 9;
+const WINDOWS_STATUS_NO_MEMORY: i32 = 0xC000_0017_u32 as i32;
+const WINDOWS_STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409_u32 as i32;
+const WINDOWS_STATUS_FATAL_APP_EXIT: i32 = 0x4000_0015_u32 as i32;
+const WINDOWS_STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+const WINDOWS_STATUS_ILLEGAL_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
+const WINDOWS_STATUS_STACK_OVERFLOW: i32 = 0xC000_00FD_u32 as i32;
+const WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO: i32 = 0xC000_0094_u32 as i32;
+const WINDOWS_CRT_ABORT_EXIT_CODE: i32 = 3;
+const MAX_FAULT_STDERR_SCAN_BYTES: usize = 16 * 1024;
 
 /// Specification for spawning a single isolated child process with bounded I/O capture.
 #[derive(Debug, Clone)]
@@ -41,6 +52,75 @@ pub struct IsolatedCommandOutput {
     pub cancelled: bool,
     pub output_limit_exceeded: Option<&'static str>,
     pub duration_ms: u64,
+}
+
+/// Closed-enum classification of isolated child process faults for telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildFaultKind {
+    Timeout,
+    Abort,
+    Oom,
+}
+
+impl ChildFaultKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Abort => "abort",
+            Self::Oom => "oom",
+        }
+    }
+}
+
+fn contains_oom_marker(stderr: &[u8]) -> bool {
+    if stderr.is_empty() {
+        return false;
+    }
+    let bounded = &stderr[stderr.len().saturating_sub(MAX_FAULT_STDERR_SCAN_BYTES)..];
+    let lower = String::from_utf8_lossy(bounded).to_ascii_lowercase();
+    lower.contains("memory allocation of ")
+        || lower.contains("capacity overflow")
+        || lower.contains("out of memory")
+        || lower.contains("allocation failed")
+}
+
+/// Classifies an isolated child process outcome into a closed-enum fault class.
+///
+/// Best-effort attribution: an unforced Unix `SIGKILL` (`exit_signal == Some(9)`) is
+/// classified as [`ChildFaultKind::Oom`] because the Unix/Linux kernel OOM killer delivers
+/// uncatchable `SIGKILL` without writing stderr; mutation verdict soundness (`Caught`) is
+/// unaffected.
+pub fn classify_child_fault(output: &IsolatedCommandOutput) -> Option<ChildFaultKind> {
+    if output.timed_out || output.output_limit_exceeded.is_some() {
+        return Some(ChildFaultKind::Timeout);
+    }
+    if output.cancelled || output.exit_code == Some(0) {
+        return None;
+    }
+    if output.exit_signal == Some(UNIX_SIGKILL)
+        || output.exit_code == Some(WINDOWS_STATUS_NO_MEMORY)
+        || contains_oom_marker(&output.stderr)
+        || contains_oom_marker(&output.stdout)
+    {
+        return Some(ChildFaultKind::Oom);
+    }
+    if output.exit_signal.is_some()
+        || matches!(
+            output.exit_code,
+            Some(
+                WINDOWS_STATUS_STACK_BUFFER_OVERRUN
+                    | WINDOWS_STATUS_FATAL_APP_EXIT
+                    | WINDOWS_STATUS_ACCESS_VIOLATION
+                    | WINDOWS_STATUS_ILLEGAL_INSTRUCTION
+                    | WINDOWS_STATUS_STACK_OVERFLOW
+                    | WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO
+                    | WINDOWS_CRT_ABORT_EXIT_CODE
+            )
+        )
+    {
+        return Some(ChildFaultKind::Abort);
+    }
+    None
 }
 
 /// Returns the platform process-tree termination mechanism label for telemetry.
@@ -142,7 +222,7 @@ pub fn run_isolated_command(
     );
 
     let started = Instant::now();
-    let deadline = started + spec.timeout;
+    let deadline = started.checked_add(spec.timeout);
     let mut exit_code: Option<i32> = None;
     let mut exit_signal: Option<i32> = None;
     let mut timed_out = false;
@@ -181,21 +261,52 @@ pub fn run_isolated_command(
             }
         }
 
-        let now = Instant::now();
-        if now >= deadline {
-            timed_out = true;
-            break;
-        }
-
-        let remaining = deadline.saturating_duration_since(now);
-        thread::sleep(POLL_SLICE.min(remaining));
+        let sleep_dur = match deadline {
+            Some(limit) => {
+                let now = Instant::now();
+                if now >= limit {
+                    timed_out = true;
+                    break;
+                }
+                POLL_SLICE.min(limit.saturating_duration_since(now))
+            }
+            None => POLL_SLICE,
+        };
+        thread::sleep(sleep_dur);
     }
+
+    let teardown_reason: Option<&'static str> = if let Some(stream) = output_limit_exceeded {
+        Some(match stream {
+            "stdout" => "stdout_limit_exceeded",
+            "stderr" => "stderr_limit_exceeded",
+            _ => "output_limit_exceeded",
+        })
+    } else if cancelled {
+        Some("cancelled")
+    } else if timed_out {
+        Some("timeout")
+    } else {
+        None
+    };
 
     // Unconditionally kill the entire process group / JobObject before final reaping so
     // timed-out, cancelled, overflowed, or orphaned grandchildren are always terminated
     // and never hold inherited stdout/stderr pipe descriptors open.
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some(reason) = teardown_reason {
+        let _teardown_span = info_span!(
+            "ipc.teardown_process_tree",
+            "otel.kind" = "client",
+            "os.type" = os_type_label(),
+            termination_mechanism = termination_mechanism_label(),
+            reason = reason,
+        )
+        .entered();
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     let stdout_res = match stdout_handle.join() {
         Ok(res) => res,
@@ -272,6 +383,7 @@ pub fn run_isolated_command(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::ffi::OsString;
+    use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::path::Path;
     use std::process::Stdio;
@@ -280,10 +392,18 @@ mod tests {
 
     use process_wrap::std::CommandWrap;
 
-    use super::{IsolatedCommandSpec, run_isolated_command};
+    use super::{
+        ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, WINDOWS_CRT_ABORT_EXIT_CODE,
+        WINDOWS_STATUS_ACCESS_VIOLATION, WINDOWS_STATUS_FATAL_APP_EXIT,
+        WINDOWS_STATUS_ILLEGAL_INSTRUCTION, WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO,
+        WINDOWS_STATUS_NO_MEMORY, WINDOWS_STATUS_STACK_BUFFER_OVERRUN,
+        WINDOWS_STATUS_STACK_OVERFLOW, classify_child_fault, run_isolated_command,
+    };
     use crate::CancellationToken;
 
     const TEST_MODE_ENV: &str = "TURTLES_PROCESS_UNIT_MODE";
+    const LOCK_FILE_ENV: &str = "TURTLES_PROCESS_LOCK_FILE";
+    const READY_FILE_ENV: &str = "TURTLES_PROCESS_READY_FILE";
 
     fn maybe_run_child_mode() -> bool {
         let Ok(mode) = std::env::var(TEST_MODE_ENV) else {
@@ -339,6 +459,50 @@ mod tests {
                 let payload = vec![b'E'; 64 * 1024];
                 let _ = std::io::stderr().write_all(&payload);
                 let _ = std::io::stderr().flush();
+                std::process::exit(0);
+            }
+            "abort" => {
+                std::process::abort();
+            }
+            "oom_alloc_error" => {
+                let layout = std::alloc::Layout::from_size_align(1usize << 60, 8).unwrap();
+                std::alloc::handle_alloc_error(layout);
+            }
+            "grandchild_lock_sleep" => {
+                let exe = std::env::current_exe().expect("current test exe");
+                let lock_path = std::env::var_os(LOCK_FILE_ENV).expect("lock file env");
+                let ready_path = std::env::var_os(READY_FILE_ENV).expect("ready file env");
+                let mut grandchild_cmd = CommandWrap::with_new(exe, |cmd| {
+                    cmd.args([
+                        "--exact",
+                        "process::tests::child_helper_entrypoint",
+                        "--nocapture",
+                    ])
+                    .env(TEST_MODE_ENV, "hold_lock_sleep")
+                    .env(LOCK_FILE_ENV, lock_path)
+                    .env(READY_FILE_ENV, ready_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit());
+                });
+                let _grandchild = grandchild_cmd.spawn().expect("spawn locking grandchild");
+                thread::sleep(Duration::from_secs(30));
+                std::process::exit(0);
+            }
+            "hold_lock_sleep" => {
+                let lock_path = std::env::var_os(LOCK_FILE_ENV).expect("lock file env");
+                let ready_path = std::env::var_os(READY_FILE_ENV).expect("ready file env");
+                let file = OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(lock_path)
+                    .expect("open grandchild lock file");
+                file.lock().expect("acquire exclusive grandchild lock");
+                fs::write(ready_path, "locked").expect("write ready marker");
+                thread::sleep(Duration::from_secs(30));
+                drop(file);
                 std::process::exit(0);
             }
             _ => false,
@@ -488,5 +652,205 @@ mod tests {
         };
         let err = run_isolated_command(&spec, &cancel).unwrap_err();
         assert!(matches!(err, crate::ExecError::IpcContract { .. }));
+    }
+
+    #[test]
+    fn saturating_max_timeout_duration_never_panics_on_instant_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let spec = helper_spec(dir.path(), "ok", Duration::from_millis(u64::MAX));
+        let out = run_isolated_command(&spec, &cancel).unwrap();
+        assert_eq!(out.exit_code, Some(0));
+        assert!(!out.timed_out);
+        assert!(!out.cancelled);
+    }
+
+    #[test]
+    fn contains_real_abort_and_safe_handle_alloc_error_oom_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        let abort_spec = helper_spec(dir.path(), "abort", Duration::from_secs(10));
+        let abort_out = run_isolated_command(&abort_spec, &cancel).unwrap();
+        assert!(!abort_out.timed_out);
+        assert!(!abort_out.cancelled);
+        assert_eq!(
+            classify_child_fault(&abort_out),
+            Some(ChildFaultKind::Abort)
+        );
+
+        let oom_spec = helper_spec(dir.path(), "oom_alloc_error", Duration::from_secs(10));
+        let oom_out = run_isolated_command(&oom_spec, &cancel).unwrap();
+        assert!(!oom_out.timed_out);
+        assert!(!oom_out.cancelled);
+        assert_eq!(classify_child_fault(&oom_out), Some(ChildFaultKind::Oom));
+    }
+
+    #[test]
+    fn cancellation_reaps_grandchild_holding_exclusive_file_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("grandchild.lock");
+        let ready_path = dir.path().join("grandchild.ready");
+
+        let mut spec = helper_spec(dir.path(), "grandchild_lock_sleep", Duration::from_secs(30));
+        spec.env_set.push((
+            OsString::from(LOCK_FILE_ENV),
+            lock_path.as_os_str().to_os_string(),
+        ));
+        spec.env_set.push((
+            OsString::from(READY_FILE_ENV),
+            ready_path.as_os_str().to_os_string(),
+        ));
+
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let ready_for_watcher = ready_path.clone();
+        let watcher = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready_for_watcher.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for grandchild lock readiness marker"
+                );
+                let _ = crossbeam_channel::after(Duration::from_millis(5)).recv();
+            }
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let out = run_isolated_command(&spec, &cancel).unwrap();
+        watcher.join().unwrap();
+
+        assert!(out.cancelled);
+        assert!(!out.timed_out);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must reap child and grandchild promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let verify_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file after teardown");
+        verify_file
+            .try_lock()
+            .expect("grandchild process must be reaped so exclusive lock is released immediately");
+    }
+
+    #[test]
+    fn classify_child_fault_covers_unix_windows_and_non_fault_outcomes() {
+        let base = || IsolatedCommandOutput {
+            exit_code: None,
+            exit_signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            cancelled: false,
+            output_limit_exceeded: None,
+            duration_ms: 1,
+        };
+
+        assert_eq!(ChildFaultKind::Timeout.as_str(), "timeout");
+        assert_eq!(ChildFaultKind::Abort.as_str(), "abort");
+        assert_eq!(ChildFaultKind::Oom.as_str(), "oom");
+
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                timed_out: true,
+                ..base()
+            }),
+            Some(ChildFaultKind::Timeout)
+        );
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                output_limit_exceeded: Some("stdout"),
+                ..base()
+            }),
+            Some(ChildFaultKind::Timeout)
+        );
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                cancelled: true,
+                ..base()
+            }),
+            None
+        );
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                exit_code: Some(0),
+                ..base()
+            }),
+            None
+        );
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                exit_code: Some(101),
+                stderr: b"thread 't' panicked at assertion failed\n".to_vec(),
+                ..base()
+            }),
+            None
+        );
+
+        // OOM paths: Unix SIGKILL, Windows STATUS_NO_MEMORY, and Rust allocator stderr markers.
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                exit_signal: Some(9),
+                ..base()
+            }),
+            Some(ChildFaultKind::Oom)
+        );
+        assert_eq!(
+            classify_child_fault(&IsolatedCommandOutput {
+                exit_code: Some(WINDOWS_STATUS_NO_MEMORY),
+                ..base()
+            }),
+            Some(ChildFaultKind::Oom)
+        );
+        for marker in [
+            &b"memory allocation of 999999999999 bytes failed\n"[..],
+            &b"thread 't' panicked at 'capacity overflow'\n"[..],
+            &b"fatal error: out of memory\n"[..],
+            &b"fatal runtime error: allocation failed\n"[..],
+        ] {
+            assert_eq!(
+                classify_child_fault(&IsolatedCommandOutput {
+                    exit_code: Some(101),
+                    exit_signal: Some(6),
+                    stderr: marker.to_vec(),
+                    ..base()
+                }),
+                Some(ChildFaultKind::Oom)
+            );
+        }
+
+        // Abort paths: non-SIGKILL Unix signals and Windows fatal NTSTATUS / CRT abort exit codes.
+        for sig in [4, 5, 6, 7, 8, 10, 11] {
+            assert_eq!(
+                classify_child_fault(&IsolatedCommandOutput {
+                    exit_signal: Some(sig),
+                    ..base()
+                }),
+                Some(ChildFaultKind::Abort)
+            );
+        }
+        for code in [
+            WINDOWS_STATUS_STACK_BUFFER_OVERRUN,
+            WINDOWS_STATUS_FATAL_APP_EXIT,
+            WINDOWS_STATUS_ACCESS_VIOLATION,
+            WINDOWS_STATUS_ILLEGAL_INSTRUCTION,
+            WINDOWS_STATUS_STACK_OVERFLOW,
+            WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO,
+            WINDOWS_CRT_ABORT_EXIT_CODE,
+        ] {
+            assert_eq!(
+                classify_child_fault(&IsolatedCommandOutput {
+                    exit_code: Some(code),
+                    ..base()
+                }),
+                Some(ChildFaultKind::Abort)
+            );
+        }
     }
 }

@@ -18,7 +18,7 @@
 
 [2026-12-03-baseline-verification-and-reach-mapping] Baseline verification and reach mapping — fail-closed baseline checks, opt-in single-retry flake exclusion, per-test timing baselines, and cross-crate reach graph
 [2026-12-03-isolated-mutant-execution-engine] Isolated mutant execution engine — process-per-mutant scheduling, reach-filtered fastest-first runs, native no-coverage verdicts, and correlated worker heartbeats
-Baseline-relative timeouts and fault containment — per-test timeout scaling, interrupt cancellation teardown, and abort, memory-exhaustion, or hang reaping  CARRY: Forward caller CancellationToken promptly into worker local_cancel (or check both tokens inside process::run_isolated_command / execute_mutant_core) so SIGINT/SIGTERM reaps in-flight mutant child processes immediately instead of waiting up to the 15 s heartbeat tick (deferred from 2026-12-03-isolated-mutant-execution-engine).
+[2026-12-04-baseline-relative-timeouts-and-fault-contain] Baseline-relative timeouts and fault containment — per-test timeout scaling, interrupt cancellation teardown, and abort, memory-exhaustion, or hang reaping
 
 ### Epoch 4 — Cache, Sharding & Audit Reporting
 

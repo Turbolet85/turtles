@@ -21,6 +21,13 @@ use turtles_rewrite::{
 
 const DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS: u64 = 600;
 
+fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(ExecError::Cancelled.into());
+    }
+    Ok(())
+}
+
 /// Options controlling the Epoch-2 single-build preparation and pruning pipeline.
 #[derive(Debug, Clone)]
 pub struct PipelineOptions {
@@ -64,6 +71,7 @@ pub fn prepare_and_prune_workspace(
     scratch_metrics: Option<&ScratchMetrics>,
     prune_metrics: Option<&PruneMetrics>,
 ) -> anyhow::Result<PrunedWorkspaceBuild> {
+    check_cancelled(cancel)?;
     let workspace = discover_workspace(
         workspace_root,
         &DiscoverOptions {
@@ -71,6 +79,7 @@ pub fn prepare_and_prune_workspace(
         },
     )?;
 
+    check_cancelled(cancel)?;
     let scratch = prepare_scratch(
         &workspace,
         &ScratchOptions {
@@ -80,6 +89,7 @@ pub fn prepare_and_prune_workspace(
         scratch_metrics,
     )?;
 
+    check_cancelled(cancel)?;
     let mut targets: Vec<RewriteTargetRoot> = Vec::new();
     for member in &workspace.members {
         for target in &member.targets {
@@ -97,8 +107,10 @@ pub fn prepare_and_prune_workspace(
         rewrite_metrics,
     )?;
 
+    check_cancelled(cancel)?;
     let injected_runtime = scratch.inject_runtime(&workspace, rewrite.max_mutant_id)?;
 
+    check_cancelled(cancel)?;
     let active_ids: Vec<MutantId> = rewrite.sites.iter().map(|s| s.id).collect();
     let prune_cfg = PruneConfig {
         max_prune_iterations: resolved.max_prune_iterations,
@@ -142,6 +154,7 @@ pub fn verify_baseline_and_build_reach_graph(
     resolved: &ResolvedRunConfig,
     cancel: &CancellationToken,
 ) -> anyhow::Result<VerifiedWorkspaceBaseline> {
+    check_cancelled(cancel)?;
     let config = BaselineRunConfig::from_run_config(resolved);
     let clock = SystemClock::new();
     let result = run_baseline_with_targets(
@@ -177,6 +190,7 @@ pub fn execute_workspace_mutants(
     cancel: &CancellationToken,
     exec_metrics: Option<&ExecMetrics>,
 ) -> anyhow::Result<ExecutedWorkspaceMutants> {
+    check_cancelled(cancel)?;
     let sites_by_id: BTreeMap<MutantId, &MutantSite> = verified
         .build
         .rewrite

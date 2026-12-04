@@ -2,6 +2,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod pipeline;
+pub mod signal;
 pub mod telemetry;
 
 use std::ffi::OsString;
@@ -26,6 +27,7 @@ use turtles_model::{
 use turtles_report::{ReportError, read_report_json};
 use turtles_rewrite::{RewriteError, RewriteMetrics};
 
+pub use signal::SignalCancellationGuard;
 pub use telemetry::{
     DIAGNOSTICS_FILENAME, DeploymentEnvironment, ScopedTelemetryGuard, TelemetryConfig,
     TelemetryGuard, TelemetryInstruments, init_stage1_global, init_stage1_scoped,
@@ -281,6 +283,21 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let cancel = CancellationToken::new();
+    run_from_args_with_cancel(args, workspace_root, stdout, stderr, &cancel)
+}
+
+pub fn run_from_args_with_cancel<I, T>(
+    args: I,
+    workspace_root: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    cancel: &CancellationToken,
+) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
     run_from_args_with_mode(
         args,
         workspace_root,
@@ -288,6 +305,7 @@ where
         stderr,
         TelemetryInitMode::Scoped,
         false,
+        cancel,
     )
 }
 
@@ -298,6 +316,7 @@ fn run_from_args_with_mode<I, T>(
     stderr: &mut dyn Write,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
+    cancel: &CancellationToken,
 ) -> ExitCode
 where
     I: IntoIterator<Item = T>,
@@ -321,7 +340,13 @@ where
         }
     };
 
-    match execute_command(cli, workspace_root, telemetry_mode, enable_stderr_telemetry) {
+    match execute_command(
+        cli,
+        workspace_root,
+        telemetry_mode,
+        enable_stderr_telemetry,
+        cancel,
+    ) {
         Ok(code) => code,
         Err(err) => {
             let line = format_sanitized_error(&err, Some(workspace_root));
@@ -340,6 +365,8 @@ fn current_workspace_root() -> PathBuf {
 
 pub fn run_from_env() -> ExitCode {
     install_sanitizing_panic_hook();
+    let cancel = CancellationToken::new();
+    let _signal_guard = SignalCancellationGuard::install(cancel.clone());
     let workspace_root = current_workspace_root();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -350,11 +377,14 @@ pub fn run_from_env() -> ExitCode {
         &mut stderr,
         TelemetryInitMode::Global,
         true,
+        &cancel,
     )
 }
 
 pub fn run_cargo_subcommand_from_env() -> ExitCode {
     install_sanitizing_panic_hook();
+    let cancel = CancellationToken::new();
+    let _signal_guard = SignalCancellationGuard::install(cancel.clone());
     let args = strip_cargo_subcommand_arg(std::env::args_os().collect());
     let workspace_root = current_workspace_root();
     let mut stdout = io::stdout().lock();
@@ -366,6 +396,7 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
         &mut stderr,
         TelemetryInitMode::Global,
         true,
+        &cancel,
     )
 }
 
@@ -374,6 +405,7 @@ fn execute_command(
     workspace_root: &Path,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<ExitCode> {
     let Cli {
         verbosity,
@@ -389,6 +421,7 @@ fn execute_command(
             deployment_env,
             telemetry_mode,
             enable_stderr_telemetry,
+            cancel,
         ),
         Command::Equivalent(args) => execute_equivalent(
             args,
@@ -433,6 +466,7 @@ fn execute_run(
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
+    cancel: &CancellationToken,
 ) -> anyhow::Result<ExitCode> {
     let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
     let overrides = CliConfigOverrides {
@@ -481,18 +515,17 @@ fn execute_run(
             "stage1 telemetry initialized"
         );
 
-        let cancel = CancellationToken::new();
         let rewrite_metrics = RewriteMetrics::new(&guard.meter("turtles-rewrite"));
         let exec_meter = guard.meter("turtles-exec");
         let scratch_metrics = ScratchMetrics::new(&exec_meter);
         let prune_metrics = PruneMetrics::new(&exec_meter);
         let exec_metrics = ExecMetrics::new(&exec_meter);
 
-        match pipeline::prepare_and_prune_workspace(
+        let run_result = match pipeline::prepare_and_prune_workspace(
             workspace_root,
             &resolved,
             &pipeline::PipelineOptions::default(),
-            &cancel,
+            cancel,
             Some(&rewrite_metrics),
             Some(&scratch_metrics),
             Some(&prune_metrics),
@@ -505,7 +538,7 @@ fn execute_run(
                     count = pruned.prune.compiled_test_binaries.len() as u64,
                     "single-build pruning converged"
                 );
-                match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, &cancel) {
+                match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, cancel) {
                     Ok(verified) => {
                         tracing::info!(
                             command = "run",
@@ -520,7 +553,7 @@ fn execute_run(
                             verified,
                             &resolved,
                             &run_id,
-                            &cancel,
+                            cancel,
                             Some(&exec_metrics),
                         ) {
                             Ok(executed) => {
@@ -543,7 +576,26 @@ fn execute_run(
                 }
             }
             Err(err) => Err(err),
+        };
+
+        if run_result
+            .as_ref()
+            .err()
+            .and_then(|err| err.downcast_ref::<ExecError>())
+            .is_some_and(|err| matches!(err, ExecError::Cancelled))
+        {
+            exec_metrics.set_active_workers(0);
+            tracing::info!(
+                command = "run",
+                stage = "cancelled",
+                run_id = %run_id,
+                exit_code = 1_i64,
+                reason = "execution cancelled",
+                "mutation run cancelled; scratch workspace cleaned up"
+            );
         }
+
+        run_result
     };
 
     guard.shutdown();
