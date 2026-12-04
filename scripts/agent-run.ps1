@@ -190,11 +190,17 @@ function Test-RuntimeZeroDeps {
     $meta = $metaJson | ConvertFrom-Json
     $pkg = $meta.packages | Where-Object { $_.name -eq 'turtles-runtime' } | Select-Object -First 1
     $dur = (Get-NowMs) - $t0
-    if ($pkg -and @($pkg.dependencies).Count -eq 0) {
-        Emit-Event -LogFile $LogFile -Level 'info' -EventType 'gate_check' -RunId $RunId -CommandName 'turtles_runtime_zero_deps' -Suite $Suite -ExitCode 0 -DurationMs $dur -Message 'turtles-runtime has zero third-party dependencies'
-        return $true
+    if ($pkg) {
+        $deps = @($pkg.dependencies)
+        $disallowed = @($deps | Where-Object {
+            $_.kind -ne 'dev' -or $_.name -ne 'loom' -or $_.target -ne 'cfg(loom)'
+        })
+        if ($deps.Count -le 1 -and $disallowed.Count -eq 0) {
+            Emit-Event -LogFile $LogFile -Level 'info' -EventType 'gate_check' -RunId $RunId -CommandName 'turtles_runtime_zero_deps' -Suite $Suite -ExitCode 0 -DurationMs $dur -Message 'turtles-runtime has zero normal/build dependencies (only cfg(loom) dev-dep allowed)'
+            return $true
+        }
     }
-    Emit-Event -LogFile $LogFile -Level 'error' -EventType 'gate_check' -RunId $RunId -CommandName 'turtles_runtime_zero_deps' -Suite $Suite -ExitCode 1 -DurationMs $dur -Message 'turtles-runtime must have zero third-party dependencies'
+    Emit-Event -LogFile $LogFile -Level 'error' -EventType 'gate_check' -RunId $RunId -CommandName 'turtles_runtime_zero_deps' -Suite $Suite -ExitCode 1 -DurationMs $dur -Message 'turtles-runtime must have zero normal/build dependencies (only cfg(loom) dev-dep loom allowed)'
     return $false
 }
 
@@ -520,7 +526,7 @@ function Invoke-Run {
     if ($doPerf) {
         $ranTestPass = $true
         $expr = if ($filterExpr) { "(binary(/^perf_/)) & ($filterExpr)" } else { 'binary(/^perf_/)' }
-        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'perf' -FilterExpr $expr -ExtraArgs @('--workspace')
+        $res = Invoke-NextestPass -LogFile $logFile -RunId $runId -Pass 'perf' -FilterExpr $expr -ExtraArgs @('--release', '--workspace')
         $totalTests += $res.Count
         if ($res.ExitCode -ne 0) { $rc = 1; $lastError = 'perf pass failed' }
     }

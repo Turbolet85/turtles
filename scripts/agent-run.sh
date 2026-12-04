@@ -203,15 +203,21 @@ check_runtime_zero_deps() {
   local t0
   t0="$(now_ms)"
 
-  if cargo metadata --no-deps --format-version 1 | jq -e '.packages[] | select(.name == "turtles-runtime") | (.dependencies | length) == 0' >/dev/null; then
+  if cargo metadata --no-deps --format-version 1 | jq -e '
+    .packages[]
+    | select(.name == "turtles-runtime")
+    | (.dependencies | all(.kind == "dev" and .name == "loom" and .target == "cfg(loom)"))
+      and ((.dependencies | map(select(.kind == null or .kind == "build")) | length) == 0)
+      and ((.dependencies | length) <= 1)
+  ' >/dev/null; then
     local dur=$(( $(now_ms) - t0 ))
     emit_event "${log_file}" "info" "gate_check" "${run_id}" "turtles_runtime_zero_deps" "${suite}" 0 "${dur}" \
-      "turtles-runtime has zero third-party dependencies"
+      "turtles-runtime has zero normal/build dependencies (only cfg(loom) dev-dep allowed)"
     return 0
   else
     local dur=$(( $(now_ms) - t0 ))
     emit_event "${log_file}" "error" "gate_check" "${run_id}" "turtles_runtime_zero_deps" "${suite}" 1 "${dur}" \
-      "turtles-runtime must have zero third-party dependencies"
+      "turtles-runtime must have zero normal/build dependencies (only cfg(loom) dev-dep loom allowed)"
     return 1
   fi
 }
@@ -590,7 +596,7 @@ cmd_run() {
     ran_test_pass=1
     local expr='binary(/^perf_/)'
     [ -n "${filter_expr}" ] && expr="(${expr}) & (${filter_expr})"
-    if ! run_nextest_pass "${log_file}" "${run_id}" "perf" "${expr}" --workspace; then
+    if ! run_nextest_pass "${log_file}" "${run_id}" "perf" "${expr}" --release --workspace; then
       rc=1
       last_error="perf pass failed"
     fi

@@ -3,7 +3,7 @@
 ## Workspace Commands
 - **Build:** `cargo build --workspace`
 - **Test (all):** `cargo test --workspace` / `cargo nextest run --workspace`
-- **Runtime standalone:** `cargo test -p turtles-runtime` (and `RUSTFLAGS="--cfg loom" cargo test -p turtles-runtime`)
+- **Runtime standalone:** `cargo test -p turtles-runtime` (and `RUSTFLAGS="--cfg loom" cargo test -p turtles-runtime --lib loom_reach_bitset`)
 - **Opt-in features:** `cargo test -p turtles-model --features schema`; `cargo test -p turtles-exec --features chaos-failpoints` (opt-in only, excluded from default/CLI/release builds)
 - **Format:** `cargo fmt --all` (`--check` in CI)
 - **Lint:** `cargo clippy --workspace --all-targets -- -D warnings`
@@ -11,7 +11,7 @@
 
 ## Agent Harness (`scripts/agent-run.sh` / `scripts/agent-run.ps1`)
 - `scripts/agent-run.sh boot` — initialize `${TURTLES_HARNESS_STATE_DIR:-target/agent-harness}` (`0700`) and verify toolchain/runtime freshness
-- `scripts/agent-run.sh run --static-gates|--unit|--integration|--schema|--security|--chaos|--e2e|--perf` — run scoped gate tiers (`--schema` runs `schema_model` + `schema_report`; `--chaos` passes `--features turtles-exec/chaos-failpoints`) with atomic `status.json` and NDJSON logs
+- `scripts/agent-run.sh run --static-gates|--unit|--integration|--schema|--security|--chaos|--e2e|--perf` — run scoped gate tiers (`--schema` runs `schema_model` + `schema_report`; `--chaos` passes `--features turtles-exec/chaos-failpoints`; `--perf` runs `perf_*` under `--release`) with atomic `status.json` and NDJSON logs
 - `scripts/agent-run.sh status` — print machine-readable harness status
 - `scripts/agent-run.sh logs` — inspect run NDJSON logs
 - `scripts/agent-run.sh cleanup` — clean harness state and temp directories

@@ -25,7 +25,7 @@ use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_MAX_DIAGNOSTIC_BYTES,
     DEFAULT_OUTPUT_DIR, EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher,
     OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport,
-    ShardSpec, TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
+    ShardSpec, TimeoutMultiplier, TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
     sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
     validate_no_symlink_components,
 };
@@ -675,6 +675,37 @@ fn render_stdout_if_requested(
     Ok(())
 }
 
+fn is_warm_cache_hit_run(artifacts: &pipeline::ShardedRunArtifacts) -> bool {
+    artifacts.cache_hits > 0
+        && !artifacts.outcomes.iter().any(|o| {
+            !o.cached
+                && matches!(
+                    o.verdict,
+                    Verdict::Caught | Verdict::Missed | Verdict::NoCoverage
+                )
+        })
+}
+
+fn rejected_schema_artifact(err: &anyhow::Error) -> Option<&'static str> {
+    if let Some(report_err) = err.downcast_ref::<ReportError>() {
+        return match report_err {
+            ReportError::SchemaValidation { artifact, .. }
+            | ReportError::DepthLimitExceeded { artifact, .. } => Some(*artifact),
+            ReportError::Config(_) => Some("config"),
+            ReportError::Schema(_) => Some("schema"),
+            _ => None,
+        };
+    }
+    if let Some(model_err) = err.downcast_ref::<TurtlesError>() {
+        return match model_err {
+            TurtlesError::Config(_) => Some("config"),
+            TurtlesError::Schema(_) => Some("schema"),
+            _ => None,
+        };
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_run(
     args: RunArgs,
@@ -687,6 +718,7 @@ fn execute_run(
     enable_stderr_telemetry: bool,
     cancel: &CancellationToken,
 ) -> anyhow::Result<ExitCode> {
+    let run_started = Instant::now();
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled.into());
     }
@@ -946,6 +978,11 @@ fn execute_run(
                                 &artifacts.outcomes,
                                 stdout,
                             )?;
+                            if is_warm_cache_hit_run(&artifacts) {
+                                guard.instruments().record_warm_run_duration_ms(
+                                    run_started.elapsed().as_secs_f64() * 1000.0,
+                                );
+                            }
                             let scope_shard = resolved.shard.map(|s| s.to_string());
                             tracing::info!(
                                 command = "run",
@@ -971,21 +1008,24 @@ fn execute_run(
             },
         };
 
-        if run_result
-            .as_ref()
-            .err()
-            .and_then(|err| err.downcast_ref::<ExecError>())
-            .is_some_and(|err| matches!(err, ExecError::Cancelled))
-        {
-            exec_metrics.set_active_workers(0);
-            tracing::info!(
-                command = "run",
-                stage = "cancelled",
-                run_id = %run_id,
-                exit_code = 1_i64,
-                reason = "execution cancelled",
-                "mutation run cancelled; scratch workspace cleaned up"
-            );
+        if let Err(ref err) = run_result {
+            if let Some(artifact) = rejected_schema_artifact(err) {
+                guard.instruments().note_config_schema_rejected(artifact);
+            }
+            if err
+                .downcast_ref::<ExecError>()
+                .is_some_and(|e| matches!(e, ExecError::Cancelled))
+            {
+                exec_metrics.set_active_workers(0);
+                tracing::info!(
+                    command = "run",
+                    stage = "cancelled",
+                    run_id = %run_id,
+                    exit_code = 1_i64,
+                    reason = "execution cancelled",
+                    "mutation run cancelled; scratch workspace cleaned up"
+                );
+            }
         }
 
         run_result
@@ -2097,6 +2137,156 @@ mod tests {
             detected
                 .reasons
                 .contains(&turtles_model::ScoreSeriesBreakReason::SchemaVersionChanged)
+        );
+    }
+
+    #[test]
+    fn warm_cache_predicate_and_schema_rejection_classifier_cover_all_arms() {
+        let make_outcome = |verdict: Verdict, cached: bool| OutcomeRecord {
+            schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
+            mutant_id: Some(MutantId::try_from(1).unwrap()),
+            fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
+            cache_key: None,
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(2),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            verdict,
+            duration_ms: 1,
+            killing_test: None,
+            reaching_tests: Vec::new(),
+            cached,
+            status_reason: None,
+        };
+        let empty_report = RunReport {
+            schema_version: turtles_model::REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::now_utc(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::Success,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 1,
+                failed_tests: Vec::new(),
+                excluded_flaky_tests: Vec::new(),
+                duration_ms: 1,
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
+                packages: vec!["demo".to_owned()],
+                diff_scoped: false,
+            },
+            verdicts: VerdictSummary::default(),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: Vec::new(),
+        };
+
+        // Cold run (cache_hits == 0) is not a warm run.
+        let cold = super::pipeline::ShardedRunArtifacts {
+            report: empty_report.clone(),
+            outcomes: vec![make_outcome(Verdict::Caught, false)],
+            cache_hits: 0,
+            duration_ms: 10,
+            total_viable: 1,
+            selected_viable: 1,
+        };
+        assert!(!super::is_warm_cache_hit_run(&cold));
+
+        // Partial warm run with a cache-eligible miss is not a 100%-hit warm run.
+        let partial = super::pipeline::ShardedRunArtifacts {
+            report: empty_report.clone(),
+            outcomes: vec![
+                make_outcome(Verdict::Caught, true),
+                make_outcome(Verdict::Missed, false),
+            ],
+            cache_hits: 1,
+            duration_ms: 10,
+            total_viable: 2,
+            selected_viable: 2,
+        };
+        assert!(!super::is_warm_cache_hit_run(&partial));
+
+        // 100%-hit warm run (including transient timeout / unviable / equivalent) qualifies.
+        let warm = super::pipeline::ShardedRunArtifacts {
+            report: empty_report,
+            outcomes: vec![
+                make_outcome(Verdict::Caught, true),
+                make_outcome(Verdict::NoCoverage, true),
+                make_outcome(Verdict::Timeout, false),
+                make_outcome(Verdict::Unviable, false),
+                make_outcome(Verdict::Equivalent, false),
+            ],
+            cache_hits: 2,
+            duration_ms: 5,
+            total_viable: 3,
+            selected_viable: 3,
+        };
+        assert!(super::is_warm_cache_hit_run(&warm));
+
+        // rejected_schema_artifact covers every ReportError / TurtlesError / other arm.
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ReportError::SchemaValidation {
+                artifact: "score-series.json",
+                detail: "bad".to_owned(),
+            })),
+            Some("score-series.json")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ReportError::DepthLimitExceeded {
+                artifact: "report.json",
+                max_depth: 128,
+            })),
+            Some("report.json")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ReportError::Config(
+                ConfigError::InvalidUtf8
+            ))),
+            Some("config")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ReportError::Schema(
+                turtles_model::SchemaError::InvalidUtf8
+            ))),
+            Some("schema")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ReportError::Io {
+                detail: "io".to_owned(),
+            })),
+            None
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(TurtlesError::Config(
+                ConfigError::InvalidUtf8
+            ))),
+            Some("config")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(TurtlesError::Schema(
+                turtles_model::SchemaError::InvalidUtf8
+            ))),
+            Some("schema")
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(TurtlesError::MissedMutants {
+                missed: 1,
+                no_coverage: 0,
+            })),
+            None
+        );
+        assert_eq!(
+            super::rejected_schema_artifact(&anyhow::Error::new(ExecError::Cancelled)),
+            None
         );
     }
 }

@@ -73,7 +73,7 @@ impl ScratchMetrics {
             .add(1, &[KeyValue::new("os.type", os_type_label())]);
     }
 
-    fn record_disk_ratio(&self, ratio: f64) {
+    pub fn record_disk_ratio(&self, ratio: f64) {
         self.disk_ratio
             .record(ratio, &[KeyValue::new("os.type", os_type_label())]);
     }
@@ -138,6 +138,18 @@ impl ScratchWorkspace {
 
     pub fn stats(&self) -> &ScratchStats {
         &self.stats
+    }
+
+    /// Recursively measures total regular-file bytes across the entire confined scratch tree
+    /// without following symlinks or reparse points.
+    pub fn measure_tree_bytes(&self) -> Result<u64, ExecError> {
+        measure_confined_tree_bytes(self.scratch_root(), DEFAULT_MAX_DIR_DEPTH)
+    }
+
+    /// Recursively measures total regular-file bytes inside `<scratch>/target` without
+    /// following symlinks or reparse points.
+    pub fn measure_target_bytes(&self) -> Result<u64, ExecError> {
+        measure_confined_tree_bytes(&self.cargo_target_dir(), DEFAULT_MAX_DIR_DEPTH)
     }
 
     /// Materializes `<scratch_root>/__turtles_runtime/` from the compile-time
@@ -291,6 +303,55 @@ impl ScratchWorkspace {
             workspace_exclude_updated,
         })
     }
+}
+
+fn measure_confined_tree_bytes(root: &Path, max_depth: usize) -> Result<u64, ExecError> {
+    let root_meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) => return Err(scratch_io(".", &err)),
+    };
+    if is_symlink_or_reparse(&root_meta) || !root_meta.file_type().is_dir() {
+        return Err(scratch_mirror(
+            "measured scratch root must be a confined directory",
+        ));
+    }
+
+    let mut total: u64 = 0;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => return Err(scratch_io(scrub_host_path(&dir, root), &err)),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => return Err(scratch_io(scrub_host_path(&dir, root), &err)),
+            };
+            let full = entry.path();
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(meta) => meta,
+                Err(err) => return Err(scratch_io(scrub_host_path(&full, root), &err)),
+            };
+            if is_symlink_or_reparse(&meta) {
+                return Err(scratch_mirror(format!(
+                    "symlink or reparse point rejected at '{}'",
+                    scrub_host_path(&full, root)
+                )));
+            }
+            if meta.file_type().is_dir() {
+                if depth >= max_depth {
+                    return Err(scratch_mirror(format!(
+                        "measured scratch directory depth exceeded {max_depth}"
+                    )));
+                }
+                stack.push((full, depth + 1));
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn render_runtime_config(max_mutant_id: u32) -> String {
@@ -942,9 +1003,9 @@ mod tests {
 
     use super::{
         CopyCtx, ScratchMetrics, ScratchOptions, ScratchStats, containment,
-        insert_runtime_dependency, map_manifest_bounded_err, parent_label, prepare_scratch,
-        read_scratch_manifest_toml, reject_confinement, render_runtime_config,
-        resolve_dep_scratch_dir, source_containment, validate_source_root,
+        insert_runtime_dependency, map_manifest_bounded_err, measure_confined_tree_bytes,
+        parent_label, prepare_scratch, read_scratch_manifest_toml, reject_confinement,
+        render_runtime_config, resolve_dep_scratch_dir, source_containment, validate_source_root,
         verify_scratch_root_permissions,
     };
     use crate::{
@@ -1264,5 +1325,84 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn scratch_measure_tree_and_target_bytes_handle_empty_populated_depth_and_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"measure_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+
+        let provider = SdkMeterProvider::builder().build();
+        let meter = provider.meter("scratch-measure-test");
+        let metrics = ScratchMetrics::new(&meter);
+        metrics.record_disk_ratio(0.9);
+
+        let discovered = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+        let scratch = prepare_scratch(&discovered, &ScratchOptions::default(), Some(&metrics))
+            .expect("prepare scratch");
+
+        assert_eq!(scratch.measure_target_bytes().expect("empty target dir"), 0);
+        let initial_tree = scratch.measure_tree_bytes().expect("initial tree bytes");
+        assert!(initial_tree >= scratch.stats().scratch_bytes);
+
+        let nested = scratch.cargo_target_dir().join("debug/deps");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("artifact_a.bin"), vec![1u8; 128]).unwrap();
+        fs::write(scratch.cargo_target_dir().join("root.bin"), vec![2u8; 64]).unwrap();
+
+        assert_eq!(
+            scratch.measure_target_bytes().expect("populated target"),
+            192
+        );
+        assert_eq!(
+            scratch.measure_tree_bytes().expect("populated tree"),
+            initial_tree + 192
+        );
+
+        // Error branches: missing root, regular file root, depth limit exceeded
+        assert!(matches!(
+            measure_confined_tree_bytes(&base.path().join("does-not-exist"), 8),
+            Err(ExecError::ScratchIo {
+                kind: io::ErrorKind::NotFound,
+                ..
+            })
+        ));
+        let plain_file = base.path().join("plain.txt");
+        fs::write(&plain_file, b"abc").unwrap();
+        assert!(matches!(
+            measure_confined_tree_bytes(&plain_file, 8),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(matches!(
+            measure_confined_tree_bytes(&scratch.cargo_target_dir(), 1),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let root_link = base.path().join("target-link");
+            symlink(scratch.cargo_target_dir(), &root_link).unwrap();
+            assert!(matches!(
+                measure_confined_tree_bytes(&root_link, 8),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+
+            let child_link = scratch.cargo_target_dir().join("escaped.bin");
+            symlink(&plain_file, &child_link).unwrap();
+            assert!(matches!(
+                scratch.measure_target_bytes(),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(&child_link).unwrap();
+        }
     }
 }

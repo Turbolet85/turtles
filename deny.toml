@@ -28,7 +28,7 @@ multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
 deny = [
-    { crate = "cc", wrappers = ["blake3"], reason = "pure-Rust workspace forbids C/C++ build-script toolchains outside blake3's unconditional build-dep" },
+    { crate = "cc", wrappers = ["blake3", "generator"], reason = "pure-Rust workspace forbids C/C++ build-script toolchains outside blake3's unconditional build-dep and dev-only cfg(loom) generator" },
     { crate = "bindgen", reason = "pure-Rust workspace forbids C/C++ FFI bindings" },
     { crate = "openssl-sys", reason = "pure-Rust workspace forbids C/C++ -sys TLS crates" },
     { crate = "libsqlite3-sys", reason = "pure-Rust workspace forbids C/C++ -sys database crates" },

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
-use opentelemetry::metrics::{Counter, MeterProvider as _};
+use opentelemetry::metrics::{Counter, Histogram, MeterProvider as _};
 use opentelemetry::trace::{Status, TraceContextExt, TracerProvider as _};
 use opentelemetry::{Array, Context, KeyValue, StringValue, Value};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -247,6 +247,9 @@ pub struct TelemetryInstruments {
     pub panics_total: Counter<u64>,
     pub cli_input_rejected_total: Counter<u64>,
     pub cli_invocations_total: Counter<u64>,
+    pub config_schema_rejected_total: Counter<u64>,
+    pub run_warm_duration_ms: Histogram<f64>,
+    pub build_overhead_ratio: Histogram<f64>,
 }
 
 impl TelemetryInstruments {
@@ -264,12 +267,49 @@ impl TelemetryInstruments {
             .u64_counter("cli.invocations_total")
             .with_description("Total CLI invocations that entered Stage-1 telemetry")
             .build();
+        let config_schema_rejected_total = meter
+            .u64_counter("config.schema.rejected_total")
+            .with_description("Total config or ledger artifacts rejected for schema violations")
+            .build();
+        let run_warm_duration_ms = meter
+            .f64_histogram("turtles.run.warm.duration_ms")
+            .with_description("Wall-clock duration of 100%-hit warm-cache turtles runs")
+            .with_unit("ms")
+            .with_boundaries(vec![
+                100.0, 250.0, 500.0, 1000.0, 1500.0, 2000.0, 2500.0, 3500.0, 5000.0,
+            ])
+            .build();
+        let build_overhead_ratio = meter
+            .f64_histogram("turtles.build.overhead_ratio")
+            .with_description(
+                "Ratio of instrumented single-build duration to plain cargo test --no-run",
+            )
+            .with_boundaries(vec![0.5, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0])
+            .build();
 
         Self {
             panics_total,
             cli_input_rejected_total,
             cli_invocations_total,
+            config_schema_rejected_total,
+            run_warm_duration_ms,
+            build_overhead_ratio,
         }
+    }
+
+    pub fn note_config_schema_rejected(&self, artifact: &'static str) {
+        self.config_schema_rejected_total
+            .add(1, &[KeyValue::new("artifact", artifact)]);
+    }
+
+    pub fn record_warm_run_duration_ms(&self, duration_ms: f64) {
+        self.run_warm_duration_ms
+            .record(duration_ms, &[KeyValue::new("os.type", os_type_label())]);
+    }
+
+    pub fn record_build_overhead_ratio(&self, ratio: f64) {
+        self.build_overhead_ratio
+            .record(ratio, &[KeyValue::new("os.type", os_type_label())]);
     }
 }
 
@@ -957,7 +997,9 @@ fn install_stage1_panic_hook(
 ) {
     std::panic::set_hook(Box::new(move |info: &PanicHookInfo<'_>| {
         tracing_panic::panic_hook(info);
-        instruments.panics_total.add(1, &[]);
+        instruments
+            .panics_total
+            .add(1, &[KeyValue::new("os.type", os_type_label())]);
 
         let active = match state.lock() {
             Ok(mut guard) => guard.take(),
@@ -1465,5 +1507,39 @@ mod tests {
         assert!(field_rec["fields"].get("disallowed_i64").is_none());
         assert!(field_rec["fields"].get("disallowed_u64").is_none());
         assert!(field_rec["fields"].get("disallowed_bool").is_none());
+    }
+
+    #[test]
+    fn telemetry_instruments_record_schema_rejection_warm_run_and_build_overhead_metrics() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg = TelemetryConfig {
+            workspace_root: workspace.path().to_path_buf(),
+            output_dir: WorkspaceRelPath::try_from("target/turtles/instruments").unwrap(),
+            deployment_env: DeploymentEnvironment::Local,
+            verbosity: Verbosity::<InfoLevel>::new(0, 0),
+            enable_stderr: false,
+        };
+        let scoped = init_stage1_scoped(&cfg).expect("init stage1 scoped");
+        let diag_path = scoped.diagnostics_path().to_path_buf();
+
+        scoped
+            .instruments()
+            .note_config_schema_rejected("score-series.json");
+        scoped.instruments().record_warm_run_duration_ms(420.5);
+        scoped.instruments().record_build_overhead_ratio(1.35);
+
+        scoped.shutdown();
+
+        let records = parse_jsonl(&diag_path);
+        let metrics_rec = records
+            .iter()
+            .find(|r| r.get("resourceMetrics").is_some())
+            .expect("OTLP resourceMetrics record");
+        let metrics_text = metrics_rec.to_string();
+        assert!(metrics_text.contains("config.schema.rejected_total"));
+        assert!(metrics_text.contains("score-series.json"));
+        assert!(metrics_text.contains("turtles.run.warm.duration_ms"));
+        assert!(metrics_text.contains("turtles.build.overhead_ratio"));
+        assert!(metrics_text.contains(os_type_label()));
     }
 }

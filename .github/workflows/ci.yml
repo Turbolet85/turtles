@@ -131,7 +131,7 @@ jobs:
             export PATH="${TOOLS_DIR}:${PATH}"
           fi
           bash scripts/agent-run.sh boot
-          bash scripts/agent-run.sh run --unit --integration --security --schema --chaos
+          bash scripts/agent-run.sh run --unit --integration --e2e --security --schema --chaos
           bash scripts/agent-run.sh cleanup
 
       - name: Run PowerShell verification harness (Windows)
@@ -141,7 +141,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 boot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 run --unit --integration --security --schema --chaos
+          pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 run --unit --integration --e2e --security --schema --chaos
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -NonInteractive -File scripts/agent-run.ps1 cleanup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -244,5 +244,57 @@ jobs:
           path: |
             target/lcov.info
             target/coverage.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  perf-and-loom:
+    name: Perf SLOs & Loom Model Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Run blocking release performance SLOs and loom ReachBitset checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+          export PATH="${TOOLS_DIR}:${PATH}"
+
+          bash scripts/agent-run.sh run --perf
+          RUSTFLAGS="--cfg loom" cargo nextest run -p turtles-runtime --lib -E 'test(loom_reach_bitset)' --locked
+          bash scripts/agent-run.sh cleanup
+
+      - name: Upload perf and loom artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-and-loom-artifacts
+          path: |
+            target/agent-harness/
+            target/turtles/
           retention-days: 30
           if-no-files-found: ignore

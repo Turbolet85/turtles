@@ -45,7 +45,7 @@ fn cargo_metadata_enforces_exact_6_crate_acyclic_dag_and_publish_settings() {
 
     let mut actual_crates = BTreeSet::new();
     let mut workspace_deps_by_crate: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut all_deps_by_crate: BTreeMap<String, usize> = BTreeMap::new();
+    let mut runtime_deps: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut publish_by_crate: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
 
     for pkg in packages {
@@ -53,7 +53,15 @@ fn cargo_metadata_enforces_exact_6_crate_acyclic_dag_and_publish_settings() {
         actual_crates.insert(name.clone());
 
         let deps = pkg["dependencies"].as_array().expect("dependencies array");
-        all_deps_by_crate.insert(name.clone(), deps.len());
+        if name == "turtles-runtime" {
+            for dep in deps {
+                runtime_deps.push((
+                    dep["name"].as_str().expect("dep name").to_owned(),
+                    dep["kind"].as_str().map(str::to_owned),
+                    dep["target"].as_str().map(str::to_owned),
+                ));
+            }
+        }
 
         let mut ws_deps = BTreeSet::new();
         for dep in deps {
@@ -75,8 +83,17 @@ fn cargo_metadata_enforces_exact_6_crate_acyclic_dag_and_publish_settings() {
     let actual_refs: BTreeSet<&str> = actual_crates.iter().map(String::as_str).collect();
     assert_eq!(actual_refs, expected_crates);
 
-    // turtles-runtime: strictly zero dependencies and never depended on by any workspace crate.
-    assert_eq!(all_deps_by_crate["turtles-runtime"], 0);
+    // turtles-runtime: strictly 0 normal/build deps, only loom under cfg(loom) dev-dependencies,
+    // and never depended on by any workspace crate.
+    assert_eq!(
+        runtime_deps,
+        vec![(
+            "loom".to_owned(),
+            Some("dev".to_owned()),
+            Some("cfg(loom)".to_owned())
+        )],
+        "turtles-runtime may only declare loom under [target.'cfg(loom)'.dev-dependencies]"
+    );
     for (crate_name, deps) in &workspace_deps_by_crate {
         assert!(
             !deps.contains("turtles-runtime"),
@@ -144,6 +161,10 @@ fn workspace_manifests_and_clippy_toml_enforce_lints_and_disallowed_methods() {
             .iter()
             .any(|cfg| cfg.contains("coverage") && cfg.contains("coverage_nightly")),
         "workspace.lints.rust.unexpected_cfgs must declare cfg(coverage, coverage_nightly)"
+    );
+    assert!(
+        check_cfgs.iter().any(|cfg| cfg.contains("loom")),
+        "workspace.lints.rust.unexpected_cfgs must declare cfg(loom)"
     );
     assert_eq!(
         root_toml["workspace"]["lints"]["clippy"]["disallowed_methods"].as_str(),
@@ -436,6 +457,9 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
         "--fail-under-lines 85",
         "--fail-under-functions 95",
         "branches | (.count > 0 and .percent >= 80)",
+        "--e2e",
+        "--perf",
+        "--cfg loom",
     ] {
         assert!(
             raw.contains(required),
@@ -473,12 +497,12 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
     }
 
     assert!(
-        uses_count >= 16,
-        "expected pinned actions across all 4 CI jobs"
+        uses_count >= 21,
+        "expected pinned actions across all 5 CI jobs, got {uses_count}"
     );
     assert_eq!(
-        checkout_count, 4,
-        "expected 4 actions/checkout steps across the 4 jobs"
+        checkout_count, 5,
+        "expected 5 actions/checkout steps across the 5 jobs"
     );
 }
 
@@ -507,6 +531,7 @@ fn agent_harness_scripts_have_five_verb_parity_and_zero_daemon_markers() {
             "--tail",
             "--report",
             "--outcomes",
+            "--release",
             "latest.jsonl",
         ] {
             assert!(
@@ -717,6 +742,22 @@ fn bundled_runtime_template_matches_runtime_src_and_forbids_literal_cargo_toml()
             .is_some_and(toml::map::Map::is_empty),
         "Cargo.toml.tmpl must declare zero dependencies"
     );
+    assert!(
+        tmpl_doc.get("dev-dependencies").is_none()
+            && tmpl_doc.get("build-dependencies").is_none()
+            && tmpl_doc.get("target").is_none(),
+        "Cargo.toml.tmpl must declare zero dev-dependencies, build-dependencies, or target tables"
+    );
+    let tmpl_check_cfgs: Vec<&str> = tmpl_doc["lints"]["rust"]["unexpected_cfgs"]["check-cfg"]
+        .as_array()
+        .expect("Cargo.toml.tmpl [lints.rust].unexpected_cfgs.check-cfg")
+        .iter()
+        .map(|v| v.as_str().expect("check-cfg string"))
+        .collect();
+    assert!(
+        tmpl_check_cfgs.iter().any(|cfg| cfg.contains("loom")),
+        "Cargo.toml.tmpl must declare cfg(loom) in unexpected_cfgs.check-cfg"
+    );
 
     let runtime_src = collect_tree_bytes(&root.join("crates/turtles-runtime/src"));
     let template_src = collect_tree_bytes(&template_dir.join("src"));
@@ -797,5 +838,71 @@ fn chaos_failpoints_feature_is_opt_in_and_excluded_from_default_and_cli_builds()
             text.contains("turtles-exec/chaos-failpoints"),
             "{rel} must pass --features turtles-exec/chaos-failpoints on the --chaos pass"
         );
+    }
+}
+
+fn non_test_source_prefix(src: &str) -> &str {
+    let mut split_at = src.len();
+    for marker in ["#[cfg(test)]", "#[cfg(all(test,"] {
+        if let Some(pos) = src.find(marker) {
+            split_at = split_at.min(pos);
+        }
+    }
+    &src[..split_at]
+}
+
+#[test]
+fn zero_stdout_and_zero_failpoint_graph_enforced_across_default_builds() {
+    let root = workspace_root();
+
+    let forbidden_normal_deps = [
+        "faultkit",
+        "loom",
+        "generator",
+        "hdrhistogram",
+        "serial_test",
+        "proptest",
+        "mockall",
+    ];
+
+    for pkg in ["turtles-cli", "turtles-exec", "turtles-runtime"] {
+        let output = Command::new("cargo")
+            .current_dir(&root)
+            .args(["tree", "-p", pkg, "-e", "normal", "--locked"])
+            .output()
+            .expect("run cargo tree");
+        assert!(
+            output.status.success(),
+            "cargo tree -p {pkg} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 cargo tree output");
+        for banned in forbidden_normal_deps {
+            assert!(
+                !stdout.contains(banned),
+                "normal dependency graph for {pkg} must never contain {banned}:\n{stdout}"
+            );
+        }
+    }
+
+    for src_dir in ["crates/turtles-runtime/src", "crates/turtles-exec/src"] {
+        let files = collect_tree_bytes(&root.join(src_dir));
+        assert!(
+            !files.is_empty(),
+            "expected Rust source files under {src_dir}"
+        );
+        for (rel, bytes) in files {
+            if !rel.ends_with(".rs") {
+                continue;
+            }
+            let text = String::from_utf8(bytes).expect("UTF-8 Rust source");
+            let prod = non_test_source_prefix(&text);
+            for forbidden in ["println!(", "print!(", "io::stdout(", "std::io::stdout("] {
+                assert!(
+                    !prod.contains(forbidden),
+                    "production source {src_dir}/{rel} must never emit to stdout (found {forbidden})"
+                );
+            }
+        }
     }
 }

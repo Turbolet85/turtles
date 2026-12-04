@@ -8,8 +8,8 @@ paths:
 
 ## 1. Crate DAG & Dependencies
 - Keep the 6-crate workspace strictly acyclic: `turtles-runtime` -> `turtles-model` -> (`turtles-rewrite`, `turtles-exec`, `turtles-report`) -> `turtles-cli`.
-- `turtles-runtime` MUST have zero third-party runtime dependencies (strictly `std`-only; `loom` allowed only under `#[cfg(loom)]` dev-deps).
-- Enforce `#![forbid(unsafe_code)]` (`unsafe_code = "forbid"` in workspace lints); zero C/C++ `-sys` crates, zero async runtimes (`tokio`, `async-std`), and confine `ctrlc` (`build = false`) strictly to `turtles-cli`.
+- `turtles-runtime` keeps 0 normal/build deps and 0-dep `runtime_template/Cargo.toml.tmpl` (`std`-only; `loom` 0.7.3 strictly under `cfg(loom)` dev-deps, `check-cfg=['cfg(loom)']`, `#[cfg(not(loom))] pub const fn ReachBitset::new()`).
+- Enforce `unsafe_code = "forbid"`; 0 C/C++ `-sys` crates (`deny.toml` `cc` wrappers `["blake3","generator"]` for dev-only `cfg(loom)`, 0 normal/release `cc`/`loom`/`generator`/`faultkit` edges), 0 async runtimes, `ctrlc` (`build=false`) in `turtles-cli`.
 - Separate errors cleanly: typed `thiserror` enums in domain crates, `anyhow` boundary wrapping only in `turtles-cli`, zero default backtraces.
 - Gate optional `faultkit` (`dep:faultkit`) strictly on `turtles-exec` behind opt-in `chaos-failpoints` (`default = []`); never enable it in `turtles-cli`, default features, or release profiles.
 

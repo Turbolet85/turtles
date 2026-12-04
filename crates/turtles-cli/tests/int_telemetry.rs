@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -6,6 +7,7 @@ use assert_cmd::Command as AssertCommand;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use predicates::prelude::*;
 use serde_json::Value as JsonValue;
+use turtles_cli::telemetry::os_type_label;
 use turtles_cli::{DeploymentEnvironment, TelemetryConfig, init_stage1_global, init_stage1_scoped};
 use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, REPORT_SCHEMA_VERSION, WorkspaceRelPath};
 use turtles_rewrite::{
@@ -321,6 +323,16 @@ fn telemetry_stage1_quiet_mode_preserves_tracing_panic_and_flushes_subprocess_pa
         metrics_rec.to_string().contains("turtles.panics_total"),
         "expected turtles.panics_total in flushed metrics: {metrics_rec}"
     );
+    assert_eq!(
+        sum_metric_counter(
+            &records,
+            "turtles.panics_total",
+            Some(("os.type", os_type_label())),
+        ),
+        1,
+        "turtles.panics_total must carry os.type={} attribute: {metrics_rec}",
+        os_type_label()
+    );
 }
 
 #[test]
@@ -441,4 +453,521 @@ pub fn safe_add(a: i32, b: i32) -> i32 { a + b }
     assert!(metrics_text.contains("\"operator_removed\""));
     assert!(metrics_text.contains("\"skip_rule_changed\""));
     assert!(metrics_text.contains("\"schema_version_changed\""));
+}
+
+fn dp_has_str_attr(dp: &JsonValue, key: &str, expected: &str) -> bool {
+    dp.get("attributes")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|attrs| {
+            attrs.iter().any(|a| {
+                a.get("key").and_then(JsonValue::as_str) == Some(key)
+                    && a.get("value")
+                        .and_then(|v| v.get("stringValue"))
+                        .and_then(JsonValue::as_str)
+                        == Some(expected)
+            })
+        })
+}
+
+fn sum_metric_counter(records: &[JsonValue], metric_name: &str, attr: Option<(&str, &str)>) -> u64 {
+    let mut total = 0u64;
+    for rec in records {
+        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rm in rms {
+            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for sm in sms {
+                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for metric in metrics {
+                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
+                        continue;
+                    }
+                    let Some(dps) = metric
+                        .get("sum")
+                        .and_then(|s| s.get("dataPoints"))
+                        .and_then(JsonValue::as_array)
+                    else {
+                        continue;
+                    };
+                    for dp in dps {
+                        let matched = match attr {
+                            Some((k, v)) => dp_has_str_attr(dp, k, v),
+                            None => true,
+                        };
+                        if matched {
+                            let val = dp
+                                .get("asInt")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                                })
+                                .unwrap_or(0);
+                            total += val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn metric_gauge_values(records: &[JsonValue], metric_name: &str) -> Vec<f64> {
+    let mut out = Vec::new();
+    for rec in records {
+        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rm in rms {
+            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for sm in sms {
+                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for metric in metrics {
+                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
+                        continue;
+                    }
+                    let Some(dps) = metric
+                        .get("gauge")
+                        .and_then(|g| g.get("dataPoints"))
+                        .and_then(JsonValue::as_array)
+                    else {
+                        continue;
+                    };
+                    for dp in dps {
+                        if let Some(v) = dp.get("asDouble").and_then(JsonValue::as_f64) {
+                            out.push(v);
+                        } else if let Some(v) = dp.get("asInt").and_then(|v| {
+                            v.as_i64()
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+                        }) {
+                            out.push(v as f64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn histogram_sample_count(
+    records: &[JsonValue],
+    metric_name: &str,
+    attr: Option<(&str, &str)>,
+) -> u64 {
+    let mut total = 0u64;
+    for rec in records {
+        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rm in rms {
+            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for sm in sms {
+                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for metric in metrics {
+                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
+                        continue;
+                    }
+                    let Some(dps) = metric
+                        .get("histogram")
+                        .and_then(|h| h.get("dataPoints"))
+                        .and_then(JsonValue::as_array)
+                    else {
+                        continue;
+                    };
+                    for dp in dps {
+                        let matched = match attr {
+                            Some((k, v)) => dp_has_str_attr(dp, k, v),
+                            None => true,
+                        };
+                        if matched {
+                            let count = dp
+                                .get("count")
+                                .and_then(|v| {
+                                    v.as_u64()
+                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+                                })
+                                .unwrap_or(0);
+                            total += count;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn collect_spans_and_trace_ids(records: &[JsonValue]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut names = BTreeSet::new();
+    let mut trace_ids = BTreeSet::new();
+    for rec in records {
+        let Some(rss) = rec.get("resourceSpans").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rs in rss {
+            let Some(sss) = rs.get("scopeSpans").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for ss in sss {
+                let Some(spans) = ss.get("spans").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for span in spans {
+                    if let Some(name) = span.get("name").and_then(JsonValue::as_str) {
+                        names.insert(name.to_owned());
+                    }
+                    if let Some(tid) = span.get("traceId").and_then(JsonValue::as_str) {
+                        trace_ids.insert(tid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    (names, trace_ids)
+}
+
+fn seed_obs_multi_crate_workspace(root: &Path) {
+    fs::create_dir_all(root.join("crates/core_math/src")).unwrap();
+    fs::create_dir_all(root.join("crates/app_calc/src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core_math\", \"crates/app_calc\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/core_math/Cargo.toml"),
+        "[package]\nname = \"core_math\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/core_math/src/lib.rs"),
+        r#"pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn is_positive(x: i32) -> bool {
+    x > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_pair_checks_sum() {
+        assert_eq!(add_pair(3, 4), 7);
+        assert_eq!(add_pair(10, 5), 15);
+    }
+
+    #[test]
+    fn is_positive_checks_boundary() {
+        assert!(is_positive(1));
+        assert!(!is_positive(0));
+        assert!(!is_positive(-1));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("crates/app_calc/Cargo.toml"),
+        "[package]\nname = \"app_calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_math = { path = \"../core_math\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/app_calc/src/lib.rs"),
+        r#"pub fn combined(a: i32, b: i32) -> i32 {
+    if core_math::is_positive(a) {
+        core_math::add_pair(a, b)
+    } else {
+        b - a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_covers_both_branches() {
+        assert_eq!(combined(2, 5), 7);
+        assert_eq!(combined(-3, 5), 8);
+        assert_eq!(combined(0, 4), 4);
+    }
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn obs_pyramid_end_to_end_cold_and_warm_runs_verify_traces_metrics_heartbeats_scrubbing_and_stdout()
+{
+    let workspace = tempfile::tempdir().unwrap();
+    seed_obs_multi_crate_workspace(workspace.path());
+
+    let sentinel = "TURTLES_OBS_PYRAMID_SECRET_SENTINEL_424242";
+    let expected_spans = [
+        "cli.run",
+        "exec.discover_workspace",
+        "exec.prepare_scratch",
+        "rewrite.file",
+        "exec.inject_runtime",
+        "exec.prune_loop",
+        "exec.cargo_build_no_run",
+        "exec.baseline_run",
+        "exec.mutant_dispatch",
+        "report.write_outcomes",
+        "report.write_summary",
+    ];
+    let host_root_str = workspace.path().to_string_lossy().into_owned();
+
+    // 1. Cold run on isolated multi-crate workspace with spoofed env vars.
+    let cold_out = turtles_bin()
+        .current_dir(workspace.path())
+        .args(["--deployment-env", "ci", "run", "--jobs", "2"])
+        .env("RUST_LOG", "trace")
+        .env("OTEL_SERVICE_NAME", "SPOOFED_OBS_SERVICE")
+        .env("OTEL_RESOURCE_ATTRIBUTES", "secret.key=SPOOFED_OBS_ATTR")
+        .env("TURTLES_TEST_SECRET", sentinel)
+        .output()
+        .expect("run cold turtles");
+    assert_eq!(
+        cold_out.status.code(),
+        Some(0),
+        "cold run stderr: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    assert!(
+        cold_out.stdout.is_empty(),
+        "default turtles run must keep stdout strictly empty"
+    );
+
+    let diag_path = workspace.path().join("target/turtles/diagnostics.jsonl");
+    let cold_raw = fs::read_to_string(&diag_path).expect("read cold diagnostics.jsonl");
+    for forbidden in [
+        "\x1b",
+        "\x07",
+        sentinel,
+        "SPOOFED_OBS_SERVICE",
+        "SPOOFED_OBS_ATTR",
+        "panic.backtrace",
+        "code.filepath",
+        host_root_str.as_str(),
+    ] {
+        assert!(
+            !cold_raw.contains(forbidden),
+            "cold diagnostics.jsonl leaked forbidden token {forbidden:?}"
+        );
+    }
+
+    let cold_records = parse_diagnostics_stream(&diag_path);
+    let (cold_spans, cold_trace_ids) = collect_spans_and_trace_ids(&cold_records);
+    assert_eq!(
+        cold_trace_ids.len(),
+        1,
+        "expected exactly one trace_id across cold spans, got {cold_trace_ids:?}"
+    );
+    let cold_trace_id = cold_trace_ids.iter().next().unwrap();
+    assert_eq!(cold_trace_id.len(), 32);
+    for required in expected_spans {
+        assert!(
+            cold_spans.contains(required),
+            "cold diagnostics missing required span {required}; saw {cold_spans:?}"
+        );
+    }
+
+    let cold_hb = cold_records
+        .iter()
+        .rev()
+        .find(|r| r.get("message").and_then(JsonValue::as_str) == Some("turtles.exec.heartbeat"))
+        .expect("cold run must emit turtles.exec.heartbeat");
+    assert_eq!(cold_hb["trace_id"].as_str(), Some(cold_trace_id.as_str()));
+    let total_mutants = cold_hb["fields"]["total_mutants"]
+        .as_u64()
+        .expect("heartbeat total_mutants");
+    assert!(total_mutants > 0);
+    assert_eq!(cold_hb["fields"]["completed_mutants"], total_mutants);
+    assert_eq!(cold_hb["fields"]["active_workers"], 0);
+
+    assert_eq!(
+        sum_metric_counter(
+            &cold_records,
+            "cli.invocations_total",
+            Some(("command", "run")),
+        ),
+        1
+    );
+    assert!(
+        histogram_sample_count(&cold_records, "turtles.rewrite.per_kloc_ms", None) >= 1,
+        "cold run must record turtles.rewrite.per_kloc_ms"
+    );
+    let cold_disk_ratios = metric_gauge_values(&cold_records, "turtles.scratch.disk_ratio");
+    assert!(
+        !cold_disk_ratios.is_empty() && cold_disk_ratios.iter().all(|&r| r <= 1.0),
+        "cold run scratch disk_ratio must be recorded and <= 1.0: {cold_disk_ratios:?}"
+    );
+    assert!(
+        sum_metric_counter(&cold_records, "turtles.verdicts_total", None) >= total_mutants,
+        "cold run must record turtles.verdicts_total"
+    );
+    let cold_active_workers = metric_gauge_values(&cold_records, "turtles.exec.active_workers");
+    assert_eq!(
+        cold_active_workers.last().copied(),
+        Some(0.0),
+        "cold run must finish with turtles.exec.active_workers == 0"
+    );
+    assert_eq!(
+        sum_metric_counter(
+            &cold_records,
+            "turtles.cache.verdicts_total",
+            Some(("result", "miss")),
+        ),
+        total_mutants
+    );
+    assert_eq!(
+        histogram_sample_count(&cold_records, "turtles.run.warm.duration_ms", None),
+        0,
+        "cold run must not emit turtles.run.warm.duration_ms"
+    );
+
+    // 2. Immediate unchanged-workspace warm-cache run.
+    let warm_out = turtles_bin()
+        .current_dir(workspace.path())
+        .args(["--deployment-env", "ci", "run", "--jobs", "2"])
+        .env("RUST_LOG", "trace")
+        .env("OTEL_SERVICE_NAME", "SPOOFED_OBS_SERVICE")
+        .env("OTEL_RESOURCE_ATTRIBUTES", "secret.key=SPOOFED_OBS_ATTR")
+        .env("TURTLES_TEST_SECRET", sentinel)
+        .output()
+        .expect("run warm turtles");
+    assert_eq!(
+        warm_out.status.code(),
+        Some(0),
+        "warm run stderr: {}",
+        String::from_utf8_lossy(&warm_out.stderr)
+    );
+    assert!(
+        warm_out.stdout.is_empty(),
+        "default warm turtles run must keep stdout strictly empty"
+    );
+
+    let warm_raw = fs::read_to_string(&diag_path).expect("read warm diagnostics.jsonl");
+    for forbidden in [
+        "\x1b",
+        "\x07",
+        sentinel,
+        "SPOOFED_OBS_SERVICE",
+        "SPOOFED_OBS_ATTR",
+        "panic.backtrace",
+        "code.filepath",
+        host_root_str.as_str(),
+    ] {
+        assert!(
+            !warm_raw.contains(forbidden),
+            "warm diagnostics.jsonl leaked forbidden token {forbidden:?}"
+        );
+    }
+
+    let warm_records = parse_diagnostics_stream(&diag_path);
+    let (warm_spans, warm_trace_ids) = collect_spans_and_trace_ids(&warm_records);
+    assert_eq!(
+        warm_trace_ids.len(),
+        1,
+        "expected exactly one trace_id across warm spans, got {warm_trace_ids:?}"
+    );
+    let warm_trace_id = warm_trace_ids.iter().next().unwrap();
+    assert_eq!(warm_trace_id.len(), 32);
+    for required in expected_spans {
+        assert!(
+            warm_spans.contains(required),
+            "warm diagnostics missing required span {required}; saw {warm_spans:?}"
+        );
+    }
+
+    let warm_hb = warm_records
+        .iter()
+        .rev()
+        .find(|r| r.get("message").and_then(JsonValue::as_str) == Some("turtles.exec.heartbeat"))
+        .expect("warm run must emit turtles.exec.heartbeat");
+    assert_eq!(warm_hb["trace_id"].as_str(), Some(warm_trace_id.as_str()));
+    assert_eq!(warm_hb["fields"]["active_workers"], 0);
+    assert_eq!(warm_hb["fields"]["completed_mutants"], total_mutants);
+    assert_eq!(warm_hb["fields"]["cache_hits"], total_mutants);
+
+    assert_eq!(
+        sum_metric_counter(
+            &warm_records,
+            "turtles.cache.verdicts_total",
+            Some(("result", "miss")),
+        ),
+        0,
+        "warm run must have zero cache misses"
+    );
+    assert_eq!(
+        sum_metric_counter(
+            &warm_records,
+            "turtles.cache.verdicts_total",
+            Some(("result", "hit")),
+        ),
+        total_mutants,
+        "warm run must hit verdict cache for every mutant"
+    );
+    assert_eq!(
+        histogram_sample_count(
+            &warm_records,
+            "turtles.run.warm.duration_ms",
+            Some(("os.type", os_type_label())),
+        ),
+        1,
+        "warm run must record turtles.run.warm.duration_ms with os.type label"
+    );
+    let warm_disk_ratios = metric_gauge_values(&warm_records, "turtles.scratch.disk_ratio");
+    assert!(
+        !warm_disk_ratios.is_empty() && warm_disk_ratios.iter().all(|&r| r <= 1.0),
+        "warm run scratch disk_ratio must be <= 1.0"
+    );
+    let warm_active_workers = metric_gauge_values(&warm_records, "turtles.exec.active_workers");
+    assert_eq!(
+        warm_active_workers.last().copied(),
+        Some(0.0),
+        "warm run must finish with turtles.exec.active_workers == 0"
+    );
+
+    // 3. Post-init invalid schema rejection emits config.schema.rejected_total.
+    let series_path = workspace.path().join(".turtles/cache/score-series.json");
+    fs::write(
+        &series_path,
+        r#"{"schema_version": 1, "unknown_field": true}"#,
+    )
+    .expect("corrupt score-series.json");
+    let bad_schema_out = turtles_bin()
+        .current_dir(workspace.path())
+        .args(["run", "--jobs", "1"])
+        .output()
+        .expect("run turtles with invalid score-series schema");
+    assert_eq!(bad_schema_out.status.code(), Some(1));
+    assert!(bad_schema_out.stdout.is_empty());
+    let bad_records = parse_diagnostics_stream(&diag_path);
+    assert_eq!(
+        sum_metric_counter(&bad_records, "config.schema.rejected_total", None),
+        1,
+        "post-init schema rejection must increment config.schema.rejected_total"
+    );
 }

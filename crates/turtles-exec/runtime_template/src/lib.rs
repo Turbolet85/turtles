@@ -2,10 +2,13 @@
 
 mod config;
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU64, Ordering};
 use std::env::VarError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path};
+#[cfg(not(loom))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -18,6 +21,7 @@ pub const REACH_OUT_ENV: &str = "TURTLES_REACH_OUT";
 const _: () = {
     assert!(config::MAX_MUTANT_ID <= MAX_WORKSPACE_MUTANT_SITES);
     assert!(config::WORDS == (config::MAX_MUTANT_ID as usize / 64) + 1);
+    #[cfg(not(loom))]
     assert!(config::WORDS * std::mem::size_of::<AtomicU64>() <= 125 * 1024);
 };
 
@@ -46,6 +50,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 static ACTIVE_MUTANT: OnceLock<u32> = OnceLock::new();
+#[cfg(not(loom))]
 static REACH_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
 static REACH_SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
@@ -54,9 +59,17 @@ pub struct ReachBitset<const N: usize> {
 }
 
 impl<const N: usize> ReachBitset<N> {
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
             words: [const { AtomicU64::new(0) }; N],
+        }
+    }
+
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Self {
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 
@@ -150,6 +163,7 @@ pub fn record_reach(id: u32) {
         return;
     };
 
+    #[cfg(not(loom))]
     if !REACH_BITSET.mark_reached(id) {
         return;
     }
@@ -343,11 +357,14 @@ fn fail_closed(msg: &'static str) -> ! {
     std::process::exit(101);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
+    #[cfg(loom)]
+    use loom::sync::atomic::{AtomicU64, Ordering};
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
+    #[cfg(not(loom))]
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -627,5 +644,69 @@ mod tests {
                 .expect("set 0600 mode");
             assert!(open_confined_reach_sink(file_in_loose_dir.to_str().expect("utf8")).is_err());
         }
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use loom::sync::Arc;
+    use loom::thread;
+
+    use super::ReachBitset;
+
+    #[test]
+    fn loom_reach_bitset_single_winner_same_id() {
+        loom::model(|| {
+            let bits = Arc::new(ReachBitset::<2>::new());
+            let b1 = Arc::clone(&bits);
+            let b2 = Arc::clone(&bits);
+
+            let t1 = thread::spawn(move || b1.mark_reached(7));
+            let t2 = thread::spawn(move || b2.mark_reached(7));
+
+            let w1 = t1.join().expect("thread 1");
+            let w2 = t2.join().expect("thread 2");
+            assert_eq!(u8::from(w1) + u8::from(w2), 1);
+            assert!(!bits.mark_reached(7));
+        });
+    }
+
+    #[test]
+    fn loom_reach_bitset_distinct_bits_same_word() {
+        loom::model(|| {
+            let bits = Arc::new(ReachBitset::<2>::new());
+            let b1 = Arc::clone(&bits);
+            let b2 = Arc::clone(&bits);
+
+            let t1 = thread::spawn(move || b1.mark_reached(1));
+            let t2 = thread::spawn(move || b2.mark_reached(2));
+
+            let w1 = t1.join().expect("thread 1");
+            let w2 = t2.join().expect("thread 2");
+            assert!(w1, "bit 1 must be claimed without lost update");
+            assert!(w2, "bit 2 must be claimed without lost update");
+            assert!(!bits.mark_reached(1));
+            assert!(!bits.mark_reached(2));
+        });
+    }
+
+    #[test]
+    fn loom_reach_bitset_word_boundary_idempotent() {
+        loom::model(|| {
+            let bits = Arc::new(ReachBitset::<2>::new());
+            let b1 = Arc::clone(&bits);
+            let b2 = Arc::clone(&bits);
+
+            let t1 = thread::spawn(move || (b1.mark_reached(63), b1.mark_reached(64)));
+            let t2 = thread::spawn(move || (b2.mark_reached(64), b2.mark_reached(63)));
+
+            let (t1_63, t1_64) = t1.join().expect("thread 1");
+            let (t2_64, t2_63) = t2.join().expect("thread 2");
+            assert_eq!(u8::from(t1_63) + u8::from(t2_63), 1);
+            assert_eq!(u8::from(t1_64) + u8::from(t2_64), 1);
+            assert!(!bits.mark_reached(63));
+            assert!(!bits.mark_reached(64));
+            assert!(!bits.mark_reached(0));
+        });
     }
 }

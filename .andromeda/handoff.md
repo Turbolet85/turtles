@@ -1,7 +1,7 @@
 # Session Handoff
 
-- **Updated (UTC):** `2026-12-04T09:25:23Z`
-- **Last wrapped chunk:** `2026-12-04-audit-reports-schemas-and-dual-cli` (`complete`)
+- **Updated (UTC):** `2026-12-04T10:51:01Z`
+- **Last wrapped chunk:** `2026-12-04-performance-chaos-and-slo-hardening` (`complete`)
 - **Active version:** `turtles-0.1.0`
-- **Coverage:** verified 11/19 · deferred 0 · planned 8 · implemented 0 · unclaimed 8 (done-test: `NO`)
-- **Next markerless chunk:** chk-acomlejq — Performance, chaos, and SLO hardening
+- **Coverage:** verified 14/19 · deferred 0 · planned 5 · implemented 0 · unclaimed 5 (done-test: `NO`)
+- **Next markerless chunk:** chk-46w22acx — Real-workspace stand and parity proof
