@@ -95,28 +95,88 @@ fn run_bounded(mut cmd: Command, work_dir: &Path, tag: &str, timeout: Duration) 
 struct TestToolchain {
     dir: TempDir,
     runtime_rlib: PathBuf,
+    stub_dep_dir: Option<PathBuf>,
 }
 
 impl TestToolchain {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("create integration tempdir");
-        let runtime_rlib = dir.path().join("lib__turtles_runtime.rlib");
+        let runtime_path = runtime_source_path();
+        let runtime_src = fs::read_to_string(&runtime_path).expect("read runtime src/lib.rs");
+        let self_hosted = runtime_src.contains("::__turtles_runtime::");
 
-        let mut cmd = Command::new("rustc");
-        cmd.arg("--edition=2024")
-            .arg("--crate-type=lib")
-            .arg("--crate-name=__turtles_runtime")
-            .arg(runtime_source_path())
-            .arg("-o")
-            .arg(&runtime_rlib);
+        let (runtime_rlib, stub_dep_dir) = if self_hosted {
+            let stub_dir = dir.path().join("outer_stub");
+            fs::create_dir_all(&stub_dir).expect("create outer stub dir");
+            let stub_rs = stub_dir.join("outer_runtime_stub.rs");
+            fs::write(
+                &stub_rs,
+                "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+            )
+            .expect("write outer runtime stub");
+            let stub_rlib = stub_dir.join("lib__turtles_runtime.rlib");
+            let mut stub_cmd = Command::new("rustc");
+            stub_cmd
+                .arg("--edition=2024")
+                .arg("--crate-type=lib")
+                .arg("--crate-name=__turtles_runtime")
+                .arg(&stub_rs)
+                .arg("-o")
+                .arg(&stub_rlib);
+            match run_bounded(
+                stub_cmd,
+                dir.path(),
+                "compile-runtime-stub",
+                Duration::from_secs(30),
+            ) {
+                RunOutcome::Exited { status, .. } if status.success() => {}
+                other => panic!("failed to compile outer runtime stub: {other:?}"),
+            }
 
-        let outcome = run_bounded(cmd, dir.path(), "compile-runtime", Duration::from_secs(30));
-        match outcome {
-            RunOutcome::Exited { status, .. } if status.success() => {}
-            other => panic!("failed to compile turtles-runtime rlib: {other:?}"),
+            let under_test_rlib = dir.path().join("libturtles_runtime_under_test.rlib");
+            let mut rt_cmd = Command::new("rustc");
+            rt_cmd
+                .arg("--edition=2024")
+                .arg("--crate-type=lib")
+                .arg("--crate-name=turtles_runtime_under_test")
+                .arg("--extern")
+                .arg(format!("__turtles_runtime={}", stub_rlib.display()))
+                .arg(&runtime_path)
+                .arg("-o")
+                .arg(&under_test_rlib);
+            match run_bounded(
+                rt_cmd,
+                dir.path(),
+                "compile-runtime",
+                Duration::from_secs(30),
+            ) {
+                RunOutcome::Exited { status, .. } if status.success() => {}
+                other => panic!("failed to compile self-hosted turtles-runtime rlib: {other:?}"),
+            }
+            (under_test_rlib, Some(stub_dir))
+        } else {
+            let runtime_rlib = dir.path().join("lib__turtles_runtime.rlib");
+            let mut cmd = Command::new("rustc");
+            cmd.arg("--edition=2024")
+                .arg("--crate-type=lib")
+                .arg("--crate-name=__turtles_runtime")
+                .arg(&runtime_path)
+                .arg("-o")
+                .arg(&runtime_rlib);
+
+            let outcome = run_bounded(cmd, dir.path(), "compile-runtime", Duration::from_secs(30));
+            match outcome {
+                RunOutcome::Exited { status, .. } if status.success() => {}
+                other => panic!("failed to compile turtles-runtime rlib: {other:?}"),
+            }
+            (runtime_rlib, None)
+        };
+
+        Self {
+            dir,
+            runtime_rlib,
+            stub_dep_dir,
         }
-
-        Self { dir, runtime_rlib }
     }
 
     fn compile(&self, name: &str, source_code: &str) -> PathBuf {
@@ -128,9 +188,12 @@ impl TestToolchain {
         cmd.arg("--edition=2024")
             .arg(&src_path)
             .arg("--extern")
-            .arg(format!("__turtles_runtime={}", self.runtime_rlib.display()))
-            .arg("-o")
-            .arg(&bin_path);
+            .arg(format!("__turtles_runtime={}", self.runtime_rlib.display()));
+        if let Some(ref stub_dir) = self.stub_dep_dir {
+            cmd.arg("-L")
+                .arg(format!("dependency={}", stub_dir.display()));
+        }
+        cmd.arg("-o").arg(&bin_path);
 
         match run_bounded(
             cmd,
@@ -152,7 +215,8 @@ impl TestToolchain {
 
     fn run_ok(&self, bin_path: &Path, mutant_id: u32, tag: &str) -> String {
         let mut cmd = Command::new(bin_path);
-        cmd.env("TURTLES_MUTANT_ID", mutant_id.to_string());
+        cmd.env("TURTLES_MUTANT_ID", mutant_id.to_string())
+            .env_remove("TURTLES_REACH_OUT");
         match run_bounded(cmd, self.dir.path(), tag, CHILD_TIMEOUT) {
             RunOutcome::Exited { status, stdout, .. } if status.success() => stdout,
             other => panic!("expected successful exit for mutant {mutant_id}: {other:?}"),

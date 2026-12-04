@@ -165,6 +165,8 @@ mod tests {
             .current_dir(scratch.workspace_root())
             .args(["test", "--workspace", "--offline"])
             .env("CARGO_TARGET_DIR", scratch.cargo_target_dir())
+            .env_remove("TURTLES_MUTANT_ID")
+            .env_remove("TURTLES_REACH_OUT")
             .output()
             .expect("run cargo test --workspace --offline");
         assert!(

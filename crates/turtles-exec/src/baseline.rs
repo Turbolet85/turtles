@@ -1116,6 +1116,7 @@ harness = false
         );
         PruneBuildOutcome {
             iterations: 0,
+            build_duration_ms: 0,
             pruned_mutant_ids: BTreeSet::new(),
             active_mutant_ids: vec![mid(1), mid(2), mid(3)],
             compiled_test_binaries: bins,

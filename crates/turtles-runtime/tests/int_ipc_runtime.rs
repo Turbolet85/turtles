@@ -42,32 +42,10 @@ fn rustc_bin() -> PathBuf {
 
 fn compile_standalone_runtime_and_harness(dir: &Path, main_src: &str) -> PathBuf {
     let runtime_lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
-    let rlib = dir.join("lib__turtles_runtime.rlib");
-
-    let rt_out = Command::new(rustc_bin())
-        .args([
-            "--edition=2024",
-            "--crate-type=lib",
-            "--crate-name=__turtles_runtime",
-            "-F",
-            "unsafe-code",
-            "-D",
-            "warnings",
-        ])
-        .arg(&runtime_lib)
-        .arg("-o")
-        .arg(&rlib)
-        .output()
-        .expect("compile standalone __turtles_runtime");
-    assert!(
-        rt_out.status.success(),
-        "standalone runtime rustc failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&rt_out.stdout),
-        String::from_utf8_lossy(&rt_out.stderr),
-    );
+    let runtime_src = fs::read_to_string(&runtime_lib).expect("read runtime src/lib.rs");
+    let self_hosted = runtime_src.contains("::__turtles_runtime::");
 
     let main_rs = dir.join("harness.rs");
-    fs::write(&main_rs, main_src).expect("write child harness source");
     let bin_name = if cfg!(windows) {
         "harness.exe"
     } else {
@@ -75,13 +53,109 @@ fn compile_standalone_runtime_and_harness(dir: &Path, main_src: &str) -> PathBuf
     };
     let bin = dir.join(bin_name);
 
-    let mut extern_arg = std::ffi::OsString::from("__turtles_runtime=");
-    extern_arg.push(&rlib);
+    let mut bin_cmd = Command::new(rustc_bin());
+    bin_cmd.args(["--edition=2024", "-F", "unsafe-code", "-D", "warnings"]);
 
-    let bin_out = Command::new(rustc_bin())
-        .args(["--edition=2024", "-F", "unsafe-code", "-D", "warnings"])
-        .arg("--extern")
-        .arg(&extern_arg)
+    if self_hosted {
+        let stub_rs = dir.join("outer_runtime_stub.rs");
+        fs::write(
+            &stub_rs,
+            "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+        )
+        .expect("write outer runtime stub");
+        let stub_rlib = dir.join("lib__turtles_runtime.rlib");
+        let stub_out = Command::new(rustc_bin())
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=__turtles_runtime",
+                "-F",
+                "unsafe-code",
+                "-D",
+                "warnings",
+            ])
+            .arg(&stub_rs)
+            .arg("-o")
+            .arg(&stub_rlib)
+            .output()
+            .expect("compile outer runtime stub");
+        assert!(
+            stub_out.status.success(),
+            "outer runtime stub rustc failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stub_out.stdout),
+            String::from_utf8_lossy(&stub_out.stderr),
+        );
+
+        let under_test_rlib = dir.join("libturtles_runtime_under_test.rlib");
+        let mut stub_extern = std::ffi::OsString::from("__turtles_runtime=");
+        stub_extern.push(&stub_rlib);
+        let rt_out = Command::new(rustc_bin())
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=turtles_runtime_under_test",
+                "-F",
+                "unsafe-code",
+            ])
+            .arg("--extern")
+            .arg(&stub_extern)
+            .arg(&runtime_lib)
+            .arg("-o")
+            .arg(&under_test_rlib)
+            .output()
+            .expect("compile self-hosted turtles_runtime_under_test");
+        assert!(
+            rt_out.status.success(),
+            "self-hosted runtime rustc failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&rt_out.stdout),
+            String::from_utf8_lossy(&rt_out.stderr),
+        );
+
+        let aliased_src =
+            format!("use turtles_runtime_under_test as __turtles_runtime;\n{main_src}");
+        fs::write(&main_rs, aliased_src).expect("write child harness source");
+
+        let mut extern_arg = std::ffi::OsString::from("turtles_runtime_under_test=");
+        extern_arg.push(&under_test_rlib);
+        let mut dep_arg = std::ffi::OsString::from("dependency=");
+        dep_arg.push(dir);
+        bin_cmd
+            .arg("--extern")
+            .arg(&extern_arg)
+            .arg("-L")
+            .arg(&dep_arg);
+    } else {
+        let rlib = dir.join("lib__turtles_runtime.rlib");
+        let rt_out = Command::new(rustc_bin())
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--crate-name=__turtles_runtime",
+                "-F",
+                "unsafe-code",
+                "-D",
+                "warnings",
+            ])
+            .arg(&runtime_lib)
+            .arg("-o")
+            .arg(&rlib)
+            .output()
+            .expect("compile standalone __turtles_runtime");
+        assert!(
+            rt_out.status.success(),
+            "standalone runtime rustc failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&rt_out.stdout),
+            String::from_utf8_lossy(&rt_out.stderr),
+        );
+
+        fs::write(&main_rs, main_src).expect("write child harness source");
+
+        let mut extern_arg = std::ffi::OsString::from("__turtles_runtime=");
+        extern_arg.push(&rlib);
+        bin_cmd.arg("--extern").arg(&extern_arg);
+    }
+
+    let bin_out = bin_cmd
         .arg(&main_rs)
         .arg("-o")
         .arg(&bin)

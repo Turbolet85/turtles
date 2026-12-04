@@ -44,7 +44,9 @@ pub use merge::{
     prepare_merged_shards,
 };
 
-pub use render::{render_human_report, render_json_report};
+pub use render::{
+    RunSummaryMetrics, render_human_report, render_human_report_with_summary, render_json_report,
+};
 
 pub use series::{
     PriorReportMetadata, SCORE_SERIES_FILENAME, read_optional_prior_report_metadata,

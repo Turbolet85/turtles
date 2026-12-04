@@ -370,9 +370,9 @@ mod tests {
     use std::thread;
 
     use super::{
-        MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, ReachBitset, format_u32_line,
-        is_symlink_or_reparse, open_confined_reach_sink, parse_mutant_id, record_reach,
-        validate_reach_path_str,
+        MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, MUTANT_ID_ENV, REACH_OUT_ENV, ReachBitset,
+        format_u32_line, is_symlink_or_reparse, open_confined_reach_sink, parse_mutant_id,
+        record_reach, validate_reach_path_str,
     };
 
     struct TempDirGuard {
@@ -448,9 +448,33 @@ mod tests {
 
     #[test]
     fn record_reach_is_silent_noop() {
-        record_reach(0);
-        record_reach(1);
-        record_reach(MAX_WORKSPACE_MUTANT_SITES);
+        const ISOLATED_NOOP_ENV: &str = "TURTLES_RUNTIME_TEST_ISOLATED_NOOP";
+        if std::env::var_os(ISOLATED_NOOP_ENV).is_some() {
+            record_reach(0);
+            record_reach(1);
+            record_reach(MAX_WORKSPACE_MUTANT_SITES);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "tests::record_reach_is_silent_noop"])
+            .env(ISOLATED_NOOP_ENV, "1")
+            .env_remove(MUTANT_ID_ENV)
+            .env_remove(REACH_OUT_ENV)
+            .output()
+            .expect("run isolated record_reach_is_silent_noop subprocess");
+        assert!(
+            out.status.success(),
+            "isolated record_reach_is_silent_noop failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "isolated record_reach_is_silent_noop emitted stderr: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 
     #[test]

@@ -32,10 +32,10 @@ use turtles_model::{
     validate_no_symlink_components, validate_package_name,
 };
 use turtles_report::{
-    MergeOutputPaths, ReportError, ReportMetrics, build_cargo_mutants_diff, build_v2_report,
-    persist_merged_shards, prepare_merged_shards, read_optional_equivalents_ledger,
-    render_human_report, render_json_report, write_cargo_mutants_diff_atomic,
-    write_equivalents_ledger_atomic, write_v2_export_atomic,
+    MergeOutputPaths, ReportError, ReportMetrics, RunSummaryMetrics, build_cargo_mutants_diff,
+    build_v2_report, persist_merged_shards, prepare_merged_shards,
+    read_optional_equivalents_ledger, render_human_report_with_summary, render_json_report,
+    write_cargo_mutants_diff_atomic, write_equivalents_ledger_atomic, write_v2_export_atomic,
 };
 use turtles_rewrite::{
     DiffScope, RewriteError, RewriteMetrics, RewriteTargetRoot, WorkspaceRewriteConfig,
@@ -659,11 +659,12 @@ fn render_stdout_if_requested(
     format: Option<CliOutputFormat>,
     report: &RunReport,
     outcomes: &[OutcomeRecord],
+    summary: Option<&RunSummaryMetrics>,
     stdout: &mut dyn Write,
 ) -> anyhow::Result<()> {
     match format {
         Some(CliOutputFormat::Human) => {
-            let rendered = render_human_report(report, outcomes);
+            let rendered = render_human_report_with_summary(report, outcomes, summary);
             stdout
                 .write_all(rendered.as_bytes())
                 .map_err(|err| ReportError::Io {
@@ -940,10 +941,17 @@ fn execute_run(
                                 )?;
                                 write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
                             }
+                            let summary = RunSummaryMetrics {
+                                prune_rounds: artifacts.prune_rounds,
+                                build_duration_ms: artifacts.build_duration_ms,
+                                cache_hits: artifacts.cache_hits,
+                                cache_misses: artifacts.cache_misses,
+                            };
                             render_stdout_if_requested(
                                 output_format,
                                 &artifacts.report,
                                 &artifacts.outcomes,
+                                Some(&summary),
                                 stdout,
                             )?;
                             let reason_label =
@@ -954,9 +962,27 @@ fn execute_run(
                                 run_id = %run_id,
                                 max_mutants = resolved.max_mutants.map(u64::from),
                                 declined_reason = reason_label,
+                                prune_rounds = artifacts.prune_rounds,
+                                build_duration_ms = artifacts.build_duration_ms,
+                                cache_hits = artifacts.cache_hits,
+                                cache_misses = artifacts.cache_misses,
                                 exit_code = i64::from(artifacts.report.exit_code.as_i32()),
                                 count = artifacts.outcomes.len() as u64,
                                 "mutation run declined pre-splice"
+                            );
+                            tracing::debug!(
+                                command = "run",
+                                stage = "run_summary",
+                                run_id = %run_id,
+                                prune_rounds = artifacts.prune_rounds,
+                                build_duration_ms = artifacts.build_duration_ms,
+                                cache_hits = artifacts.cache_hits,
+                                cache_misses = artifacts.cache_misses,
+                                "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
+                                artifacts.prune_rounds,
+                                artifacts.build_duration_ms,
+                                artifacts.cache_hits,
+                                artifacts.cache_misses,
                             );
                             Ok(artifacts.report.exit_code)
                         }
@@ -968,8 +994,20 @@ fn execute_run(
                         command = "run",
                         stage = "prune_converged",
                         prune_iteration = pruned.prune.iterations,
+                        prune_rounds = pruned.prune.iterations,
+                        build_duration_ms = pruned.prune.build_duration_ms,
                         count = pruned.prune.compiled_test_binaries.len() as u64,
                         "single-build pruning converged"
+                    );
+                    tracing::debug!(
+                        command = "run",
+                        stage = "prune_summary",
+                        run_id = %run_id,
+                        prune_rounds = pruned.prune.iterations,
+                        build_duration_ms = pruned.prune.build_duration_ms,
+                        "build summary: prune_rounds={} build_duration_ms={}",
+                        pruned.prune.iterations,
+                        pruned.prune.build_duration_ms,
                     );
                     match pipeline::execute_sharded_workspace_run_with_metrics(
                         *pruned,
@@ -998,10 +1036,17 @@ fn execute_run(
                                 )?;
                                 write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
                             }
+                            let summary = RunSummaryMetrics {
+                                prune_rounds: artifacts.prune_rounds,
+                                build_duration_ms: artifacts.build_duration_ms,
+                                cache_hits: artifacts.cache_hits,
+                                cache_misses: artifacts.cache_misses,
+                            };
                             render_stdout_if_requested(
                                 output_format,
                                 &artifacts.report,
                                 &artifacts.outcomes,
+                                Some(&summary),
                                 stdout,
                             )?;
                             if is_warm_cache_hit_run(&artifacts) {
@@ -1035,10 +1080,27 @@ fn execute_run(
                                 shard_total = resolved.shard.map(ShardSpec::total),
                                 exit_code = i64::from(artifacts.report.exit_code.as_i32()),
                                 count = artifacts.outcomes.len() as u64,
+                                prune_rounds = artifacts.prune_rounds,
+                                build_duration_ms = artifacts.build_duration_ms,
                                 cache_hits = artifacts.cache_hits,
+                                cache_misses = artifacts.cache_misses,
                                 cache_dir = %resolved.cache_dir,
                                 duration_ms = artifacts.duration_ms,
                                 "mutant execution completed"
+                            );
+                            tracing::debug!(
+                                command = "run",
+                                stage = "run_summary",
+                                run_id = %run_id,
+                                prune_rounds = artifacts.prune_rounds,
+                                build_duration_ms = artifacts.build_duration_ms,
+                                cache_hits = artifacts.cache_hits,
+                                cache_misses = artifacts.cache_misses,
+                                "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
+                                artifacts.prune_rounds,
+                                artifacts.build_duration_ms,
+                                artifacts.cache_hits,
+                                artifacts.cache_misses,
                             );
                             Ok(artifacts.report.exit_code)
                         }
@@ -1412,6 +1474,7 @@ fn execute_merge(
                     args.format,
                     &outcome.report,
                     &outcome.outcomes,
+                    None,
                     stdout,
                 )?;
                 tracing::info!(
@@ -2252,6 +2315,9 @@ mod tests {
             report: empty_report.clone(),
             outcomes: vec![make_outcome(Verdict::Caught, false)],
             cache_hits: 0,
+            cache_misses: 1,
+            prune_rounds: 0,
+            build_duration_ms: 10,
             duration_ms: 10,
             total_viable: 1,
             selected_viable: 1,
@@ -2266,6 +2332,9 @@ mod tests {
                 make_outcome(Verdict::Missed, false),
             ],
             cache_hits: 1,
+            cache_misses: 1,
+            prune_rounds: 1,
+            build_duration_ms: 25,
             duration_ms: 10,
             total_viable: 2,
             selected_viable: 2,
@@ -2283,6 +2352,9 @@ mod tests {
                 make_outcome(Verdict::Equivalent, false),
             ],
             cache_hits: 2,
+            cache_misses: 0,
+            prune_rounds: 0,
+            build_duration_ms: 5,
             duration_ms: 5,
             total_viable: 3,
             selected_viable: 3,

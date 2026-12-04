@@ -32,9 +32,28 @@ const fn verdict_str(verdict: Verdict) -> &'static str {
     }
 }
 
+/// Build-pruning and cache summary metrics rendered alongside a [`RunReport`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunSummaryMetrics {
+    pub prune_rounds: u32,
+    pub build_duration_ms: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
 /// Renders a deterministic, pipe-safe, ANSI/OSC-free plain-text audit summary over a
 /// [`RunReport`] and its [`OutcomeRecord`] slice.
 pub fn render_human_report(report: &RunReport, outcomes: &[OutcomeRecord]) -> String {
+    render_human_report_with_summary(report, outcomes, None)
+}
+
+/// Renders a deterministic, pipe-safe, ANSI/OSC-free plain-text audit summary over a
+/// [`RunReport`], its [`OutcomeRecord`] slice, and optional [`RunSummaryMetrics`].
+pub fn render_human_report_with_summary(
+    report: &RunReport,
+    outcomes: &[OutcomeRecord],
+    summary: Option<&RunSummaryMetrics>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -63,6 +82,19 @@ pub fn render_human_report(report: &RunReport, outcomes: &[OutcomeRecord]) -> St
         );
     }
     out.push('\n');
+
+    if let Some(metrics) = summary {
+        let _ = writeln!(
+            out,
+            "build: prune_rounds={} duration_ms={}",
+            metrics.prune_rounds, metrics.build_duration_ms
+        );
+        let _ = writeln!(
+            out,
+            "cache: hits={} misses={}",
+            metrics.cache_hits, metrics.cache_misses
+        );
+    }
 
     let packages: Vec<String> = report.scope.packages.iter().map(|p| sanitize(p)).collect();
     let _ = write!(
@@ -215,7 +247,10 @@ mod tests {
         SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath,
     };
 
-    use super::{render_human_report, render_json_report, verdict_str};
+    use super::{
+        RunSummaryMetrics, render_human_report, render_human_report_with_summary,
+        render_json_report, verdict_str,
+    };
     use crate::ReportError;
 
     fn sample_report() -> RunReport {
@@ -392,5 +427,41 @@ mod tests {
         ] {
             assert_eq!(verdict_str(v), expected);
         }
+    }
+
+    #[test]
+    fn render_human_with_summary_covers_none_zero_and_mixed_cache_metrics() {
+        let report = sample_report();
+
+        let without_summary = render_human_report_with_summary(&report, &[], None);
+        assert_eq!(without_summary, render_human_report(&report, &[]));
+        assert!(!without_summary.contains("\nbuild:"));
+        assert!(!without_summary.contains("\ncache:"));
+
+        let zero_summary = RunSummaryMetrics::default();
+        let zero_rendered = render_human_report_with_summary(&report, &[], Some(&zero_summary));
+        assert!(zero_rendered.contains("build: prune_rounds=0 duration_ms=0\n"));
+        assert!(zero_rendered.contains("cache: hits=0 misses=0\n"));
+        assert!(!zero_rendered.contains('\x1b'));
+        assert!(!zero_rendered.contains('\x07'));
+
+        let mixed = RunSummaryMetrics {
+            prune_rounds: 2,
+            build_duration_ms: 487,
+            cache_hits: 3,
+            cache_misses: 5,
+        };
+        let mixed_rendered = render_human_report_with_summary(&report, &[], Some(&mixed));
+        let lines: Vec<&str> = mixed_rendered.lines().collect();
+        let baseline_idx = lines
+            .iter()
+            .position(|l| l.starts_with("baseline:"))
+            .expect("baseline line");
+        assert_eq!(
+            lines[baseline_idx + 1],
+            "build: prune_rounds=2 duration_ms=487"
+        );
+        assert_eq!(lines[baseline_idx + 2], "cache: hits=3 misses=5");
+        assert!(lines[baseline_idx + 3].starts_with("scope:"));
     }
 }

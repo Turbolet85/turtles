@@ -54,10 +54,12 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "baseline.passed",
     "baseline.ready",
     "baseline_duration_ms",
+    "build_duration_ms",
     "cache_dir",
     "cache_hit",
     "cache_hits",
     "cache_key",
+    "cache_misses",
     "cache_written",
     "category",
     "caught_count",
@@ -112,6 +114,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "path",
     "phase",
     "prune_iteration",
+    "prune_rounds",
     "pruned_count",
     "pruned_mutant_ids",
     "reach_out_confined",
@@ -1283,9 +1286,12 @@ mod tests {
         assert!(is_allowed_telemetry_key("fault"));
         assert!(is_allowed_telemetry_key("max_prune_iterations"));
         assert!(is_allowed_telemetry_key("prune_iteration"));
+        assert!(is_allowed_telemetry_key("prune_rounds"));
         assert!(is_allowed_telemetry_key("pruned_mutant_ids"));
         assert!(is_allowed_telemetry_key("active_workers"));
+        assert!(is_allowed_telemetry_key("build_duration_ms"));
         assert!(is_allowed_telemetry_key("cache_hits"));
+        assert!(is_allowed_telemetry_key("cache_misses"));
         assert!(is_allowed_telemetry_key("cache_written"));
         assert!(is_allowed_telemetry_key("completed_mutants"));
         assert!(is_allowed_telemetry_key("elapsed_ms"));

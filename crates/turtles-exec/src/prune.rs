@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cargo_metadata::Message;
 use cargo_metadata::diagnostic::{Diagnostic, DiagnosticLevel, DiagnosticSpan};
@@ -101,6 +101,7 @@ pub struct AttributionOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneBuildOutcome {
     pub iterations: u32,
+    pub build_duration_ms: u64,
     pub pruned_mutant_ids: BTreeSet<MutantId>,
     pub active_mutant_ids: Vec<MutantId>,
     pub compiled_test_binaries: Vec<CompiledTestBinary>,
@@ -432,6 +433,7 @@ pub fn prune_and_build_workspace(
     };
 
     let mut pruned_mutant_ids: BTreeSet<MutantId> = BTreeSet::new();
+    let mut build_duration_ms: u64 = 0;
 
     for iteration in 0..=config.max_prune_iterations {
         if cancel.is_cancelled() {
@@ -439,13 +441,19 @@ pub fn prune_and_build_workspace(
         }
 
         let build_out = {
-            let _build_span = info_span!(
+            let build_span = info_span!(
                 "exec.cargo_build_no_run",
                 "otel.kind" = "client",
                 prune_iteration = iteration,
-            )
-            .entered();
-            runner.run_build_no_run(&request, cancel)?
+                duration_ms = tracing::field::Empty,
+            );
+            let _entered = build_span.enter();
+            let build_started = Instant::now();
+            let out = runner.run_build_no_run(&request, cancel)?;
+            let round_ms = u64::try_from(build_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            build_duration_ms = build_duration_ms.saturating_add(round_ms);
+            build_span.record("duration_ms", round_ms);
+            out
         };
 
         if build_out.cancelled {
@@ -483,12 +491,15 @@ pub fn prune_and_build_workspace(
         if build_out.exit_code == Some(0) {
             info!(
                 prune_iteration = iteration,
+                prune_rounds = iteration,
                 max_prune_iterations = config.max_prune_iterations,
+                build_duration_ms,
                 status = "converged",
                 "single-build pruning converged"
             );
             return Ok(PruneBuildOutcome {
                 iterations: iteration,
+                build_duration_ms,
                 pruned_mutant_ids,
                 active_mutant_ids,
                 compiled_test_binaries: parsed.compiled_test_binaries,
@@ -667,7 +678,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
@@ -1013,6 +1024,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(outcome.iterations, 0);
+            assert!(outcome.build_duration_ms < 60_000);
             assert!(outcome.pruned_mutant_ids.is_empty());
             assert_eq!(outcome.compiled_test_binaries.len(), 1);
         }
@@ -1066,6 +1078,10 @@ mod tests {
                 .times(2)
                 .returning(move |_, _| {
                     build_call += 1;
+                    let wait_until = Instant::now() + Duration::from_millis(2);
+                    while Instant::now() < wait_until {
+                        std::hint::spin_loop();
+                    }
                     if build_call == 1 {
                         Ok(CargoBuildOutput {
                             exit_code: Some(101),
@@ -1111,6 +1127,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(outcome.iterations, 1);
+            assert!(
+                outcome.build_duration_ms >= 2,
+                "expected accumulated build_duration_ms across 2 rounds, got {}",
+                outcome.build_duration_ms
+            );
             assert_eq!(outcome.pruned_mutant_ids, [mid(1)].into_iter().collect());
             assert_eq!(outcome.active_mutant_ids, vec![mid(2)]);
 
