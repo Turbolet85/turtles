@@ -64,7 +64,9 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "command",
     "compacted",
     "completed_mutants",
+    "conflict_detected",
     "count",
+    "dedup_count",
     "deployment.environment.name",
     "duration_ms",
     "elapsed_ms",
@@ -104,11 +106,14 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "reason",
     "run_id",
     "schema_version",
+    "scope.shard",
     "score_series_break",
     "score_series_break_reason",
     "service.name",
     "service.version",
     "shard",
+    "shard_index",
+    "shard_total",
     "skips_by_category",
     "stage",
     "status",
@@ -781,8 +786,10 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::execute", LevelFilter::OFF)
         .with_target("turtles_exec::process", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
+        .with_target("turtles_exec::shard", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
+        .with_target("turtles_report::merge", LevelFilter::OFF)
         .with_target("turtles_report", other_crates)
         .with_target("turtles_model", other_crates)
         .with_target("tracing_panic", LevelFilter::OFF)

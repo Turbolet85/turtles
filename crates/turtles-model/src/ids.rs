@@ -1,6 +1,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,7 @@ use crate::limits::{
 };
 
 pub const MAX_CANONICAL_TEST_KEY_BYTES: usize = 4096;
+pub const MAX_SHARDS: u32 = MAX_WORKSPACE_MUTANT_SITES;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum IdValidationError {
@@ -94,7 +96,7 @@ pub struct ShardSpec {
 
 impl ShardSpec {
     pub fn new(index: u32, total: u32) -> Result<Self, IdValidationError> {
-        if total == 0 || index == 0 || index > total {
+        if total == 0 || total > MAX_SHARDS || index == 0 || index > total {
             return Err(IdValidationError::InvalidShardSpec);
         }
         Ok(Self { index, total })
@@ -406,6 +408,37 @@ impl Rfc3339Utc {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn now_utc() -> Self {
+        let duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        let secs = duration.as_secs();
+        let millis = duration.subsec_millis();
+
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let hour = rem / 3_600;
+        let minute = (rem % 3_600) / 60;
+        let second = rem % 60;
+
+        // Civil date from Unix epoch days (Howard Hinnant algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(month <= 2);
+
+        let rendered =
+            format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z");
+        debug_assert!(is_valid_rfc3339_utc(&rendered));
+        Self(rendered)
+    }
 }
 
 impl TryFrom<String> for Rfc3339Utc {
@@ -553,7 +586,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec, TimeoutMultiplier,
+        CacheKey, CanonicalTestKey, Fingerprint, MAX_SHARDS, MutantId, Rfc3339Utc, ShardSpec,
+        TimeoutMultiplier,
     };
     use crate::limits::{MAX_TIMEOUT_MULTIPLIER, MAX_WORKSPACE_MUTANT_SITES};
 
@@ -570,6 +604,9 @@ mod tests {
     #[rstest]
     #[case("1/1", Some((1, 1)))]
     #[case("2/4", Some((2, 4)))]
+    #[case("1/1000000", Some((1, MAX_SHARDS)))]
+    #[case("1000000/1000000", Some((MAX_SHARDS, MAX_SHARDS)))]
+    #[case("1/1000001", None)]
     #[case("0/4", None)]
     #[case("5/4", None)]
     #[case("1/0", None)]
@@ -612,6 +649,14 @@ mod tests {
     #[case("2026-13-01T00:00:00Z", false)]
     fn rfc3339_utc_validation(#[case] raw: &str, #[case] ok: bool) {
         assert_eq!(Rfc3339Utc::try_from(raw).is_ok(), ok);
+    }
+
+    #[test]
+    fn rfc3339_utc_now_utc_is_valid_and_roundtrips() {
+        let now = Rfc3339Utc::now_utc();
+        assert!(now.as_str().ends_with('Z'));
+        let reparsed = Rfc3339Utc::try_from(now.as_str()).expect("now_utc must parse cleanly");
+        assert_eq!(reparsed, now);
     }
 
     #[test]

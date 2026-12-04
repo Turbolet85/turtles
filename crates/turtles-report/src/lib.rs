@@ -5,11 +5,22 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
+use tracing::{info, info_span};
 use turtles_model::{
     CacheEntry, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CACHE_SHARD_BYTES,
-    MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES, OutcomeRecord,
-    PathContainmentError, ReadBoundedError, RunReport, SchemaError, WorkspaceRelPath, read_bounded,
-    sanitize_diagnostic_fragment, validate_parent_no_symlink_components,
+    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES,
+    OutcomeRecord, PathContainmentError, ReadBoundedError, RunReport, SchemaError,
+    WorkspaceRelPath, create_confined_dir_all, exceeds_json_depth_limit, read_bounded,
+    sanitize_diagnostic_fragment, validate_confined_dir_root,
+    validate_parent_no_symlink_components,
+};
+
+pub mod merge;
+
+pub use merge::{
+    MERGE_DURATION_MS_BUCKETS, MergeOutcome, MergeOutputPaths, MergedInMemory, ReportMetrics,
+    ShardInputData, merge_shard_inputs, merge_shards_in_memory, persist_merged_shards,
+    prepare_merged_shards,
 };
 
 fn clean(raw: &str) -> String {
@@ -24,6 +35,13 @@ pub enum ReportError {
     PathContainment(#[from] PathContainmentError),
     #[error("report input exceeded maximum size of {limit_bytes} bytes")]
     InputTooLarge { limit_bytes: usize },
+    #[error("JSON nesting depth in '{artifact}' exceeded maximum of {max_depth}")]
+    DepthLimitExceeded {
+        artifact: &'static str,
+        max_depth: usize,
+    },
+    #[error("merge aborted: {}", clean(.detail))]
+    MergeAborted { detail: String },
     #[error("report I/O error: {}", clean(.detail))]
     Io { detail: String },
     #[error("report operation '{operation}' is not implemented in this build")]
@@ -68,6 +86,12 @@ fn map_persist_err(err: tempfile::PathPersistError) -> ReportError {
 
 pub fn read_report_json<R: Read>(reader: R) -> Result<RunReport, ReportError> {
     let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
+    if exceeds_json_depth_limit(&bytes, MAX_JSON_NESTING_DEPTH) {
+        return Err(ReportError::DepthLimitExceeded {
+            artifact: "report.json",
+            max_depth: MAX_JSON_NESTING_DEPTH,
+        });
+    }
     let report: RunReport = serde_json::from_slice(&bytes).map_err(map_json_parse_err)?;
     report.validate()?;
     Ok(report)
@@ -75,6 +99,12 @@ pub fn read_report_json<R: Read>(reader: R) -> Result<RunReport, ReportError> {
 
 pub fn read_cache_entry_json<R: Read>(reader: R) -> Result<CacheEntry, ReportError> {
     let bytes = read_bounded(reader, MAX_CACHE_SHARD_BYTES)?;
+    if exceeds_json_depth_limit(&bytes, MAX_JSON_NESTING_DEPTH) {
+        return Err(ReportError::DepthLimitExceeded {
+            artifact: "cache_entry",
+            max_depth: MAX_JSON_NESTING_DEPTH,
+        });
+    }
     let entry: CacheEntry = serde_json::from_slice(&bytes).map_err(map_json_parse_err)?;
     entry.validate()?;
     Ok(entry)
@@ -92,6 +122,12 @@ pub fn read_outcomes_jsonl<R: Read>(reader: R) -> Result<Vec<OutcomeRecord>, Rep
         if line.len() > MAX_NDJSON_LINE_BYTES {
             return Err(ReportError::InputTooLarge {
                 limit_bytes: MAX_NDJSON_LINE_BYTES,
+            });
+        }
+        if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {
+            return Err(ReportError::DepthLimitExceeded {
+                artifact: "outcomes.jsonl",
+                max_depth: MAX_JSON_NESTING_DEPTH,
             });
         }
         let record: OutcomeRecord = serde_json::from_slice(line).map_err(map_json_parse_err)?;
@@ -121,6 +157,86 @@ pub fn write_atomic_in_confined_dir(
     Ok(final_path)
 }
 
+pub fn write_bytes_atomic_confined(
+    workspace_root: &Path,
+    rel_path: &WorkspaceRelPath,
+    bytes: &[u8],
+) -> Result<(), ReportError> {
+    validate_confined_dir_root(workspace_root)?;
+    if let Some(parent_rel) = rel_path.parent() {
+        create_confined_dir_all(workspace_root, &parent_rel)?;
+    }
+    let _ = write_atomic_in_confined_dir(workspace_root, rel_path, bytes)?;
+    Ok(())
+}
+
+pub(crate) fn encode_outcomes_jsonl(outcomes: &[OutcomeRecord]) -> Result<Vec<u8>, ReportError> {
+    let mut ordered: Vec<&OutcomeRecord> = outcomes.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.fingerprint
+            .cmp(&b.fingerprint)
+            .then_with(|| a.mutant_id.cmp(&b.mutant_id))
+    });
+
+    let mut buf = Vec::new();
+    for record in ordered {
+        let line = record.to_json_line()?;
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
+pub fn write_report_json_atomic(
+    workspace_root: &Path,
+    rel_path: &WorkspaceRelPath,
+    report: &RunReport,
+) -> Result<(), ReportError> {
+    let mut json = report.to_json_pretty()?;
+    json.push('\n');
+    write_bytes_atomic_confined(workspace_root, rel_path, json.as_bytes())
+}
+
+pub fn write_outcomes_jsonl_atomic(
+    workspace_root: &Path,
+    rel_path: &WorkspaceRelPath,
+    outcomes: &[OutcomeRecord],
+) -> Result<(), ReportError> {
+    let bytes = encode_outcomes_jsonl(outcomes)?;
+    write_bytes_atomic_confined(workspace_root, rel_path, &bytes)
+}
+
+pub fn write_run_artifacts_atomic(
+    workspace_root: &Path,
+    output_dir: &WorkspaceRelPath,
+    report: &RunReport,
+    outcomes: &[OutcomeRecord],
+) -> Result<(), ReportError> {
+    let span = info_span!(
+        "report.write_summary",
+        "otel.kind" = "internal",
+        output_dir = output_dir.as_str(),
+        count = outcomes.len() as u64,
+        exit_code = i64::from(report.exit_code.as_i32()),
+    );
+    let _enter = span.enter();
+
+    let outcomes_rel =
+        WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", output_dir.as_str()))?;
+    let report_rel = WorkspaceRelPath::try_from(format!("{}/report.json", output_dir.as_str()))?;
+
+    write_outcomes_jsonl_atomic(workspace_root, &outcomes_rel, outcomes)?;
+    write_report_json_atomic(workspace_root, &report_rel, report)?;
+
+    info!(
+        output_dir = output_dir.as_str(),
+        count = outcomes.len() as u64,
+        exit_code = i64::from(report.exit_code.as_i32()),
+        "persisted run report and outcomes artifacts"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -131,7 +247,7 @@ mod tests {
 
     use super::{
         ReportError, map_io_err, map_persist_err, read_cache_entry_json, read_outcomes_jsonl,
-        read_report_json, write_atomic_in_confined_dir,
+        read_report_json, write_atomic_in_confined_dir, write_run_artifacts_atomic,
     };
     use turtles_model::{
         BaselineSummary, CacheEntry, CacheKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
@@ -160,6 +276,8 @@ mod tests {
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,
                 shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 diff_scoped: false,
             },
@@ -200,8 +318,41 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
         assert!(matches!(
             read_report_json(deep.as_bytes()),
-            Err(ReportError::Schema(SchemaError::ParseFailed { .. }))
+            Err(ReportError::DepthLimitExceeded {
+                artifact: "report.json",
+                max_depth: 128,
+            })
         ));
+        assert!(matches!(
+            read_cache_entry_json(deep.as_bytes()),
+            Err(ReportError::DepthLimitExceeded {
+                artifact: "cache_entry",
+                max_depth: 128,
+            })
+        ));
+        assert!(matches!(
+            read_outcomes_jsonl(deep.as_bytes()),
+            Err(ReportError::DepthLimitExceeded {
+                artifact: "outcomes.jsonl",
+                max_depth: 128,
+            })
+        ));
+
+        let ws = tempfile::tempdir().unwrap();
+        let out_dir = WorkspaceRelPath::try_from("nested/out").unwrap();
+        write_run_artifacts_atomic(ws.path(), &out_dir, &report, &parsed).unwrap();
+        assert_eq!(
+            read_report_json(fs::File::open(ws.path().join("nested/out/report.json")).unwrap())
+                .unwrap(),
+            report
+        );
+        assert_eq!(
+            read_outcomes_jsonl(
+                fs::File::open(ws.path().join("nested/out/outcomes.jsonl")).unwrap()
+            )
+            .unwrap(),
+            parsed
+        );
     }
 
     #[test]
@@ -276,6 +427,8 @@ mod tests {
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,
                 shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 diff_scoped: false,
             },

@@ -6,11 +6,12 @@ use std::io::Write;
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
     EquivalentsLedger, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
-    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord,
-    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
-    SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SiteFingerprintInput,
-    SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary,
-    WorkspaceRelPath, compute_site_fingerprint, create_confined_dir_all, open_confined_append,
+    MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES, MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES,
+    MutantId, OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc,
+    RunReport, RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec,
+    SiteFingerprintInput, SkipCategory, SkipsByCategory, TimeoutMultiplier, TurtlesError, Verdict,
+    VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
+    create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
     open_confined_lock_file, open_confined_truncate_writable,
 };
 #[cfg(unix)]
@@ -152,6 +153,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,
             shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             diff_scoped: true,
         },
@@ -163,6 +166,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
 
     let json = report.to_json_pretty().unwrap();
     assert!(json.contains("\"shard\": null"));
+    assert!(json.contains("\"shard_viable_total\": null"));
+    assert!(json.contains("\"shard_set_digest\": null"));
     assert!(json.contains("\"score_series_break\": null"));
     assert!(json.contains("\"const_context\": 1"));
     assert!(json.contains("\"non_switchable_operator\": 0"));
@@ -318,7 +323,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         Err(SchemaError::InvariantViolation { .. })
     ));
 
-    // >128 nested JSON arrays must be rejected by serde_json's default recursion limit.
+    // >128 nested JSON arrays must be rejected pre-parse for RunReport and OutcomeRecord.
     let mut deeply_nested = String::new();
     for _ in 0..140 {
         deeply_nested.push('[');
@@ -326,11 +331,128 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     for _ in 0..140 {
         deeply_nested.push(']');
     }
+    assert!(exceeds_json_depth_limit(
+        deeply_nested.as_bytes(),
+        MAX_JSON_NESTING_DEPTH
+    ));
+    assert!(!exceeds_json_depth_limit(
+        br#"{"quoted":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["}"#,
+        MAX_JSON_NESTING_DEPTH
+    ));
     let depth_err = serde_json::from_str::<serde_json::Value>(&deeply_nested).unwrap_err();
     assert!(depth_err.to_string().contains("recursion limit"));
     assert!(matches!(
         RunReport::from_json_reader(deeply_nested.as_bytes()),
         Err(SchemaError::ParseFailed { .. })
+    ));
+    assert!(matches!(
+        OutcomeRecord::from_json_line(deeply_nested.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    // Sharded scope metadata round-trip and invariant rejection.
+    let digest = compute_viable_set_digest([
+        (
+            MutantId::try_from(2).unwrap(),
+            &Fingerprint::try_from("2".repeat(64)).unwrap(),
+        ),
+        (
+            MutantId::try_from(1).unwrap(),
+            &Fingerprint::try_from("1".repeat(64)).unwrap(),
+        ),
+    ]);
+    let digest_reordered = compute_viable_set_digest([
+        (
+            MutantId::try_from(1).unwrap(),
+            &Fingerprint::try_from("1".repeat(64)).unwrap(),
+        ),
+        (
+            MutantId::try_from(2).unwrap(),
+            &Fingerprint::try_from("2".repeat(64)).unwrap(),
+        ),
+    ]);
+    assert_eq!(digest, digest_reordered);
+    let digest_modified = compute_viable_set_digest([
+        (
+            MutantId::try_from(1).unwrap(),
+            &Fingerprint::try_from("1".repeat(64)).unwrap(),
+        ),
+        (
+            MutantId::try_from(3).unwrap(),
+            &Fingerprint::try_from("2".repeat(64)).unwrap(),
+        ),
+    ]);
+    assert_ne!(digest, digest_modified);
+
+    let sharded_report = RunReport {
+        scope: RunScope {
+            shard: Some(ShardSpec::new(1, 3).unwrap()),
+            shard_viable_total: Some(2),
+            shard_set_digest: Some(digest.clone()),
+            ..report.scope.clone()
+        },
+        ..report.clone()
+    };
+    let sharded_json = sharded_report.to_json_pretty().unwrap();
+    assert_eq!(
+        RunReport::from_json_reader(sharded_json.as_bytes()).unwrap(),
+        sharded_report
+    );
+
+    let orphan_total = RunReport {
+        scope: RunScope {
+            shard: None,
+            shard_viable_total: Some(2),
+            shard_set_digest: None,
+            ..report.scope.clone()
+        },
+        ..report.clone()
+    };
+    assert!(matches!(
+        orphan_total.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let orphan_digest = RunReport {
+        scope: RunScope {
+            shard: None,
+            shard_viable_total: None,
+            shard_set_digest: Some(digest.clone()),
+            ..report.scope.clone()
+        },
+        ..report.clone()
+    };
+    assert!(matches!(
+        orphan_digest.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let partial_total_only = RunReport {
+        scope: RunScope {
+            shard: Some(ShardSpec::new(1, 2).unwrap()),
+            shard_viable_total: Some(2),
+            shard_set_digest: None,
+            ..report.scope.clone()
+        },
+        ..report.clone()
+    };
+    assert!(matches!(
+        partial_total_only.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let partial_digest_only = RunReport {
+        scope: RunScope {
+            shard: Some(ShardSpec::new(1, 2).unwrap()),
+            shard_viable_total: None,
+            shard_set_digest: Some(digest),
+            ..report.scope.clone()
+        },
+        ..report.clone()
+    };
+    assert!(matches!(
+        partial_digest_only.validate(),
+        Err(SchemaError::InvariantViolation { .. })
     ));
 }
 
@@ -728,6 +850,8 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,
             shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
             packages: vec![],
             diff_scoped: false,
         },

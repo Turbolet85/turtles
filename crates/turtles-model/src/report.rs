@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::enums::{ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, Verdict};
 use crate::error::{SchemaError, TurtlesError};
+use crate::hash::FramedHasher;
 use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
 use crate::limits::{
     MAX_CACHE_SHARD_BYTES, MAX_NDJSON_LINE_BYTES, MAX_REPORT_JSON_BYTES, read_bounded,
@@ -113,6 +114,10 @@ pub struct BaselineVerificationOutcome {
 pub struct RunScope {
     pub mode: ExecutionMode,
     pub shard: Option<ShardSpec>,
+    #[serde(default)]
+    pub shard_viable_total: Option<u64>,
+    #[serde(default)]
+    pub shard_set_digest: Option<Fingerprint>,
     pub packages: Vec<String>,
     pub diff_scoped: bool,
 }
@@ -327,6 +332,26 @@ impl RunReport {
                 expected: REPORT_SCHEMA_VERSION,
             });
         }
+        match (
+            self.scope.shard,
+            self.scope.shard_viable_total,
+            self.scope.shard_set_digest.as_ref(),
+        ) {
+            (None, None, None) | (Some(_), None, None) | (Some(_), Some(_), Some(_)) => {}
+            (None, _, _) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "unsharded or merged report must not set shard_viable_total or shard_set_digest"
+                        .to_owned(),
+                });
+            }
+            (Some(_), _, _) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail:
+                        "shard_viable_total and shard_set_digest must both be set or both be null"
+                            .to_owned(),
+                });
+            }
+        }
         if let Some(series_break) = &self.score_series_break {
             series_break.validate()?;
         }
@@ -335,6 +360,11 @@ impl RunReport {
 
     pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {
         let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
+        if exceeds_json_depth_limit(&bytes, MAX_JSON_NESTING_DEPTH) {
+            return Err(SchemaError::ParseFailed {
+                detail: format!("recursion limit exceeded (depth > {MAX_JSON_NESTING_DEPTH})"),
+            });
+        }
         let report: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
         report.validate()?;
         Ok(report)
@@ -387,6 +417,11 @@ impl OutcomeRecord {
                 limit_bytes: MAX_NDJSON_LINE_BYTES,
             });
         }
+        if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {
+            return Err(SchemaError::ParseFailed {
+                detail: format!("recursion limit exceeded (depth > {MAX_JSON_NESTING_DEPTH})"),
+            });
+        }
         let record: Self = serde_json::from_slice(line).map_err(map_parse_err)?;
         record.validate()?;
         Ok(record)
@@ -411,13 +446,13 @@ pub struct CacheEntry {
     pub killing_test: Option<CanonicalTestKey>,
 }
 
-const MAX_JSON_NESTING_DEPTH: usize = 128;
+pub const MAX_JSON_NESTING_DEPTH: usize = 128;
 
-fn exceeds_json_depth_limit(line: &[u8], max_depth: usize) -> bool {
+pub fn exceeds_json_depth_limit(bytes: &[u8], max_depth: usize) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    for &b in line {
+    for &b in bytes {
         if in_string {
             if escaped {
                 escaped = false;
@@ -443,6 +478,22 @@ fn exceeds_json_depth_limit(line: &[u8], max_depth: usize) -> bool {
         }
     }
     false
+}
+
+pub fn compute_viable_set_digest<'a>(
+    entries: impl IntoIterator<Item = (MutantId, &'a Fingerprint)>,
+) -> Fingerprint {
+    let mut sorted: Vec<(MutantId, &'a Fingerprint)> = entries.into_iter().collect();
+    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut hasher = FramedHasher::new("turtles.shard.viable_set.v1");
+    hasher.update_u64(sorted.len() as u64);
+    for (mutant_id, fingerprint) in sorted {
+        hasher
+            .update_u32(mutant_id.get())
+            .update_str(fingerprint.as_str());
+    }
+    hasher.finalize_fingerprint()
 }
 
 impl CacheEntry {

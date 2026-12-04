@@ -1618,9 +1618,14 @@ dependencies = [
 name = "turtles-report"
 version = "0.1.0"
 dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "proptest",
+ "rstest",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
  "turtles-model",
 ]
 

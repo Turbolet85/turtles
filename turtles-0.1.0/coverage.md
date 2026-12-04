@@ -1,21 +1,20 @@
 # Coverage — turtles-0.1.0
 
-verified 8/19 · deferred 0 · planned 11 · implemented 0 · unclaimed 11
+verified 9/19 · deferred 0 · planned 10 · implemented 0 · unclaimed 10
 
-## planned, unclaimed (11)
+## planned, unclaimed (10)
 - v1-01 · Stable-Rust zero-side-dependency build
 - v1-02 · Modular workspace and fail-closed boundaries
 - v1-03 · Static security, supply-chain, and diagnostic hygiene
 - v1-04 · Single-build mutant schemata
 - v1-13 · Bounded scratch disk and contention-free parallelism
-- v1-14 · Deterministic sharding and fail-closed lossless merge
 - v1-15 · Persistent equivalent-mutant ledger and pruning
 - v1-16 · Audit reports, offline schemas, diff scoping, and synthetic parity
 - v1-17 · Local-only observability pyramid, SLO gates, and cross-OS harness
 - v1-18 · Opt-in real-workspace stand and parity proof
 - v1-19 · Release integrity, CI least-privilege, and trust boundaries
 
-## verified (8)
+## verified (9)
 - v1-05 · Bounded fail-closed unviable-mutant pruning · 2026-12-02-iterative-single-build-pruning
 - v1-06 · Line-preserving sound rewriting · 2026-12-02-switch-native-ast-mutant-generation
 - v1-07 · Explicit safety exclusions and denominator accounting · 2026-12-02-safety-exclusions-and-skip-accounting
@@ -24,3 +23,4 @@ verified 8/19 · deferred 0 · planned 11 · implemented 0 · unclaimed 11
 - v1-10 · Reach-filtered fastest-first execution and native no-coverage · 2026-12-03-isolated-mutant-execution-engine
 - v1-11 · Baseline-relative timeouts, cancellation, and fault containment · 2026-12-04-baseline-relative-timeouts-and-fault-contain
 - v1-12 · Sound persistent verdict cache and fault recovery · 2026-12-04-sound-verdict-cache-and-recovery
+- v1-14 · Deterministic sharding and fail-closed lossless merge · 2026-12-04-parallel-sharding-and-fail-closed-merge

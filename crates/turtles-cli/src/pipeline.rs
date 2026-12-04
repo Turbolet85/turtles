@@ -1,7 +1,7 @@
 //! L3 Epoch-2 pipeline orchestration wiring workspace discovery, scratch mirroring,
 //! workspace schemata rewriting, runtime injection, and iterative single-build pruning.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,12 +10,17 @@ use turtles_exec::{
     DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantDescriptor,
     MutantExecutionOutcome, MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner,
     PruneBuildOutcome, PruneConfig, PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace,
-    SystemClock, TargetWorkspace, VerdictCacheSession, discover_workspace,
-    execute_mutants_with_cache, hash_effective_rustflags, prepare_scratch,
-    prune_and_build_workspace, query_rustc_version_verbose, run_baseline_with_targets,
-    shard_for_workspace_file,
+    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
+    discover_baseline_tests, discover_workspace, execute_mutants_with_cache,
+    hash_effective_rustflags, partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
+    query_rustc_version_verbose, run_baseline_with_targets, shard_for_workspace_file,
 };
-use turtles_model::{BaselineVerificationOutcome, CanonicalTestKey, MutantId, ResolvedRunConfig};
+use turtles_model::{
+    BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, ExecutionMode, ExitCode,
+    MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
+    Rfc3339Utc, RunReport, RunScope, ShardSpec, Verdict, VerdictSummary, WorkspaceRelPath,
+};
+use turtles_report::write_run_artifacts_atomic;
 use turtles_rewrite::{
     MutantSite, RewriteMetrics, RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig,
     WorkspaceRewriteSummary,
@@ -267,5 +272,332 @@ pub fn execute_workspace_mutants(
     Ok(ExecutedWorkspaceMutants {
         verified,
         execution,
+    })
+}
+
+/// Complete report and outcome payload produced by a sharded or unsharded `turtles run`.
+#[derive(Debug, Clone)]
+pub struct ShardedRunArtifacts {
+    pub report: RunReport,
+    pub outcomes: Vec<OutcomeRecord>,
+    pub cache_hits: u64,
+    pub duration_ms: u64,
+    pub total_viable: usize,
+    pub selected_viable: usize,
+}
+
+/// Resolves workspace-wide `Verdict::Unviable` outcome records from single-build pruning so every
+/// shard emits identical workspace-wide unviable metadata before shard slicing.
+pub fn resolve_workspace_unviable_outcomes(
+    build: &PrunedWorkspaceBuild,
+) -> anyhow::Result<Vec<OutcomeRecord>> {
+    let sites_by_id: BTreeMap<MutantId, &MutantSite> = build
+        .rewrite
+        .sites
+        .iter()
+        .map(|site| (site.id, site))
+        .collect();
+
+    let mut unviable = Vec::with_capacity(build.prune.pruned_mutant_ids.len());
+    for &mutant_id in &build.prune.pruned_mutant_ids {
+        let Some(site) = sites_by_id.get(&mutant_id) else {
+            return Err(ExecError::IpcContract {
+                detail: format!(
+                    "pruned mutant {} missing from rewrite site metadata",
+                    mutant_id.get()
+                ),
+            }
+            .into());
+        };
+        unviable.push(OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: site.id,
+            fingerprint: site.fingerprint.clone(),
+            cache_key: None,
+            file: site.file.clone(),
+            line: site.location.line,
+            operator: site.operator.source_token().to_owned(),
+            replacement: site.replacement.label.to_owned(),
+            verdict: Verdict::Unviable,
+            duration_ms: 0,
+            killing_test: None,
+            cached: false,
+        });
+    }
+    Ok(unviable)
+}
+
+/// Partitions all surviving viable workspace mutants deterministically for `shard`.
+pub fn partition_build_viable_mutants(
+    build: &PrunedWorkspaceBuild,
+    shard: Option<ShardSpec>,
+) -> anyhow::Result<ShardPartition> {
+    let sites_by_id: BTreeMap<MutantId, &MutantSite> = build
+        .rewrite
+        .sites
+        .iter()
+        .map(|site| (site.id, site))
+        .collect();
+
+    let mut candidates = Vec::with_capacity(build.prune.active_mutant_ids.len());
+    for &mutant_id in &build.prune.active_mutant_ids {
+        let Some(site) = sites_by_id.get(&mutant_id) else {
+            return Err(ExecError::IpcContract {
+                detail: format!(
+                    "active mutant {} missing from rewrite site metadata",
+                    mutant_id.get()
+                ),
+            }
+            .into());
+        };
+        candidates.push(ShardMutantEntry {
+            mutant_id: site.id,
+            fingerprint: site.fingerprint.clone(),
+            package: site.package.clone(),
+            file: site.file.clone(),
+            byte_start: site.span.start,
+            byte_end: site.span.end,
+            line: site.location.line,
+            operator: site.operator.source_token().to_owned(),
+            replacement: site.replacement.label.to_owned(),
+        });
+    }
+    Ok(partition_viable_mutants(candidates, shard))
+}
+
+/// Builds a schema-valid [`RunReport`] from workspace metadata, shard partition metadata,
+/// baseline summary, and combined outcome records.
+pub fn build_run_report(
+    build: &PrunedWorkspaceBuild,
+    resolved: &ResolvedRunConfig,
+    partition: &ShardPartition,
+    baseline: BaselineSummary,
+    outcomes: &[OutcomeRecord],
+    baseline_failed: bool,
+) -> RunReport {
+    let packages: Vec<String> = build
+        .workspace
+        .members
+        .iter()
+        .map(|m| m.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let mut excluded_targets = build.workspace.excluded_targets_summary();
+    excluded_targets.inline_test_items = excluded_targets
+        .inline_test_items
+        .saturating_add(build.rewrite.excluded_inline_test_items);
+
+    let mut verdicts = VerdictSummary::default();
+    for outcome in outcomes {
+        verdicts.record(outcome.verdict);
+    }
+
+    let mut exit_code = ExitCode::Success;
+    if baseline_failed {
+        exit_code = exit_code.combine(ExitCode::BaselineFailure);
+    }
+    if verdicts.declined > 0 {
+        exit_code = exit_code.combine(ExitCode::Declined);
+    }
+    if verdicts.missed > 0 || verdicts.no_coverage > 0 {
+        exit_code = exit_code.combine(ExitCode::MissedMutant);
+    }
+    if verdicts.timeout > 0 {
+        exit_code = exit_code.combine(ExitCode::Timeout);
+    }
+
+    RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: Rfc3339Utc::now_utc(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code,
+        baseline,
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: resolved.shard,
+            shard_viable_total: resolved.shard.map(|_| partition.total_viable as u64),
+            shard_set_digest: resolved.shard.map(|_| partition.viable_set_digest.clone()),
+            packages,
+            diff_scoped: false,
+        },
+        verdicts,
+        skips_by_category: build.rewrite.skips_by_category,
+        excluded_targets,
+        score_series_break: None,
+    }
+}
+
+/// Atomically persists `<output_dir>/outcomes.jsonl` and `<output_dir>/report.json` under
+/// no-follow workspace confinement.
+pub fn persist_run_artifacts(
+    workspace_root: &Path,
+    output_dir: &WorkspaceRelPath,
+    report: &RunReport,
+    outcomes: &[OutcomeRecord],
+) -> anyhow::Result<()> {
+    write_run_artifacts_atomic(workspace_root, output_dir, report, outcomes)?;
+    Ok(())
+}
+
+/// Executes a sharded or unsharded workspace run over a converged pruned build:
+/// resolves workspace-wide unviable mutants, partitions viable mutants deterministically,
+/// skips baseline on 0-viable shards, persists exit-4 baseline-failure reports with exact
+/// discovered `tests_total`, executes exclusively the shard's disjoint viable slice, and
+/// atomically persists `<output_dir>/report.json` and `<output_dir>/outcomes.jsonl`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sharded_workspace_run(
+    pruned: PrunedWorkspaceBuild,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    run_id: impl Into<String>,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
+) -> anyhow::Result<ShardedRunArtifacts> {
+    check_cancelled(cancel)?;
+    let mut outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
+    let partition = partition_build_viable_mutants(&pruned, resolved.shard)?;
+
+    if resolved.shard.is_some() && partition.selected.is_empty() {
+        let baseline = BaselineSummary {
+            ready: false,
+            passed: false,
+            tests_total: 0,
+            failed_tests: Vec::new(),
+            excluded_flaky_tests: Vec::new(),
+            duration_ms: 0,
+        };
+        let report = build_run_report(&pruned, resolved, &partition, baseline, &outcomes, false);
+        persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+        return Ok(ShardedRunArtifacts {
+            report,
+            outcomes,
+            cache_hits: 0,
+            duration_ms: 0,
+            total_viable: partition.total_viable,
+            selected_viable: 0,
+        });
+    }
+
+    let baseline_cfg = BaselineRunConfig::from_run_config(resolved);
+    let clock = SystemClock::new();
+    let baseline_result = match run_baseline_with_targets(
+        &pruned.workspace,
+        &pruned.scratch,
+        &pruned.prune,
+        pruned.rewrite.max_mutant_id,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &baseline_cfg,
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            if err.exit_code() == ExitCode::BaselineFailure {
+                // Re-query test discovery cleanly so exit-4 shards record the exact same
+                // `baseline.tests_total` as passing shards without modifying `baseline.rs`.
+                let tests_total = discover_baseline_tests(
+                    &pruned.workspace,
+                    &pruned.scratch,
+                    &pruned.prune.compiled_test_binaries,
+                    &ProcessBaselineCommandRunner,
+                    &baseline_cfg,
+                    cancel,
+                )
+                .map(|discovery| discovery.tests.len() as u64)
+                .unwrap_or(0);
+                let baseline = BaselineSummary {
+                    ready: true,
+                    passed: false,
+                    tests_total,
+                    failed_tests: Vec::new(),
+                    excluded_flaky_tests: Vec::new(),
+                    duration_ms: 0,
+                };
+                let report =
+                    build_run_report(&pruned, resolved, &partition, baseline, &outcomes, true);
+                let _ =
+                    persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes);
+            }
+            return Err(err.into());
+        }
+    };
+
+    tracing::info!(
+        command = "run",
+        stage = "baseline_verified",
+        "baseline.ready" = baseline_result.outcome.summary.ready,
+        "baseline.passed" = baseline_result.outcome.summary.passed,
+        count = baseline_result.outcome.active_tests.len() as u64,
+        duration_ms = baseline_result.outcome.summary.duration_ms,
+        "baseline verification and reach mapping completed"
+    );
+
+    check_cancelled(cancel)?;
+    let selected_viable = partition.selected.len();
+    let mut descriptors = Vec::with_capacity(selected_viable);
+    let mut mutant_shards: BTreeMap<MutantId, CacheShardDescriptor> = BTreeMap::new();
+    for entry in &partition.selected {
+        let shard = shard_for_workspace_file(&pruned.workspace, &entry.package, &entry.file);
+        mutant_shards.insert(entry.mutant_id, shard);
+        descriptors.push(entry.clone().into_descriptor());
+    }
+
+    check_cancelled(cancel)?;
+    let (rustc_version_verbose, target_triple) =
+        query_rustc_version_verbose(&pruned.workspace.root, cancel)?;
+    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
+    check_cancelled(cancel)?;
+
+    let mut cache_session = VerdictCacheSession::open_for_workspace(
+        &pruned.workspace,
+        Some(&pruned.scratch.workspace_root()),
+        &resolved.cache_dir,
+        &resolved.output_dir,
+        rustc_version_verbose,
+        target_triple,
+        "test",
+        Vec::new(),
+        encoded_rustflags_blake3,
+        mutant_shards,
+        cache_metrics.cloned(),
+    )?;
+
+    check_cancelled(cancel)?;
+    let run_config = MutantRunConfig::from_run_config(resolved, run_id);
+    let execution = execute_mutants_with_cache(
+        &descriptors,
+        &baseline_result.outcome.reach_graph,
+        &baseline_result.outcome.timings,
+        &baseline_result.discovered_tests,
+        &pruned.scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &run_config,
+        cancel,
+        exec_metrics,
+        Some(&mut cache_session),
+    )?;
+
+    outcomes.extend(execution.outcomes);
+    let report = build_run_report(
+        &pruned,
+        resolved,
+        &partition,
+        baseline_result.outcome.summary,
+        &outcomes,
+        false,
+    );
+    persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+
+    Ok(ShardedRunArtifacts {
+        report,
+        outcomes,
+        cache_hits: execution.cache_hits,
+        duration_ms: execution.duration_ms,
+        total_viable: partition.total_viable,
+        selected_viable,
     })
 }

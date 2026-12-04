@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind as IoErrorKind, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand};
@@ -24,10 +24,12 @@ use turtles_exec::{
 use turtles_model::{
     CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, EquivalentsLedger,
     ExitCode, Fingerprint, FramedHasher, ProjectConfig, ResolvedRunConfig, ShardSpec,
-    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, open_confined_readonly,
-    sanitize_diagnostic_with_paths, scrub_host_path,
+    TimeoutMultiplier, TurtlesError, WorkspaceRelPath, sanitize_diagnostic_with_paths,
+    scrub_host_path,
 };
-use turtles_report::{ReportError, read_report_json};
+use turtles_report::{
+    MergeOutputPaths, ReportError, ReportMetrics, persist_merged_shards, prepare_merged_shards,
+};
 use turtles_rewrite::{RewriteError, RewriteMetrics};
 
 pub use signal::SignalCancellationGuard;
@@ -128,13 +130,17 @@ pub enum EquivalentCommand {
 
 #[derive(Debug, Args)]
 pub struct MergeArgs {
-    /// Workspace-relative report.json input files to merge
+    /// Workspace-relative shard directories or report.json files to merge
     #[arg(long, value_parser = parse_workspace_rel_path)]
     pub input: Vec<WorkspaceRelPath>,
 
-    /// Workspace-relative output path for the merged report
+    /// Workspace-relative output path for the merged report (writes sibling outcomes.jsonl)
     #[arg(long, value_parser = parse_workspace_rel_path)]
     pub output: Option<WorkspaceRelPath>,
+
+    /// Workspace-relative output directory for merged report.json and outcomes.jsonl
+    #[arg(long, value_parser = parse_workspace_rel_path, conflicts_with = "output")]
+    pub output_dir: Option<WorkspaceRelPath>,
 }
 
 fn parse_shard_spec(raw: &str) -> Result<ShardSpec, String> {
@@ -550,44 +556,33 @@ fn execute_run(
                         count = pruned.prune.compiled_test_binaries.len() as u64,
                         "single-build pruning converged"
                     );
-                    match pipeline::verify_baseline_and_build_reach_graph(pruned, &resolved, cancel)
-                    {
-                        Ok(verified) => {
+                    match pipeline::execute_sharded_workspace_run(
+                        pruned,
+                        workspace_root,
+                        &resolved,
+                        &run_id,
+                        cancel,
+                        Some(&exec_metrics),
+                        Some(&cache_metrics),
+                    ) {
+                        Ok(artifacts) => {
+                            let scope_shard = resolved.shard.map(|s| s.to_string());
                             tracing::info!(
                                 command = "run",
-                                stage = "baseline_verified",
-                                "baseline.ready" = verified.baseline.summary.ready,
-                                "baseline.passed" = verified.baseline.summary.passed,
-                                count = verified.baseline.active_tests.len() as u64,
-                                duration_ms = verified.baseline.summary.duration_ms,
-                                "baseline verification and reach mapping completed"
+                                stage = "mutant_execution_completed",
+                                run_id = %run_id,
+                                execution_mode = "single_build_schemata",
+                                "scope.shard" = scope_shard.as_deref(),
+                                shard_index = resolved.shard.map(ShardSpec::index),
+                                shard_total = resolved.shard.map(ShardSpec::total),
+                                exit_code = i64::from(artifacts.report.exit_code.as_i32()),
+                                count = artifacts.outcomes.len() as u64,
+                                cache_hits = artifacts.cache_hits,
+                                cache_dir = %resolved.cache_dir,
+                                duration_ms = artifacts.duration_ms,
+                                "mutant execution completed"
                             );
-                            match pipeline::execute_workspace_mutants(
-                                verified,
-                                &resolved,
-                                &run_id,
-                                cancel,
-                                Some(&exec_metrics),
-                                Some(&cache_metrics),
-                            ) {
-                                Ok(executed) => {
-                                    tracing::info!(
-                                        command = "run",
-                                        stage = "mutant_execution_completed",
-                                        run_id = %run_id,
-                                        execution_mode = "single_build_schemata",
-                                        exit_code =
-                                            i64::from(executed.execution.exit_code.as_i32()),
-                                        count = executed.execution.outcomes.len() as u64,
-                                        cache_hits = executed.execution.cache_hits,
-                                        cache_dir = %resolved.cache_dir,
-                                        duration_ms = executed.execution.duration_ms,
-                                        "mutant execution completed"
-                                    );
-                                    Ok(executed.execution.exit_code)
-                                }
-                                Err(err) => Err(err),
-                            }
+                            Ok(artifacts.report.exit_code)
                         }
                         Err(err) => Err(err),
                     }
@@ -712,19 +707,33 @@ fn execute_merge(
     telemetry_mode: TelemetryInitMode,
     enable_stderr_telemetry: bool,
 ) -> anyhow::Result<ExitCode> {
-    for rel in &args.input {
-        let file = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
-        let _report = read_report_json(file)?;
-    }
+    let started = Instant::now();
 
-    let output_dir = match args.output.as_ref().and_then(WorkspaceRelPath::parent) {
-        Some(parent) => parent,
-        None => WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR)
-            .expect("DEFAULT_OUTPUT_DIR is a valid workspace-relative path"),
+    let output_paths = match (args.output_dir, args.output) {
+        (Some(dir), None) => MergeOutputPaths::from_output_dir(dir)?,
+        (None, Some(report_file)) => MergeOutputPaths::from_report_file(report_file)?,
+        (None, None) => MergeOutputPaths::from_output_dir(
+            WorkspaceRelPath::try_from(DEFAULT_OUTPUT_DIR).map_err(TurtlesError::from)?,
+        )?,
+        (Some(_), Some(_)) => {
+            return Err(ReportError::MergeAborted {
+                detail: "--output and --output-dir cannot be combined".to_owned(),
+            }
+            .into());
+        }
     };
+
+    // Execute all loading, schema/depth validation, deduplication, conflict detection, and
+    // output-path confinement checks completely in memory BEFORE initializing Stage-1 telemetry
+    // or creating any output directory/file so any abort leaves strictly zero filesystem side effects.
+    let pre_metrics = ReportMetrics::new(&opentelemetry::global::meter("turtles-report"));
+    let merged = prepare_merged_shards(workspace_root, &args.input, &output_paths, &pre_metrics)?;
+    let prior_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let telemetry_output_dir = output_paths.telemetry_output_dir();
     let telemetry_cfg = TelemetryConfig {
         workspace_root: workspace_root.to_path_buf(),
-        output_dir,
+        output_dir: telemetry_output_dir.clone(),
         deployment_env,
         verbosity,
         enable_stderr: enable_stderr_telemetry,
@@ -732,8 +741,16 @@ fn execute_merge(
     let guard = ActiveTelemetryGuard::init(&telemetry_cfg, telemetry_mode)?;
 
     let result = {
-        let root_span =
-            tracing::info_span!("cli.merge", "otel.kind" = "server", command = "merge",);
+        let root_span = tracing::info_span!(
+            "cli.merge",
+            "otel.kind" = "server",
+            command = "merge",
+            output_dir = %telemetry_output_dir,
+            shard_total = merged.shard_total,
+            dedup_count = merged.dedup_count,
+            conflict_detected = false,
+            exit_code = i64::from(merged.report.exit_code.as_i32()),
+        );
         let _entered = root_span.enter();
         guard
             .instruments()
@@ -742,9 +759,33 @@ fn execute_merge(
         tracing::info!(
             command = "merge",
             stage = "stage1_initialized",
+            output_dir = %telemetry_output_dir,
             "stage1 telemetry initialized"
         );
-        Err(ReportError::NotYetImplemented { operation: "merge" }.into())
+
+        let report_metrics = ReportMetrics::new(&guard.meter("turtles-report"));
+        match persist_merged_shards(
+            workspace_root,
+            &output_paths,
+            merged,
+            prior_elapsed_ms,
+            &report_metrics,
+        ) {
+            Ok(outcome) => {
+                tracing::info!(
+                    command = "merge",
+                    stage = "merge_completed",
+                    shard_total = outcome.shard_total,
+                    dedup_count = outcome.dedup_count,
+                    conflict_detected = false,
+                    count = outcome.outcomes.len() as u64,
+                    exit_code = i64::from(outcome.report.exit_code.as_i32()),
+                    "merged shard reports and outcomes"
+                );
+                Ok(outcome.report.exit_code)
+            }
+            Err(err) => Err(err.into()),
+        }
     };
 
     guard.shutdown();
@@ -794,9 +835,9 @@ mod tests {
     use turtles_exec::ExecError;
     use turtles_model::{
         BaselineFailureError, BaselineSummary, ConfigError, DeclinedError, ExcludedTargetsSummary,
-        ExecutionMode, ExitCode, FlakyBaselineError, Rfc3339Utc, RunReport, RunScope,
-        SkipsByCategory, TimeoutError, TurtlesError, UnviableBuildError, VerdictSummary,
-        WorkspaceRelPath,
+        ExecutionMode, ExitCode, Fingerprint, FlakyBaselineError, MutantId, OutcomeRecord,
+        Rfc3339Utc, RunReport, RunScope, ShardSpec, SkipsByCategory, TimeoutError, TurtlesError,
+        UnviableBuildError, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
     };
     use turtles_report::ReportError;
     use turtles_rewrite::RewriteError;
@@ -1084,8 +1125,9 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&err).contains("configuration parse failed"));
 
-        // `merge` with valid report + explicit --output, default output dir, and invalid report
-        let report = RunReport {
+        // `merge` with unsharded report (must abort without creating output), valid sharded pair,
+        // --output-dir, --output sibling outcomes.jsonl, self-collision, flag conflict, and invalid JSON.
+        let unsharded_report = RunReport {
             schema_version: 1,
             generated_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
             execution_mode: ExecutionMode::SingleBuildSchemata,
@@ -1101,6 +1143,8 @@ mod tests {
             scope: RunScope {
                 mode: ExecutionMode::SingleBuildSchemata,
                 shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 diff_scoped: false,
             },
@@ -1111,7 +1155,7 @@ mod tests {
         };
         fs::write(
             ws.path().join("shard1.json"),
-            report.to_json_pretty().unwrap(),
+            unsharded_report.to_json_pretty().unwrap(),
         )
         .unwrap();
         err.clear();
@@ -1123,7 +1167,7 @@ mod tests {
                     "--input",
                     "shard1.json",
                     "--output",
-                    "merged/report.json"
+                    "aborted_out/report.json"
                 ],
                 ws.path(),
                 &mut out,
@@ -1131,19 +1175,189 @@ mod tests {
             ),
             ExitCode::InternalOrUsageError
         );
-        assert!(String::from_utf8_lossy(&err).contains("merge"));
+        assert!(String::from_utf8_lossy(&err).contains("merge aborted"));
+        assert!(!ws.path().join("aborted_out").exists());
 
+        // --output and --output-dir conflict must fail closed at CLI parse stage.
         err.clear();
         assert_eq!(
             run_from_args(
-                ["turtles", "merge", "--input", "shard1.json"],
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "shard1.json",
+                    "--output",
+                    "a/report.json",
+                    "--output-dir",
+                    "b"
+                ],
                 ws.path(),
                 &mut out,
                 &mut err
             ),
             ExitCode::InternalOrUsageError
         );
-        assert!(String::from_utf8_lossy(&err).contains("merge"));
+
+        // --output outcomes.jsonl self-collision must fail closed with zero output created.
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "shard1.json",
+                    "--output",
+                    "collide/outcomes.jsonl"
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::InternalOrUsageError
+        );
+        assert!(!ws.path().join("collide").exists());
+
+        // Valid 2-shard merge via both --output-dir and --output <file> (with sibling outcomes.jsonl).
+        let fp1 = Fingerprint::try_from("1".repeat(64)).unwrap();
+        let fp2 = Fingerprint::try_from("2".repeat(64)).unwrap();
+        let id1 = MutantId::try_from(1).unwrap();
+        let id2 = MutantId::try_from(2).unwrap();
+        let digest = compute_viable_set_digest([(id1, &fp1), (id2, &fp2)]);
+        let o1 = OutcomeRecord {
+            schema_version: 1,
+            mutant_id: id1,
+            fingerprint: fp1,
+            cache_key: None,
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 1,
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            verdict: Verdict::Caught,
+            duration_ms: 5,
+            killing_test: None,
+            cached: false,
+        };
+        let o2 = OutcomeRecord {
+            schema_version: 1,
+            mutant_id: id2,
+            fingerprint: fp2,
+            cache_key: None,
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 2,
+            operator: "-".to_owned(),
+            replacement: "+".to_owned(),
+            verdict: Verdict::Missed,
+            duration_ms: 6,
+            killing_test: None,
+            cached: false,
+        };
+        let s1 = RunReport {
+            exit_code: ExitCode::Success,
+            scope: RunScope {
+                shard: Some(ShardSpec::new(1, 2).unwrap()),
+                shard_viable_total: Some(2),
+                shard_set_digest: Some(digest.clone()),
+                ..unsharded_report.scope.clone()
+            },
+            verdicts: VerdictSummary {
+                caught: 1,
+                ..VerdictSummary::default()
+            },
+            ..unsharded_report.clone()
+        };
+        let s2 = RunReport {
+            exit_code: ExitCode::MissedMutant,
+            scope: RunScope {
+                shard: Some(ShardSpec::new(2, 2).unwrap()),
+                shard_viable_total: Some(2),
+                shard_set_digest: Some(digest),
+                ..unsharded_report.scope.clone()
+            },
+            verdicts: VerdictSummary {
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            ..unsharded_report
+        };
+        turtles_report::write_run_artifacts_atomic(
+            ws.path(),
+            &WorkspaceRelPath::try_from("s1").unwrap(),
+            &s1,
+            &[o1],
+        )
+        .unwrap();
+        turtles_report::write_run_artifacts_atomic(
+            ws.path(),
+            &WorkspaceRelPath::try_from("s2").unwrap(),
+            &s2,
+            &[o2],
+        )
+        .unwrap();
+
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "s2",
+                    "--input",
+                    "s1",
+                    "--output-dir",
+                    "merged_dir"
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::MissedMutant
+        );
+        assert!(out.is_empty());
+        assert!(ws.path().join("merged_dir/report.json").is_file());
+        assert!(ws.path().join("merged_dir/outcomes.jsonl").is_file());
+        assert!(ws.path().join("merged_dir/diagnostics.jsonl").is_file());
+
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                [
+                    "turtles",
+                    "merge",
+                    "--input",
+                    "s1/report.json",
+                    "--input",
+                    "s2/report.json",
+                    "--output",
+                    "merged_file/custom.json"
+                ],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::MissedMutant
+        );
+        assert!(out.is_empty());
+        assert!(ws.path().join("merged_file/custom.json").is_file());
+        assert!(ws.path().join("merged_file/outcomes.jsonl").is_file());
+
+        // Default output dir (`target/turtles`)
+        out.clear();
+        err.clear();
+        assert_eq!(
+            run_from_args(
+                ["turtles", "merge", "--input", "s1", "--input", "s2"],
+                ws.path(),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::MissedMutant
+        );
+        assert!(ws.path().join("target/turtles/report.json").is_file());
 
         fs::write(ws.path().join("bad.json"), "{invalid").unwrap();
         err.clear();

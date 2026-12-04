@@ -28,8 +28,8 @@ pub use hash::{
     FramedHasher, SiteFingerprintInput, compute_site_fingerprint, encoded_rustflags_blake3,
 };
 pub use ids::{
-    CacheKey, CanonicalTestKey, Fingerprint, IdValidationError, MutantId, Rfc3339Utc, ShardSpec,
-    TimeoutMultiplier,
+    CacheKey, CanonicalTestKey, Fingerprint, IdValidationError, MAX_SHARDS, MutantId, Rfc3339Utc,
+    ShardSpec, TimeoutMultiplier,
 };
 pub use limits::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MAX_PRUNE_ITERATIONS, DEFAULT_MIN_TIMEOUT_MS,
@@ -52,9 +52,10 @@ pub use prune::{
 };
 pub use report::{
     BaselineSummary, BaselineVerificationOutcome, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry,
-    ExcludedTargetsSummary, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
-    REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook, RunReport, RunScope, ScoreSeriesBreak,
-    SkipsByCategory, TestBaselineTiming, VerdictSummary,
+    ExcludedTargetsSummary, MAX_JSON_NESTING_DEPTH, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    OutcomeSink, REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook, RunReport, RunScope,
+    ScoreSeriesBreak, SkipsByCategory, TestBaselineTiming, VerdictSummary,
+    compute_viable_set_digest, exceeds_json_depth_limit,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, sanitize_diagnostic_default, sanitize_diagnostic_fragment,

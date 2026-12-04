@@ -16,6 +16,7 @@ pub mod ipc;
 pub mod process;
 pub mod prune;
 pub mod scratch;
+pub mod shard;
 pub mod workspace;
 
 pub use baseline::{
@@ -57,6 +58,7 @@ pub use scratch::{
     InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
     ScratchWorkspace, prepare_scratch,
 };
+pub use shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
 pub use turtles_model::ExcludedTargetsSummary;
 pub use workspace::{
     DiscoverOptions, ExcludedTargets, MutationTarget, SiblingDependency, TargetKind,

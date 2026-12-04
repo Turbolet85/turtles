@@ -495,6 +495,8 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         scope: RunScope {
             mode: ExecutionMode::SingleBuildSchemata,
             shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             diff_scoped: false,
         },
@@ -530,6 +532,13 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             .unwrap()
             .contains("merge")
     );
+    assert!(
+        !dir.path().join("out").exists(),
+        "aborted merge must not create output directory or any artifacts"
+    );
+    assert!(!dir.path().join("out/merged.json").exists());
+    assert!(!dir.path().join("out/outcomes.jsonl").exists());
+    assert!(!dir.path().join("out/diagnostics.jsonl").exists());
 
     fs::write(dir.path().join("corrupt.json"), "{not-valid-json").unwrap();
     let bad_merge = turtles_bin()

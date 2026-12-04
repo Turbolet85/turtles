@@ -1,6 +1,6 @@
 # Conventions — turtles
 
-- **Dual CLI Entrypoint:** Ship both `turtles` and `cargo-turtles` binaries (`argv[1] == "turtles"` stripped cleanly for `cargo turtles`).
+- **Dual CLI Entrypoint:** Ship both `turtles` and `cargo-turtles` binaries (`argv[1] == "turtles"` stripped cleanly for `cargo turtles`) across `run`, `equivalent mark/prune`, and `merge` (`--output`/`--output-dir`), capping `--shard k/N` at `MAX_SHARDS`.
 - **Stream Ownership:** `stdout` is strictly reserved for CLI/machine output; human/sanitized diagnostics go to `stderr`; `turtles-runtime` and `turtles-exec` emit zero stdout.
 - **Exit-Code Precedence:** Strictly `1` (internal/config/prune/merge error) > `4` (baseline failed) > `5` (declined/cap) > `2` (missed or `no_coverage` mutants) > `3` (unviable/timeout/no mutants per contract) > `0` (clean pass).
 - **Path Normalization:** Normalize all serialized artifact paths to workspace-relative POSIX `/` separators across Linux, macOS, and Windows.

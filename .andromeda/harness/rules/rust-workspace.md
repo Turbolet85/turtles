@@ -20,10 +20,10 @@ paths:
 - Use pure-Rust unified-diff parsing for `--in-diff`; never shell out to an external `git` binary.
 
 ## 3. Execution, Caching & Equivalent Ledger
-- Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()` and preserve non-`Cancelled` fatal errors.
-- Record zero-reach sites as native `no_coverage` (0 test runs, exit `2`), mapped to `MissedMutant` only in the `cargo-mutants` adapter; run viable mutants via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast, sorted by `MutantId`.
+- Baseline defaults fail-closed (`exclude_flaky = false`, exit `4` on any failure); opt-in `--exclude-flaky` retries once; scope sibling aborts via `CancellationToken::child()`, preserve non-`Cancelled` fatal errors, and skip baseline when `N > |viable|`.
+- Record zero-reach sites as `no_coverage` (0 runs, exit `2`; `MissedMutant` only in `cargo-mutants`); shard via `partition_viable_mutants` (`<= MAX_SHARDS`) and run via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast by `MutantId`.
 - Cache deterministic verdicts (`caught`/`missed`/`no_coverage`) via `VerdictCacheSession`, confined `.lock`/append openers, and `CacheEntry::from_json_line` (never `timeout`/`declined`); check `turtles-runtime:` exit 101 before `classify_child_fault` + `checked_add`.
-- Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags).
+- Use length-framed BLAKE3 hashes over conservative inputs (crate sources, lockfile excluding runtime, sibling deps, reaching tests, compiler flags); validate merges in memory (`shard_set_digest`, `exceeds_json_depth_limit`) and use `turtles-report` confined atomic writers.
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).
