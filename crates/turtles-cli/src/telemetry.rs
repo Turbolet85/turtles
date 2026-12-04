@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -29,10 +29,9 @@ use serde_json::{Map, Value as JsonValue};
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
-use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::filter::{Targets, filter_fn};
 use tracing_subscriber::fmt::format::{FmtSpan, Writer};
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry};
@@ -366,8 +365,50 @@ impl MetricReader for SharedManualReader {
     }
 }
 
+#[derive(Clone)]
+struct SharedDiagnosticsWriter {
+    inner: Arc<Mutex<BufWriter<Box<dyn Write + Send>>>>,
+}
+
+impl SharedDiagnosticsWriter {
+    fn new<W: Write + Send + 'static>(writer: W) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BufWriter::new(Box::new(writer)))),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BufWriter<Box<dyn Write + Send>>> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+impl Write for SharedDiagnosticsWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.lock().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.lock().write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.lock().flush()
+    }
+}
+
+impl<'a> MakeWriter<'a> for SharedDiagnosticsWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
 pub struct OtlpJsonFileSpanExporter {
-    writer: NonBlocking,
+    writer: SharedDiagnosticsWriter,
     resource: RwLock<Resource>,
 }
 
@@ -379,7 +420,7 @@ impl fmt::Debug for OtlpJsonFileSpanExporter {
 }
 
 impl OtlpJsonFileSpanExporter {
-    fn new(writer: NonBlocking, resource: Resource) -> Self {
+    fn new(writer: SharedDiagnosticsWriter, resource: Resource) -> Self {
         Self {
             writer,
             resource: RwLock::new(resource),
@@ -887,8 +928,7 @@ struct ActiveTelemetry {
     tracer_provider: SdkTracerProvider,
     meter_provider: SdkMeterProvider,
     manual_reader: SharedManualReader,
-    writer: NonBlocking,
-    worker_guard: WorkerGuard,
+    writer: SharedDiagnosticsWriter,
 }
 
 impl ActiveTelemetry {
@@ -907,8 +947,9 @@ impl ActiveTelemetry {
 
         let _ = self.meter_provider.shutdown();
         let _ = self.tracer_provider.shutdown();
-        // Drop WorkerGuard strictly last so tracing_appender drains all buffered lines.
-        drop(self.worker_guard);
+        // Flush synchronously last so every buffered log, trace, and metric byte reaches the OS handle before return.
+        let mut writer = self.writer;
+        let _ = writer.flush();
     }
 }
 
@@ -970,7 +1011,7 @@ impl Drop for TelemetryGuard {
 
 pub struct ScopedTelemetryGuard {
     // Field drop order matters: drop DefaultGuard first so no new events arrive during flush,
-    // then drop TelemetryGuard to flush OTel providers and drain WorkerGuard.
+    // then drop TelemetryGuard to flush OTel providers and the diagnostics writer.
     _subscriber_guard: tracing::subscriber::DefaultGuard,
     guard: TelemetryGuard,
 }
@@ -1047,10 +1088,10 @@ fn build_stage1_pipeline(
     let file = open_confined_truncate_writable(&cfg.workspace_root, &diag_rel)?;
     let diagnostics_path = diag_rel.to_confined_path(&cfg.workspace_root);
 
-    let (non_blocking, worker_guard) = NonBlockingBuilder::default().lossy(false).finish(file);
+    let diagnostics_writer = SharedDiagnosticsWriter::new(file);
 
     let resource = build_resource(cfg.deployment_env);
-    let span_exporter = OtlpJsonFileSpanExporter::new(non_blocking.clone(), resource.clone());
+    let span_exporter = OtlpJsonFileSpanExporter::new(diagnostics_writer.clone(), resource.clone());
     let span_processor =
         SanitizingSpanProcessor::new(span_exporter, Some(cfg.workspace_root.clone()));
 
@@ -1084,7 +1125,7 @@ fn build_stage1_pipeline(
             Some(cfg.workspace_root.clone()),
             cfg.deployment_env,
         ))
-        .with_writer(non_blocking.clone())
+        .with_writer(diagnostics_writer.clone())
         .with_filter(diag_targets)
         .with_filter(filter_fn(admit_workspace_metadata));
 
@@ -1113,8 +1154,7 @@ fn build_stage1_pipeline(
         tracer_provider,
         meter_provider,
         manual_reader,
-        writer: non_blocking,
-        worker_guard,
+        writer: diagnostics_writer,
     })));
 
     let guard = TelemetryGuard {
@@ -1165,8 +1205,9 @@ pub fn init_stage1_scoped(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
-    use std::io;
+    use std::io::{self, Write};
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use clap_verbosity_flag::{InfoLevel, Verbosity};
@@ -1175,14 +1216,13 @@ mod tests {
     use opentelemetry_sdk::metrics::reader::MetricReader;
     use opentelemetry_sdk::trace::SpanExporter;
     use serde_json::Value as JsonValue;
-    use tracing_appender::non_blocking::NonBlockingBuilder;
     use turtles_model::WorkspaceRelPath;
 
     use super::{
         ALLOWED_TELEMETRY_KEYS, DeploymentEnvironment, OtlpJsonFileSpanExporter,
-        SharedManualReader, TelemetryConfig, build_resource, diagnostics_targets,
-        init_stage1_scoped, is_allowed_telemetry_key, os_type_label, scrub_otel_value,
-        stderr_targets,
+        SharedDiagnosticsWriter, SharedManualReader, TelemetryConfig, build_resource,
+        diagnostics_targets, init_stage1_scoped, is_allowed_telemetry_key, os_type_label,
+        scrub_otel_value, stderr_targets,
     };
 
     fn parse_jsonl(path: &Path) -> Vec<JsonValue> {
@@ -1442,11 +1482,9 @@ mod tests {
             .expect("manual reader shutdown");
 
         // OtlpJsonFileSpanExporter Debug + empty batch export + set_resource
-        let (nb, _guard) = NonBlockingBuilder::default()
-            .lossy(false)
-            .finish(io::sink());
+        let writer = SharedDiagnosticsWriter::new(io::sink());
         let mut exporter =
-            OtlpJsonFileSpanExporter::new(nb, build_resource(DeploymentEnvironment::Local));
+            OtlpJsonFileSpanExporter::new(writer, build_resource(DeploymentEnvironment::Local));
         assert!(format!("{exporter:?}").contains("OtlpJsonFileSpanExporter"));
         exporter.set_resource(&build_resource(DeploymentEnvironment::Release));
         assert!(exporter.export_sync(Vec::new()).is_ok());
@@ -1562,5 +1600,137 @@ mod tests {
         assert!(metrics_text.contains("turtles.build.overhead_ratio"));
         assert!(metrics_text.contains("turtles.run.breakeven_ratio"));
         assert!(metrics_text.contains(os_type_label()));
+    }
+
+    #[test]
+    fn telemetry_flush_and_shutdown_deterministically_flushes_all_streams_before_return() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cfg = TelemetryConfig {
+            workspace_root: workspace.path().to_path_buf(),
+            output_dir: WorkspaceRelPath::try_from("target/turtles/sync-flush").unwrap(),
+            deployment_env: DeploymentEnvironment::Ci,
+            verbosity: Verbosity::<InfoLevel>::new(0, 0),
+            enable_stderr: false,
+        };
+
+        let scoped = init_stage1_scoped(&cfg).expect("init stage1 scoped");
+        let diag_path = scoped.diagnostics_path().to_path_buf();
+
+        scoped
+            .instruments()
+            .cli_invocations_total
+            .add(1, &[KeyValue::new("command", "run")]);
+        {
+            let span = tracing::info_span!(
+                target: "turtles_cli",
+                "cli.run",
+                "otel.kind" = "server",
+                command = "run"
+            );
+            let _entered = span.enter();
+            tracing::info!(
+                target: "turtles_cli",
+                command = "run",
+                "deterministic flush check"
+            );
+        }
+
+        // Shutdown while `_subscriber_guard` is still alive (mirroring `init_stage1_global`
+        // before process exit, where the global subscriber never drops `SharedDiagnosticsWriter`).
+        scoped.guard.shutdown();
+
+        let records = parse_jsonl(&diag_path);
+        assert!(
+            records.len() >= 3,
+            "expected log + trace + metric records immediately after shutdown, got {}",
+            records.len()
+        );
+        assert!(
+            records.iter().any(|r| {
+                r.get("message").and_then(JsonValue::as_str) == Some("deterministic flush check")
+            }),
+            "expected NDJSON log record flushed before shutdown returned"
+        );
+        assert!(
+            records.iter().any(|r| {
+                r.get("resourceSpans").is_some() && r.to_string().contains("\"cli.run\"")
+            }),
+            "expected OTLP resourceSpans record flushed before shutdown returned"
+        );
+        assert!(
+            records.iter().any(|r| {
+                r.get("resourceMetrics").is_some()
+                    && r.to_string().contains("cli.invocations_total")
+            }),
+            "expected OTLP resourceMetrics record flushed before shutdown returned"
+        );
+
+        drop(scoped);
+    }
+
+    #[test]
+    fn shared_diagnostics_writer_buffers_flushes_concurrently_and_recovers_from_poison() {
+        #[derive(Clone, Default)]
+        struct CaptureWriter {
+            buf: Arc<Mutex<Vec<u8>>>,
+            flushes: Arc<Mutex<usize>>,
+        }
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                *self.flushes.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+
+        let sink = CaptureWriter::default();
+        let mut shared = SharedDiagnosticsWriter::new(sink.clone());
+
+        // Single-chunk write stays buffered until explicit flush.
+        assert_eq!(shared.write(b"{\"k\":1}\n").unwrap(), 8);
+        assert!(sink.buf.lock().unwrap().is_empty());
+        shared.flush().unwrap();
+        assert_eq!(sink.buf.lock().unwrap().as_slice(), b"{\"k\":1}\n");
+        assert_eq!(*sink.flushes.lock().unwrap(), 1);
+
+        // Multi-threaded atomic line writes.
+        let mut handles = Vec::new();
+        for tid in 0..4usize {
+            let mut w = shared.clone();
+            handles.push(std::thread::spawn(move || {
+                for seq in 0..16usize {
+                    let line = format!("{{\"tid\":{tid},\"seq\":{seq}}}\n");
+                    w.write_all(line.as_bytes()).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        shared.flush().unwrap();
+
+        let text = String::from_utf8(sink.buf.lock().unwrap().clone()).unwrap();
+        let parsed: Vec<JsonValue> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("atomic JSON line"))
+            .collect();
+        assert_eq!(parsed.len(), 1 + 4 * 16);
+
+        // Poison the inner mutex and verify recovery still writes and flushes cleanly.
+        let inner_ref = Arc::clone(&shared.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = inner_ref.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        shared.write_all(b"{\"recovered\":true}\n").unwrap();
+        shared.flush().unwrap();
+        let recovered = String::from_utf8(sink.buf.lock().unwrap().clone()).unwrap();
+        assert!(recovered.ends_with("{\"recovered\":true}\n"));
     }
 }
