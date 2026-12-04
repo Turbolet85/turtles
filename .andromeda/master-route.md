@@ -24,3 +24,4 @@
 ## turtles-0.1.5
 
 2026-12-04-dead-wrapper-and-manifest-warning-cleanup · complete · Dead wrapper and manifest warning cleanup — removal of unreferenced legacy pipeline wrappers and redundant package metadata warnings · → chk:2026-12-04-dead-wrapper-and-manifest-warning-cleanup
+2026-12-04-rewriter-and-executor-hotspot-decomposition · complete · Rewriter and executor hotspot decomposition — cohesive submodule boundaries for AST schemata rewriting and mutant execution orchestration with safety and telemetry parity · → chk:2026-12-04-rewriter-and-executor-hotspot-decomposition

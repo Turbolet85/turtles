@@ -3,7 +3,7 @@
 ### Epoch 1 — Foundation
 
 [2026-12-04-dead-wrapper-and-manifest-warning-cleanup] Dead wrapper and manifest warning cleanup — removal of unreferenced legacy pipeline wrappers and redundant package metadata warnings
-Rewriter and executor hotspot decomposition — cohesive submodule boundaries for AST schemata rewriting and mutant execution orchestration with safety and telemetry parity
+[2026-12-04-rewriter-and-executor-hotspot-decomposition] Rewriter and executor hotspot decomposition — cohesive submodule boundaries for AST schemata rewriting and mutant execution orchestration with safety and telemetry parity
 
 ### Epoch 2 — Multi-Crate Targeting & CLI Ergonomics
 

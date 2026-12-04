@@ -1,7 +1,7 @@
 # Session Handoff
 
-- **Updated (UTC):** `2026-12-04T15:49:49Z`
-- **Last wrapped chunk:** `2026-12-04-dead-wrapper-and-manifest-warning-cleanup` (`complete`)
+- **Updated (UTC):** `2026-12-04T16:46:43Z`
+- **Last wrapped chunk:** `2026-12-04-rewriter-and-executor-hotspot-decomposition` (`complete`)
 - **Active version:** `turtles-0.1.5`
-- **Coverage:** verified 1/13 · deferred 0 · planned 12 · implemented 0 · unclaimed 12 (done-test: `NO`)
-- **Next markerless chunk:** chk-tzp7f6ic — Rewriter and executor hotspot decomposition
+- **Coverage:** verified 2/13 · deferred 0 · planned 11 · implemented 0 · unclaimed 11 (done-test: `NO`)
+- **Next markerless chunk:** chk-sme73otq — Multi-crate package and file scope targeting
