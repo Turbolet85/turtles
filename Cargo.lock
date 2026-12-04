@@ -1621,7 +1621,6 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "proptest",
- "rstest",
  "serde_json",
  "tempfile",
  "thiserror",
