@@ -20,3 +20,5 @@
 2026-12-04-performance-chaos-and-slo-hardening · complete · Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, zero-failpoint release checks, and model-checked ReachBitset loom verification · → chk:2026-12-04-performance-chaos-and-slo-hardening
 2026-12-04-real-workspace-stand-and-parity-proof · complete · opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification and turtles.run.breakeven_ratio telemetry · → chk:2026-12-04-real-workspace-stand-and-parity-proof
 2026-12-04-release-integrity-and-distribution · complete · Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation · → chk:2026-12-04-release-integrity-and-distribution
+
+## turtles-0.1.5

@@ -1,0 +1,18 @@
+# Coverage — turtles-0.1.5
+
+verified 0/13 · deferred 0 · planned 13 · implemented 0 · unclaimed 13
+
+## planned, unclaimed (13)
+- v1-01 · Multi-crate package and file scope targeting
+- v1-02 · Clean CLI validation error rendering
+- v1-03 · Actionable sanitized baseline failure diagnostics
+- v1-04 · Human-readable and verbose run summary metrics
+- v1-05 · Self-hosting baseline reach isolation
+- v1-06 · Fast warm runs over unchanged scopes
+- v1-07 · Stray-file-immune workspace cache keying
+- v1-08 · Legacy wrapper removal and zero-warning manifest hygiene
+- v1-09 · Cohesive decomposition of rewriter and execution hotspots
+- v1-10 · Verdict cache and workspace discovery branch coverage margin
+- v1-11 · Shared integration-test fixture consolidation
+- v1-12 · Single-command local release build, install, and verification
+- v1-13 · Minimalist attested GitHub Releases artifact workflow

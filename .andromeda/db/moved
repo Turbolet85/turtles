@@ -1,5 +1,5 @@
-spine	.andromeda/master-route.md,turtles-0.1.0/working-route.md,turtles-0.1.0/verification-matrix.json,turtles-0.1.0/requirements.md,turtles-0.1.0/coverage.md	0	born
-docs	turtles-0.1.0/chunks/**,turtles-0.1.0/vision.md,turtles-0.1.0/census.md	0	born
+spine	.andromeda/master-route.md,turtles-0.1.0/working-route.md,turtles-0.1.0/verification-matrix.json,turtles-0.1.0/requirements.md,turtles-0.1.0/coverage.md,turtles-0.1.5/working-route.md,turtles-0.1.5/verification-matrix.json,turtles-0.1.5/requirements.md,turtles-0.1.5/coverage.md	0	born
+docs	turtles-0.1.0/chunks/**,turtles-0.1.0/vision.md,turtles-0.1.0/census.md,turtles-0.1.5/chunks/**,turtles-0.1.5/vision.md,turtles-0.1.5/census.md	0	born
 bases	.andromeda/residuals.md,.andromeda/playbook.md,.andromeda/drift-base.md,.andromeda/code-metrics.ndjson,.andromeda/state.yaml	0	born
 friction	.andromeda/friction-log.ndjson	0	born
 runs		0	born
