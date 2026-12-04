@@ -564,9 +564,9 @@ fn release_configs_and_workspace_packaging_metadata_are_complete_and_consistent(
     let ws_pkg = root_doc["workspace"]["package"]
         .as_table()
         .expect("[workspace.package]");
-    assert_eq!(
-        ws_pkg["homepage"].as_str(),
-        Some("https://github.com/Turbolet85/turtles")
+    assert!(
+        !ws_pkg.contains_key("homepage"),
+        "[workspace.package] must omit redundant homepage field"
     );
     assert_eq!(
         ws_pkg["repository"].as_str(),
@@ -601,7 +601,10 @@ fn release_configs_and_workspace_packaging_metadata_are_complete_and_consistent(
         assert_eq!(pkg["license"]["workspace"].as_bool(), Some(true));
         assert_eq!(pkg["repository"]["workspace"].as_bool(), Some(true));
         assert_eq!(pkg["readme"]["workspace"].as_bool(), Some(true));
-        assert_eq!(pkg["homepage"]["workspace"].as_bool(), Some(true));
+        assert!(
+            !pkg.contains_key("homepage"),
+            "{name} must omit redundant homepage field"
+        );
         assert_eq!(pkg["keywords"]["workspace"].as_bool(), Some(true));
         assert_eq!(pkg["publish"].as_bool(), Some(true));
         assert!(
@@ -656,6 +659,14 @@ fn release_configs_and_workspace_packaging_metadata_are_complete_and_consistent(
         assert!(
             !stderr.contains("warning: manifest has no description"),
             "{name} emitted missing-description warning: {stderr}"
+        );
+        assert!(
+            !stderr.contains("cargo::redundant_homepage"),
+            "{name} emitted cargo::redundant_homepage warning: {stderr}"
+        );
+        assert!(
+            !stderr.contains("is redundant with"),
+            "{name} emitted redundant manifest metadata warning: {stderr}"
         );
         if name == "turtles-exec" {
             let packaged: BTreeSet<&str> = stdout.lines().map(str::trim).collect();

@@ -7,14 +7,13 @@ use std::time::Duration;
 
 use turtles_exec::{
     BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken, DiscoverOptions,
-    DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantDescriptor,
-    MutantExecutionOutcome, MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner,
-    PruneBuildOutcome, PruneConfig, PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace,
-    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
-    discover_baseline_tests, discover_workspace, execute_mutants_with_cache,
-    execute_mutants_with_cache_and_sink, hash_effective_rustflags, partition_viable_mutants,
-    prepare_scratch, prune_and_build_workspace, query_rustc_version_verbose,
-    run_baseline_with_targets, shard_for_workspace_file,
+    DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MutantRunConfig,
+    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
+    PruneMetrics, ScratchMetrics, ScratchOptions, ScratchWorkspace, ShardMutantEntry,
+    ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession, discover_baseline_tests,
+    discover_workspace, execute_mutants_with_cache_and_sink, hash_effective_rustflags,
+    partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
+    query_rustc_version_verbose, run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
@@ -354,103 +353,6 @@ pub fn verify_baseline_and_build_reach_graph(
     })
 }
 
-/// Complete Epoch-3 mutant execution output over a baseline-verified scratch workspace.
-#[derive(Debug)]
-pub struct ExecutedWorkspaceMutants {
-    pub verified: VerifiedWorkspaceBaseline,
-    pub execution: MutantExecutionOutcome,
-}
-
-/// Executes all surviving viable mutants in isolated OS process groups / Job Objects
-/// using reach-filtered fastest-first test scheduling, persistent verdict caching,
-/// and native `no_coverage` recording.
-pub fn execute_workspace_mutants(
-    verified: VerifiedWorkspaceBaseline,
-    resolved: &ResolvedRunConfig,
-    run_id: impl Into<String>,
-    cancel: &CancellationToken,
-    exec_metrics: Option<&ExecMetrics>,
-    cache_metrics: Option<&CacheMetrics>,
-) -> anyhow::Result<ExecutedWorkspaceMutants> {
-    check_cancelled(cancel)?;
-    let sites_by_id: BTreeMap<MutantId, &MutantSite> = verified
-        .build
-        .rewrite
-        .sites
-        .iter()
-        .map(|site| (site.id, site))
-        .collect();
-
-    let mut descriptors = Vec::with_capacity(verified.build.prune.active_mutant_ids.len());
-    let mut mutant_shards: BTreeMap<MutantId, CacheShardDescriptor> = BTreeMap::new();
-    for &mutant_id in &verified.build.prune.active_mutant_ids {
-        let Some(site) = sites_by_id.get(&mutant_id) else {
-            return Err(ExecError::IpcContract {
-                detail: format!(
-                    "active mutant {} missing from rewrite site metadata",
-                    mutant_id.get()
-                ),
-            }
-            .into());
-        };
-        let shard = shard_for_workspace_file(&verified.build.workspace, &site.package, &site.file);
-        mutant_shards.insert(site.id, shard);
-        descriptors.push(MutantDescriptor {
-            mutant_id: site.id,
-            fingerprint: site.fingerprint.clone(),
-            file: site.file.clone(),
-            line: site.location.line,
-            column: Some(site.location.column),
-            end_line: Some(site.end_location.line),
-            end_column: Some(site.end_location.column),
-            operator: site.operator.source_token().to_owned(),
-            replacement: site.replacement.label.to_owned(),
-        });
-    }
-
-    check_cancelled(cancel)?;
-    let (rustc_version_verbose, target_triple) =
-        query_rustc_version_verbose(&verified.build.workspace.root, cancel)?;
-    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
-    check_cancelled(cancel)?;
-
-    let mut cache_session = VerdictCacheSession::open_for_workspace(
-        &verified.build.workspace,
-        Some(&verified.build.scratch.workspace_root()),
-        &resolved.cache_dir,
-        &resolved.output_dir,
-        rustc_version_verbose,
-        target_triple,
-        "test",
-        Vec::new(),
-        encoded_rustflags_blake3,
-        mutant_shards,
-        cache_metrics.cloned(),
-    )?;
-
-    check_cancelled(cancel)?;
-    let config = MutantRunConfig::from_run_config(resolved, run_id);
-    let clock = SystemClock::new();
-    let execution = execute_mutants_with_cache(
-        &descriptors,
-        &verified.baseline.reach_graph,
-        &verified.baseline.timings,
-        &verified.discovered_tests,
-        &verified.build.scratch.workspace_root(),
-        &ProcessBaselineCommandRunner,
-        &clock,
-        &config,
-        cancel,
-        exec_metrics,
-        Some(&mut cache_session),
-    )?;
-
-    Ok(ExecutedWorkspaceMutants {
-        verified,
-        execution,
-    })
-}
-
 /// Complete report and outcome payload produced by a sharded or unsharded `turtles run`.
 #[derive(Debug, Clone)]
 pub struct ShardedRunArtifacts {
@@ -595,25 +497,8 @@ pub fn resolve_score_series_break(
 }
 
 /// Persists declined-run artifacts (`exit_code: 5`, `declined_reason`, unspliced `declined` and
-/// `equivalent` outcomes) without touching `.turtles/cache/v1/`.
-pub fn emit_declined_workspace_run(
-    declined: DeclinedWorkspaceRun,
-    workspace_root: &Path,
-    resolved: &ResolvedRunConfig,
-    exec_metrics: Option<&ExecMetrics>,
-) -> anyhow::Result<ShardedRunArtifacts> {
-    emit_declined_workspace_run_with_series_break(
-        declined,
-        workspace_root,
-        resolved,
-        exec_metrics,
-        None,
-    )
-}
-
-/// Same as [`emit_declined_workspace_run`], recording an optional pre-detected
-/// [`ScoreSeriesBreak`] on the persisted declined `report.json` while leaving `.turtles/cache/`
-/// strictly untouched.
+/// `equivalent` outcomes), recording an optional pre-detected [`ScoreSeriesBreak`] on the
+/// persisted declined `report.json` while leaving `.turtles/cache/` strictly untouched.
 pub fn emit_declined_workspace_run_with_series_break(
     declined: DeclinedWorkspaceRun,
     workspace_root: &Path,
@@ -782,27 +667,7 @@ pub fn partition_build_viable_mutants(
 }
 
 /// Builds a schema-valid [`RunReport`] from workspace metadata, shard partition metadata,
-/// baseline summary, and combined outcome records.
-pub fn build_run_report(
-    build: &PrunedWorkspaceBuild,
-    resolved: &ResolvedRunConfig,
-    partition: &ShardPartition,
-    baseline: BaselineSummary,
-    outcomes: &[OutcomeRecord],
-    baseline_failed: bool,
-) -> RunReport {
-    build_run_report_with_series_break(
-        build,
-        resolved,
-        partition,
-        baseline,
-        outcomes,
-        baseline_failed,
-        None,
-    )
-}
-
-/// Same as [`build_run_report`], attaching an optional detected [`ScoreSeriesBreak`].
+/// baseline summary, combined outcome records, and an optional detected [`ScoreSeriesBreak`].
 pub fn build_run_report_with_series_break(
     build: &PrunedWorkspaceBuild,
     resolved: &ResolvedRunConfig,
@@ -888,33 +753,10 @@ pub fn persist_run_artifacts(
 /// Executes a sharded or unsharded workspace run over a converged pruned build:
 /// resolves workspace-wide unviable mutants, partitions viable mutants deterministically,
 /// skips baseline on 0-viable shards, persists exit-4 baseline-failure reports with exact
-/// discovered `tests_total`, executes exclusively the shard's disjoint viable slice, and
-/// atomically persists `<output_dir>/report.json` and `<output_dir>/outcomes.jsonl`.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_sharded_workspace_run(
-    pruned: PrunedWorkspaceBuild,
-    workspace_root: &Path,
-    resolved: &ResolvedRunConfig,
-    run_id: impl Into<String>,
-    cancel: &CancellationToken,
-    exec_metrics: Option<&ExecMetrics>,
-    cache_metrics: Option<&CacheMetrics>,
-) -> anyhow::Result<ShardedRunArtifacts> {
-    execute_sharded_workspace_run_with_metrics(
-        pruned,
-        workspace_root,
-        resolved,
-        run_id,
-        cancel,
-        exec_metrics,
-        cache_metrics,
-        None,
-    )
-}
-
-/// Same as [`execute_sharded_workspace_run`], wiring prior score-series metadata detection
-/// (`turtles.rewrite.score_series_break_total`), per-mutant streaming `outcomes.jsonl` via
-/// [`StreamingOutcomesWriter`], and atomic persistence of `report.json` + `<cache_dir>/score-series.json`.
+/// discovered `tests_total`, executes exclusively the shard's disjoint viable slice, wires
+/// prior score-series metadata detection (`turtles.rewrite.score_series_break_total`),
+/// streams per-mutant `outcomes.jsonl` via [`StreamingOutcomesWriter`], and atomically
+/// persists `<output_dir>/report.json` and `<cache_dir>/score-series.json`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_sharded_workspace_run_with_metrics(
     pruned: PrunedWorkspaceBuild,

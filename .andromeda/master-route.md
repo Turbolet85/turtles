@@ -22,3 +22,5 @@
 2026-12-04-release-integrity-and-distribution · complete · Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation · → chk:2026-12-04-release-integrity-and-distribution
 
 ## turtles-0.1.5
+
+2026-12-04-dead-wrapper-and-manifest-warning-cleanup · complete · Dead wrapper and manifest warning cleanup — removal of unreferenced legacy pipeline wrappers and redundant package metadata warnings · → chk:2026-12-04-dead-wrapper-and-manifest-warning-cleanup

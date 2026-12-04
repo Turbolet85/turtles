@@ -16,7 +16,6 @@ edition = "2024"
 rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Turbolet85/turtles"
-homepage = "https://github.com/Turbolet85/turtles"
 readme = "README.md"
 keywords = ["mutation-testing", "testing", "cli", "cargo", "rust"]
 categories = ["development-tools::testing", "command-line-utilities"]
