@@ -1046,3 +1046,457 @@ pub fn merge_shard_inputs(
         metrics,
     )
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::fs;
+    use std::io;
+
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
+    use turtles_model::{
+        BaselineSummary, CanonicalTestKey, DEFAULT_OUTPUT_DIR, ExcludedTargetsSummary,
+        ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_EQUIVALENT_REASON_BYTES, MutantId,
+        OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError, REPORT_SCHEMA_VERSION,
+        Rfc3339Utc, RunReport, RunScope, ShardSpec, SkipsByCategory, Verdict, VerdictSummary,
+        WorkspaceRelPath, compute_viable_set_digest,
+    };
+
+    use super::{
+        MergeOutputPaths, ReportMetrics, ShardInputData, is_confinement_rejection,
+        join_declined_reasons, merge_shard_inputs, merge_shards_in_memory, persist_merged_shards,
+        prepare_merged_shards,
+    };
+    use crate::{ReportError, write_run_artifacts_atomic};
+
+    fn rel(raw: &str) -> WorkspaceRelPath {
+        WorkspaceRelPath::try_from(raw).unwrap()
+    }
+
+    fn test_metrics() -> (SdkMeterProvider, ReportMetrics) {
+        let provider = SdkMeterProvider::builder().build();
+        let meter = provider.meter("turtles-report-unit");
+        let metrics = ReportMetrics::new(&meter);
+        (provider, metrics)
+    }
+
+    fn fp(seed: u64) -> Fingerprint {
+        let mut h = FramedHasher::new("turtles.merge.unit.fp.v1");
+        h.update_u64(seed);
+        h.finalize_fingerprint()
+    }
+
+    fn outcome(id: Option<u32>, seed: u64, verdict: Verdict) -> OutcomeRecord {
+        OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: id.map(|n| MutantId::try_from(n).unwrap()),
+            fingerprint: fp(seed),
+            cache_key: None,
+            file: rel("src/lib.rs"),
+            line: id.unwrap_or(1),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            verdict,
+            duration_ms: 5,
+            killing_test: (verdict == Verdict::Caught).then(|| {
+                CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::kill").unwrap()
+            }),
+            cached: false,
+            status_reason: (verdict == Verdict::Equivalent).then(|| "equiv".to_owned()),
+        }
+    }
+
+    fn make_shard(
+        index: u32,
+        total: u32,
+        viable_total: u64,
+        digest: Fingerprint,
+        outcomes: Vec<OutcomeRecord>,
+        exit_code: ExitCode,
+    ) -> ShardInputData {
+        let mut verdicts = VerdictSummary::default();
+        for o in &outcomes {
+            verdicts.record(o.verdict);
+        }
+        let baseline = BaselineSummary {
+            ready: true,
+            passed: !matches!(exit_code, ExitCode::BaselineFailure),
+            tests_total: 2,
+            failed_tests: Vec::new(),
+            excluded_flaky_tests: Vec::new(),
+            duration_ms: 10,
+        };
+        let report = RunReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::try_from("2026-12-04T00:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code,
+            baseline,
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: Some(ShardSpec::new(index, total).unwrap()),
+                shard_viable_total: Some(viable_total),
+                shard_set_digest: Some(digest),
+                packages: vec!["demo".to_owned()],
+                diff_scoped: false,
+            },
+            verdicts,
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: Vec::new(),
+        };
+        ShardInputData { report, outcomes }
+    }
+
+    #[test]
+    fn output_paths_root_level_telemetry_dir_and_confinement_classifier() {
+        let root_paths = MergeOutputPaths::from_report_file(rel("report.json")).unwrap();
+        assert_eq!(root_paths.output_dir, None);
+        assert_eq!(root_paths.outcomes_path, rel("outcomes.jsonl"));
+        assert_eq!(root_paths.telemetry_output_dir(), rel(DEFAULT_OUTPUT_DIR));
+
+        let nested_paths = MergeOutputPaths::from_output_dir(rel("out/merged")).unwrap();
+        assert_eq!(nested_paths.telemetry_output_dir(), rel("out/merged"));
+
+        assert!(is_confinement_rejection(
+            &PathContainmentError::SymlinkDetected {
+                path: "x".to_owned(),
+            }
+        ));
+        assert!(is_confinement_rejection(
+            &PathContainmentError::InvalidRelativePath {
+                reason: "bad".to_owned(),
+            }
+        ));
+        assert!(is_confinement_rejection(
+            &PathContainmentError::NotADirectory {
+                path: "x".to_owned(),
+            }
+        ));
+        assert!(is_confinement_rejection(&PathContainmentError::NotAFile {
+            path: "x".to_owned(),
+        }));
+        assert!(!is_confinement_rejection(&PathContainmentError::NotFound {
+            path: "x".to_owned(),
+        }));
+        assert!(!is_confinement_rejection(&PathContainmentError::Io {
+            path: "x".to_owned(),
+            kind: io::ErrorKind::Other,
+        }));
+    }
+
+    #[test]
+    fn prepare_and_persist_cover_root_inputs_overwrites_aliasing_and_confinement_failures() {
+        let ws = tempfile::tempdir().unwrap();
+        let (_provider, metrics) = test_metrics();
+
+        let v1 = outcome(Some(1), 1, Verdict::Caught);
+        let digest = compute_viable_set_digest([(v1.mutant_id.unwrap(), &v1.fingerprint)]);
+        let s1 = make_shard(1, 1, 1, digest, vec![v1], ExitCode::Success);
+
+        // Top-level shard file input (parent == None) with sibling outcomes.jsonl at workspace root.
+        fs::write(
+            ws.path().join("shard_root.json"),
+            s1.report.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("outcomes.jsonl"),
+            crate::encode_outcomes_jsonl(&s1.outcomes).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-existing regular output files exercise the Ok(_) branch of validate_output_target_confined.
+        let out_paths = MergeOutputPaths::from_output_dir(rel("existing_out")).unwrap();
+        fs::create_dir_all(ws.path().join("existing_out")).unwrap();
+        fs::write(ws.path().join("existing_out/report.json"), "old").unwrap();
+        fs::write(ws.path().join("existing_out/outcomes.jsonl"), "old").unwrap();
+        let outcome_ok =
+            merge_shard_inputs(ws.path(), &[rel("shard_root.json")], &out_paths, &metrics).unwrap();
+        assert_eq!(outcome_ok.outcomes.len(), 1);
+
+        // Persist directly to workspace root (output_dir == None, parent() == None for both files).
+        let root_out = MergeOutputPaths::from_report_file(rel("merged_root.json")).unwrap();
+        let merged_mem = merge_shards_in_memory(vec![s1.clone()], &metrics).unwrap();
+        persist_merged_shards(ws.path(), &root_out, merged_mem.clone(), 0.0, &metrics).unwrap();
+        assert!(ws.path().join("merged_root.json").is_file());
+
+        // Zero-verdict shard with missing sibling outcomes.jsonl succeeds with empty outcomes.
+        let empty_digest = compute_viable_set_digest(std::iter::empty());
+        let empty_shard = make_shard(1, 1, 0, empty_digest, vec![], ExitCode::Success);
+        fs::create_dir_all(ws.path().join("zero_shard")).unwrap();
+        fs::write(
+            ws.path().join("zero_shard/report.json"),
+            empty_shard.report.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        let zero_out = MergeOutputPaths::from_output_dir(rel("zero_out")).unwrap();
+        let zero_merged =
+            prepare_merged_shards(ws.path(), &[rel("zero_shard")], &zero_out, &metrics).unwrap();
+        assert!(zero_merged.outcomes.is_empty());
+
+        // Output target already exists as a directory (report_path and outcomes_path).
+        fs::create_dir_all(ws.path().join("dir_target/report.json")).unwrap();
+        let dir_report_out = MergeOutputPaths::from_output_dir(rel("dir_target")).unwrap();
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("zero_shard")], &dir_report_out, &metrics),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotAFile { .. }
+            ))
+        ));
+        fs::create_dir_all(ws.path().join("dir_outcomes/outcomes.jsonl")).unwrap();
+        let dir_outcomes_out = MergeOutputPaths::from_output_dir(rel("dir_outcomes")).unwrap();
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("zero_shard")], &dir_outcomes_out, &metrics),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotAFile { .. }
+            ))
+        ));
+
+        // Invalid workspace_root: regular file (confinement rejection) & missing dir (NotFound).
+        let file_root = ws.path().join("not_a_dir");
+        fs::write(&file_root, "x").unwrap();
+        let missing_root = ws.path().join("does_not_exist");
+        for bad_root in [&file_root, &missing_root] {
+            assert!(matches!(
+                prepare_merged_shards(bad_root, &[rel("zero_shard")], &zero_out, &metrics),
+                Err(ReportError::PathContainment(_))
+            ));
+            assert!(matches!(
+                persist_merged_shards(bad_root, &zero_out, merged_mem.clone(), 0.0, &metrics),
+                Err(ReportError::PathContainment(_))
+            ));
+        }
+
+        // Non-existent shard input, directory missing report.json, and corrupt JSON report.json.
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("missing_input")], &zero_out, &metrics),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotFound { .. }
+            ))
+        ));
+        fs::create_dir_all(ws.path().join("empty_dir")).unwrap();
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("empty_dir")], &zero_out, &metrics),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotFound { .. }
+            ))
+        ));
+        fs::create_dir_all(ws.path().join("bad_json")).unwrap();
+        fs::write(ws.path().join("bad_json/report.json"), "{not valid json").unwrap();
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("bad_json")], &zero_out, &metrics),
+            Err(ReportError::Schema(_))
+        ));
+
+        // Output aliasing across all remaining branch combinations:
+        // outcomes_path == outcomes_rel, report_path == outcomes_rel, outcomes_path == report_rel.
+        write_run_artifacts_atomic(ws.path(), &rel("s_alias"), &s1.report, &s1.outcomes).unwrap();
+        let alias_sibling = MergeOutputPaths::from_report_file(rel("s_alias/custom.json")).unwrap();
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("s_alias")], &alias_sibling, &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+        let alias_rep_eq_out = MergeOutputPaths {
+            report_path: rel("s_alias/outcomes.jsonl"),
+            outcomes_path: rel("other/outcomes.jsonl"),
+            output_dir: None,
+        };
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("s_alias")], &alias_rep_eq_out, &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+        let alias_out_eq_rep = MergeOutputPaths {
+            report_path: rel("other/report.json"),
+            outcomes_path: rel("s_alias/report.json"),
+            output_dir: None,
+        };
+        assert!(matches!(
+            prepare_merged_shards(ws.path(), &[rel("s_alias")], &alias_out_eq_rep, &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        // persist_merged_shards parent creation failure for outcomes_path and report_path separately.
+        fs::write(ws.path().join("blocker_file"), "not a dir").unwrap();
+        let bad_outcomes_parent = MergeOutputPaths {
+            report_path: rel("ok_parent/report.json"),
+            outcomes_path: rel("blocker_file/outcomes.jsonl"),
+            output_dir: None,
+        };
+        assert!(matches!(
+            persist_merged_shards(
+                ws.path(),
+                &bad_outcomes_parent,
+                merged_mem.clone(),
+                0.0,
+                &metrics
+            ),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotADirectory { .. }
+            ))
+        ));
+        let bad_report_parent = MergeOutputPaths {
+            report_path: rel("blocker_file/report.json"),
+            outcomes_path: rel("ok_parent/outcomes.jsonl"),
+            output_dir: None,
+        };
+        assert!(matches!(
+            persist_merged_shards(ws.path(), &bad_report_parent, merged_mem, 0.0, &metrics),
+            Err(ReportError::PathContainment(
+                PathContainmentError::NotADirectory { .. }
+            ))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tempfile::tempdir().unwrap();
+            let outside_rep = outside.path().join("rep.json");
+            fs::write(&outside_rep, s1.report.to_json_pretty().unwrap()).unwrap();
+            fs::create_dir_all(ws.path().join("sym_rep_dir")).unwrap();
+            symlink(&outside_rep, ws.path().join("sym_rep_dir/report.json")).unwrap();
+            assert!(matches!(
+                prepare_merged_shards(ws.path(), &[rel("sym_rep_dir")], &zero_out, &metrics),
+                Err(ReportError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn in_memory_validation_compatible_dedup_matrix_exit_code_and_declined_reason_truncation() {
+        let (_provider, metrics) = test_metrics();
+
+        // Empty shards slice directly into merge_shards_in_memory.
+        assert!(matches!(
+            merge_shards_in_memory(vec![], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let v1 = outcome(Some(1), 1, Verdict::Caught);
+        let v2 = outcome(Some(2), 2, Verdict::Caught);
+        let eq = outcome(None, 50, Verdict::Equivalent);
+        let digest = compute_viable_set_digest([
+            (v1.mutant_id.unwrap(), &v1.fingerprint),
+            (v2.mutant_id.unwrap(), &v2.fingerprint),
+        ]);
+
+        let base_s1 = make_shard(
+            1,
+            2,
+            2,
+            digest.clone(),
+            vec![eq.clone(), v1.clone()],
+            ExitCode::Success,
+        );
+        let base_s2 = make_shard(
+            2,
+            2,
+            2,
+            digest.clone(),
+            vec![eq.clone(), v2.clone()],
+            ExitCode::Success,
+        );
+
+        // Invalid outcome record fails outcome.validate().
+        let mut bad_outcome_s2 = base_s2.clone();
+        bad_outcome_s2.outcomes[0].schema_version = 99;
+        assert!(matches!(
+            merge_shards_in_memory(vec![base_s1.clone(), bad_outcome_s2], &metrics),
+            Err(ReportError::Schema(_))
+        ));
+
+        // Second shard missing scope.shard while first shard has it.
+        let mut missing_s2_shard = base_s2.clone();
+        missing_s2_shard.report.scope.shard = None;
+        missing_s2_shard.report.scope.shard_viable_total = None;
+        missing_s2_shard.report.scope.shard_set_digest = None;
+        assert!(matches!(
+            merge_shards_in_memory(vec![base_s1.clone(), missing_s2_shard], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        // Second shard missing shard_viable_total / shard_set_digest while first shard has them.
+        let mut missing_s2_meta = base_s2.clone();
+        missing_s2_meta.report.scope.shard_viable_total = None;
+        missing_s2_meta.report.scope.shard_set_digest = None;
+        assert!(matches!(
+            merge_shards_in_memory(vec![base_s1.clone(), missing_s2_meta], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        // Exhaustive mismatch matrix for `compatible_workspace_wide` fields on shared fingerprint.
+        let mut mut_non_ws = eq.clone();
+        mut_non_ws.verdict = Verdict::Caught;
+        mut_non_ws.mutant_id = Some(MutantId::try_from(77).unwrap());
+        mut_non_ws.killing_test =
+            Some(CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::k").unwrap());
+        mut_non_ws.status_reason = None;
+
+        let mut mut_id_diff = eq.clone();
+        mut_id_diff.mutant_id = Some(MutantId::try_from(88).unwrap());
+
+        let mut mut_file_diff = eq.clone();
+        mut_file_diff.file = rel("src/other.rs");
+
+        let mut mut_op_diff = eq.clone();
+        mut_op_diff.operator = "-".to_owned();
+
+        let mut mut_rep_diff = eq.clone();
+        mut_rep_diff.replacement = "*".to_owned();
+
+        let mut mut_reason_diff = eq;
+        mut_reason_diff.status_reason = Some("different reason".to_owned());
+
+        for conflicting in [
+            mut_non_ws,
+            mut_id_diff,
+            mut_file_diff,
+            mut_op_diff,
+            mut_rep_diff,
+            mut_reason_diff,
+        ] {
+            let s2_bad = make_shard(
+                2,
+                2,
+                2,
+                digest.clone(),
+                vec![conflicting, v2.clone()],
+                ExitCode::Success,
+            );
+            assert!(matches!(
+                merge_shards_in_memory(vec![base_s1.clone(), s2_bad], &metrics),
+                Err(ReportError::MergeAborted { .. })
+            ));
+        }
+
+        // Duplicate declined_reason deduplicates cleanly, and InternalOrUsageError takes precedence.
+        let mut s1_err = base_s1.clone();
+        s1_err.report.exit_code = ExitCode::InternalOrUsageError;
+        s1_err.report.declined_reason = Some("shared cap".to_owned());
+        let mut s2_err = base_s2.clone();
+        s2_err.report.declined_reason = Some("shared cap".to_owned());
+        let merged_err = merge_shards_in_memory(vec![s1_err, s2_err], &metrics).unwrap();
+        assert_eq!(merged_err.report.exit_code, ExitCode::InternalOrUsageError);
+        assert_eq!(
+            merged_err.report.declined_reason.as_deref(),
+            Some("shared cap")
+        );
+
+        // Long multi-byte UTF-8 declined reasons exceeding MAX_EQUIVALENT_REASON_BYTES truncate on
+        // a valid UTF-8 char boundary (`- 3` plus `"; "` places the first byte of `'é'` at
+        // `MAX_EQUIVALENT_REASON_BYTES - 1`, forcing the char-boundary walk back).
+        let mut long_s1 = base_s1;
+        let mut long_s2 = base_s2;
+        long_s1.report.declined_reason = Some("a".repeat(MAX_EQUIVALENT_REASON_BYTES - 3));
+        long_s2.report.declined_reason = Some("é".repeat(16));
+        let truncated = join_declined_reasons(&[long_s1, long_s2]).unwrap();
+        assert_eq!(truncated.len(), MAX_EQUIVALENT_REASON_BYTES - 1);
+        assert!(truncated.is_char_boundary(truncated.len()));
+    }
+}

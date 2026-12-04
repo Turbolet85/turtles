@@ -622,12 +622,20 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
 
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::SdkMeterProvider;
     use turtles_model::{
-        MutantId, PathContainmentError, PruneResplicer, TurtlesError, WorkspaceRelPath,
+        EquivalentEntry, EquivalentsLedger, MutantId, PathContainmentError, PruneResplicer,
+        Rfc3339Utc, TurtlesError, WorkspaceRelPath,
     };
 
-    use super::{RewriteTargetRoot, WorkspaceResplicer, WorkspaceRewriteConfig, map_rewrite_error};
+    use super::{
+        RewriteTargetRoot, WorkspaceFilter, WorkspaceResplicer, WorkspaceRewriteConfig,
+        WorkspaceRewriteOutcome, map_rewrite_error, scan_workspace_active_sites,
+    };
     use crate::RewriteError;
+    use crate::diff::DiffScope;
+    use crate::schemata::RewriteMetrics;
 
     fn rel(raw: &str) -> WorkspaceRelPath {
         WorkspaceRelPath::try_from(raw).unwrap()
@@ -849,6 +857,221 @@ pub fn root_add(a: i32, b: i32) -> i32 {
             err,
             RewriteError::Model(TurtlesError::PathContainment(
                 PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn filtered_rewrite_handles_diff_equivalents_overlap_max_mutants_metrics_and_empty_edits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let src_dir = scratch.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let lib_src = "\
+pub mod nomut;
+pub fn in_diff(a: i32, b: i32) -> i32 {
+    a + b
+}
+pub fn out_of_diff(a: i32, b: i32) -> i32 {
+    a - b
+}
+";
+        let nomut_src = "pub fn identity(x: i32) -> i32 { x }\n";
+        fs::write(src_dir.join("lib.rs"), lib_src).unwrap();
+        fs::write(src_dir.join("nomut.rs"), nomut_src).unwrap();
+
+        // Duplicate target root exercises the `!visited.insert(...)` deduplication path.
+        let targets = vec![
+            RewriteTargetRoot {
+                package_name: "demo".to_owned(),
+                root_file: rel("src/lib.rs"),
+            },
+            RewriteTargetRoot {
+                package_name: "demo".to_owned(),
+                root_file: rel("src/lib.rs"),
+            },
+        ];
+        let cfg = WorkspaceRewriteConfig::default();
+
+        let scan = scan_workspace_active_sites(scratch.path(), &targets, &cfg).unwrap();
+        assert_eq!(
+            scan.scanned_files,
+            vec![rel("src/lib.rs"), rel("src/nomut.rs")]
+        );
+        let in_diff_sites: Vec<_> = scan.sites.iter().filter(|s| s.location.line == 3).collect();
+        let out_diff_sites: Vec<_> = scan.sites.iter().filter(|s| s.location.line == 6).collect();
+        assert!(in_diff_sites.len() >= 2);
+        assert!(!out_diff_sites.is_empty());
+
+        let diff_scope = DiffScope::parse_str(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -3,1 +3,1 @@\n-    a * b\n+    a + b\n",
+        )
+        .unwrap();
+
+        // Include both an already diff-excluded site (exercises `disabled_ids.contains` skip)
+        // and one in-diff site (exercises equivalent suppression).
+        let mut ledger = EquivalentsLedger::empty();
+        for fp in [
+            out_diff_sites[0].fingerprint.clone(),
+            in_diff_sites[0].fingerprint.clone(),
+        ] {
+            ledger
+                .upsert(EquivalentEntry {
+                    fingerprint: fp,
+                    reason: "equivalent test".to_owned(),
+                    marked_at: Rfc3339Utc::try_from("2026-12-04T00:00:00Z").unwrap(),
+                    file: Some(rel("src/lib.rs")),
+                    package: Some("demo".to_owned()),
+                    operator: None,
+                })
+                .unwrap();
+        }
+
+        let provider = SdkMeterProvider::builder().build();
+        let meter = provider.meter("turtles-rewrite");
+        let metrics = RewriteMetrics::new(&meter);
+
+        // Declined pre-splice when candidate_sites.len() > max_mutants.
+        let declined_filter = WorkspaceFilter {
+            diff_scope: Some(diff_scope.clone()),
+            equivalents: Some(ledger.clone()),
+            max_mutants: Some(0),
+        };
+        let declined = WorkspaceResplicer::rewrite_workspace_filtered(
+            scratch.path(),
+            &targets,
+            &cfg,
+            &declined_filter,
+            Some(&metrics),
+        )
+        .unwrap();
+        assert!(matches!(declined, WorkspaceRewriteOutcome::Declined { .. }));
+        assert_eq!(fs::read_to_string(src_dir.join("lib.rs")).unwrap(), lib_src);
+
+        // Ready when candidate_sites.len() <= max_mutants; src/nomut.rs has 0 edits so not rewritten.
+        let ready_filter = WorkspaceFilter {
+            diff_scope: Some(diff_scope),
+            equivalents: Some(ledger),
+            max_mutants: Some(100),
+        };
+        let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
+            scratch.path(),
+            &targets,
+            &cfg,
+            &ready_filter,
+            Some(&metrics),
+        )
+        .unwrap();
+        let WorkspaceRewriteOutcome::Ready { summary, .. } = outcome else {
+            panic!("expected Ready outcome");
+        };
+        assert_eq!(summary.equivalent_matches.len(), 1);
+        assert_eq!(summary.out_of_diff_count, out_diff_sites.len() as u64);
+        assert_eq!(summary.rewritten_files, vec![rel("src/lib.rs")]);
+        assert!(!summary.sites.is_empty());
+    }
+
+    #[test]
+    fn resolves_non_root_mods_secondary_path_attr_dir_collision_and_relative_segments() {
+        let scratch = tempfile::tempdir().unwrap();
+        let src_dir = scratch.path().join("src");
+        fs::create_dir_all(src_dir.join("branch/dirmod.rs")).unwrap();
+        fs::create_dir_all(src_dir.join("branch/dirmod")).unwrap();
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+
+        fs::write(src_dir.join("lib.rs"), "pub mod branch;\npub mod sub;\n").unwrap();
+        // `src/branch.rs` is non-root and non-mod.rs (`is_dir_own == false`).
+        fs::write(
+            src_dir.join("branch.rs"),
+            concat!(
+                "pub mod child;\n",
+                "pub mod dirmod;\n",
+                "#[path = \"sec.rs\"]\n",
+                "pub mod sec;\n",
+                "#[path = \"./same//leaf.rs\"]\n",
+                "pub mod same;\n",
+                "pub fn b(x: i32) -> i32 { x + 1 }\n",
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(src_dir.join("same")).unwrap();
+        fs::write(
+            src_dir.join("branch/child.rs"),
+            "pub fn c(x: i32) -> i32 { x - 1 }\n",
+        )
+        .unwrap();
+        // `src/branch/dirmod.rs` is a directory, so resolution falls through to `dirmod/mod.rs`.
+        fs::write(
+            src_dir.join("branch/dirmod/mod.rs"),
+            "pub fn d(x: i32) -> i32 { x * 2 }\n",
+        )
+        .unwrap();
+        // `src/sec.rs` does not exist -> falls through to secondary candidate `src/branch/sec.rs`.
+        fs::write(
+            src_dir.join("branch/sec.rs"),
+            "pub fn s(x: i32) -> i32 { x / 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("same/leaf.rs"),
+            "pub fn l(x: i32) -> i32 { x % 2 }\n",
+        )
+        .unwrap();
+        // `src/sub/mod.rs` uses `../sibling.rs` which pops `"sub"` inside workspace root.
+        fs::write(
+            src_dir.join("sub/mod.rs"),
+            "#[path = \"../sibling.rs\"]\npub mod sibling;\n",
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("sibling.rs"),
+            "pub fn sib(x: i32) -> i32 { x + 2 }\n",
+        )
+        .unwrap();
+
+        let targets = vec![RewriteTargetRoot {
+            package_name: "demo".to_owned(),
+            root_file: rel("src/lib.rs"),
+        }];
+        let (_, summary) = WorkspaceResplicer::rewrite_workspace(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert!(summary.rewritten_files.contains(&rel("src/branch.rs")));
+        assert!(
+            summary
+                .rewritten_files
+                .contains(&rel("src/branch/child.rs"))
+        );
+        assert!(
+            summary
+                .rewritten_files
+                .contains(&rel("src/branch/dirmod/mod.rs"))
+        );
+        assert!(summary.rewritten_files.contains(&rel("src/branch/sec.rs")));
+        assert!(summary.rewritten_files.contains(&rel("src/same/leaf.rs")));
+        assert!(summary.rewritten_files.contains(&rel("src/sibling.rs")));
+
+        // `#[path = ".."]` from `src/lib.rs` pops `"src"`, leaving an empty joined path -> rejected.
+        fs::write(
+            src_dir.join("lib.rs"),
+            "#[path = \"..\"]\nmod empty_join;\n",
+        )
+        .unwrap();
+        let err = WorkspaceResplicer::rewrite_workspace(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            RewriteError::Model(TurtlesError::PathContainment(
+                PathContainmentError::InvalidRelativePath { .. }
             ))
         ));
     }

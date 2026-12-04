@@ -469,7 +469,7 @@ mod tests {
     use rstest::rstest;
     use turtles_model::{ExitCode, MAX_DIFF_BYTES, WorkspaceRelPath};
 
-    use super::DiffScope;
+    use super::{DiffScope, parse_hunk_header};
     use crate::RewriteError;
 
     fn rel(raw: &str) -> WorkspaceRelPath {
@@ -659,6 +659,93 @@ index 4444444..0000000
         }
         assert!(matches!(
             DiffScope::parse_reader(FailingReader),
+            Err(RewriteError::InvalidDiff { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_git_extended_headers_no_trailing_newline_blank_lines_and_mid_hunk_eof_markers() {
+        // Exercises old/new mode, dissimilarity index, copy from/to, --no-prefix git header,
+        // blank separator lines between diff entries, zero-length hunk, mid-hunk
+        // "\ No newline at end of file" (both after '-' and after '+'), and missing terminal '\n'.
+        let diff = concat!(
+            "diff --git a/src/mode.rs b/src/mode.rs\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "dissimilarity index 50%\n",
+            "\n",
+            "diff --git a/src/copied.rs b/src/copy_dst.rs\n",
+            "copy from src/copied.rs\n",
+            "copy to src/copy_dst.rs\n",
+            "\n",
+            "diff --git a/src/no_prefix.rs src/no_prefix.rs\n",
+            "--- a/src/no_prefix.rs\n",
+            "+++ b/src/no_prefix.rs\n",
+            "@@ -0,0 +0,0 @@\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old_no_eof\n",
+            "\\ No newline at end of file\n",
+            "+new_with_eof\n",
+            "\n",
+            "--- /dev/null\n",
+            "+++ b/src/mid_plus.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+first\n",
+            "\\ No newline at end of file\n",
+            "+second"
+        );
+
+        let scope = DiffScope::parse_str(diff).unwrap();
+        assert_eq!(scope.file_count(), 2);
+        assert_eq!(scope.changed_line_count(), 3);
+        assert!(scope.matches_line_range(&rel("src/no_prefix.rs"), 1, 1));
+        assert!(scope.matches_line_range(&rel("src/mid_plus.rs"), 1, 2));
+        assert!(scope.changed_lines_for(&rel("src/mode.rs")).is_none());
+    }
+
+    #[rstest]
+    #[case("diff --git a/src/lib.rs\x7f b/src/lib.rs\n")]
+    #[case("diff --git a/src/lib.rs b/src/lib.rs\u{0085}\n")]
+    #[case("diff --git a/../escape.rs b/src/lib.rs\n")]
+    #[case("diff --git a/src/lib.rs b/src/lib.rs\nindex 111\x1b222\n")]
+    #[case(
+        "diff --git a/src/lib.rs b/src/lib.rs\nBinary files a/../escape.bin and b/src/lib.rs differ\n"
+    )]
+    #[case("--- a/../escape.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\x7f\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n")]
+    fn rejects_additional_control_char_and_header_path_variants(#[case] raw: &str) {
+        let err = DiffScope::parse_str(raw).unwrap_err();
+        assert!(matches!(err, RewriteError::InvalidDiffPath { .. }));
+        assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+    }
+
+    #[rstest]
+    #[case("diff --git malformed_no_space\n")]
+    #[case("diff --git a/src/lib.rs b/src/lib.rs\nunknown git header\n")]
+    #[case("diff --git a/src/lib.rs b/src/lib.rs\nBinary files without_separator differ\n")]
+    #[case("diff --git a/src/lib.rs b/src/lib.rs\nBinary files a/x and b/y missing_suffix\n")]
+    #[case("\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case(
+        "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n\\ No newline at end of file\n\\ No newline at end of file\n"
+    )]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +0,0 @@\n+oops\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,1 @@\n-a\n+b\n+c\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 @@\n-a\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 1,1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +4294967295,2 @@\n-a\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -,1 +1,1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,abc +1,1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -99999999999,1 +1,1 @@\n-a\n+b\n")]
+    fn rejects_additional_malformed_diff_and_hunk_edge_cases(#[case] raw: &str) {
+        let err = DiffScope::parse_str(raw).unwrap_err();
+        assert!(matches!(err, RewriteError::InvalidDiff { .. }));
+        assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+    }
+
+    #[test]
+    fn parse_hunk_header_rejects_missing_prefix_directly() {
+        assert!(matches!(
+            parse_hunk_header("not a hunk"),
             Err(RewriteError::InvalidDiff { .. })
         ));
     }
