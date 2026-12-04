@@ -1,0 +1,998 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use assert_cmd::Command as AssertCommand;
+use turtles_model::FramedHasher;
+use turtles_report::read_report_json;
+
+const EXPECTED_CARGO_DIST_SHA256: &str =
+    "7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5";
+const EXPECTED_ZIG_SHA256: &str =
+    "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a";
+const EXPECTED_BINSTALL_PREFIX: &str =
+    "https://github.com/Turbolet85/turtles/releases/download/v{ version }/";
+const EXPECTED_TARGETS: [&str; 4] = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+];
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn turtles_bin() -> AssertCommand {
+    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
+}
+
+fn is_40_char_lower_hex(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn extract_jobs(raw: &str) -> BTreeMap<String, String> {
+    let mut jobs = BTreeMap::new();
+    let mut in_jobs = false;
+    let mut current_name: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for line in raw.lines() {
+        let indent = leading_spaces(line);
+        let trimmed = line.trim();
+        if indent == 0 && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(name) = current_name.take() {
+                jobs.insert(name, current_lines.join("\n"));
+                current_lines.clear();
+            }
+            in_jobs = trimmed == "jobs:";
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if indent == 2 && !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.ends_with(':')
+        {
+            if let Some(name) = current_name.take() {
+                jobs.insert(name, current_lines.join("\n"));
+                current_lines.clear();
+            }
+            current_name = Some(trimmed.trim_end_matches(':').to_owned());
+        } else if current_name.is_some() {
+            current_lines.push(line);
+        }
+    }
+
+    if let Some(name) = current_name {
+        jobs.insert(name, current_lines.join("\n"));
+    }
+    jobs
+}
+
+fn extract_run_blocks(raw: &str) -> Vec<(usize, String)> {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut blocks = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("run:") {
+            let run_indent = leading_spaces(line);
+            let rest_trimmed = rest.trim();
+            if matches!(rest_trimmed, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+                let start_line = idx + 1;
+                let mut body = Vec::new();
+                idx += 1;
+                while idx < lines.len() {
+                    let cur = lines[idx];
+                    if !cur.trim().is_empty() && leading_spaces(cur) <= run_indent {
+                        break;
+                    }
+                    body.push(cur);
+                    idx += 1;
+                }
+                blocks.push((start_line, body.join("\n")));
+                continue;
+            }
+            blocks.push((idx + 1, rest_trimmed.to_owned()));
+        }
+        idx += 1;
+    }
+
+    blocks
+}
+
+fn hash_target_sources(dir: &Path) -> String {
+    let mut files = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((cur, rel)) = stack.pop() {
+        let mut entries: Vec<_> = fs::read_dir(&cur)
+            .expect("read target dir")
+            .map(|e| e.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if rel.is_empty() && (name == "target" || name == ".turtles") {
+                continue;
+            }
+            let full = cur.join(&name);
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let meta = fs::symlink_metadata(&full).expect("symlink_metadata");
+            if meta.file_type().is_dir() {
+                stack.push((full, child_rel));
+            } else if meta.file_type().is_file() {
+                files.push((child_rel, fs::read(&full).expect("read target file")));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = FramedHasher::new("turtles.int_release_integrity.target_tree.v1");
+    hasher.update_u64(files.len() as u64);
+    for (rel, bytes) in files {
+        hasher.update_str(&rel);
+        hasher.update_bytes(&bytes);
+    }
+    hasher.finalize_cache_key().as_str().to_owned()
+}
+
+fn assert_no_host_paths(label: &str, text: &str) {
+    let lower = text.to_ascii_lowercase();
+    for forbidden in [
+        "/home/",
+        "/users/",
+        "c:\\users\\",
+        "c:/users/",
+        "/root/",
+        "/var/folders/",
+        "/private/var/",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "{label} must not contain hardcoded host path fragment {forbidden:?}"
+        );
+    }
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = env::var(env_key) {
+            let normalized = val.trim();
+            if normalized.len() >= 4 {
+                assert!(
+                    !text.contains(normalized),
+                    "{label} must not leak host {env_key} path"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_shell_interpolation() {
+    let root = workspace_root();
+    let workflows_dir = root.join(".github/workflows");
+
+    let mut workflow_files = BTreeMap::new();
+    for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
+        let path = entry.expect("workflow entry").path();
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if matches!(ext, "yml" | "yaml") {
+            let name = path
+                .file_name()
+                .expect("workflow filename")
+                .to_string_lossy()
+                .into_owned();
+            let raw = fs::read_to_string(&path).expect("read workflow file");
+            workflow_files.insert(name, raw);
+        }
+    }
+
+    let actual_names: BTreeSet<&str> = workflow_files.keys().map(String::as_str).collect();
+    let expected_names: BTreeSet<&str> = [
+        "ci.yml",
+        "stand-parity.yml",
+        "release-plz.yml",
+        "release.yml",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        actual_names, expected_names,
+        "unexpected workflow inventory in .github/workflows"
+    );
+
+    let mut action_pins: BTreeMap<String, String> = BTreeMap::new();
+
+    for (name, raw) in &workflow_files {
+        assert!(
+            raw.lines().any(|line| line == "permissions: {}"),
+            "{name} must declare top-level permissions: {{}}"
+        );
+        assert!(
+            !raw.contains("CARGO_REGISTRY_TOKEN"),
+            "{name} must never reference CARGO_REGISTRY_TOKEN"
+        );
+
+        let lines: Vec<&str> = raw.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("uses:") {
+                let action_ref = rest.split('#').next().unwrap_or("").trim();
+                let Some((action, sha)) = action_ref.rsplit_once('@') else {
+                    panic!("{name}: action missing @<sha> pin: {action_ref}");
+                };
+                assert!(
+                    is_40_char_lower_hex(sha),
+                    "{name}: action must be pinned to a 40-char lowercase hex SHA, found: {action_ref}"
+                );
+                if let Some(prev) = action_pins.get(action) {
+                    assert_eq!(
+                        prev, sha,
+                        "inconsistent SHA pin for {action} in {name}: expected {prev}, got {sha}"
+                    );
+                } else {
+                    action_pins.insert(action.to_owned(), sha.to_owned());
+                }
+
+                if action == "actions/checkout" {
+                    let window = &lines[idx..lines.len().min(idx + 7)];
+                    assert!(
+                        window
+                            .iter()
+                            .any(|l| l.trim() == "persist-credentials: false"),
+                        "{name}: actions/checkout at line {} must set persist-credentials: false",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        for (start_line, run_body) in extract_run_blocks(raw) {
+            for forbidden in ["${{ github.ref_name", "${{ inputs.", "${{ matrix."] {
+                assert!(
+                    !run_body.contains(forbidden),
+                    "{name}: run block at line {start_line} must not shell-interpolate {forbidden} (pass via env:)"
+                );
+            }
+        }
+    }
+
+    // Non-release workflows must never request OIDC or attestation write permissions.
+    for non_release in ["ci.yml", "stand-parity.yml"] {
+        let raw = &workflow_files[non_release];
+        assert!(
+            !raw.contains("id-token: write"),
+            "{non_release} must never request id-token: write"
+        );
+        assert!(
+            !raw.contains("attestations: write"),
+            "{non_release} must never request attestations: write"
+        );
+    }
+
+    // Release workflows must never trigger on pull_request, must be hermetic (no rust-cache),
+    // must set cancel-in-progress: false, and must run pre-publish-gate before publish/PR jobs.
+    for release_wf in ["release-plz.yml", "release.yml"] {
+        let raw = &workflow_files[release_wf];
+        assert!(
+            !raw.contains("pull_request"),
+            "{release_wf} must never trigger on pull_request"
+        );
+        assert!(
+            raw.contains("cancel-in-progress: false"),
+            "{release_wf} must set concurrency cancel-in-progress: false"
+        );
+        assert!(
+            !raw.contains("Swatinem/rust-cache"),
+            "{release_wf} must stay hermetic without build cache restoration"
+        );
+
+        let jobs = extract_jobs(raw);
+        let gate = jobs
+            .get("pre-publish-gate")
+            .unwrap_or_else(|| panic!("{release_wf} missing pre-publish-gate job"));
+        assert!(
+            !gate.contains("id-token: write") && !gate.contains("attestations: write"),
+            "{release_wf}: pre-publish-gate must not request OIDC/attestation permissions"
+        );
+        for required in [
+            "TURTLES_STRICT_TOOLS: \"1\"",
+            "agent-run.sh run --static-gates",
+            "cargo package --workspace --exclude turtles-runtime --locked --offline",
+            EXPECTED_CARGO_DIST_SHA256,
+            "cargo dist plan --output-format=json",
+            EXPECTED_BINSTALL_PREFIX,
+        ] {
+            assert!(
+                gate.contains(required),
+                "{release_wf}: pre-publish-gate missing {required}"
+            );
+        }
+    }
+
+    // Strict OIDC & environment scoping on release-plz.yml.
+    let rp_jobs = extract_jobs(&workflow_files["release-plz.yml"]);
+    assert_eq!(
+        rp_jobs.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        ["pre-publish-gate", "release-plz-pr", "release-plz-publish"]
+            .into_iter()
+            .collect()
+    );
+    let rp_pr = &rp_jobs["release-plz-pr"];
+    assert!(rp_pr.contains("needs: [pre-publish-gate]"));
+    assert!(!rp_pr.contains("id-token: write"));
+    assert!(!rp_pr.contains("attestations: write"));
+    assert!(rp_pr.contains("release-plz@0.4.3"));
+
+    let rp_pub = &rp_jobs["release-plz-publish"];
+    assert!(rp_pub.contains("needs: [pre-publish-gate]"));
+    assert!(rp_pub.contains("environment: release"));
+    assert!(rp_pub.contains("id-token: write"));
+    assert!(rp_pub.contains("TURTLES_DEPLOYMENT_ENV: release"));
+    assert!(rp_pub.contains("release-plz@0.4.3"));
+
+    // Strict OIDC, attestation, and environment scoping on release.yml.
+    let rel_raw = &workflow_files["release.yml"];
+    assert!(!rel_raw.contains("cargo publish"));
+    assert!(!rel_raw.contains("release-plz"));
+    let rel_jobs = extract_jobs(rel_raw);
+    assert_eq!(
+        rel_jobs.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        ["pre-publish-gate", "build-archives", "publish-release"]
+            .into_iter()
+            .collect()
+    );
+    let build = &rel_jobs["build-archives"];
+    assert!(build.contains("needs: [pre-publish-gate]"));
+    assert!(build.contains("fail-fast: false"));
+    assert!(!build.contains("id-token: write"));
+    assert!(!build.contains("contents: write"));
+    assert!(!build.contains("attestations: write"));
+    assert!(build.contains("cargo-zigbuild@0.24.1"));
+    assert!(build.contains(EXPECTED_ZIG_SHA256));
+    for target in EXPECTED_TARGETS {
+        assert!(
+            build.contains(target),
+            "release.yml build-archives missing target {target}"
+        );
+    }
+
+    let publish = &rel_jobs["publish-release"];
+    assert!(publish.contains("needs: [pre-publish-gate, build-archives]"));
+    assert!(publish.contains("environment: release"));
+    assert!(publish.contains("contents: write"));
+    assert!(publish.contains("id-token: write"));
+    assert!(publish.contains("attestations: write"));
+    assert!(publish.contains("actions/attest-build-provenance@"));
+    assert!(publish.contains("SHA256SUMS.txt"));
+    assert!(publish.contains("release-checksums.json"));
+    assert!(publish.contains("dist-manifest.json"));
+    assert!(publish.contains("gh release create"));
+
+    // Cross-workflow tool version consistency.
+    assert!(workflow_files["ci.yml"].contains("cargo-zigbuild@0.24.1"));
+    assert!(workflow_files["ci.yml"].contains(EXPECTED_ZIG_SHA256));
+    assert!(workflow_files["ci.yml"].contains(EXPECTED_CARGO_DIST_SHA256));
+    for wf in [
+        "ci.yml",
+        "stand-parity.yml",
+        "release-plz.yml",
+        "release.yml",
+    ] {
+        assert!(
+            workflow_files[wf].contains("cargo-nextest@0.9.152"),
+            "{wf} missing consistent cargo-nextest@0.9.152 pin"
+        );
+    }
+}
+
+#[test]
+fn release_configs_and_workspace_packaging_metadata_are_complete_and_consistent() {
+    let root = workspace_root();
+
+    // 1. .cargo/config.toml registry cooldown.
+    let cargo_cfg_raw =
+        fs::read_to_string(root.join(".cargo/config.toml")).expect("read .cargo/config.toml");
+    let cargo_cfg: toml::Value = toml::from_str(&cargo_cfg_raw).expect("parse .cargo/config.toml");
+    assert_eq!(
+        cargo_cfg["registry"]["global-min-publish-age"].as_str(),
+        Some("7 days")
+    );
+
+    // 2. dist-workspace.toml schema & pins.
+    let dist_raw =
+        fs::read_to_string(root.join("dist-workspace.toml")).expect("read dist-workspace.toml");
+    let dist_doc: toml::Value = toml::from_str(&dist_raw).expect("parse dist-workspace.toml");
+    let dist_members: Vec<&str> = dist_doc["workspace"]["members"]
+        .as_array()
+        .expect("dist [workspace].members")
+        .iter()
+        .map(|v| v.as_str().expect("member string"))
+        .collect();
+    assert_eq!(dist_members, vec!["cargo:."]);
+
+    let dist = dist_doc["dist"].as_table().expect("[dist] table");
+    assert_eq!(dist["cargo-dist-version"].as_str(), Some("0.34.0"));
+    assert_eq!(dist["ci"].as_str(), Some("github"));
+    assert_eq!(dist["hosting"].as_str(), Some("github"));
+    assert_eq!(dist["github-attestations"].as_bool(), Some(true));
+    assert_eq!(dist["checksum"].as_str(), Some("sha256"));
+    assert_eq!(dist["unix-archive"].as_str(), Some(".tar.xz"));
+    assert_eq!(dist["windows-archive"].as_str(), Some(".zip"));
+    assert_eq!(dist["pr-run-mode"].as_str(), Some("plan"));
+    assert_eq!(dist["install-updater"].as_bool(), Some(false));
+    assert!(
+        dist["publish-jobs"].as_array().is_some_and(Vec::is_empty),
+        "dist publish-jobs must be empty (crates.io publishing owned by release-plz)"
+    );
+    let allow_dirty: Vec<&str> = dist["allow-dirty"]
+        .as_array()
+        .expect("dist allow-dirty")
+        .iter()
+        .map(|v| v.as_str().expect("allow-dirty entry"))
+        .collect();
+    assert_eq!(allow_dirty, vec!["ci"]);
+    let installers: BTreeSet<&str> = dist["installers"]
+        .as_array()
+        .expect("dist installers")
+        .iter()
+        .map(|v| v.as_str().expect("installer string"))
+        .collect();
+    assert_eq!(
+        installers,
+        ["shell", "powershell"].into_iter().collect::<BTreeSet<_>>()
+    );
+    let targets: BTreeSet<&str> = dist["targets"]
+        .as_array()
+        .expect("dist targets")
+        .iter()
+        .map(|v| v.as_str().expect("target string"))
+        .collect();
+    assert_eq!(targets, EXPECTED_TARGETS.into_iter().collect());
+
+    let commits = dist["github-action-commits"]
+        .as_table()
+        .expect("[dist.github-action-commits]");
+    let expected_commits = [
+        (
+            "actions/checkout",
+            "3d3c42e5aac5ba805825da76410c181273ba90b1",
+        ),
+        (
+            "actions/upload-artifact",
+            "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        ),
+        (
+            "actions/download-artifact",
+            "37930b1c2abaa49bbe596cd826c3c89aef350131",
+        ),
+        (
+            "actions/attest-build-provenance",
+            "4d101475d8b20a2381f78447822ac1eab6504dd8",
+        ),
+    ];
+    for (action, sha) in expected_commits {
+        let actual = commits
+            .get(action)
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("dist-workspace.toml missing commit pin for {action}"));
+        assert!(is_40_char_lower_hex(actual));
+        assert_eq!(actual, sha);
+    }
+
+    // 3. release-plz.toml schema & crate publishability.
+    let rp_raw = fs::read_to_string(root.join("release-plz.toml")).expect("read release-plz.toml");
+    let rp_doc: toml::Value = toml::from_str(&rp_raw).expect("parse release-plz.toml");
+    let rp_ws = rp_doc["workspace"]
+        .as_table()
+        .expect("release-plz [workspace]");
+    assert_eq!(rp_ws["publish"].as_bool(), Some(true));
+    assert_eq!(rp_ws["git_release_enable"].as_bool(), Some(false));
+    assert_eq!(rp_ws["git_tag_enable"].as_bool(), Some(false));
+    assert_eq!(rp_ws["dependencies_update"].as_bool(), Some(false));
+    assert_eq!(rp_ws["changelog_update"].as_bool(), Some(false));
+
+    let rp_pkgs: BTreeMap<&str, &toml::value::Table> = rp_doc["package"]
+        .as_array()
+        .expect("release-plz [[package]]")
+        .iter()
+        .map(|entry| {
+            let tbl = entry.as_table().expect("package table");
+            (tbl["name"].as_str().expect("package name"), tbl)
+        })
+        .collect();
+    assert_eq!(rp_pkgs["turtles-runtime"]["publish"].as_bool(), Some(false));
+    assert_eq!(rp_pkgs["turtles-runtime"]["release"].as_bool(), Some(false));
+    for name in [
+        "turtles-model",
+        "turtles-rewrite",
+        "turtles-exec",
+        "turtles-report",
+        "turtles-cli",
+    ] {
+        assert_eq!(
+            rp_pkgs[name]["publish"].as_bool(),
+            Some(true),
+            "release-plz.toml must enable publish on {name}"
+        );
+    }
+    let rp_cli = rp_pkgs["turtles-cli"];
+    assert_eq!(rp_cli["git_tag_enable"].as_bool(), Some(true));
+    assert_eq!(rp_cli["git_tag_name"].as_str(), Some("v{{ version }}"));
+    assert_eq!(rp_cli["git_release_enable"].as_bool(), Some(false));
+    assert_eq!(rp_cli["changelog_update"].as_bool(), Some(true));
+    assert_eq!(rp_cli["changelog_path"].as_str(), Some("./CHANGELOG.md"));
+    let changelog_include: BTreeSet<&str> = rp_cli["changelog_include"]
+        .as_array()
+        .expect("turtles-cli changelog_include")
+        .iter()
+        .map(|v| v.as_str().expect("crate name"))
+        .collect();
+    assert_eq!(
+        changelog_include,
+        [
+            "turtles-model",
+            "turtles-rewrite",
+            "turtles-exec",
+            "turtles-report",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // 4. Root Cargo.toml + member Cargo.toml metadata + binstall config.
+    let root_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    let root_doc: toml::Value = toml::from_str(&root_raw).expect("parse Cargo.toml");
+    let ws_pkg = root_doc["workspace"]["package"]
+        .as_table()
+        .expect("[workspace.package]");
+    assert_eq!(
+        ws_pkg["homepage"].as_str(),
+        Some("https://github.com/Turbolet85/turtles")
+    );
+    assert_eq!(
+        ws_pkg["repository"].as_str(),
+        Some("https://github.com/Turbolet85/turtles")
+    );
+    assert_eq!(
+        root_doc["profile"]["dist"]["inherits"].as_str(),
+        Some("release")
+    );
+    assert_eq!(root_doc["profile"]["dist"]["lto"].as_str(), Some("thin"));
+
+    let publishable = [
+        "turtles-model",
+        "turtles-rewrite",
+        "turtles-exec",
+        "turtles-report",
+        "turtles-cli",
+    ];
+    for name in publishable {
+        let raw = fs::read_to_string(root.join("crates").join(name).join("Cargo.toml"))
+            .expect("read crate Cargo.toml");
+        let doc: toml::Value = toml::from_str(&raw).expect("parse crate Cargo.toml");
+        let pkg = doc["package"].as_table().expect("[package]");
+        let desc = pkg
+            .get("description")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        assert!(
+            !desc.trim().is_empty(),
+            "{name} must have non-empty description"
+        );
+        assert_eq!(pkg["license"]["workspace"].as_bool(), Some(true));
+        assert_eq!(pkg["repository"]["workspace"].as_bool(), Some(true));
+        assert_eq!(pkg["readme"]["workspace"].as_bool(), Some(true));
+        assert_eq!(pkg["homepage"]["workspace"].as_bool(), Some(true));
+        assert_eq!(pkg["keywords"]["workspace"].as_bool(), Some(true));
+        assert_eq!(pkg["publish"].as_bool(), Some(true));
+        assert!(
+            pkg.contains_key("categories"),
+            "{name} must declare categories"
+        );
+    }
+
+    let cli_raw =
+        fs::read_to_string(root.join("crates/turtles-cli/Cargo.toml")).expect("read cli manifest");
+    let cli_doc: toml::Value = toml::from_str(&cli_raw).expect("parse cli manifest");
+    let binstall = cli_doc["package"]["metadata"]["binstall"]
+        .as_table()
+        .expect("[package.metadata.binstall]");
+    let pkg_url = binstall["pkg-url"].as_str().expect("binstall pkg-url");
+    assert!(
+        pkg_url.starts_with(EXPECTED_BINSTALL_PREFIX)
+            && pkg_url.ends_with("turtles-cli-{ target }.{ archive-format }"),
+        "unexpected binstall pkg-url: {pkg_url}"
+    );
+    assert_eq!(binstall["pkg-fmt"].as_str(), Some("txz"));
+    assert_eq!(
+        binstall["bin-dir"].as_str(),
+        Some("turtles-cli-{ target }/{ bin }{ binary-ext }")
+    );
+    assert_eq!(
+        binstall["overrides"]["x86_64-pc-windows-msvc"]["pkg-fmt"].as_str(),
+        Some("zip")
+    );
+
+    // 5. Offline cargo package --list check for all 5 publishable crates.
+    for name in publishable {
+        let output = Command::new("cargo")
+            .current_dir(&root)
+            .args([
+                "package",
+                "-p",
+                name,
+                "--locked",
+                "--offline",
+                "--allow-dirty",
+                "--list",
+            ])
+            .output()
+            .expect("run cargo package --list");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "cargo package --list failed for {name}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("warning: manifest has no description"),
+            "{name} emitted missing-description warning: {stderr}"
+        );
+        if name == "turtles-exec" {
+            let packaged: BTreeSet<&str> = stdout.lines().map(str::trim).collect();
+            assert!(
+                packaged.contains("runtime_template/Cargo.toml.tmpl"),
+                "turtles-exec package must include runtime_template/Cargo.toml.tmpl"
+            );
+            assert!(
+                packaged.contains("runtime_template/src/lib.rs"),
+                "turtles-exec package must include runtime_template/src/lib.rs"
+            );
+            assert!(
+                !packaged.contains("runtime_template/Cargo.toml"),
+                "turtles-exec package must never contain literal runtime_template/Cargo.toml"
+            );
+        }
+    }
+}
+
+#[test]
+fn operator_docs_document_trust_boundaries_and_contain_zero_host_paths() {
+    let root = workspace_root();
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    let security = fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md");
+
+    for (label, doc) in [("README.md", &readme), ("SECURITY.md", &security)] {
+        for required in [
+            "build.rs",
+            "proc-macros",
+            "OS privileges",
+            "sandbox",
+            "SHA256SUMS.txt",
+            "gh attestation verify",
+        ] {
+            assert!(
+                doc.contains(required),
+                "{label} missing required trust-boundary or verification documentation: {required}"
+            );
+        }
+    }
+
+    for required in [
+        "SECURITY.md",
+        "cargo install turtles-cli",
+        "cargo binstall turtles-cli",
+        "unstable in `0.1.x`",
+        "turtles-runtime",
+    ] {
+        assert!(
+            readme.contains(required),
+            "README.md missing required installation or publishability detail: {required}"
+        );
+    }
+
+    for required in [
+        "Configuration & Environment Boundary",
+        "CLI & Stdin Diff Boundary",
+        "Local IPC Boundary",
+        "Deserialization & Persistent Cache Boundary",
+        "Target Workspace & Child Process Isolation Boundary",
+        "zero runtime network I/O",
+        "OIDC Trusted Publishing",
+        "RFC 3691",
+        "release` Environment",
+        "CARGO_REGISTRY_TOKEN",
+        "workflow_dispatch",
+        "24 hours",
+        "72 hours",
+        "7 days",
+        "Incident Response",
+    ] {
+        assert!(
+            security.contains(required),
+            "SECURITY.md missing required security policy section/detail: {required}"
+        );
+    }
+
+    let static_files = [
+        "README.md",
+        "SECURITY.md",
+        "dist-workspace.toml",
+        "release-plz.toml",
+        ".cargo/config.toml",
+    ];
+    for rel in static_files {
+        let content = fs::read_to_string(root.join(rel)).expect("read release config/doc");
+        assert_no_host_paths(rel, &content);
+    }
+    for entry in fs::read_dir(root.join(".github/workflows")).expect("read workflows dir") {
+        let path = entry.expect("workflow entry").path();
+        if path.is_file() {
+            let label = path.to_string_lossy().into_owned();
+            let content = fs::read_to_string(&path).expect("read workflow");
+            assert_no_host_paths(&label, &content);
+        }
+    }
+}
+
+const POISON_BINARIES: [&str; 5] = [
+    "git",
+    "llvm-cov",
+    "grcov",
+    "cargo-tarpaulin",
+    "cargo-nextest",
+];
+
+#[cfg(unix)]
+fn write_poison_shim(trap_bin: &Path, name: &str, marker_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim_path = trap_bin.join(name);
+    let marker = marker_path.to_str().expect("UTF-8 marker path");
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{name}' >> '{marker}'\nexit 99\n");
+    fs::write(&shim_path, script).expect("write unix poison shim");
+    fs::set_permissions(&shim_path, fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755 unix poison shim");
+}
+
+#[cfg(windows)]
+fn write_poison_shim(trap_bin: &Path, name: &str, marker_path: &Path) {
+    let shim_path = trap_bin.join(format!("{name}.cmd"));
+    let marker = marker_path.to_str().expect("UTF-8 marker path");
+    let script = format!("@echo off\r\n>>\"{marker}\" echo {name}\r\nexit /b 99\r\n");
+    fs::write(&shim_path, script).expect("write windows poison shim");
+}
+
+#[cfg(unix)]
+fn build_poisoned_path(trap_bin: &Path, _temp_root: &Path) -> std::ffi::OsString {
+    let mut path_entries = vec![trap_bin.to_path_buf()];
+    if let Some(existing_path) = env::var_os("PATH") {
+        path_entries.extend(env::split_paths(&existing_path));
+    }
+    env::join_paths(&path_entries).expect("join poisoned PATH")
+}
+
+#[cfg(windows)]
+fn build_poisoned_path(trap_bin: &Path, temp_root: &Path) -> std::ffi::OsString {
+    let clean_bin = temp_root.join("clean_bin");
+    fs::create_dir_all(&clean_bin).expect("create clean_bin dir");
+
+    let forbidden_names: BTreeSet<String> = POISON_BINARIES
+        .iter()
+        .flat_map(|name| {
+            [
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+            ]
+        })
+        .collect();
+
+    let mut path_entries = vec![trap_bin.to_path_buf()];
+    if let Some(existing_path) = env::var_os("PATH") {
+        for dir in env::split_paths(&existing_path) {
+            let has_poisoned = forbidden_names.iter().any(|name| dir.join(name).exists());
+            if !has_poisoned {
+                path_entries.push(dir);
+            } else if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name();
+                    let lower = fname.to_string_lossy().to_ascii_lowercase();
+                    if forbidden_names.contains(&lower) {
+                        continue;
+                    }
+                    let src = entry.path();
+                    if src.is_file() {
+                        let dst = clean_bin.join(&fname);
+                        if !dst.exists() {
+                            let _ = fs::copy(&src, &dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    path_entries.push(clean_bin);
+    env::join_paths(&path_entries).expect("join poisoned PATH")
+}
+
+#[cfg(unix)]
+fn invoke_armed_git_probe(
+    target_dir: &Path,
+    poisoned_path: &std::ffi::OsStr,
+) -> std::process::Output {
+    Command::new("git")
+        .arg("--version")
+        .current_dir(target_dir)
+        .env("PATH", poisoned_path)
+        .output()
+        .expect("invoke armed poison git shim")
+}
+
+#[cfg(windows)]
+fn invoke_armed_git_probe(
+    target_dir: &Path,
+    poisoned_path: &std::ffi::OsStr,
+) -> std::process::Output {
+    Command::new("cmd")
+        .args(["/C", "git", "--version"])
+        .current_dir(target_dir)
+        .env("PATH", poisoned_path)
+        .output()
+        .expect("invoke armed poison git.cmd shim")
+}
+
+#[test]
+fn diff_scoped_mutation_run_succeeds_without_external_git_llvm_or_test_runner_binaries() {
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let target_dir = temp.path().join("crate");
+    let trap_bin = temp.path().join("trap_bin");
+    let marker_path = temp.path().join("poison_called.log");
+
+    fs::create_dir_all(target_dir.join("src")).expect("create target src dir");
+    fs::create_dir_all(&trap_bin).expect("create trap_bin dir");
+
+    fs::write(
+        target_dir.join("Cargo.toml"),
+        "[package]\nname = \"zero_side_bin_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write fixture Cargo.toml");
+
+    fs::write(
+        target_dir.join("src/lib.rs"),
+        "\
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add;
+
+    #[test]
+    fn adds_numbers() {
+        assert_eq!(add(2, 3), 5);
+    }
+}
+",
+    )
+    .expect("write fixture src/lib.rs");
+
+    fs::write(
+        target_dir.join("diff.patch"),
+        "\
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn add(a: i32, b: i32) -> i32 {
+-    a
++    a + b
+ }
+",
+    )
+    .expect("write fixture diff.patch");
+
+    for poison in POISON_BINARIES {
+        write_poison_shim(&trap_bin, poison, &marker_path);
+    }
+
+    let poisoned_path = build_poisoned_path(&trap_bin, temp.path());
+
+    // Armed-trap sanity check: invoking `git` under the poisoned PATH MUST hit our shim,
+    // exit 99, and record its invocation in the marker file.
+    let probe = invoke_armed_git_probe(&target_dir, &poisoned_path);
+    assert_eq!(
+        probe.status.code(),
+        Some(99),
+        "armed poison git shim must exit 99, got {:?}",
+        probe.status.code()
+    );
+    assert!(
+        marker_path.exists(),
+        "armed poison git shim must create call-recording marker file"
+    );
+    let recorded = fs::read_to_string(&marker_path).expect("read armed-trap marker");
+    assert!(
+        recorded.lines().any(|line| line.trim() == "git"),
+        "armed-trap marker must record git invocation, got: {recorded:?}"
+    );
+    fs::remove_file(&marker_path).expect("clear armed-trap marker");
+    assert!(!marker_path.exists());
+
+    let before_hash = hash_target_sources(&target_dir);
+
+    let output = turtles_bin()
+        .current_dir(&target_dir)
+        .env("PATH", &poisoned_path)
+        .args([
+            "-q",
+            "run",
+            "--jobs",
+            "2",
+            "--in-diff",
+            "diff.patch",
+            "--cache-dir",
+            ".turtles/cache",
+            "--output-dir",
+            "target/turtles/out",
+        ])
+        .output()
+        .expect("run turtles with poisoned side-binary PATH");
+
+    let code = output.status.code();
+    assert!(
+        matches!(code, Some(0 | 2)),
+        "expected valid mutation exit code 0 or 2, got {:?}; stderr={}",
+        code,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "quiet turtles run must emit zero stdout"
+    );
+
+    let report = read_report_json(
+        fs::File::open(target_dir.join("target/turtles/out/report.json"))
+            .expect("open report.json"),
+    )
+    .expect("parse report.json");
+    assert!(
+        report.scope.diff_scoped,
+        "report.json must record scope.diff_scoped == true"
+    );
+    assert!(
+        report.verdicts.caught > 0,
+        "expected at least one caught mutant in diff-scoped run"
+    );
+
+    let after_hash = hash_target_sources(&target_dir);
+    assert_eq!(
+        before_hash, after_hash,
+        "target workspace source BLAKE3 digest must remain untouched"
+    );
+
+    assert!(
+        !marker_path.exists(),
+        "poisoned side binaries must never be invoked during turtles run; marker contents: {:?}",
+        fs::read_to_string(&marker_path).ok()
+    );
+}

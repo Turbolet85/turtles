@@ -16,7 +16,10 @@ edition = "2024"
 rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Turbolet85/turtles"
+homepage = "https://github.com/Turbolet85/turtles"
 readme = "README.md"
+keywords = ["mutation-testing", "testing", "cli", "cargo", "rust"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -67,3 +70,9 @@ tracing-appender = { version = "0.2.5", default-features = false }
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-panic = { version = "0.1.4", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["registry", "fmt", "std", "smallvec"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+

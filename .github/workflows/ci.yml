@@ -68,9 +68,30 @@ jobs:
           echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
           chmod 0755 "${JQ_BIN}"
 
-          export PATH="${TOOLS_DIR}:${PATH}"
+          CARGO_DIST_TXZ="${TOOLS_DIR}/cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+          curl -fsSL "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" -o "${CARGO_DIST_TXZ}"
+          echo "7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5  ${CARGO_DIST_TXZ}" | sha256sum -c -
+          mkdir -p "${TOOLS_DIR}/cargo-dist-bin"
+          tar -xJf "${CARGO_DIST_TXZ}" -C "${TOOLS_DIR}/cargo-dist-bin" --strip-components=1
+          if [ ! -x "${TOOLS_DIR}/cargo-dist-bin/cargo-dist" ] && [ -x "${TOOLS_DIR}/cargo-dist-bin/dist" ]; then
+            ln -s "${TOOLS_DIR}/cargo-dist-bin/dist" "${TOOLS_DIR}/cargo-dist-bin/cargo-dist"
+          fi
+
+          export PATH="${TOOLS_DIR}:${TOOLS_DIR}/cargo-dist-bin:${PATH}"
           bash scripts/agent-run.sh boot
           bash scripts/agent-run.sh run --static-gates
+          cargo package --workspace --exclude turtles-runtime --locked --offline
+          cargo dist plan --output-format=json > "${RUNNER_TEMP}/dist-manifest.json"
+          jq -e '.dist_version != null' "${RUNNER_TEMP}/dist-manifest.json" >/dev/null
+          python3 -c '
+          import pathlib, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/turtles-cli/Cargo.toml").read_text(encoding="utf-8"))
+          b = doc["package"]["metadata"]["binstall"]
+          assert b["pkg-url"].startswith("https://github.com/Turbolet85/turtles/releases/download/v{ version }/"), b
+          assert b["pkg-fmt"] == "txz", b
+          assert b["bin-dir"] == "turtles-cli-{ target }/{ bin }{ binary-ext }", b
+          assert b["overrides"]["x86_64-pc-windows-msvc"]["pkg-fmt"] == "zip", b
+          '
 
       - name: Upload static and security artifacts
         if: always()
@@ -298,3 +319,42 @@ jobs:
             target/turtles/
           retention-days: 30
           if-no-files-found: ignore
+
+  cross-target-zigbuild:
+    name: Cross-Target Linux Zigbuild (glibc 2.17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1 with Linux cross targets
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-zigbuild 0.24.1
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cross-compile workspace for Linux x86_64 and aarch64 (glibc 2.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}/zig-0.17.1"
+          ZIG_TXZ="${TOOLS_DIR}/zig-x86_64-linux-0.17.1.tar.xz"
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o "${ZIG_TXZ}"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  ${ZIG_TXZ}" | sha256sum -c -
+          tar -xJf "${ZIG_TXZ}" -C "${TOOLS_DIR}/zig-0.17.1" --strip-components=1
+          export PATH="${TOOLS_DIR}/zig-0.17.1:${PATH}"
+          cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.17 --target aarch64-unknown-linux-gnu.2.17 --locked

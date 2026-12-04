@@ -31,4 +31,4 @@
 
 [2026-12-04-performance-chaos-and-slo-hardening] Performance, chaos, and SLO hardening — blocking latency and scratch-disk budgets, full trace and metric verification, and zero-failpoint release checks
 [2026-12-04-real-workspace-stand-and-parity-proof] Real-workspace stand and parity proof — opt-in benchmarks on escher-driver, Viola, and blitz-dom with zero-false-caught cargo-mutants parity verification
-Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation
+[2026-12-04-release-integrity-and-distribution] Release integrity and distribution — least-privilege attested release workflows, pre-publish security gates, cross-OS archives, and trust-boundary documentation

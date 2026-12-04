@@ -2,7 +2,7 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust MSRV: 1.89.0](https://img.shields.io/badge/MSRV-1.89.0-orange.svg)](#design-principles)
-[![Status: Early Development](https://img.shields.io/badge/status-early%20development%20(v0.1.0)-yellow.svg)](#project-status)
+[![Release: v0.1.0](https://img.shields.io/badge/release-v0.1.0-brightgreen.svg)](#project-status)
 
 `turtles` is a fast, single-build **mutant-schemata** mutation-testing CLI runner (`turtles` and `cargo turtles`) for stable Rust workspaces across Linux, macOS, and Windows.
 
@@ -10,42 +10,70 @@ Instead of recompiling a workspace once per mutant, `turtles` rewrites a symlink
 
 ## Project Status
 
-`turtles` is currently in **early active development (`v0.1.0`)** and is not yet ready for production mutation runs or published on crates.io.
+`turtles` **`v0.1.0`** implements the full stable-Rust mutant-schemata pipeline end to end:
 
-### Implemented Foundations
-- **Workspace contracts & sanitized errors** — 6-crate acyclic workspace, fail-closed config/input boundary validation, BLAKE3 key framing, and upstream ANSI/secret/path diagnostic scrubbing.
-- **Security bootstrap, observability & cross-OS CI** — strict dependency auditing (`cargo-deny`), secret scanning ruleset (`.gitleaks.toml`), local-only telemetry sinks, and Linux/macOS/Windows CI workflows.
-- **Target workspace discovery & scratch isolation** — Cargo workspace graph analysis, symlink-safe scratch mirroring (without mutating the target repository), and line-preserving source handling.
-- **Switch-native AST mutant generation** — pure-Rust `syn`-based expression rewriting into switchable mutant schemata with deterministic structural fingerprints.
-- **Safety exclusions & skip accounting** — explicit exclusions for `unsafe`, constants, patterns, guards, macros, proc-macros, build scripts, and tests, with categorized skip counts and score series-break detection.
-- **Minimal runtime switch & reach recorder** — zero-dependency `std`-only injected runtime (`turtles-runtime`) for fail-closed mutant activation and concurrent lock-free reach bitset capture over local IPC.
+- **Workspace contracts & fail-closed boundaries** — acyclic 6-crate workspace, pre-parse byte and depth caps, `#[serde(deny_unknown_fields)]` validation, length-framed BLAKE3 keys, and upstream ANSI/secret/path diagnostic scrubbing.
+- **Symlink-safe scratch mirroring & line-preserving AST rewriting** — Cargo workspace graph discovery, non-destructive scratch isolation (`O_NOFOLLOW` / reparse checks, never `Path::canonicalize()`), switch-native `syn` schemata generation, and categorized safety exclusions (`unsafe`, constants, patterns, guards, macros, proc-macros, `build.rs`, tests).
+- **Minimal runtime switch & single-build pruning** — zero-dependency `std`-only injected runtime (`turtles-runtime`), iterative single-build compiler error attribution and unviable-mutant pruning, fail-closed baseline verification (`exclude_flaky = false`), and lock-free cross-crate reach capture.
+- **Isolated parallel execution, verdict cache & sharding** — process-per-mutant scheduling with OS process-group / Windows Job Object reaping, baseline-relative timeouts, native `no_coverage` verdicts, atomic lock-coordinated verdict caching (never caching `timeout`/`declined`), deterministic shard splitting/merging, fingerprinted equivalent marking, and pure-Rust unified-diff scoping (`--in-diff`).
+- **Audit reports, offline schemas & dual CLI** — atomic `report.json`, streaming `outcomes.jsonl`, Draft 2020-12 offline JSON Schema export, local-only JSONL telemetry, and full `turtles` / `cargo turtles` CLI parity.
+- **Release integrity & attested distribution** — least-privilege SHA-pinned CI and release workflows, crates.io OIDC Trusted Publishing, cross-OS archives (`x86_64`/`aarch64` Linux glibc 2.17, `aarch64` macOS, `x86_64` Windows), `SHA256SUMS.txt`, and GitHub Artifact Attestations.
 
-### Upcoming Milestones
-- **Iterative single-build pruning** — single workspace build with compiler error attribution and bounded unviable-mutant pruning.
-- **Baseline verification, reach mapping & isolated parallel execution** — fail-closed baseline checks, cross-crate reach graphs, process-per-mutant scheduling with OS process-group/Job Object reaping, baseline-relative timeouts, and native `no_coverage` verdicts.
-- **Sound persistent verdict cache, sharding & equivalent ledger** — lock-coordinated atomic verdict cache, deterministic shard splitting/merging, fingerprinted equivalent marking, and pure-Rust unified-diff scoping.
-- **Audit reports, offline schemas & dual CLI** — `report.json`, streaming `outcomes.jsonl`, Draft 2020-12 schema export, and full `turtles` / `cargo turtles` parity.
+## Installation & Release Verification
+
+### From crates.io
+
+```bash
+cargo install turtles-cli
+```
+
+### Prebuilt Binaries via `cargo-binstall`
+
+`turtles-cli` ships canonical GitHub Releases `binstall` metadata pointing exclusively to `https://github.com/Turbolet85/turtles/releases` (zero third-party mirrors):
+
+```bash
+cargo binstall turtles-cli
+```
+
+### Direct GitHub Releases Archives & Verification
+
+Prebuilt archives are published for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` (`.tar.xz`), and `x86_64-pc-windows-msvc` (`.zip`) alongside `SHA256SUMS.txt` and GitHub Artifact Attestations:
+
+```bash
+# Verify SHA-256 checksum
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+# Verify GitHub Artifact Attestation
+gh attestation verify turtles-cli-x86_64-unknown-linux-gnu.tar.xz --repo Turbolet85/turtles
+gh attestation verify SHA256SUMS.txt --repo Turbolet85/turtles
+```
+
+## Trust Boundaries & Security Model
+
+> **Security Warning:** `turtles` compiles and executes the target workspace's `build.rs` build scripts, procedural macros (`proc-macros`), and compiled test binaries **with the invoking user's OS privileges**. Although `turtles` never mutates `build.rs` or proc-macros and confines its own scratch, cache, output, and IPC I/O, **untrusted repositories MUST be run inside an external sandbox** (container, VM, or ephemeral unprivileged runner).
+
+`turtles` performs zero runtime network I/O, emits zero telemetry egress, and uses zero runtime credentials. See [SECURITY.md](SECURITY.md) for all five local trust boundaries, crates.io OIDC Trusted Publishing and v0.1.0 bootstrap details, artifact verification instructions, CVE response SLAs, and incident response procedures.
 
 ## Design Principles
 
 - **Stable Rust only** — Rust Edition 2024, MSRV `1.89.0`, no nightly compiler plugins required to run.
 - **Memory-safe by construction** — `#![forbid(unsafe_code)]` enforced workspace-wide.
-- **Zero native/runtime bloat** — zero C/C++ `-sys` crates, zero external runtime binaries, zero runtime network I/O.
+- **Zero native/runtime bloat** — zero C/C++ `-sys` crates, zero external runtime binaries (no `git`, `llvm-cov`, or external test runner required), zero runtime network I/O.
 - **Non-destructive & confined** — never mutates target repositories; all scratch, cache, output, and IPC operations stay confined with symlink-safe checks (`O_NOFOLLOW` / reparse-point checks, never `Path::canonicalize()`).
 - **Honest denominators** — skipped sites and zero-reach sites (`no_coverage`) are explicitly categorized and reported rather than silently dropped; transient failures (`timeout`, `declined`) are never cached.
 
-## Workspace Layout
+## Workspace Layout & Crate Publishability
 
-`turtles` enforces a strict 6-crate acyclic DAG (`turtles-runtime` <- `turtles-model` <- `turtles-rewrite` / `turtles-exec` / `turtles-report` <- `turtles-cli`):
+`turtles` enforces a strict 6-crate acyclic DAG (`turtles-runtime` <- `turtles-model` <- `turtles-rewrite` / `turtles-exec` / `turtles-report` <- `turtles-cli`). The five publishable crates are dual-licensed under `MIT OR Apache-2.0`; internal library crate APIs (`turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`) are **unstable in `0.1.x`**. `turtles-runtime` is source-bundled (`publish = false`) and never published to crates.io.
 
-| Crate | Layer | Role |
-|---|---|---|
-| `crates/turtles-runtime` | L0 (injected) | Zero-dependency `std`-only runtime switch (`TURTLES_MUTANT_ID`) and lock-free `AtomicU64` reach bitset writer (`TURTLES_REACH_OUT`). |
-| `crates/turtles-model` | L1 (domain) | Shared domain contracts, `.turtles.toml` config, verdict/skip/exit enums, BLAKE3 key framing, fail-closed validators, and diagnostic sanitization. |
-| `crates/turtles-rewrite` | L2 (rewrite) | Line-preserving source loading, span-spliced AST mutant schemata generation, safety exclusions, and skip accounting. |
-| `crates/turtles-exec` | L2 (exec) | Target workspace discovery, symlink-safe scratch mirroring, runtime injection & IPC, and upcoming build/execution/caching orchestration. |
-| `crates/turtles-report` | L2 (report) | Audit report models, streaming outcomes, schema export, and shard merging. |
-| `crates/turtles-cli` | L3 (binaries) | Dual `turtles` and `cargo-turtles` CLI binaries, local telemetry, and static workspace invariant tests. |
+| Crate | Layer | Publishable | Role |
+|---|---|---|---|
+| `crates/turtles-runtime` | L0 (injected) | No (source-bundled) | Zero-dependency `std`-only runtime switch (`TURTLES_MUTANT_ID`) and lock-free `AtomicU64` reach bitset writer (`TURTLES_REACH_OUT`). |
+| `crates/turtles-model` | L1 (domain) | Yes (unstable 0.1.x API) | Shared domain contracts, `.turtles.toml` config, verdict/skip/exit enums, BLAKE3 key framing, fail-closed validators, and diagnostic sanitization. |
+| `crates/turtles-rewrite` | L2 (rewrite) | Yes (unstable 0.1.x API) | Line-preserving source loading, span-spliced AST mutant schemata generation, safety exclusions, diff scoping, and skip accounting. |
+| `crates/turtles-exec` | L2 (exec) | Yes (unstable 0.1.x API) | Target workspace discovery, symlink-safe scratch mirroring, runtime injection, single-build pruning, parallel execution, and verdict caching. |
+| `crates/turtles-report` | L2 (report) | Yes (unstable 0.1.x API) | Audit reports, streaming outcomes, shard merging, equivalent ledger, and offline Draft 2020-12 schema export. |
+| `crates/turtles-cli` | L3 (binaries) | Yes (CLI binaries) | Dual `turtles` and `cargo-turtles` CLI binaries, local telemetry, and static workspace invariant tests. |
 
 ## Development & Verification
 

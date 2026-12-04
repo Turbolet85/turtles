@@ -1,0 +1,44 @@
+[workspace]
+publish = true
+git_release_enable = false
+git_tag_enable = false
+dependencies_update = false
+changelog_update = false
+pr_draft = false
+semver_check = false
+
+[[package]]
+name = "turtles-runtime"
+publish = false
+release = false
+
+[[package]]
+name = "turtles-model"
+publish = true
+
+[[package]]
+name = "turtles-rewrite"
+publish = true
+
+[[package]]
+name = "turtles-exec"
+publish = true
+
+[[package]]
+name = "turtles-report"
+publish = true
+
+[[package]]
+name = "turtles-cli"
+publish = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = false
+changelog_update = true
+changelog_path = "./CHANGELOG.md"
+changelog_include = [
+    "turtles-model",
+    "turtles-rewrite",
+    "turtles-exec",
+    "turtles-report",
+]

@@ -1,7 +1,7 @@
 # Commands — turtles
 
 ## Workspace Commands
-- **Build:** `cargo build --workspace`
+- **Build:** `cargo build --workspace` (dist profile: `cargo build --profile dist --locked -p turtles-cli --bin turtles --bin cargo-turtles`; Linux glibc 2.17 cross-target: `cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.17 --target aarch64-unknown-linux-gnu.2.17 --locked`)
 - **Test (all):** `cargo test --workspace` / `cargo nextest run --workspace`
 - **Runtime standalone:** `cargo test -p turtles-runtime` (and `RUSTFLAGS="--cfg loom" cargo test -p turtles-runtime --lib loom_reach_bitset`)
 - **Opt-in features:** `cargo test -p turtles-model --features schema`; `cargo test -p turtles-exec --features chaos-failpoints` (opt-in only, excluded from default/CLI/release builds)
@@ -22,4 +22,4 @@
 - `cargo shear`
 - `cargo vet`
 - `zizmor --pedantic .github/workflows`
-- `gitleaks detect --no-banner`
+- `gitleaks detect --no-banner` (CI static/release packaging gates also run `cargo package --workspace --exclude turtles-runtime --locked --offline` and `cargo dist plan --output-format=json`)

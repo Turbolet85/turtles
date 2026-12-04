@@ -1,11 +1,15 @@
 [package]
 name = "turtles-cli"
+description = "Fast single-build mutant-schemata mutation-testing CLI runner (turtles and cargo turtles) for stable Rust workspaces."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 publish = true
 
 [[bin]]
@@ -48,3 +52,12 @@ toml = { workspace = true }
 
 [lints]
 workspace = true
+
+[package.metadata.binstall]
+pkg-url = "https://github.com/Turbolet85/turtles/releases/download/v{ version }/turtles-cli-{ target }.{ archive-format }"
+bin-dir = "turtles-cli-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+

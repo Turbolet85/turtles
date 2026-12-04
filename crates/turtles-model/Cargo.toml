@@ -1,11 +1,15 @@
 [package]
 name = "turtles-model"
+description = "Domain models, fail-closed validators, and sanitized diagnostics for turtles mutation testing (internal API unstable in 0.1.x)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme.workspace = true
+keywords.workspace = true
+categories = ["development-tools::testing"]
 publish = true
 
 [features]

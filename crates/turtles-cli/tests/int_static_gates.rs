@@ -460,6 +460,11 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
         "--e2e",
         "--perf",
         "--cfg loom",
+        "cargo-zigbuild@0.24.1",
+        "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a",
+        "7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5",
+        "cargo dist plan --output-format=json",
+        "cargo package --workspace --exclude turtles-runtime --locked --offline",
     ] {
         assert!(
             raw.contains(required),
@@ -497,12 +502,12 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
     }
 
     assert!(
-        uses_count >= 21,
-        "expected pinned actions across all 5 CI jobs, got {uses_count}"
+        uses_count >= 28,
+        "expected pinned actions across all 6 CI jobs, got {uses_count}"
     );
     assert_eq!(
-        checkout_count, 5,
-        "expected 5 actions/checkout steps across the 5 jobs"
+        checkout_count, 6,
+        "expected 6 actions/checkout steps across the 6 jobs"
     );
 }
 

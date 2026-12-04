@@ -1,0 +1,110 @@
+# Security Policy & Trust Boundaries
+
+## Trust Boundaries & Operator Security Warning
+
+> **IMPORTANT:** Running `turtles` against a target Rust workspace compiles and executes that target workspace's `build.rs` build scripts, procedural macros (`proc-macros`), and compiled test binaries **with the invoking user's OS privileges**. Although `turtles` never mutates `build.rs` or proc-macros and isolates mutations inside a symlink-safe scratch copy, compiling and testing untrusted Rust code can execute arbitrary code. **Untrusted repositories MUST be executed inside an external sandbox** (such as an unprivileged container, microVM, or ephemeral CI runner).
+
+`turtles` performs **zero runtime network I/O**, emits **zero telemetry egress**, and reads or stores **zero runtime credentials**. All execution, caching, reporting, and diagnostic logging stay strictly local.
+
+## Local Trust Boundaries
+
+`turtles` enforces five local trust boundaries fail-closed with deterministic exit codes (`1 > 4 > 5 > 2 > 3 > 0`) and `#![forbid(unsafe_code)]` workspace-wide:
+
+1. **Configuration & Environment Boundary:**
+   - `.turtles.toml` is capped at `256 KiB` via `Read::take(LIMIT + 1)` before parsing and deserialized with `#[serde(deny_unknown_fields)]` (no `#[serde(flatten)]`).
+   - Ambient `RUST_LOG` and `OTEL_*` variables are ignored; service identity is bound at compile time.
+   - `TURTLES_MUTANT_ID` fails closed on malformed, negative, or out-of-range values.
+2. **CLI & Stdin Diff Boundary:**
+   - `--in-diff` reads at most `16 MiB` using a pure-Rust unified-diff parser (never invoking `git`).
+   - Untrusted relative paths reject `ParentDir` (`..`), `RootDir`, and Windows `Prefix` components before path resolution.
+   - Diagnostic output strips ANSI/OSC/C0/C1 control sequences, caps echoed fragments at `256` bytes, scrubs external host paths, suppresses default backtraces, and never dumps ambient environment variables or secrets.
+3. **Local IPC Boundary:**
+   - `turtles-runtime` is `std`-only with zero runtime dependencies and emits zero bytes to `stdout`.
+   - `TURTLES_REACH_OUT` is ignored whenever `TURTLES_MUTANT_ID != 0`.
+   - Runtime IPC errors flush a fixed non-echoing `turtles-runtime:` line to `stderr` and terminate via `std::process::exit(101)`, classified by the runner as an IPC failure (exit `1`), never a mutant kill.
+4. **Deserialization & Persistent Cache Boundary:**
+   - Pre-parse byte caps enforce `4 MiB` on `equivalents.toml`/`.rs`/exporter source files, `16 MiB` on reach files, `64 KiB` on NDJSON lines, `64 MiB` on cache shards and `report.json`, and `128 MiB` on streamed `outcomes.jsonl`, with a `128`-level JSON/AST nesting cap.
+   - BLAKE3 cache and equivalent keys are length-framed across all inputs; transient `timeout` and `declined` verdicts are never cached.
+   - Cache compactions, ledgers, and reports persist atomically via `NamedTempFile::persist()` under confined `.lock` sidecars (raw `std::fs::rename` is forbidden).
+5. **Target Workspace & Child Process Isolation Boundary:**
+   - Target repositories are never mutated; all scratch, cache, output, and IPC paths are confined with component-by-component `symlink_metadata()` checks and `O_NOFOLLOW` / Windows reparse-point checks (`Path::canonicalize()` is forbidden).
+   - Scratch directories use `0700` permissions on Unix (user-only ACLs on Windows) and override ambient `CARGO_TARGET_DIR`.
+   - Child processes launch through `process-wrap` into OS process groups (Unix) or Job Objects with `KILL_ON_JOB_CLOSE` (Windows) and are reaped before waiting (raw `Command::spawn` is forbidden).
+
+## Release Integrity & Verification
+
+### Separated Least-Privilege Workflows
+
+All GitHub Actions workflows (`.github/workflows/ci.yml`, `stand-parity.yml`, `release-plz.yml`, and `release.yml`) enforce:
+
+- Top-level `permissions: {}` with minimal job-scoped permissions and explanatory comments on every write scope.
+- Full 40-character commit SHA pins on every `uses:` Action reference and `persist-credentials: false` on every `actions/checkout`.
+- Zero static `CARGO_REGISTRY_TOKEN` secrets and zero `pull_request` triggers on release workflows.
+- Hermetic release builds (no build cache restoration in `release-plz.yml` or `release.yml`) and pre-publish security gates (`cargo fmt`, `cargo clippy`, `cargo deny`, `cargo audit`, `cargo shear`, `gitleaks`, `zizmor --pedantic`, offline `cargo package`, `cargo dist plan`, and canonical `cargo-binstall` URL checks).
+- Strict `environment: release` reviewer protection on all jobs requesting `id-token: write` or `attestations: write`.
+- Workspace Cargo publication cooldown (`global-min-publish-age = "7 days"` in `.cargo/config.toml`).
+
+### OIDC Trusted Publishing & One-Time v0.1.0 Bootstrap (RFC 3691)
+
+Crates.io publishing uses GitHub Actions OIDC Trusted Publishing (`release-plz` v0.4.3 in `.github/workflows/release-plz.yml`), locked exclusively to the reviewer-protected `release` Environment with zero long-lived `CARGO_REGISTRY_TOKEN` secrets.
+
+Because crates.io Trusted Publishing (RFC 3691) requires each crate to exist on crates.io before binding an OIDC publisher policy, the initial `v0.1.0` publication follows a one-time human-executed bootstrap outside git and outside CI:
+
+1. A maintainer creates a narrow-scope (`publish-new` / `publish-update`), short-lived crates.io token locally (never committed to git or stored in GitHub Actions secrets).
+2. The maintainer publishes the 5 publishable crates in topological DAG order (`turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-cli`); `turtles-runtime` stays `publish = false` and is source-bundled.
+3. Immediately after initial upload, the maintainer configures crates.io Trusted Publishing on each of the 5 crates bound strictly to repository `Turbolet85/turtles`, workflow `release-plz.yml`, and environment `release`.
+4. The maintainer immediately revokes the one-time bootstrap token. All subsequent releases execute strictly via OIDC Trusted Publishing.
+
+### Zero-PAT Tag Release Dispatch
+
+Because GitHub Actions suppresses `push: tags:` workflow triggers for tags pushed with `GITHUB_TOKEN`, maintainers trigger `.github/workflows/release.yml` via `workflow_dispatch` with the SemVer `tag` input (for example `v0.1.0`) — or push an annotated tag directly — without creating or storing any Personal Access Token (PAT).
+
+### Verifying Prebuilt Release Artifacts
+
+Prebuilt binaries are published exclusively on GitHub Releases (`https://github.com/Turbolet85/turtles/releases`) with canonical `cargo-binstall` URLs and zero third-party mirrors.
+
+Verify archive integrity with `SHA256SUMS.txt` and GitHub Artifact Attestations before running any downloaded binary:
+
+```bash
+# 1. Verify SHA-256 digest (Linux)
+sha256sum --ignore-missing -c SHA256SUMS.txt
+
+# 1b. Verify SHA-256 digest (macOS)
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt
+
+# 2. Verify SLSA / GitHub Artifact Attestation provenance
+gh attestation verify turtles-cli-x86_64-unknown-linux-gnu.tar.xz --repo Turbolet85/turtles
+gh attestation verify SHA256SUMS.txt --repo Turbolet85/turtles
+```
+
+On Windows (PowerShell):
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\turtles-cli-x86_64-pc-windows-msvc.zip
+gh attestation verify turtles-cli-x86_64-pc-windows-msvc.zip --repo Turbolet85/turtles
+```
+
+## Reporting a Vulnerability & CVE Response SLAs
+
+Please report suspected security vulnerabilities privately via GitHub Security Advisories:
+
+- `https://github.com/Turbolet85/turtles/security/advisories/new`
+
+Do not open public GitHub issues for unpatched security vulnerabilities.
+
+### Response & Remediation SLAs
+
+| Severity | Initial Acknowledgment & Triage | Target Remediation Window |
+|---|---|---|
+| **Critical** | Within **24 hours** | Immediate containment & patch release |
+| **High** | Within **72 hours** | Prioritized patch release |
+| **Medium** | Within **7 days** | Scheduled security patch release |
+
+### Credential & Release Incident Response
+
+If a release credential, workflow pin, or published artifact is suspected compromised:
+
+1. **Contain immediately:** Revoke any active tokens, freeze the GitHub `release` Environment, and disable affected release workflows.
+2. **Yank affected packages:** Run `cargo yank --version <X.Y.Z>` for any affected crate versions on crates.io and mark compromised GitHub Releases accordingly.
+3. **Audit & publish advisory:** Inspect workflow logs, OIDC claims, `SHA256SUMS.txt`, and attestations; publish a GitHub Security Advisory detailing impacted versions and verification steps.
+4. **Rebuild & re-attest:** After remediation and full `zizmor --pedantic` / static gate verification, cut a clean patch release with fresh checksums and GitHub Artifact Attestations.

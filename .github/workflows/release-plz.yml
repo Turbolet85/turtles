@@ -1,0 +1,162 @@
+name: Release-plz (crates.io OIDC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Release-plz operation mode"
+        required: true
+        default: "update-pr"
+        type: choice
+        options:
+          - update-pr
+          - release
+
+permissions: {}
+
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "0"
+
+jobs:
+  pre-publish-gate:
+    name: Pre-Publish Security & Packaging Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Install Cargo static and security tools
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,zizmor@1.33.1
+
+      - name: Run strict static gates, offline package verification, and cargo-dist plan
+        shell: bash
+        env:
+          TURTLES_STRICT_TOOLS: "1"
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+
+          GITLEAKS_TGZ="${TOOLS_DIR}/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "${GITLEAKS_TGZ}"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${GITLEAKS_TGZ}" | sha256sum -c -
+          tar -xzf "${GITLEAKS_TGZ}" -C "${TOOLS_DIR}" gitleaks
+          chmod 0755 "${TOOLS_DIR}/gitleaks"
+
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+
+          CARGO_DIST_TXZ="${TOOLS_DIR}/cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+          curl -fsSL "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" -o "${CARGO_DIST_TXZ}"
+          echo "7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5  ${CARGO_DIST_TXZ}" | sha256sum -c -
+          mkdir -p "${TOOLS_DIR}/cargo-dist-bin"
+          tar -xJf "${CARGO_DIST_TXZ}" -C "${TOOLS_DIR}/cargo-dist-bin" --strip-components=1
+          if [ ! -x "${TOOLS_DIR}/cargo-dist-bin/cargo-dist" ] && [ -x "${TOOLS_DIR}/cargo-dist-bin/dist" ]; then
+            ln -s "${TOOLS_DIR}/cargo-dist-bin/dist" "${TOOLS_DIR}/cargo-dist-bin/cargo-dist"
+          fi
+
+          export PATH="${TOOLS_DIR}:${TOOLS_DIR}/cargo-dist-bin:${PATH}"
+          bash scripts/agent-run.sh boot
+          bash scripts/agent-run.sh run --static-gates
+          cargo package --workspace --exclude turtles-runtime --locked --offline
+          cargo dist plan --output-format=json > "${RUNNER_TEMP}/dist-manifest.json"
+          jq -e '.dist_version != null' "${RUNNER_TEMP}/dist-manifest.json" >/dev/null
+          python3 -c '
+          import pathlib, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/turtles-cli/Cargo.toml").read_text(encoding="utf-8"))
+          b = doc["package"]["metadata"]["binstall"]
+          assert b["pkg-url"].startswith("https://github.com/Turbolet85/turtles/releases/download/v{ version }/"), b
+          assert b["pkg-fmt"] == "txz", b
+          assert b["bin-dir"] == "turtles-cli-{ target }/{ bin }{ binary-ext }", b
+          assert b["overrides"]["x86_64-pc-windows-msvc"]["pkg-fmt"] == "zip", b
+          '
+
+  release-plz-pr:
+    name: Open or Update Release PR
+    needs: [pre-publish-gate]
+    if: inputs.mode == 'update-pr'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # push release-plz update branch
+      pull-requests: write # create or update release PR
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Install release-plz 0.4.3
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: release-plz@0.4.3
+
+      - name: Run release-plz update
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release-plz update --git-token "${GITHUB_TOKEN}"
+
+  release-plz-publish:
+    name: Publish Crates via OIDC Trusted Publishing
+    needs: [pre-publish-gate]
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: release
+    permissions:
+      contents: write # create SemVer release tag
+      id-token: write # exchange GitHub OIDC token for crates.io trusted publishing
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Install release-plz 0.4.3
+        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: release-plz@0.4.3
+
+      - name: Publish workspace crates using crates.io OIDC Trusted Publishing
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TURTLES_DEPLOYMENT_ENV: release
+        run: |
+          set -euo pipefail
+          release-plz release --git-token "${GITHUB_TOKEN}"
