@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -224,6 +224,31 @@ fn histogram_sample_count(
         }
     }
     total
+}
+
+fn collect_span_names(records: &[JsonValue]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for rec in records {
+        let Some(rss) = rec.get("resourceSpans").and_then(JsonValue::as_array) else {
+            continue;
+        };
+        for rs in rss {
+            let Some(sss) = rs.get("scopeSpans").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            for ss in sss {
+                let Some(spans) = ss.get("spans").and_then(JsonValue::as_array) else {
+                    continue;
+                };
+                for span in spans {
+                    if let Some(name) = span.get("name").and_then(JsonValue::as_str) {
+                        names.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 fn percentiles_ms(hist: &Histogram<u64>) -> (f64, f64, f64) {
@@ -828,6 +853,22 @@ fn perf_warm_cache_run_latency_and_zero_miss_budget() {
             1,
             "warm CLI run must record turtles.run.warm.duration_ms in diagnostics.jsonl"
         );
+        let warm_disk_ratios = metric_gauge_values(&records, "turtles.scratch.disk_ratio");
+        assert!(
+            !warm_disk_ratios.is_empty() && warm_disk_ratios.iter().all(|&r| r <= 1.0),
+            "warm run scratch disk_ratio must be recorded and <= 1.0: {warm_disk_ratios:?}"
+        );
+        let warm_spans = collect_span_names(&records);
+        for forbidden_span in [
+            "exec.cargo_build_no_run",
+            "exec.baseline_run",
+            "ipc.mutant_exec",
+        ] {
+            assert!(
+                !warm_spans.contains(forbidden_span),
+                "warm fast-path run must not execute {forbidden_span}; saw {warm_spans:?}"
+            );
+        }
 
         hist.record(elapsed_us).expect("record sample");
     }

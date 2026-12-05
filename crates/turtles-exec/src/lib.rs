@@ -19,7 +19,9 @@ pub mod process;
 pub mod prune;
 pub mod scope;
 pub mod scratch;
+pub mod scratch_reuse;
 pub mod shard;
+pub mod warm_cache;
 pub mod workspace;
 
 pub use baseline::{
@@ -66,8 +68,18 @@ pub use scratch::{
     InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
     ScratchWorkspace, prepare_scratch,
 };
+pub use scratch_reuse::{
+    SCRATCH_SLOT_SCHEMA_VERSION, ScratchPoolCleanupStats, ScratchReuseFallbackReason,
+    ScratchReuseOptions, ScratchReuseResult, cleanup_reusable_scratch_pool,
+    prepare_reusable_scratch,
+};
 pub use shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
 pub use turtles_model::ExcludedTargetsSummary;
+pub use warm_cache::{
+    WARM_INDEX_SCHEMA_VERSION, WarmCacheResolution, WarmProbeOutcome, WarmProbeRequest,
+    WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, hash_equivalents_ledger,
+    persist_warm_snapshot, resolve_warm_cache_prebuild,
+};
 pub use workspace::{
     DiscoverOptions, ExcludedTargets, MutationTarget, SiblingDependency, TargetKind,
     TargetWorkspace, WorkspaceMember, discover_workspace,

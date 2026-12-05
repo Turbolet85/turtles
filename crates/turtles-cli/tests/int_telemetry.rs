@@ -898,10 +898,31 @@ fn obs_pyramid_end_to_end_cold_and_warm_runs_verify_traces_metrics_heartbeats_sc
     );
     let warm_trace_id = warm_trace_ids.iter().next().unwrap();
     assert_eq!(warm_trace_id.len(), 32);
-    for required in expected_spans {
+    let expected_warm_spans = [
+        "cli.run",
+        "exec.discover_workspace",
+        "cache.warm_resolve",
+        "cache.lock_acquire",
+        "cache.key_compute",
+        "cache.lookup",
+        "exec.mutant_dispatch",
+        "report.write_outcomes",
+        "report.write_summary",
+    ];
+    for required in expected_warm_spans {
         assert!(
             warm_spans.contains(required),
-            "warm diagnostics missing required span {required}; saw {warm_spans:?}"
+            "warm diagnostics missing required fast-path span {required}; saw {warm_spans:?}"
+        );
+    }
+    for forbidden_warm_span in [
+        "exec.cargo_build_no_run",
+        "exec.baseline_run",
+        "ipc.mutant_exec",
+    ] {
+        assert!(
+            !warm_spans.contains(forbidden_warm_span),
+            "warm fast-path diagnostics must not contain {forbidden_warm_span}; saw {warm_spans:?}"
         );
     }
 

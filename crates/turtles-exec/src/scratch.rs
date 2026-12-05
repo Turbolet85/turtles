@@ -68,7 +68,7 @@ impl ScratchMetrics {
         }
     }
 
-    fn note_confinement_rejected(&self) {
+    pub(crate) fn note_confinement_rejected(&self) {
         self.confinement_rejected_total
             .add(1, &[KeyValue::new("os.type", os_type_label())]);
     }
@@ -107,33 +107,69 @@ pub struct InjectedRuntime {
     pub workspace_exclude_updated: bool,
 }
 
-/// RAII scratch mirror: dropping it removes the whole `turtles-scratch-*` tree.
+#[derive(Debug)]
+pub(crate) enum ScratchBacking {
+    Ephemeral(TempDir),
+    Reusable(crate::scratch_reuse::ReusableScratchGuard),
+}
+
+/// RAII scratch mirror: ephemeral instances remove the whole `turtles-scratch-*` tree on drop,
+/// while locked reusable instances release their exclusive slot lock cleanly on drop.
 #[derive(Debug)]
 pub struct ScratchWorkspace {
-    temp: TempDir,
+    backing: ScratchBacking,
     stats: ScratchStats,
 }
 
 impl ScratchWorkspace {
+    pub(crate) fn from_reusable(
+        guard: crate::scratch_reuse::ReusableScratchGuard,
+        stats: ScratchStats,
+    ) -> Self {
+        Self {
+            backing: ScratchBacking::Reusable(guard),
+            stats,
+        }
+    }
+
     pub fn scratch_root(&self) -> &Path {
-        self.temp.path()
+        match &self.backing {
+            ScratchBacking::Ephemeral(temp) => temp.path(),
+            ScratchBacking::Reusable(guard) => guard.scratch_root(),
+        }
+    }
+
+    pub fn is_reused(&self) -> bool {
+        match &self.backing {
+            ScratchBacking::Ephemeral(_) => false,
+            ScratchBacking::Reusable(guard) => guard.is_reused(),
+        }
+    }
+
+    /// Atomically transitions a locked reusable scratch slot from `"preparing"` to `"ready"`
+    /// after build convergence; no-op for ephemeral scratch workspaces.
+    pub fn mark_ready(&mut self) -> Result<(), ExecError> {
+        match &mut self.backing {
+            ScratchBacking::Ephemeral(_) => Ok(()),
+            ScratchBacking::Reusable(guard) => guard.mark_ready(),
+        }
     }
 
     pub fn workspace_root(&self) -> PathBuf {
-        self.temp.path().join("workspace")
+        self.scratch_root().join("workspace")
     }
 
     /// Dedicated `CARGO_TARGET_DIR` for builds inside the scratch mirror.
     pub fn cargo_target_dir(&self) -> PathBuf {
-        self.temp.path().join("target")
+        self.scratch_root().join("target")
     }
 
     pub fn sibling_root(&self, slug: &str) -> PathBuf {
-        self.temp.path().join("siblings").join(slug)
+        self.scratch_root().join("siblings").join(slug)
     }
 
     pub fn runtime_crate_root(&self) -> PathBuf {
-        self.temp.path().join(RUNTIME_CRATE_NAME)
+        self.scratch_root().join(RUNTIME_CRATE_NAME)
     }
 
     pub fn stats(&self) -> &ScratchStats {
@@ -379,14 +415,14 @@ fn render_runtime_config(max_mutant_id: u32) -> String {
     )
 }
 
-fn scratch_io(path: impl Into<String>, err: &io::Error) -> ExecError {
+pub(crate) fn scratch_io(path: impl Into<String>, err: &io::Error) -> ExecError {
     ExecError::ScratchIo {
         path: path.into(),
         kind: err.kind(),
     }
 }
 
-fn scratch_mirror(detail: impl Into<String>) -> ExecError {
+pub(crate) fn scratch_mirror(detail: impl Into<String>) -> ExecError {
     ExecError::ScratchMirror {
         detail: detail.into(),
     }
@@ -492,10 +528,10 @@ fn insert_runtime_dependency(
     Ok(true)
 }
 
-struct CopyCtx<'a> {
-    options: &'a ScratchOptions,
-    stats: &'a mut ScratchStats,
-    metrics: Option<&'a ScratchMetrics>,
+pub(crate) struct CopyCtx<'a> {
+    pub(crate) options: &'a ScratchOptions,
+    pub(crate) stats: &'a mut ScratchStats,
+    pub(crate) metrics: Option<&'a ScratchMetrics>,
 }
 
 pub fn prepare_scratch(
@@ -566,7 +602,10 @@ pub fn prepare_scratch(
         metrics.record_disk_ratio(stats.disk_ratio());
     }
 
-    Ok(ScratchWorkspace { temp, stats })
+    Ok(ScratchWorkspace {
+        backing: ScratchBacking::Ephemeral(temp),
+        stats,
+    })
 }
 
 fn parent_label(options: &ScratchOptions) -> String {
@@ -576,7 +615,7 @@ fn parent_label(options: &ScratchOptions) -> String {
     }
 }
 
-fn verify_scratch_root_permissions(scratch_root: &Path) -> Result<(), ExecError> {
+pub(crate) fn verify_scratch_root_permissions(scratch_root: &Path) -> Result<(), ExecError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -599,7 +638,7 @@ fn verify_scratch_root_permissions(scratch_root: &Path) -> Result<(), ExecError>
     Ok(())
 }
 
-fn containment(err: PathContainmentError) -> ExecError {
+pub(crate) fn containment(err: PathContainmentError) -> ExecError {
     match err {
         PathContainmentError::NotFound { path } => ExecError::ScratchIo {
             path,
@@ -610,7 +649,7 @@ fn containment(err: PathContainmentError) -> ExecError {
     }
 }
 
-fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(), ExecError> {
+pub(crate) fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(), ExecError> {
     if let Err(err) = validate_confined_dir_root(root) {
         if matches!(err, PathContainmentError::SymlinkDetected { .. }) {
             if let Some(metrics) = ctx.metrics {
@@ -629,7 +668,11 @@ fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(), ExecError>
 /// Iteratively mirrors `source_root` into `dest_root` with a no-follow
 /// worklist bounded by `ctx.options.max_dir_depth`. Symlinks and reparse
 /// points anywhere under the tree reject fail-closed and unwind the TempDir.
-fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Result<(), ExecError> {
+pub(crate) fn copy_tree(
+    source_root: &Path,
+    dest_root: &Path,
+    ctx: &mut CopyCtx<'_>,
+) -> Result<(), ExecError> {
     let mut queue: Vec<(PathBuf, String)> = vec![(source_root.to_path_buf(), String::new())];
 
     while let Some((dir, rel)) = queue.pop() {
@@ -719,7 +762,7 @@ fn copy_tree(source_root: &Path, dest_root: &Path, ctx: &mut CopyCtx<'_>) -> Res
     Ok(())
 }
 
-fn reject_confinement(ctx: &CopyCtx<'_>, label: &str) -> Result<(), ExecError> {
+pub(crate) fn reject_confinement(ctx: &CopyCtx<'_>, label: &str) -> Result<(), ExecError> {
     if let Some(metrics) = ctx.metrics {
         metrics.note_confinement_rejected();
     }
@@ -732,7 +775,7 @@ fn reject_confinement(ctx: &CopyCtx<'_>, label: &str) -> Result<(), ExecError> {
     })
 }
 
-fn source_containment(
+pub(crate) fn source_containment(
     source_root: &Path,
     rel: &WorkspaceRelPath,
     ctx: &CopyCtx<'_>,
@@ -764,7 +807,7 @@ fn source_containment(
 /// Rewrites every external `path` dependency entry in the mirrored workspace,
 /// member, and sibling manifests onto the mirrored `siblings/<slug>` layout,
 /// rejecting undeclared external paths fail-closed.
-fn rewrite_scratch_manifests(
+pub(crate) fn rewrite_scratch_manifests(
     workspace: &TargetWorkspace,
     scratch_root: &Path,
     workspace_dir: &Path,

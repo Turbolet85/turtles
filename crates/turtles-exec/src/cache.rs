@@ -23,7 +23,7 @@ use turtles_model::{
     ReachGraph, ReadBoundedError, Rfc3339Utc, SchemaError, TurtlesError, Verdict, WorkspaceRelPath,
     create_confined_dir_all, exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_append,
     open_confined_lock_file, open_confined_readonly, read_bounded, read_bounded_utf8,
-    sanitize_diagnostic_fragment,
+    sanitize_diagnostic_fragment, validate_no_symlink_components,
 };
 
 use crate::baseline::DiscoveredBaselineTest;
@@ -696,36 +696,26 @@ pub fn hash_workspace_and_sibling_sources(
     collect_workspace_source_snapshot(workspace, cache_dir, output_dir, metrics)
 }
 
-/// Computes the length-framed BLAKE3 digest of all reaching tests for `mutant_id`
-/// (explicitly framing count `0` for zero-reach mutants so adding a reaching test
-/// invalidates cached `no_coverage`) together with source hashes of each reaching
-/// test's owning package.
-pub fn hash_reaching_test_inputs(
-    mutant_id: MutantId,
-    reach_graph: &ReachGraph,
-    discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+/// Computes the length-framed BLAKE3 digest of sorted reaching test keys and their
+/// owning workspace package source hashes. Shared between live execution and
+/// pre-build warm-cache resolution for bit-for-bit identical cache keys.
+pub(crate) fn hash_reaching_test_inputs_from_packages(
+    reaching: &[CanonicalTestKey],
+    owning_packages: &BTreeSet<&str>,
     member_dir_prefixes: &BTreeMap<String, String>,
     source_snapshot: &WorkspaceSourceSnapshot,
 ) -> CacheKey {
-    let mut reaching: Vec<&CanonicalTestKey> =
-        reach_graph.tests_for_mutant(mutant_id).iter().collect();
-    reaching.sort();
+    let mut sorted: Vec<&CanonicalTestKey> = reaching.iter().collect();
+    sorted.sort();
 
     let mut hasher = FramedHasher::new("turtles:reaching-test-inputs:v1");
-    hasher.update_u64(reaching.len() as u64);
-
-    let mut owning_packages: BTreeSet<&str> = BTreeSet::new();
-    for test_key in &reaching {
+    hasher.update_u64(sorted.len() as u64);
+    for test_key in &sorted {
         hasher.update_str(test_key.as_str());
-        if let Some(meta) = discovered_tests.get(*test_key) {
-            owning_packages.insert(meta.package_name.as_str());
-        } else if let Some((pkg, _)) = test_key.as_str().split_once("::") {
-            owning_packages.insert(pkg);
-        }
     }
 
     hasher.update_u64(owning_packages.len() as u64);
-    for pkg in owning_packages {
+    for &pkg in owning_packages {
         hasher.update_str(pkg);
         if let Some(prefix) = member_dir_prefixes.get(pkg) {
             let matching: Vec<(&String, &CacheKey)> = source_snapshot
@@ -749,6 +739,34 @@ pub fn hash_reaching_test_inputs(
     }
 
     hasher.finalize_cache_key()
+}
+
+/// Computes the length-framed BLAKE3 digest of all reaching tests for `mutant_id`
+/// (explicitly framing count `0` for zero-reach mutants so adding a reaching test
+/// invalidates cached `no_coverage`) together with source hashes of each reaching
+/// test's owning package.
+pub fn hash_reaching_test_inputs(
+    mutant_id: MutantId,
+    reach_graph: &ReachGraph,
+    discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    member_dir_prefixes: &BTreeMap<String, String>,
+    source_snapshot: &WorkspaceSourceSnapshot,
+) -> CacheKey {
+    let reaching = reach_graph.tests_for_mutant(mutant_id);
+    let mut owning_packages: BTreeSet<&str> = BTreeSet::new();
+    for test_key in reaching {
+        if let Some(meta) = discovered_tests.get(test_key) {
+            owning_packages.insert(meta.package_name.as_str());
+        } else if let Some((pkg, _)) = test_key.as_str().split_once("::") {
+            owning_packages.insert(pkg);
+        }
+    }
+    hash_reaching_test_inputs_from_packages(
+        reaching,
+        &owning_packages,
+        member_dir_prefixes,
+        source_snapshot,
+    )
 }
 
 /// Environment inputs captured once per [`VerdictCacheSession`] and shared across
@@ -907,6 +925,51 @@ impl VerdictCacheStore {
         })
     }
 
+    /// Validates an existing `<workspace_root>/<cache_dir_rel>/v1` directory strictly
+    /// read-only without creating any directory. Returns `Ok(None)` when absent and
+    /// fails closed with `storage.confinement.rejected_total{artifact="cache_dir"}` on
+    /// symlinks, reparse points, or non-directory entries.
+    pub fn open_existing_readonly(
+        workspace_root: &Path,
+        cache_dir_rel: &WorkspaceRelPath,
+        metrics: Option<CacheMetrics>,
+    ) -> Result<Option<Self>, ExecError> {
+        let cache_root = match validate_existing_confined_dir(
+            workspace_root,
+            cache_dir_rel,
+            metrics.as_ref(),
+        )? {
+            Some(dir) => dir,
+            None => return Ok(None),
+        };
+
+        let v1_rel = match WorkspaceRelPath::try_from(format!(
+            "{}/{CACHE_V1_SUBDIR}",
+            cache_dir_rel.as_str()
+        )) {
+            Ok(rel) => rel,
+            Err(err) => {
+                if let Some(m) = &metrics {
+                    m.record_confinement_rejected("cache_dir");
+                }
+                return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+            }
+        };
+
+        let v1_dir =
+            match validate_existing_confined_dir(workspace_root, &v1_rel, metrics.as_ref())? {
+                Some(dir) => dir,
+                None => return Ok(None),
+            };
+
+        Ok(Some(Self {
+            cache_dir_rel: cache_dir_rel.clone(),
+            cache_root,
+            v1_dir,
+            metrics,
+        }))
+    }
+
     pub fn cache_dir_rel(&self) -> &WorkspaceRelPath {
         &self.cache_dir_rel
     }
@@ -999,7 +1062,22 @@ impl VerdictCacheStore {
     /// via `CacheCorruptError` recovery without crashing.
     pub fn load_shard(&self, shard: &CacheShardDescriptor) -> Result<ShardSnapshot, ExecError> {
         let lock_file = self.lock_shared_timed(shard)?;
-        let snapshot = self.read_shard_under_lock(&shard.shard_rel_path());
+        let snapshot = self.read_shard_under_lock_inner(&shard.shard_rel_path(), false);
+        let _ = lock_file.unlock();
+        drop(lock_file);
+        snapshot
+    }
+
+    /// Peeks a shard under shared `.lock` without emitting `WARN` logs or incrementing
+    /// `cache.corrupt_line_discarded_total` / `json.depth_limit.rejected_total`, so a
+    /// pre-build warm-cache probe falling back to live execution never double-counts
+    /// shard corruption telemetry.
+    pub fn load_shard_quiet(
+        &self,
+        shard: &CacheShardDescriptor,
+    ) -> Result<ShardSnapshot, ExecError> {
+        let lock_file = self.lock_shared_timed(shard)?;
+        let snapshot = self.read_shard_under_lock_inner(&shard.shard_rel_path(), true);
         let _ = lock_file.unlock();
         drop(lock_file);
         snapshot
@@ -1008,6 +1086,14 @@ impl VerdictCacheStore {
     fn read_shard_under_lock(
         &self,
         shard_rel: &WorkspaceRelPath,
+    ) -> Result<ShardSnapshot, ExecError> {
+        self.read_shard_under_lock_inner(shard_rel, false)
+    }
+
+    fn read_shard_under_lock_inner(
+        &self,
+        shard_rel: &WorkspaceRelPath,
+        quiet: bool,
     ) -> Result<ShardSnapshot, ExecError> {
         let mut file = match open_confined_readonly(&self.cache_root, shard_rel) {
             Ok(file) => file,
@@ -1033,20 +1119,22 @@ impl VerdictCacheStore {
         let bytes = match read_res {
             Ok(bytes) => bytes,
             Err(ReadBoundedError::LimitExceeded { limit_bytes }) => {
-                let corrupt = CacheCorruptError {
-                    detail: format!(
-                        "cache shard exceeded maximum size of {limit_bytes} bytes; falling back to cache misses"
-                    ),
-                };
-                if let Some(m) = &self.metrics {
-                    m.record_corrupt_line("oversized_shard");
+                if !quiet {
+                    let corrupt = CacheCorruptError {
+                        detail: format!(
+                            "cache shard exceeded maximum size of {limit_bytes} bytes; falling back to cache misses"
+                        ),
+                    };
+                    if let Some(m) = &self.metrics {
+                        m.record_corrupt_line("oversized_shard");
+                    }
+                    warn!(
+                        path = %shard_rel,
+                        "chaos.type" = "oversized_shard",
+                        reason = %clean_diag(&corrupt.to_string()),
+                        "verdict cache shard exceeded size cap; falling back fail-closed"
+                    );
                 }
-                warn!(
-                    path = %shard_rel,
-                    "chaos.type" = "oversized_shard",
-                    reason = %clean_diag(&corrupt.to_string()),
-                    "verdict cache shard exceeded size cap; falling back fail-closed"
-                );
                 return Ok(ShardSnapshot {
                     entries: BTreeMap::new(),
                     total_lines: 0,
@@ -1054,20 +1142,22 @@ impl VerdictCacheStore {
                 });
             }
             Err(ReadBoundedError::Io { kind }) => {
-                let corrupt = CacheCorruptError {
-                    detail: format!(
-                        "cache shard read failed ({kind}); falling back to cache misses"
-                    ),
-                };
-                if let Some(m) = &self.metrics {
-                    m.record_corrupt_line("shard_read_error");
+                if !quiet {
+                    let corrupt = CacheCorruptError {
+                        detail: format!(
+                            "cache shard read failed ({kind}); falling back to cache misses"
+                        ),
+                    };
+                    if let Some(m) = &self.metrics {
+                        m.record_corrupt_line("shard_read_error");
+                    }
+                    warn!(
+                        path = %shard_rel,
+                        "chaos.type" = "shard_read_error",
+                        reason = %clean_diag(&corrupt.to_string()),
+                        "verdict cache shard read failed; falling back fail-closed"
+                    );
                 }
-                warn!(
-                    path = %shard_rel,
-                    "chaos.type" = "shard_read_error",
-                    reason = %clean_diag(&corrupt.to_string()),
-                    "verdict cache shard read failed; falling back fail-closed"
-                );
                 return Ok(ShardSnapshot {
                     entries: BTreeMap::new(),
                     total_lines: 0,
@@ -1077,7 +1167,8 @@ impl VerdictCacheStore {
             Err(ReadBoundedError::InvalidUtf8) => unreachable!("read_bounded does not check UTF-8"),
         };
 
-        Ok(parse_shard_bytes(&bytes, shard_rel, self.metrics.as_ref()))
+        let metrics = (!quiet).then_some(self.metrics.as_ref()).flatten();
+        Ok(parse_shard_bytes_inner(&bytes, shard_rel, metrics, quiet))
     }
 
     /// Appends a single deterministic [`CacheEntry`] under exclusive `.lock`, explicitly
@@ -1409,7 +1500,77 @@ impl VerdictCacheStore {
     }
 }
 
-fn write_and_persist_bytes(dir: &Path, dest: &Path, payload: &[u8]) -> io::Result<()> {
+fn validate_existing_confined_dir(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+    metrics: Option<&CacheMetrics>,
+) -> Result<Option<PathBuf>, ExecError> {
+    let resolved = match validate_no_symlink_components(workspace_root, rel) {
+        Ok(dir) => dir,
+        Err(PathContainmentError::NotFound { .. }) => return Ok(None),
+        Err(err) => {
+            if let Some(m) = metrics {
+                m.record_confinement_rejected("cache_dir");
+            }
+            warn!(
+                path = %clean_diag(rel.as_str()),
+                artifact = "cache_dir",
+                reason = %clean_diag(&err.to_string()),
+                "verdict cache directory failed confinement validation"
+            );
+            return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+        }
+    };
+
+    let meta = match fs::symlink_metadata(&resolved) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::Io {
+                    path: rel.as_str().to_owned(),
+                    kind: err.kind(),
+                },
+            )));
+        }
+    };
+
+    if is_symlink_or_reparse(&meta) {
+        if let Some(m) = metrics {
+            m.record_confinement_rejected("cache_dir");
+        }
+        let err = PathContainmentError::SymlinkDetected {
+            path: rel.as_str().to_owned(),
+        };
+        warn!(
+            path = %clean_diag(rel.as_str()),
+            artifact = "cache_dir",
+            reason = %clean_diag(&err.to_string()),
+            "verdict cache directory failed confinement validation"
+        );
+        return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+    }
+
+    if !meta.file_type().is_dir() {
+        if let Some(m) = metrics {
+            m.record_confinement_rejected("cache_dir");
+        }
+        let err = PathContainmentError::NotADirectory {
+            path: rel.as_str().to_owned(),
+        };
+        warn!(
+            path = %clean_diag(rel.as_str()),
+            artifact = "cache_dir",
+            reason = %clean_diag(&err.to_string()),
+            "verdict cache directory failed confinement validation"
+        );
+        return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+    }
+
+    Ok(Some(resolved))
+}
+
+pub(crate) fn write_and_persist_bytes(dir: &Path, dest: &Path, payload: &[u8]) -> io::Result<()> {
     let mut temp = NamedTempFile::new_in(dir)?;
     temp.as_file_mut().write_all(payload)?;
     temp.as_file_mut().flush()?;
@@ -1722,10 +1883,11 @@ fn write_and_persist_compacted(
     Ok(())
 }
 
-fn parse_shard_bytes(
+fn parse_shard_bytes_inner(
     bytes: &[u8],
     shard_rel: &WorkspaceRelPath,
     metrics: Option<&CacheMetrics>,
+    quiet: bool,
 ) -> ShardSnapshot {
     if bytes.is_empty() {
         return ShardSnapshot::default();
@@ -1735,6 +1897,26 @@ fn parse_shard_bytes(
     let complete_slice = if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
         if last_nl + 1 < bytes.len() {
             snapshot.corrupt_lines += 1;
+            if !quiet {
+                let corrupt = CacheCorruptError {
+                    detail: "truncated trailing NDJSON line discarded".to_owned(),
+                };
+                if let Some(m) = metrics {
+                    m.record_corrupt_line("truncated_tail");
+                }
+                warn!(
+                    path = %shard_rel,
+                    "chaos.type" = "truncated_tail",
+                    reason = %clean_diag(&corrupt.to_string()),
+                    "discarded truncated trailing verdict cache NDJSON line"
+                );
+            }
+        }
+        &bytes[..last_nl]
+    } else {
+        // Entire file lacks a terminating newline (truncated single line from SIGKILL).
+        snapshot.corrupt_lines += 1;
+        if !quiet {
             let corrupt = CacheCorruptError {
                 detail: "truncated trailing NDJSON line discarded".to_owned(),
             };
@@ -1745,25 +1927,9 @@ fn parse_shard_bytes(
                 path = %shard_rel,
                 "chaos.type" = "truncated_tail",
                 reason = %clean_diag(&corrupt.to_string()),
-                "discarded truncated trailing verdict cache NDJSON line"
+                "discarded truncated verdict cache NDJSON shard without newline"
             );
         }
-        &bytes[..last_nl]
-    } else {
-        // Entire file lacks a terminating newline (truncated single line from SIGKILL).
-        snapshot.corrupt_lines += 1;
-        let corrupt = CacheCorruptError {
-            detail: "truncated trailing NDJSON line discarded".to_owned(),
-        };
-        if let Some(m) = metrics {
-            m.record_corrupt_line("truncated_tail");
-        }
-        warn!(
-            path = %shard_rel,
-            "chaos.type" = "truncated_tail",
-            reason = %clean_diag(&corrupt.to_string()),
-            "discarded truncated verdict cache NDJSON shard without newline"
-        );
         return snapshot;
     };
 
@@ -1779,31 +1945,37 @@ fn parse_shard_bytes(
             }
             Err(err) => {
                 snapshot.corrupt_lines += 1;
-                let corrupt = CacheCorruptError {
-                    detail: err.to_string(),
-                };
-                let chaos_type = match &err {
-                    SchemaError::ParseFailed { detail } if detail.contains("recursion limit") => {
-                        if let Some(m) = metrics {
-                            m.record_json_depth_limit_rejected("cache_ndjson");
+                if !quiet {
+                    let corrupt = CacheCorruptError {
+                        detail: err.to_string(),
+                    };
+                    let chaos_type = match &err {
+                        SchemaError::ParseFailed { detail }
+                            if detail.contains("recursion limit") =>
+                        {
+                            if let Some(m) = metrics {
+                                m.record_json_depth_limit_rejected("cache_ndjson");
+                            }
+                            "json_depth_limit"
                         }
-                        "json_depth_limit"
+                        SchemaError::InputTooLarge { .. } => "oversized_line",
+                        SchemaError::UnsupportedSchemaVersion { .. } => {
+                            "unsupported_schema_version"
+                        }
+                        SchemaError::InvariantViolation { .. } => "uncacheable_verdict",
+                        _ => "corrupt_line",
+                    };
+                    if let Some(m) = metrics {
+                        m.record_corrupt_line(chaos_type);
                     }
-                    SchemaError::InputTooLarge { .. } => "oversized_line",
-                    SchemaError::UnsupportedSchemaVersion { .. } => "unsupported_schema_version",
-                    SchemaError::InvariantViolation { .. } => "uncacheable_verdict",
-                    _ => "corrupt_line",
-                };
-                if let Some(m) = metrics {
-                    m.record_corrupt_line(chaos_type);
+                    warn!(
+                        path = %shard_rel,
+                        "chaos.type" = chaos_type,
+                        schema_version = u64::from(CACHE_ENTRY_SCHEMA_VERSION),
+                        reason = %clean_diag(&corrupt.to_string()),
+                        "discarded corrupt verdict cache NDJSON line; falling back to cache miss"
+                    );
                 }
-                warn!(
-                    path = %shard_rel,
-                    "chaos.type" = chaos_type,
-                    schema_version = u64::from(CACHE_ENTRY_SCHEMA_VERSION),
-                    reason = %clean_diag(&corrupt.to_string()),
-                    "discarded corrupt verdict cache NDJSON line; falling back to cache miss"
-                );
             }
         }
     }
@@ -1935,6 +2107,28 @@ impl VerdictCacheSession {
             basis_persisted: false,
             mutant_shards,
             loaded_shards: BTreeMap::new(),
+        }
+    }
+
+    /// Constructs a read-only verdict cache session from a precomputed environment
+    /// (carrying its `WorkspaceSourceSnapshot`) and pre-peeked shard snapshots so the
+    /// pre-build warm fast path avoids re-hashing workspace sources or touching
+    /// `key-basis.lock`.
+    pub fn from_snapshot_parts(
+        store: VerdictCacheStore,
+        env: CacheKeyEnvironment,
+        mutant_shards: BTreeMap<MutantId, CacheShardDescriptor>,
+        loaded_shards: BTreeMap<String, ShardSnapshot>,
+    ) -> Self {
+        let current_basis = CacheKeyBasis::from_env(&env);
+        Self {
+            store,
+            env,
+            current_basis,
+            prior_basis: None,
+            basis_persisted: true,
+            mutant_shards,
+            loaded_shards,
         }
     }
 
@@ -3129,5 +3323,119 @@ dependencies = [
         );
         store.persist_key_basis(&base).unwrap();
         assert_eq!(store.load_key_basis().unwrap(), Some(base));
+    }
+
+    #[test]
+    fn open_existing_readonly_and_load_shard_quiet_preserve_zero_write_and_zero_double_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+
+        assert!(
+            VerdictCacheStore::open_existing_readonly(
+                dir.path(),
+                &cache_rel,
+                Some(metrics.clone())
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            !dir.path().join(".turtles").exists(),
+            "open_existing_readonly must never create missing cache directories"
+        );
+
+        // Cache dir exists without v1 -> still Ok(None) and zero writes.
+        fs::create_dir_all(dir.path().join(".turtles/cache")).unwrap();
+        assert!(
+            VerdictCacheStore::open_existing_readonly(
+                dir.path(),
+                &cache_rel,
+                Some(metrics.clone())
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(!dir.path().join(".turtles/cache/v1").exists());
+
+        // Non-directory v1 fails closed and increments confinement_rejected_total.
+        fs::write(dir.path().join(".turtles/cache/v1"), b"not-a-dir").unwrap();
+        let err = VerdictCacheStore::open_existing_readonly(
+            dir.path(),
+            &cache_rel,
+            Some(metrics.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotADirectory { .. }
+            ))
+        ));
+        assert_eq!(
+            collect_counter_sum(&reader, "storage.confinement.rejected_total"),
+            1
+        );
+
+        // Clean v1 + corrupt shard: load_shard_quiet reports corrupt_lines > 0 with 0 metrics.
+        fs::remove_file(dir.path().join(".turtles/cache/v1")).unwrap();
+        let store = VerdictCacheStore::open(dir.path(), &cache_rel, Some(metrics.clone())).unwrap();
+        let ro_store = VerdictCacheStore::open_existing_readonly(
+            dir.path(),
+            &cache_rel,
+            Some(metrics.clone()),
+        )
+        .unwrap()
+        .expect("existing readonly store");
+        let shard = CacheShardDescriptor::new("demo", "lib", "demo");
+        let shard_abs = store.cache_root().join(shard.shard_rel_path().as_str());
+        fs::write(&shard_abs, "{corrupt}\n{\"truncated\":").unwrap();
+
+        let quiet_snap = ro_store.load_shard_quiet(&shard).unwrap();
+        assert_eq!(quiet_snap.corrupt_lines, 2);
+        assert_eq!(
+            collect_counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+            0,
+            "load_shard_quiet must not emit corrupt_line_discarded_total"
+        );
+
+        let loud_snap = store.load_shard(&shard).unwrap();
+        assert_eq!(loud_snap.corrupt_lines, 2);
+        assert_eq!(
+            collect_counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+            2
+        );
+
+        // Non-directory cache_dir itself fails closed.
+        let file_cache_rel = WorkspaceRelPath::try_from("cache-file").unwrap();
+        fs::write(dir.path().join("cache-file"), b"nope").unwrap();
+        assert!(matches!(
+            VerdictCacheStore::open_existing_readonly(
+                dir.path(),
+                &file_cache_rel,
+                Some(metrics.clone())
+            ),
+            Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotADirectory { .. }
+            )))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let link_rel = WorkspaceRelPath::try_from("linked-cache").unwrap();
+            symlink(outside.path(), dir.path().join("linked-cache")).unwrap();
+            assert!(matches!(
+                VerdictCacheStore::open_existing_readonly(dir.path(), &link_rel, Some(metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+        }
     }
 }

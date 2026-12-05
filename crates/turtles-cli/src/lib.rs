@@ -695,6 +695,104 @@ fn is_warm_cache_hit_run(artifacts: &pipeline::ShardedRunArtifacts) -> bool {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_run_artifacts_and_emit(
+    artifacts: &pipeline::ShardedRunArtifacts,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    run_id: &str,
+    output_format: Option<CliOutputFormat>,
+    export_v2_path: Option<&WorkspaceRelPath>,
+    export_diff_path: Option<&WorkspaceRelPath>,
+    report_metrics: &ReportMetrics,
+    guard: &ActiveTelemetryGuard,
+    run_started: Instant,
+    warm_fast_path: bool,
+    stdout: &mut dyn Write,
+) -> anyhow::Result<ExitCode> {
+    if let Some(rel_v2) = export_v2_path {
+        let v2 = build_v2_report(
+            &artifacts.report,
+            &artifacts.outcomes,
+            Some(workspace_root),
+            Some(report_metrics),
+        )?;
+        write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+    }
+    if let Some(rel_diff) = export_diff_path {
+        let diff = build_cargo_mutants_diff(&artifacts.report, &artifacts.outcomes)?;
+        write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
+    }
+    let summary = RunSummaryMetrics {
+        prune_rounds: artifacts.prune_rounds,
+        build_duration_ms: artifacts.build_duration_ms,
+        cache_hits: artifacts.cache_hits,
+        cache_misses: artifacts.cache_misses,
+    };
+    render_stdout_if_requested(
+        output_format,
+        &artifacts.report,
+        &artifacts.outcomes,
+        Some(&summary),
+        stdout,
+    )?;
+    if is_warm_cache_hit_run(artifacts) {
+        guard
+            .instruments()
+            .record_warm_run_duration_ms(run_started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let scope_shard = resolved.shard.map(|s| s.to_string());
+    let report_scope_pkgs = (!artifacts.report.scope.packages.is_empty())
+        .then(|| artifacts.report.scope.packages.join(","));
+    let report_scope_files = (!artifacts.report.scope.files.is_empty()).then(|| {
+        artifacts
+            .report
+            .scope
+            .files
+            .iter()
+            .map(WorkspaceRelPath::as_str)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    tracing::info!(
+        command = "run",
+        stage = "mutant_execution_completed",
+        run_id = %run_id,
+        execution_mode = "single_build_schemata",
+        "scope.packages" = report_scope_pkgs.as_deref(),
+        "scope.files" = report_scope_files.as_deref(),
+        "scope.shard" = scope_shard.as_deref(),
+        shard_index = resolved.shard.map(ShardSpec::index),
+        shard_total = resolved.shard.map(ShardSpec::total),
+        exit_code = i64::from(artifacts.report.exit_code.as_i32()),
+        count = artifacts.outcomes.len() as u64,
+        prune_rounds = artifacts.prune_rounds,
+        build_duration_ms = artifacts.build_duration_ms,
+        cache_hits = artifacts.cache_hits,
+        cache_misses = artifacts.cache_misses,
+        cache_dir = %resolved.cache_dir,
+        duration_ms = artifacts.duration_ms,
+        warm_fast_path,
+        "mutant execution completed"
+    );
+    tracing::debug!(
+        command = "run",
+        stage = "run_summary",
+        run_id = %run_id,
+        prune_rounds = artifacts.prune_rounds,
+        build_duration_ms = artifacts.build_duration_ms,
+        cache_hits = artifacts.cache_hits,
+        cache_misses = artifacts.cache_misses,
+        warm_fast_path,
+        "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
+        artifacts.prune_rounds,
+        artifacts.build_duration_ms,
+        artifacts.cache_hits,
+        artifacts.cache_misses,
+    );
+    Ok(artifacts.report.exit_code)
+}
+
 fn rejected_schema_artifact(err: &anyhow::Error) -> Option<&'static str> {
     if let Some(report_err) = err.downcast_ref::<ReportError>() {
         return match report_err {
@@ -900,215 +998,179 @@ fn execute_run(
 
         let run_result = match cache_validated {
             Err(err) => Err(err.into()),
-            Ok(()) => match pipeline::prepare_and_prune_workspace_filtered(
-                workspace_root,
-                &resolved,
-                &pipeline::PipelineOptions::default(),
-                &run_filter,
-                cancel,
-                Some(&rewrite_metrics),
-                Some(&scratch_metrics),
-                Some(&prune_metrics),
-            ) {
-                Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
-                    let series_break = pipeline::resolve_score_series_break(
-                        workspace_root,
-                        &resolved,
-                        Some(&rewrite_metrics),
-                    )?
-                    .0;
-                    match pipeline::emit_declined_workspace_run_with_series_break(
-                        *declined,
-                        workspace_root,
-                        &resolved,
-                        Some(&exec_metrics),
-                        series_break,
-                    ) {
-                        Ok(artifacts) => {
-                            if let Some(ref rel_v2) = export_v2_path {
-                                let v2 = build_v2_report(
-                                    &artifacts.report,
-                                    &artifacts.outcomes,
-                                    Some(workspace_root),
-                                    Some(&report_metrics),
-                                )?;
-                                write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
-                            }
-                            if let Some(ref rel_diff) = export_diff_path {
-                                let diff = build_cargo_mutants_diff(
-                                    &artifacts.report,
-                                    &artifacts.outcomes,
-                                )?;
-                                write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
-                            }
-                            let summary = RunSummaryMetrics {
-                                prune_rounds: artifacts.prune_rounds,
-                                build_duration_ms: artifacts.build_duration_ms,
-                                cache_hits: artifacts.cache_hits,
-                                cache_misses: artifacts.cache_misses,
-                            };
-                            render_stdout_if_requested(
-                                output_format,
-                                &artifacts.report,
-                                &artifacts.outcomes,
-                                Some(&summary),
-                                stdout,
-                            )?;
-                            let reason_label =
-                                artifacts.report.declined_reason.as_deref().unwrap_or("");
-                            tracing::warn!(
-                                command = "run",
-                                stage = "run_declined",
-                                run_id = %run_id,
-                                max_mutants = resolved.max_mutants.map(u64::from),
-                                declined_reason = reason_label,
-                                prune_rounds = artifacts.prune_rounds,
-                                build_duration_ms = artifacts.build_duration_ms,
-                                cache_hits = artifacts.cache_hits,
-                                cache_misses = artifacts.cache_misses,
-                                exit_code = i64::from(artifacts.report.exit_code.as_i32()),
-                                count = artifacts.outcomes.len() as u64,
-                                "mutation run declined pre-splice"
-                            );
-                            tracing::debug!(
-                                command = "run",
-                                stage = "run_summary",
-                                run_id = %run_id,
-                                prune_rounds = artifacts.prune_rounds,
-                                build_duration_ms = artifacts.build_duration_ms,
-                                cache_hits = artifacts.cache_hits,
-                                cache_misses = artifacts.cache_misses,
-                                "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
-                                artifacts.prune_rounds,
-                                artifacts.build_duration_ms,
-                                artifacts.cache_hits,
-                                artifacts.cache_misses,
-                            );
-                            Ok(artifacts.report.exit_code)
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                Ok(pipeline::PreparedWorkspaceOutcome::Ready(pruned)) => {
-                    tracing::info!(
-                        command = "run",
-                        stage = "prune_converged",
-                        prune_iteration = pruned.prune.iterations,
-                        prune_rounds = pruned.prune.iterations,
-                        build_duration_ms = pruned.prune.build_duration_ms,
-                        count = pruned.prune.compiled_test_binaries.len() as u64,
-                        "single-build pruning converged"
-                    );
-                    tracing::debug!(
-                        command = "run",
-                        stage = "prune_summary",
-                        run_id = %run_id,
-                        prune_rounds = pruned.prune.iterations,
-                        build_duration_ms = pruned.prune.build_duration_ms,
-                        "build summary: prune_rounds={} build_duration_ms={}",
-                        pruned.prune.iterations,
-                        pruned.prune.build_duration_ms,
-                    );
-                    match pipeline::execute_sharded_workspace_run_with_metrics(
-                        *pruned,
+            Ok(()) => {
+                let pipeline_opts = pipeline::PipelineOptions::default();
+                match pipeline::try_resolve_warm_run_prebuild(
+                    workspace_root,
+                    &resolved,
+                    &pipeline_opts,
+                    &run_filter,
+                    &run_id,
+                    cancel,
+                    Some(&exec_metrics),
+                    Some(&cache_metrics),
+                    Some(&rewrite_metrics),
+                    Some(&scratch_metrics),
+                ) {
+                    Err(err) => Err(err),
+                    Ok(Some(artifacts)) => finalize_run_artifacts_and_emit(
+                        &artifacts,
                         workspace_root,
                         &resolved,
                         &run_id,
+                        output_format,
+                        export_v2_path.as_ref(),
+                        export_diff_path.as_ref(),
+                        &report_metrics,
+                        &guard,
+                        run_started,
+                        true,
+                        stdout,
+                    ),
+                    Ok(None) => match pipeline::prepare_and_prune_workspace_filtered(
+                        workspace_root,
+                        &resolved,
+                        &pipeline_opts,
+                        &run_filter,
                         cancel,
-                        Some(&exec_metrics),
-                        Some(&cache_metrics),
                         Some(&rewrite_metrics),
+                        Some(&scratch_metrics),
+                        Some(&prune_metrics),
                     ) {
-                        Ok(artifacts) => {
-                            if let Some(ref rel_v2) = export_v2_path {
-                                let v2 = build_v2_report(
-                                    &artifacts.report,
-                                    &artifacts.outcomes,
-                                    Some(workspace_root),
-                                    Some(&report_metrics),
-                                )?;
-                                write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+                        Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
+                            let series_break = pipeline::resolve_score_series_break(
+                                workspace_root,
+                                &resolved,
+                                Some(&rewrite_metrics),
+                            )?
+                            .0;
+                            match pipeline::emit_declined_workspace_run_with_series_break(
+                                *declined,
+                                workspace_root,
+                                &resolved,
+                                Some(&exec_metrics),
+                                series_break,
+                            ) {
+                                Ok(artifacts) => {
+                                    if let Some(ref rel_v2) = export_v2_path {
+                                        let v2 = build_v2_report(
+                                            &artifacts.report,
+                                            &artifacts.outcomes,
+                                            Some(workspace_root),
+                                            Some(&report_metrics),
+                                        )?;
+                                        write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+                                    }
+                                    if let Some(ref rel_diff) = export_diff_path {
+                                        let diff = build_cargo_mutants_diff(
+                                            &artifacts.report,
+                                            &artifacts.outcomes,
+                                        )?;
+                                        write_cargo_mutants_diff_atomic(
+                                            workspace_root,
+                                            rel_diff,
+                                            &diff,
+                                        )?;
+                                    }
+                                    let summary = RunSummaryMetrics {
+                                        prune_rounds: artifacts.prune_rounds,
+                                        build_duration_ms: artifacts.build_duration_ms,
+                                        cache_hits: artifacts.cache_hits,
+                                        cache_misses: artifacts.cache_misses,
+                                    };
+                                    render_stdout_if_requested(
+                                        output_format,
+                                        &artifacts.report,
+                                        &artifacts.outcomes,
+                                        Some(&summary),
+                                        stdout,
+                                    )?;
+                                    let reason_label =
+                                        artifacts.report.declined_reason.as_deref().unwrap_or("");
+                                    tracing::warn!(
+                                        command = "run",
+                                        stage = "run_declined",
+                                        run_id = %run_id,
+                                        max_mutants = resolved.max_mutants.map(u64::from),
+                                        declined_reason = reason_label,
+                                        prune_rounds = artifacts.prune_rounds,
+                                        build_duration_ms = artifacts.build_duration_ms,
+                                        cache_hits = artifacts.cache_hits,
+                                        cache_misses = artifacts.cache_misses,
+                                        exit_code = i64::from(artifacts.report.exit_code.as_i32()),
+                                        count = artifacts.outcomes.len() as u64,
+                                        "mutation run declined pre-splice"
+                                    );
+                                    tracing::debug!(
+                                        command = "run",
+                                        stage = "run_summary",
+                                        run_id = %run_id,
+                                        prune_rounds = artifacts.prune_rounds,
+                                        build_duration_ms = artifacts.build_duration_ms,
+                                        cache_hits = artifacts.cache_hits,
+                                        cache_misses = artifacts.cache_misses,
+                                        "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
+                                        artifacts.prune_rounds,
+                                        artifacts.build_duration_ms,
+                                        artifacts.cache_hits,
+                                        artifacts.cache_misses,
+                                    );
+                                    Ok(artifacts.report.exit_code)
+                                }
+                                Err(err) => Err(err),
                             }
-                            if let Some(ref rel_diff) = export_diff_path {
-                                let diff = build_cargo_mutants_diff(
-                                    &artifacts.report,
-                                    &artifacts.outcomes,
-                                )?;
-                                write_cargo_mutants_diff_atomic(workspace_root, rel_diff, &diff)?;
-                            }
-                            let summary = RunSummaryMetrics {
-                                prune_rounds: artifacts.prune_rounds,
-                                build_duration_ms: artifacts.build_duration_ms,
-                                cache_hits: artifacts.cache_hits,
-                                cache_misses: artifacts.cache_misses,
-                            };
-                            render_stdout_if_requested(
-                                output_format,
-                                &artifacts.report,
-                                &artifacts.outcomes,
-                                Some(&summary),
-                                stdout,
-                            )?;
-                            if is_warm_cache_hit_run(&artifacts) {
-                                guard.instruments().record_warm_run_duration_ms(
-                                    run_started.elapsed().as_secs_f64() * 1000.0,
-                                );
-                            }
-                            let scope_shard = resolved.shard.map(|s| s.to_string());
-                            let report_scope_pkgs = (!artifacts.report.scope.packages.is_empty())
-                                .then(|| artifacts.report.scope.packages.join(","));
-                            let report_scope_files = (!artifacts.report.scope.files.is_empty())
-                                .then(|| {
-                                    artifacts
-                                        .report
-                                        .scope
-                                        .files
-                                        .iter()
-                                        .map(WorkspaceRelPath::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                });
+                        }
+                        Ok(pipeline::PreparedWorkspaceOutcome::Ready(pruned)) => {
                             tracing::info!(
                                 command = "run",
-                                stage = "mutant_execution_completed",
-                                run_id = %run_id,
-                                execution_mode = "single_build_schemata",
-                                "scope.packages" = report_scope_pkgs.as_deref(),
-                                "scope.files" = report_scope_files.as_deref(),
-                                "scope.shard" = scope_shard.as_deref(),
-                                shard_index = resolved.shard.map(ShardSpec::index),
-                                shard_total = resolved.shard.map(ShardSpec::total),
-                                exit_code = i64::from(artifacts.report.exit_code.as_i32()),
-                                count = artifacts.outcomes.len() as u64,
-                                prune_rounds = artifacts.prune_rounds,
-                                build_duration_ms = artifacts.build_duration_ms,
-                                cache_hits = artifacts.cache_hits,
-                                cache_misses = artifacts.cache_misses,
-                                cache_dir = %resolved.cache_dir,
-                                duration_ms = artifacts.duration_ms,
-                                "mutant execution completed"
+                                stage = "prune_converged",
+                                prune_iteration = pruned.prune.iterations,
+                                prune_rounds = pruned.prune.iterations,
+                                build_duration_ms = pruned.prune.build_duration_ms,
+                                count = pruned.prune.compiled_test_binaries.len() as u64,
+                                "single-build pruning converged"
                             );
                             tracing::debug!(
                                 command = "run",
-                                stage = "run_summary",
+                                stage = "prune_summary",
                                 run_id = %run_id,
-                                prune_rounds = artifacts.prune_rounds,
-                                build_duration_ms = artifacts.build_duration_ms,
-                                cache_hits = artifacts.cache_hits,
-                                cache_misses = artifacts.cache_misses,
-                                "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
-                                artifacts.prune_rounds,
-                                artifacts.build_duration_ms,
-                                artifacts.cache_hits,
-                                artifacts.cache_misses,
+                                prune_rounds = pruned.prune.iterations,
+                                build_duration_ms = pruned.prune.build_duration_ms,
+                                "build summary: prune_rounds={} build_duration_ms={}",
+                                pruned.prune.iterations,
+                                pruned.prune.build_duration_ms,
                             );
-                            Ok(artifacts.report.exit_code)
+                            match pipeline::execute_sharded_workspace_run_with_metrics(
+                                *pruned,
+                                workspace_root,
+                                &resolved,
+                                &run_id,
+                                cancel,
+                                Some(&exec_metrics),
+                                Some(&cache_metrics),
+                                Some(&rewrite_metrics),
+                            ) {
+                                Ok(artifacts) => finalize_run_artifacts_and_emit(
+                                    &artifacts,
+                                    workspace_root,
+                                    &resolved,
+                                    &run_id,
+                                    output_format,
+                                    export_v2_path.as_ref(),
+                                    export_diff_path.as_ref(),
+                                    &report_metrics,
+                                    &guard,
+                                    run_started,
+                                    false,
+                                    stdout,
+                                ),
+                                Err(err) => Err(err),
+                            }
                         }
                         Err(err) => Err(err),
-                    }
+                    },
                 }
-                Err(err) => Err(err),
-            },
+            }
         };
 
         if let Err(ref err) = run_result {

@@ -127,6 +127,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "scope.shard",
     "score_series_break",
     "score_series_break_reason",
+    "scratch_reused",
     "service.name",
     "service.version",
     "shard",
@@ -144,6 +145,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "total_mutants",
     "unattributable_error",
     "unviable_count",
+    "warm_fast_path",
     "worker_id",
 ];
 
@@ -1281,6 +1283,8 @@ mod tests {
         assert!(is_allowed_telemetry_key("category"));
         assert!(is_allowed_telemetry_key("score_series_break"));
         assert!(is_allowed_telemetry_key("score_series_break_reason"));
+        assert!(is_allowed_telemetry_key("scratch_reused"));
+        assert!(is_allowed_telemetry_key("warm_fast_path"));
         assert!(is_allowed_telemetry_key("skips_by_category"));
         assert!(is_allowed_telemetry_key("error"));
         assert!(is_allowed_telemetry_key("fault"));

@@ -3,23 +3,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use turtles_exec::{
-    BaselineCheckOutcome, BaselineRunConfig, CacheMetrics, CacheShardDescriptor, CancellationToken,
-    DiscoverOptions, DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime,
-    MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner, PruneBuildOutcome,
-    PruneConfig, PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions,
-    ScratchWorkspace, ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace,
-    VerdictCacheSession, discover_workspace, execute_mutants_with_cache_and_sink,
-    hash_effective_rustflags, partition_viable_mutants, prepare_scratch, prune_and_build_workspace,
-    query_rustc_version_verbose, resolve_workspace_scope, run_baseline_checked,
-    run_baseline_with_targets, shard_for_workspace_file,
+    BaselineCheckOutcome, BaselineRunConfig, CACHE_FORMAT_VERSION, CacheMetrics,
+    CacheShardDescriptor, CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExecError,
+    ExecMetrics, InjectedRuntime, MutantRunConfig, ProcessBaselineCommandRunner,
+    ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig, PruneMetrics, ResolvedWorkspaceScope,
+    ScratchMetrics, ScratchOptions, ScratchReuseOptions, ScratchWorkspace, ShardMutantEntry,
+    ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession, VerdictCacheStore,
+    WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome, WarmProbeRequest, WarmRunSnapshot,
+    WarmScopeDescriptor, WarmViableMutant, discover_workspace, execute_mutants_with_cache_and_sink,
+    hash_effective_rustflags, hash_equivalents_ledger, partition_viable_mutants,
+    persist_warm_snapshot, prepare_reusable_scratch, prepare_scratch, prune_and_build_workspace,
+    query_rustc_version_verbose, resolve_warm_cache_prebuild, resolve_workspace_scope,
+    run_baseline_checked, run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
-    BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey, EquivalentsLedger,
-    ExecutionMode, ExitCode, Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, EquivalentsLedger,
+    ExecutionMode, ExitCode, Fingerprint, FramedHasher, MutantId, OUTCOME_SCHEMA_VERSION,
+    OutcomeRecord, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
     Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
 };
@@ -52,6 +55,9 @@ pub struct PipelineOptions {
     pub offline: bool,
     pub build_timeout: Duration,
     pub scratch_parent_dir: Option<PathBuf>,
+    /// Optional confined owner-only (`0700`) pool directory for locked scratch reuse.
+    /// Defaults to `None` (pure ephemeral per-run scratch).
+    pub scratch_reuse_dir: Option<PathBuf>,
 }
 
 impl Default for PipelineOptions {
@@ -61,6 +67,7 @@ impl Default for PipelineOptions {
             offline: true,
             build_timeout: Duration::from_secs(DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS),
             scratch_parent_dir: None,
+            scratch_reuse_dir: None,
         }
     }
 }
@@ -83,6 +90,8 @@ pub struct PrunedWorkspaceBuild {
     pub injected_runtime: InjectedRuntime,
     pub prune: PruneBuildOutcome,
     pub diff_scoped: bool,
+    pub diff_scope_blake3: Option<CacheKey>,
+    pub equivalents_blake3: Option<CacheKey>,
 }
 
 /// Pre-splice declined workspace summary emitted when candidate mutants exceed `max_mutants`.
@@ -163,14 +172,28 @@ pub fn prepare_and_prune_workspace_filtered(
     let scope = resolve_workspace_scope(&workspace, &resolved.packages, &resolved.files)?;
 
     check_cancelled(cancel)?;
-    let scratch = prepare_scratch(
-        &workspace,
-        &ScratchOptions {
-            parent_dir: options.scratch_parent_dir.clone(),
-            ..ScratchOptions::default()
-        },
-        scratch_metrics,
-    )?;
+    let mut scratch = if let Some(ref pool_dir) = options.scratch_reuse_dir {
+        let reuse = prepare_reusable_scratch(
+            &workspace,
+            &ScratchReuseOptions {
+                pool_dir: pool_dir.clone(),
+                wait_for_lock: false,
+                max_dir_depth: turtles_exec::scratch::DEFAULT_MAX_DIR_DEPTH,
+                ephemeral_fallback_parent: options.scratch_parent_dir.clone(),
+            },
+            scratch_metrics,
+        )?;
+        reuse.scratch
+    } else {
+        prepare_scratch(
+            &workspace,
+            &ScratchOptions {
+                parent_dir: options.scratch_parent_dir.clone(),
+                ..ScratchOptions::default()
+            },
+            scratch_metrics,
+        )?
+    };
 
     check_cancelled(cancel)?;
     let build_pkg_set: BTreeSet<String> = scope.build_packages.iter().cloned().collect();
@@ -189,6 +212,8 @@ pub fn prepare_and_prune_workspace_filtered(
 
     let diff_scoped = filter.diff_scope.is_some();
     let diff_was_empty = filter.diff_scope.as_ref().is_some_and(DiffScope::is_empty);
+    let diff_scope_blake3 = filter.diff_scope.as_ref().map(hash_diff_scope);
+    let equivalents_blake3 = hash_equivalents_ledger(filter.equivalents.as_ref());
 
     let ws_filter = WorkspaceFilter {
         files: (!scope.selected_files.is_empty())
@@ -283,6 +308,7 @@ pub fn prepare_and_prune_workspace_filtered(
     }
 
     if rewrite.sites.is_empty() {
+        scratch.mark_ready()?;
         let prune = PruneBuildOutcome {
             iterations: 0,
             build_duration_ms: 0,
@@ -300,6 +326,8 @@ pub fn prepare_and_prune_workspace_filtered(
                 injected_runtime,
                 prune,
                 diff_scoped,
+                diff_scope_blake3,
+                equivalents_blake3,
             },
         )));
     }
@@ -328,6 +356,7 @@ pub fn prepare_and_prune_workspace_filtered(
         cancel,
         prune_metrics,
     )?;
+    scratch.mark_ready()?;
 
     Ok(PreparedWorkspaceOutcome::Ready(Box::new(
         PrunedWorkspaceBuild {
@@ -338,6 +367,8 @@ pub fn prepare_and_prune_workspace_filtered(
             injected_runtime,
             prune,
             diff_scoped,
+            diff_scope_blake3,
+            equivalents_blake3,
         },
     )))
 }
@@ -703,14 +734,42 @@ pub fn build_run_report_with_series_break(
     baseline_failed: bool,
     score_series_break: Option<ScoreSeriesBreak>,
 ) -> RunReport {
-    let packages = build.scope.selected_packages.clone();
+    build_run_report_from_parts(
+        &build.workspace,
+        &build.scope,
+        resolved,
+        partition,
+        baseline,
+        outcomes,
+        baseline_failed,
+        build.diff_scoped,
+        build.rewrite.skips_by_category,
+        build.rewrite.excluded_inline_test_items,
+        score_series_break,
+    )
+}
 
-    let mut excluded_targets = build
-        .workspace
-        .excluded_targets_summary_for_packages(&build.scope.selected_packages);
+#[allow(clippy::too_many_arguments)]
+fn build_run_report_from_parts(
+    workspace: &TargetWorkspace,
+    scope: &ResolvedWorkspaceScope,
+    resolved: &ResolvedRunConfig,
+    partition: &ShardPartition,
+    baseline: BaselineSummary,
+    outcomes: &[OutcomeRecord],
+    baseline_failed: bool,
+    diff_scoped: bool,
+    skips_by_category: SkipsByCategory,
+    excluded_inline_test_items: u64,
+    score_series_break: Option<ScoreSeriesBreak>,
+) -> RunReport {
+    let packages = scope.selected_packages.clone();
+
+    let mut excluded_targets =
+        workspace.excluded_targets_summary_for_packages(&scope.selected_packages);
     excluded_targets.inline_test_items = excluded_targets
         .inline_test_items
-        .saturating_add(build.rewrite.excluded_inline_test_items);
+        .saturating_add(excluded_inline_test_items);
 
     let mut verdicts = VerdictSummary::default();
     let mut equivalent_set = BTreeSet::<Fingerprint>::new();
@@ -748,16 +807,267 @@ pub fn build_run_report_with_series_break(
             shard_viable_total: resolved.shard.map(|_| partition.total_viable as u64),
             shard_set_digest: resolved.shard.map(|_| partition.viable_set_digest.clone()),
             packages,
-            files: build.scope.selected_files.clone(),
-            diff_scoped: build.diff_scoped,
+            files: scope.selected_files.clone(),
+            diff_scoped,
         },
         verdicts,
-        skips_by_category: build.rewrite.skips_by_category,
+        skips_by_category,
         excluded_targets,
         score_series_break,
         declined_reason: None,
         equivalent_ids,
     }
+}
+
+fn hash_diff_scope(diff_scope: &DiffScope) -> CacheKey {
+    let mut files: Vec<&WorkspaceRelPath> = diff_scope.changed_files().collect();
+    files.sort();
+    let mut hasher = FramedHasher::new("turtles:diff-scope:v1");
+    hasher.update_u64(files.len() as u64);
+    for file in files {
+        hasher.update_str(file.as_str());
+        if let Some(lines) = diff_scope.changed_lines_for(file) {
+            hasher.update_u64(lines.len() as u64);
+            for &line in lines {
+                hasher.update_u32(line);
+            }
+        } else {
+            hasher.update_u64(0);
+        }
+    }
+    hasher.finalize_cache_key()
+}
+
+fn build_warm_scope_descriptor(
+    scope: &ResolvedWorkspaceScope,
+    resolved: &ResolvedRunConfig,
+    diff_scoped: bool,
+    diff_scope_blake3: Option<CacheKey>,
+    equivalents_blake3: Option<CacheKey>,
+) -> WarmScopeDescriptor {
+    WarmScopeDescriptor {
+        selected_packages: scope.selected_packages.clone(),
+        build_packages: scope.build_packages.clone(),
+        selected_files: scope.selected_files.clone(),
+        is_scoped: scope.is_scoped,
+        allow_unsafe: resolved.allow_unsafe,
+        exclude_flaky: resolved.exclude_flaky,
+        max_prune_iterations: resolved.max_prune_iterations,
+        max_mutants: resolved.max_mutants,
+        timeout_multiplier_bits: resolved.timeout_multiplier.get().to_bits(),
+        min_timeout_ms: resolved.min_timeout_ms,
+        diff_scoped,
+        diff_scope_blake3,
+        equivalents_blake3,
+    }
+}
+
+/// Attempts auditable pre-build warm-cache resolution over an unchanged scope without
+/// mirroring scratch, running `cargo test --no-run`, executing baseline tests, or
+/// spawning any mutant test subprocess. Returns `Ok(None)` cleanly on any cache miss,
+/// input change, or corrupt snapshot/shard so the caller falls back to a live build.
+#[allow(clippy::too_many_arguments)]
+pub fn try_resolve_warm_run_prebuild(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    options: &PipelineOptions,
+    filter: &WorkspaceRunFilter,
+    run_id: &str,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
+    rewrite_metrics: Option<&RewriteMetrics>,
+    scratch_metrics: Option<&ScratchMetrics>,
+) -> anyhow::Result<Option<ShardedRunArtifacts>> {
+    check_cancelled(cancel)?;
+    // Non-creating read-only check avoids extra subprocesses on cold or zero-write runs.
+    if VerdictCacheStore::open_existing_readonly(
+        workspace_root,
+        &resolved.cache_dir,
+        cache_metrics.cloned(),
+    )?
+    .is_none()
+    {
+        return Ok(None);
+    }
+
+    let workspace = discover_workspace(
+        workspace_root,
+        &DiscoverOptions {
+            cargo_path: options.cargo_path.clone(),
+        },
+    )?;
+    let scope = resolve_workspace_scope(&workspace, &resolved.packages, &resolved.files)?;
+    check_cancelled(cancel)?;
+
+    let diff_scoped = filter.diff_scope.is_some();
+    let diff_scope_blake3 = filter.diff_scope.as_ref().map(hash_diff_scope);
+    let equivalents_blake3 = hash_equivalents_ledger(filter.equivalents.as_ref());
+    let warm_scope = build_warm_scope_descriptor(
+        &scope,
+        resolved,
+        diff_scoped,
+        diff_scope_blake3,
+        equivalents_blake3,
+    );
+
+    let (rustc_version_verbose, target_triple) =
+        query_rustc_version_verbose(&workspace.root, cancel)?;
+    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
+    check_cancelled(cancel)?;
+
+    let resolution = {
+        let warm_span = tracing::info_span!(
+            "cache.warm_resolve",
+            "otel.kind" = "internal",
+            "os.type" = crate::telemetry::os_type_label(),
+            run_id = %run_id,
+            warm_fast_path = tracing::field::Empty,
+        );
+        let _warm_entered = warm_span.enter();
+
+        let probe = WarmProbeRequest {
+            workspace: &workspace,
+            cache_dir: &resolved.cache_dir,
+            output_dir: &resolved.output_dir,
+            scope: &warm_scope,
+            shard: resolved.shard,
+            rustc_version_verbose: &rustc_version_verbose,
+            target_triple: &target_triple,
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            encoded_rustflags_blake3: &encoded_rustflags_blake3,
+            skip_rule_version: SKIP_RULE_VERSION,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: cache_metrics,
+        };
+        match resolve_warm_cache_prebuild(&probe)? {
+            WarmProbeOutcome::Hit(res) => {
+                warm_span.record("warm_fast_path", true);
+                res
+            }
+            WarmProbeOutcome::Fallback => {
+                warm_span.record("warm_fast_path", false);
+                return Ok(None);
+            }
+        }
+    };
+
+    check_cancelled(cancel)?;
+    let started = Instant::now();
+    if let Some(m) = scratch_metrics {
+        m.record_disk_ratio(0.0);
+    }
+
+    let (score_series_break, current_series_snapshot) =
+        resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
+
+    let selected_viable = resolution.viable_outcomes.len();
+    let total_viable = resolution.partition.total_viable;
+    let cache_hits = resolution.cache_hits;
+    let jobs = MutantRunConfig::from_run_config(resolved, run_id).jobs;
+
+    let outcomes_rel =
+        WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", resolved.output_dir.as_str()))
+            .map_err(turtles_model::TurtlesError::from)?;
+    let mut stream_writer = StreamingOutcomesWriter::open(workspace_root, &outcomes_rel)?;
+
+    let mut outcomes = Vec::with_capacity(
+        resolution.unviable_outcomes.len()
+            + resolution.equivalent_outcomes.len()
+            + resolution.viable_outcomes.len(),
+    );
+    for record in resolution.unviable_outcomes {
+        stream_writer.write_record(&record)?;
+        outcomes.push(record);
+    }
+    for record in resolution.equivalent_outcomes {
+        if let Some(m) = exec_metrics {
+            m.record_verdict(Verdict::Equivalent);
+        }
+        stream_writer.write_record(&record)?;
+        outcomes.push(record);
+    }
+
+    let duration_ms = {
+        let _dispatch_span = tracing::info_span!(
+            "exec.mutant_dispatch",
+            "otel.kind" = "internal",
+            "os.type" = crate::telemetry::os_type_label(),
+            run_id = %run_id,
+            execution_mode = "single_build_schemata",
+            total_mutants = selected_viable as u64,
+            jobs = jobs as u64,
+            warm_fast_path = true,
+        )
+        .entered();
+
+        for record in resolution.viable_outcomes {
+            if let Some(m) = exec_metrics {
+                m.record_verdict(record.verdict);
+            }
+            stream_writer.write_record(&record)?;
+            outcomes.push(record);
+        }
+
+        if let Some(m) = exec_metrics {
+            m.set_active_workers(0);
+        }
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        tracing::info!(
+            target: "turtles_exec::execute",
+            phase = "mutant_execution",
+            run_id = %run_id,
+            completed_mutants = selected_viable as u64,
+            total_mutants = selected_viable as u64,
+            active_workers = 0_u64,
+            cache_hits,
+            timeouts = 0_u64,
+            elapsed_ms,
+            "turtles.exec.heartbeat"
+        );
+        elapsed_ms
+    };
+
+    let report = build_run_report_from_parts(
+        &workspace,
+        &scope,
+        resolved,
+        &resolution.partition,
+        resolution.baseline_summary,
+        &outcomes,
+        false,
+        resolution.diff_scoped,
+        resolution.skips_by_category,
+        resolution.excluded_inline_test_items,
+        score_series_break,
+    );
+
+    finalize_streamed_run_artifacts_atomic(
+        workspace_root,
+        &resolved.output_dir,
+        &report,
+        &outcomes,
+        stream_writer,
+    )?;
+    write_score_series_snapshot_atomic(
+        workspace_root,
+        &resolved.cache_dir,
+        &current_series_snapshot,
+    )?;
+
+    Ok(Some(ShardedRunArtifacts {
+        report,
+        outcomes,
+        cache_hits,
+        cache_misses: 0,
+        prune_rounds: 0,
+        build_duration_ms: 0,
+        duration_ms,
+        total_viable,
+        selected_viable,
+    }))
 }
 
 /// Atomically persists `<output_dir>/outcomes.jsonl` and `<output_dir>/report.json` under
@@ -794,14 +1104,16 @@ pub fn execute_sharded_workspace_run_with_metrics(
     let (score_series_break, current_series_snapshot) =
         resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
 
-    let mut outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
+    let unviable_outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
     let equivalent_outcomes = resolve_workspace_equivalent_outcomes(&pruned);
     if let Some(m) = exec_metrics {
         for _ in &equivalent_outcomes {
             m.record_verdict(Verdict::Equivalent);
         }
     }
-    outcomes.extend(equivalent_outcomes);
+    let mut outcomes = Vec::with_capacity(unviable_outcomes.len() + equivalent_outcomes.len());
+    outcomes.extend(unviable_outcomes.iter().cloned());
+    outcomes.extend(equivalent_outcomes.iter().cloned());
     let partition = partition_build_viable_mutants(&pruned, resolved.shard)?;
 
     if partition.selected.is_empty() {
@@ -939,12 +1251,84 @@ pub fn execute_sharded_workspace_run_with_metrics(
         Some(&mut stream_writer),
     )?;
 
-    outcomes.extend(execution.outcomes);
+    outcomes.extend(execution.outcomes.iter().cloned());
+
+    let baseline_summary = baseline_result.outcome.summary;
+    let can_persist_warm = !partition.selected.is_empty()
+        && baseline_summary.ready
+        && baseline_summary.passed
+        && baseline_summary.failed_tests.is_empty()
+        && !cancel.is_cancelled()
+        && execution.outcomes.iter().all(|o| o.verdict.is_cacheable());
+
+    if can_persist_warm {
+        let all_viable = partition_build_viable_mutants(&pruned, None)?;
+        let viable_mutants: Vec<WarmViableMutant> = all_viable
+            .selected
+            .iter()
+            .map(|entry| {
+                let reaching = baseline_result
+                    .outcome
+                    .reach_graph
+                    .tests_for_mutant(entry.mutant_id)
+                    .to_vec();
+                let mut packages = Vec::new();
+                for test_key in &reaching {
+                    if let Some(meta) = baseline_result.discovered_tests.get(test_key) {
+                        packages.push(meta.package_name.clone());
+                    } else if let Some((pkg, _)) = test_key.as_str().split_once("::") {
+                        packages.push(pkg.to_owned());
+                    }
+                }
+                WarmViableMutant::from_shard_entry(entry, reaching, packages)
+            })
+            .collect();
+
+        let warm_scope = build_warm_scope_descriptor(
+            &pruned.scope,
+            resolved,
+            pruned.diff_scoped,
+            pruned.diff_scope_blake3.clone(),
+            pruned.equivalents_blake3.clone(),
+        );
+        let cache_env = cache_session.environment();
+        let warm_snapshot = WarmRunSnapshot {
+            schema_version: WARM_INDEX_SCHEMA_VERSION,
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: cache_env.turtles_version.clone(),
+            skip_rule_version: SKIP_RULE_VERSION,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            scope_key: warm_scope.scope_key(),
+            rustc_version_verbose: cache_env.rustc_version_verbose.clone(),
+            target_triple: cache_env.target_triple.clone(),
+            cargo_profile: cache_env.cargo_profile.clone(),
+            sorted_cargo_features: cache_env.sorted_cargo_features.clone(),
+            encoded_rustflags_blake3: cache_env.encoded_rustflags_blake3.clone(),
+            has_lockfile: pruned.workspace.has_lockfile,
+            cargo_lock_blake3: cache_env.cargo_lock_blake3.clone(),
+            combined_sources_blake3: cache_env.source_snapshot.combined_sources_blake3.clone(),
+            diff_scoped: pruned.diff_scoped,
+            baseline_summary: baseline_summary.clone(),
+            skips_by_category: pruned.rewrite.skips_by_category,
+            excluded_inline_test_items: pruned.rewrite.excluded_inline_test_items,
+            unviable_outcomes,
+            equivalent_outcomes,
+            viable_mutants,
+        };
+        persist_warm_snapshot(
+            workspace_root,
+            &resolved.cache_dir,
+            &warm_scope,
+            &warm_snapshot,
+            cache_metrics,
+        )?;
+    }
+
     let report = build_run_report_with_series_break(
         &pruned,
         resolved,
         &partition,
-        baseline_result.outcome.summary,
+        baseline_summary,
         &outcomes,
         false,
         score_series_break,
