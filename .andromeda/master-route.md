@@ -33,3 +33,5 @@
 2026-12-05-coverage-safety-margin-and-shared-test-fixtu · complete · Coverage safety margin and shared test fixtures — strengthened verdict cache and workspace discovery branch margin plus consolidated integration-test fixture helpers · → chk:2026-12-05-coverage-safety-margin-and-shared-test-fixtu
 2026-12-05-single-command-local-release-build-and-insta · complete · Single-command local release build and install — repeatable local release build, dual-binary installation, and verification flow for daily dogfooding · → chk:2026-12-05-single-command-local-release-build-and-insta
 2026-12-05-minimalist-attested-github-releases-workflow · complete · Minimalist attested GitHub Releases workflow — hermetic tag and manual cross-OS releases with release-scoped attestations, checksums, SHA pins, and security gates · → chk:2026-12-05-minimalist-attested-github-releases-workflow
+
+## turtles-0.2.0

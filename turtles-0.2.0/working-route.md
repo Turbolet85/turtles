@@ -1,0 +1,13 @@
+# Working Route — turtles-0.2.0
+
+### Epoch 1 — Foundation
+
+Scratch executable fidelity and zero-leak reach runtime — preserve owner-only POSIX executable bits in confined scratch mirrors and eliminate test-visible reach-collector file descriptor leaks
+
+### Epoch 2 — Safety exclusions, preview, and test filtering
+
+Negative exclusions, dry-run preview, and test filtering — support bounded file/regex exclusions, zero-write scope preview, and transparent cache-sound test filters in CLI and config
+
+### Epoch 3 — Polish & ship
+
+Runtime speedups, operator diagnostics, and artifact hygiene — curb bitflag and multi-test overhead, fix JSON/stderr errors, add live progress/spans, and tighten report/log/cache hygiene
