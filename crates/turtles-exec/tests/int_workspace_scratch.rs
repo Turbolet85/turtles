@@ -1175,6 +1175,7 @@ fn reusable_scratch_preserves_and_updates_owner_exec_mode_without_mutating_targe
     let mut first = prepare_reusable_scratch(&discovered, &opts, None).unwrap();
     assert!(!first.reused);
     let scratch_run = first.scratch.workspace_root().join("scripts/run.sh");
+    #[cfg(unix)]
     let scratch_toggle = first.scratch.workspace_root().join("scripts/toggle.sh");
     #[cfg(unix)]
     {

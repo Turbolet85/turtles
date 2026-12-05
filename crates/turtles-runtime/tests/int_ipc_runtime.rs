@@ -439,6 +439,7 @@ use std::path::PathBuf;
 struct FdProbe {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     baseline_fds: usize,
+    #[cfg(any(target_os = "linux", windows))]
     reach_path: PathBuf,
 }
 
@@ -458,9 +459,12 @@ fn count_open_fds() -> usize {
 
 impl FdProbe {
     fn capture(reach_path: PathBuf) -> Self {
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = reach_path;
         let probe = Self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             baseline_fds: count_open_fds(),
+            #[cfg(any(target_os = "linux", windows))]
             reach_path,
         };
         probe.assert_zero_delta("initial");
@@ -511,7 +515,7 @@ impl FdProbe {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (&self.reach_path, phase);
+            let _ = phase;
         }
     }
 }
