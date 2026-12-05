@@ -12,7 +12,8 @@ use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMe
 use opentelemetry_sdk::metrics::reader::MetricReader;
 use turtles_exec::{
     DiscoverOptions, ExcludedTargets, ExcludedTargetsSummary, ExecError, RUNTIME_CRATE_NAME,
-    ScratchMetrics, ScratchOptions, TargetKind, discover_workspace, prepare_scratch,
+    ScratchMetrics, ScratchOptions, ScratchReuseOptions, TargetKind, discover_workspace,
+    prepare_reusable_scratch, prepare_scratch,
 };
 use turtles_model::MAX_WORKSPACE_MUTANT_SITES;
 
@@ -902,5 +903,371 @@ da = { package = "dup-sib", path = "../sib_a" }
         )
         .unwrap_err();
         assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+    }
+}
+
+#[test]
+fn scratch_mirror_preserves_owner_exec_strips_special_bits_and_runs_helper_script() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = base.path().join("ws_exec");
+    let sib = base.path().join("sib_exec");
+    let native_target = base.path().join("native_target");
+    let scratch_parent = base.path().join("scratch_parent");
+    fs::create_dir_all(&native_target).unwrap();
+    fs::create_dir_all(&scratch_parent).unwrap();
+
+    write_file(
+        &sib.join("Cargo.toml"),
+        "[package]\nname = \"sib-exec\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(&sib.join("src/lib.rs"), "pub fn tag() -> u32 { 7 }\n");
+    write_file(
+        &sib.join("scripts/sib_helper.sh"),
+        "#!/bin/sh\necho sib-ok\n",
+    );
+    write_file(&sib.join("data/sib_plain.txt"), "sib-plain\n");
+
+    write_file(
+        &ws.join("Cargo.toml"),
+        r#"[package]
+name = "ws-exec"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sib-exec = { path = "../sib_exec" }
+"#,
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        r#"pub fn compute(x: u32) -> u32 {
+    x + sib_exec::tag()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn invokes_checked_in_helper_script() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(unix)]
+        let out = Command::new(manifest_dir.join("scripts/helper.sh"))
+            .output()
+            .expect("execute checked-in helper.sh");
+        #[cfg(windows)]
+        let out = Command::new("cmd")
+            .args(["/C", &manifest_dir.join("scripts/helper.cmd").to_string_lossy()])
+            .output()
+            .expect("execute checked-in helper.cmd");
+
+        assert!(
+            out.status.success(),
+            "helper script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("helper-ok"),
+            "unexpected helper output: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(super::compute(5), 12);
+    }
+}
+"#,
+    );
+
+    write_file(&ws.join("scripts/helper.sh"), "#!/bin/sh\necho helper-ok\n");
+    write_file(&ws.join("scripts/helper.cmd"), "@echo helper-ok\r\n");
+    write_file(&ws.join("scripts/exec_700.sh"), "#!/bin/sh\necho 700\n");
+    write_file(&ws.join("scripts/exec_555.sh"), "#!/bin/sh\necho 555\n");
+    write_file(&ws.join("scripts/exec_777.sh"), "#!/bin/sh\necho 777\n");
+    write_file(
+        &ws.join("scripts/exec_sticky_1755.sh"),
+        "#!/bin/sh\necho sticky\n",
+    );
+    write_file(&ws.join("data/plain_644.txt"), "plain-644\n");
+    write_file(&ws.join("data/plain_600.txt"), "plain-600\n");
+    write_file(&ws.join("data/group_exec_655.txt"), "group-exec-655\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (path, mode) in [
+            (ws.join("scripts/helper.sh"), 0o755),
+            (ws.join("scripts/exec_700.sh"), 0o700),
+            (ws.join("scripts/exec_555.sh"), 0o555),
+            (ws.join("scripts/exec_777.sh"), 0o777),
+            (ws.join("data/plain_644.txt"), 0o644),
+            (ws.join("data/plain_600.txt"), 0o600),
+            (ws.join("data/group_exec_655.txt"), 0o655),
+            (sib.join("scripts/sib_helper.sh"), 0o755),
+            (sib.join("data/sib_plain.txt"), 0o655),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        // Setting the sticky bit on a regular file succeeds for unprivileged owners on Linux;
+        // on BSD/macOS kernels that return EFTYPE for regular-file sticky bits, fall back to 0o755.
+        let sticky_path = ws.join("scripts/exec_sticky_1755.sh");
+        let sticky_res = fs::set_permissions(&sticky_path, fs::Permissions::from_mode(0o1755));
+        #[cfg(target_os = "linux")]
+        {
+            sticky_res.expect("linux owner should be able to set sticky bit 0o1755");
+            assert_ne!(
+                fs::symlink_metadata(&sticky_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o1000,
+                0
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        if sticky_res.is_err() {
+            fs::set_permissions(&sticky_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    generate_lockfile_offline(&ws);
+    let before_ws = hash_tree_blake3(&ws);
+    let before_sib = hash_tree_blake3(&sib);
+
+    // Native `cargo test` passes with the checked-in helper script.
+    let native_out = Command::new(cargo_bin())
+        .current_dir(&ws)
+        .args(["test", "--offline", "--locked"])
+        .env("CARGO_TARGET_DIR", &native_target)
+        .output()
+        .expect("run native cargo test");
+    assert!(
+        native_out.status.success(),
+        "native cargo test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&native_out.stdout),
+        String::from_utf8_lossy(&native_out.stderr)
+    );
+
+    let discovered = discover_workspace(
+        &ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(
+        &discovered,
+        &ScratchOptions {
+            parent_dir: Some(scratch_parent),
+            ..ScratchOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let check_mode = |path: &Path, expected: u32| {
+            let actual = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(
+                actual,
+                expected,
+                "expected mode {expected:#o} at {}, got {actual:#o}",
+                path.display()
+            );
+        };
+
+        let ws_scratch = scratch.workspace_root();
+        check_mode(&ws_scratch.join("scripts/helper.sh"), 0o700);
+        check_mode(&ws_scratch.join("scripts/exec_700.sh"), 0o700);
+        check_mode(&ws_scratch.join("scripts/exec_555.sh"), 0o700);
+        check_mode(&ws_scratch.join("scripts/exec_777.sh"), 0o700);
+        check_mode(&ws_scratch.join("scripts/exec_sticky_1755.sh"), 0o700);
+        check_mode(&ws_scratch.join("data/plain_644.txt"), 0o600);
+        check_mode(&ws_scratch.join("data/plain_600.txt"), 0o600);
+        check_mode(&ws_scratch.join("data/group_exec_655.txt"), 0o600);
+
+        let sib_slug = &discovered.siblings[0].slug;
+        let sib_scratch = scratch.sibling_root(sib_slug);
+        check_mode(&sib_scratch.join("scripts/sib_helper.sh"), 0o700);
+        check_mode(&sib_scratch.join("data/sib_plain.txt"), 0o600);
+    }
+
+    // Scratch `cargo test` executes the mirrored helper script identically to native `cargo test`.
+    let scratch_out = Command::new(cargo_bin())
+        .current_dir(scratch.workspace_root())
+        .args(["test", "--offline", "--locked"])
+        .env("CARGO_TARGET_DIR", scratch.cargo_target_dir())
+        .output()
+        .expect("run scratch cargo test");
+    assert!(
+        scratch_out.status.success(),
+        "scratch cargo test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&scratch_out.stdout),
+        String::from_utf8_lossy(&scratch_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&scratch_out.stdout).contains("invokes_checked_in_helper_script")
+    );
+
+    drop(scratch);
+    assert_eq!(before_ws, hash_tree_blake3(&ws));
+    assert_eq!(before_sib, hash_tree_blake3(&sib));
+
+    // Symlinked script trap fails closed with ExecError::ScratchMirror.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = base.path().join("outside_secret.sh");
+        write_file(&outside, "#!/bin/sh\necho escaped\n");
+        symlink(&outside, ws.join("scripts/escape.sh")).unwrap();
+        let err = prepare_scratch(&discovered, &ScratchOptions::default(), None).unwrap_err();
+        assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    }
+}
+
+#[test]
+fn reusable_scratch_preserves_and_updates_owner_exec_mode_without_mutating_target() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = base.path().join("ws_reuse_exec");
+    let pool = base.path().join("pool");
+    fs::create_dir_all(&pool).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&pool, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[package]\nname = \"ws-reuse-exec\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(&ws.join("src/lib.rs"), "pub fn val() -> u32 { 1 }\n");
+    write_file(&ws.join("scripts/run.sh"), "#!/bin/sh\necho run\n");
+    write_file(&ws.join("scripts/toggle.sh"), "#!/bin/sh\necho toggle\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ws.join("scripts/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(
+            ws.join("scripts/toggle.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+
+    let discovered = discover_workspace(
+        &ws,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let opts = ScratchReuseOptions::new(&pool);
+
+    // 1. Fresh slot mirrors 0o700 / 0o600 cleanly.
+    let before_first = hash_tree_blake3(&ws);
+    let mut first = prepare_reusable_scratch(&discovered, &opts, None).unwrap();
+    assert!(!first.reused);
+    let scratch_run = first.scratch.workspace_root().join("scripts/run.sh");
+    let scratch_toggle = first.scratch.workspace_root().join("scripts/toggle.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&scratch_run)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&scratch_toggle)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+    }
+    let run_mtime = fs::symlink_metadata(&scratch_run)
+        .unwrap()
+        .modified()
+        .unwrap();
+    first.scratch.mark_ready().unwrap();
+    drop(first);
+    assert_eq!(before_first, hash_tree_blake3(&ws));
+
+    // 2. Unchanged reuse preserves both 0o700 mode and mtime for Cargo incremental warmth.
+    let mut second = prepare_reusable_scratch(&discovered, &opts, None).unwrap();
+    assert!(second.reused);
+    assert_eq!(
+        fs::symlink_metadata(&scratch_run)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        run_mtime
+    );
+    second.scratch.mark_ready().unwrap();
+    drop(second);
+    assert_eq!(before_first, hash_tree_blake3(&ws));
+
+    // 3. Toggling target executable bit with identical bytes updates scratch 0o600 <-> 0o700.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(
+            ws.join("scripts/toggle.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let before_third = hash_tree_blake3(&ws);
+        let mut third = prepare_reusable_scratch(&discovered, &opts, None).unwrap();
+        assert!(third.reused);
+        assert_eq!(
+            fs::symlink_metadata(&scratch_toggle)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&scratch_run)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            run_mtime
+        );
+        third.scratch.mark_ready().unwrap();
+        drop(third);
+        assert_eq!(before_third, hash_tree_blake3(&ws));
+
+        fs::set_permissions(
+            ws.join("scripts/toggle.sh"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let before_fourth = hash_tree_blake3(&ws);
+        let mut fourth = prepare_reusable_scratch(&discovered, &opts, None).unwrap();
+        assert!(fourth.reused);
+        assert_eq!(
+            fs::symlink_metadata(&scratch_toggle)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        fourth.scratch.mark_ready().unwrap();
+        drop(fourth);
+        assert_eq!(before_fourth, hash_tree_blake3(&ws));
     }
 }

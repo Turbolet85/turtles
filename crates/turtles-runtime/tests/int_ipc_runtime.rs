@@ -422,3 +422,307 @@ fn main() {
     assert!(baseline_unset.stdout.is_empty());
     assert!(baseline_unset.stderr.is_empty());
 }
+
+#[test]
+fn record_reach_leaves_zero_open_fd_or_handle_delta_across_baseline_cwd_and_mutant() {
+    let tmp = TestTempDir::new("zero-fd-delta");
+    let baseline_reach = create_confined_reach_file(tmp.path(), "zero-fd-baseline-probe.reach");
+    let mutant_reach = create_confined_reach_file(tmp.path(), "zero-fd-mutant-probe.reach");
+    let alt_cwd = tmp.path().join("alt-cwd");
+    fs::create_dir_all(&alt_cwd).expect("create alt cwd");
+
+    let bin = compile_standalone_runtime_and_harness(
+        tmp.path(),
+        r#"
+use std::path::PathBuf;
+
+struct FdProbe {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    baseline_fds: usize,
+    reach_path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .expect("read /dev/fd")
+        .count()
+}
+
+impl FdProbe {
+    fn capture(reach_path: PathBuf) -> Self {
+        let probe = Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            baseline_fds: count_open_fds(),
+            reach_path,
+        };
+        probe.assert_zero_delta("initial");
+        probe
+    }
+
+    fn assert_zero_delta(&self, phase: &str) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let now = count_open_fds();
+            assert_eq!(
+                now, self.baseline_fds,
+                "open fd delta detected during {phase}: before={}, after={now}",
+                self.baseline_fds
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let target_name = self.reach_path.file_name().expect("reach file name");
+            for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                if let Ok(entry) = entry
+                    && let Ok(link) = std::fs::read_link(entry.path())
+                {
+                    assert_ne!(
+                        link.file_name(),
+                        Some(target_name),
+                        "retained fd targeting reach file during {phase}: {}",
+                        link.display()
+                    );
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let exclusive = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&self.reach_path)
+                .unwrap_or_else(|err| {
+                    panic!("exclusive share_mode(0) open failed during {phase}: {err}")
+                });
+            drop(exclusive);
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (&self.reach_path, phase);
+        }
+    }
+}
+
+fn main() {
+    let alt_cwd = PathBuf::from(std::env::args().nth(1).expect("alt cwd arg"));
+    let reach_path = PathBuf::from(std::env::var("TURTLES_REACH_OUT").expect("TURTLES_REACH_OUT"));
+    let probe = FdProbe::capture(reach_path);
+
+    __turtles_runtime::record_reach(1);
+    probe.assert_zero_delta("first-hit-init");
+
+    __turtles_runtime::record_reach(2);
+    __turtles_runtime::record_reach(3);
+    __turtles_runtime::record_reach(42);
+    probe.assert_zero_delta("distinct-hits");
+
+    __turtles_runtime::record_reach(1);
+    __turtles_runtime::record_reach(42);
+    probe.assert_zero_delta("duplicate-hits");
+
+    std::env::set_current_dir(&alt_cwd).expect("change cwd");
+    __turtles_runtime::record_reach(99);
+    probe.assert_zero_delta("post-cwd-change");
+}
+"#,
+    );
+
+    // Baseline mode: zero FD delta across init, distinct, duplicate, and CWD change.
+    let base_out = Command::new(&bin)
+        .arg(&alt_cwd)
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &baseline_reach)
+        .output()
+        .expect("run zero-fd baseline harness");
+    assert!(
+        base_out.status.success(),
+        "baseline zero-fd harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr),
+    );
+    assert!(base_out.stdout.is_empty());
+    assert!(base_out.stderr.is_empty());
+
+    let parsed: BTreeSet<u32> = fs::read_to_string(&baseline_reach)
+        .expect("read baseline reach")
+        .lines()
+        .map(|l| l.parse::<u32>().expect("u32 line"))
+        .collect();
+    assert_eq!(parsed, BTreeSet::from([1, 2, 3, 42, 99]));
+
+    // Mutant mode: zero FD delta and zero bytes written.
+    let mut_out = Command::new(&bin)
+        .arg(&alt_cwd)
+        .env("TURTLES_MUTANT_ID", "7")
+        .env("TURTLES_REACH_OUT", &mutant_reach)
+        .output()
+        .expect("run zero-fd mutant harness");
+    assert!(
+        mut_out.status.success(),
+        "mutant zero-fd harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&mut_out.stdout),
+        String::from_utf8_lossy(&mut_out.stderr),
+    );
+    assert!(mut_out.stdout.is_empty());
+    assert!(mut_out.stderr.is_empty());
+    assert_eq!(fs::read(&mutant_reach).expect("read mutant reach").len(), 0);
+}
+
+#[test]
+fn concurrent_reach_flush_survives_abort_and_exit_with_zero_fd_delta() {
+    let tmp = TestTempDir::new("concurrent-abort-exit");
+    let exit_reach = create_confined_reach_file(tmp.path(), "concurrent-exit.reach");
+    let abort_reach = create_confined_reach_file(tmp.path(), "concurrent-abort.reach");
+
+    let bin = compile_standalone_runtime_and_harness(
+        tmp.path(),
+        r#"
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+#[cfg(target_os = "linux")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .expect("read /dev/fd")
+        .count()
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).expect("mode arg");
+    let reach_path = PathBuf::from(std::env::var("TURTLES_REACH_OUT").expect("TURTLES_REACH_OUT"));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let before_fds = count_open_fds();
+
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for id in 1..=256 {
+                __turtles_runtime::record_reach(id);
+                __turtles_runtime::record_reach(id);
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("join thread");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(count_open_fds(), before_fds, "open fd delta after concurrent reach");
+
+    #[cfg(target_os = "linux")]
+    {
+        let target_name = reach_path.file_name().expect("reach filename");
+        for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+            if let Ok(entry) = entry
+                && let Ok(link) = std::fs::read_link(entry.path())
+            {
+                assert_ne!(link.file_name(), Some(target_name));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&reach_path)
+            .expect("exclusive open after concurrent reach");
+        drop(exclusive);
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = reach_path;
+    }
+
+    match mode.as_str() {
+        "exit" => std::process::exit(0),
+        "abort" => std::process::abort(),
+        other => panic!("unexpected mode: {other}"),
+    }
+}
+"#,
+    );
+
+    let verify_reach_256 = |path: &Path| {
+        let raw = fs::read_to_string(path).expect("read reach file");
+        assert!(raw.ends_with('\n'), "reach output must end with newline");
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(
+            lines.len(),
+            256,
+            "expected exactly 256 deduplicated lines, got {}",
+            lines.len()
+        );
+        let parsed: BTreeSet<u32> = lines
+            .iter()
+            .map(|line| {
+                assert!(
+                    !line.is_empty()
+                        && !line.starts_with('0')
+                        && line.bytes().all(|b| b.is_ascii_digit()),
+                    "malformed or interleaved line: {line:?}"
+                );
+                line.parse::<u32>().expect("u32 line")
+            })
+            .collect();
+        let expected: BTreeSet<u32> = (1..=256).collect();
+        assert_eq!(parsed, expected);
+    };
+
+    let exit_out = Command::new(&bin)
+        .arg("exit")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &exit_reach)
+        .output()
+        .expect("run concurrent exit harness");
+    assert!(
+        exit_out.status.success(),
+        "concurrent exit harness failed: {}",
+        String::from_utf8_lossy(&exit_out.stderr)
+    );
+    assert!(exit_out.stdout.is_empty());
+    assert!(exit_out.stderr.is_empty());
+    verify_reach_256(&exit_reach);
+
+    let abort_out = Command::new(&bin)
+        .arg("abort")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &abort_reach)
+        .output()
+        .expect("run concurrent abort harness");
+    assert!(
+        !abort_out.status.success(),
+        "abort harness must terminate abnormally"
+    );
+    assert!(abort_out.stdout.is_empty());
+    verify_reach_256(&abort_reach);
+}

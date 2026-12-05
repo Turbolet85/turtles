@@ -52,7 +52,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 static ACTIVE_MUTANT: OnceLock<u32> = OnceLock::new();
 #[cfg(not(loom))]
 static REACH_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
-static REACH_SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+static REACH_PATH: OnceLock<Option<String>> = OnceLock::new();
+static REACH_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct ReachBitset<const N: usize> {
     words: [AtomicU64; N],
@@ -146,11 +147,14 @@ pub fn record_reach(id: u32) {
         return;
     }
 
-    // Initialize and validate the baseline reach sink before setting the bitset bit
-    // so an invalid TURTLES_REACH_OUT fails closed immediately rather than dropping a hit.
-    let sink = REACH_SINK.get_or_init(|| match std::env::var(REACH_OUT_ENV) {
+    // Initialize and validate the baseline reach path before setting the bitset bit
+    // so an invalid TURTLES_REACH_OUT fails closed immediately without retaining an FD.
+    let reach_path = REACH_PATH.get_or_init(|| match std::env::var(REACH_OUT_ENV) {
         Ok(raw) => match open_confined_reach_sink(&raw) {
-            Ok(file) => Some(Mutex::new(file)),
+            Ok(file) => {
+                drop(file);
+                Some(raw)
+            }
             Err(msg) => fail_closed(msg),
         },
         Err(VarError::NotPresent) => None,
@@ -159,7 +163,7 @@ pub fn record_reach(id: u32) {
         }
     });
 
-    let Some(file_lock) = sink else {
+    let Some(path) = reach_path.as_deref() else {
         return;
     };
 
@@ -170,13 +174,18 @@ pub fn record_reach(id: u32) {
 
     let mut buf = [0u8; 16];
     let line = format_u32_line(id, &mut buf);
-    let mut file = match file_lock.lock() {
+    let _guard = match REACH_WRITE_LOCK.lock() {
         Ok(guard) => guard,
         Err(_) => fail_closed("reach sink mutex poisoned"),
+    };
+    let mut file = match open_confined_reach_sink(path) {
+        Ok(file) => file,
+        Err(msg) => fail_closed(msg),
     };
     if file.write_all(line).is_err() || file.flush().is_err() {
         fail_closed("failed to flush reach sink");
     }
+    drop(file);
 }
 
 fn format_u32_line(id: u32, buf: &mut [u8; 16]) -> &[u8] {
@@ -667,6 +676,94 @@ mod tests {
             fs::set_permissions(&file_in_loose_dir, fs::Permissions::from_mode(0o600))
                 .expect("set 0600 mode");
             assert!(open_confined_reach_sink(file_in_loose_dir.to_str().expect("utf8")).is_err());
+        }
+    }
+
+    #[test]
+    fn record_reach_writes_and_closes_without_retaining_handle() {
+        const ISOLATED_WRITE_ENV: &str = "TURTLES_RUNTIME_TEST_ISOLATED_WRITE";
+        const PROBE_ID: u32 = MAX_MUTANT_ID;
+        if std::env::var_os(ISOLATED_WRITE_ENV).is_some() {
+            record_reach(PROBE_ID);
+            record_reach(PROBE_ID);
+            let reach_out = std::env::var(REACH_OUT_ENV).expect("TURTLES_REACH_OUT set");
+            #[cfg(target_os = "linux")]
+            {
+                let target_name = std::path::Path::new(&reach_out)
+                    .file_name()
+                    .expect("reach filename");
+                for entry in fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                    if let Ok(entry) = entry
+                        && let Ok(link) = fs::read_link(entry.path())
+                    {
+                        assert_ne!(
+                            link.file_name(),
+                            Some(target_name),
+                            "record_reach must not retain an open fd to reach file"
+                        );
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let probe = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&reach_out)
+                    .expect("exclusive open must succeed when no handle is retained");
+                drop(probe);
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = reach_out;
+            }
+            return;
+        }
+
+        let dir = TempDirGuard::new("reach-write");
+        let reach_file = dir.path.join("unit-write-probe.reach");
+        fs::write(&reach_file, b"").expect("create reach file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reach_file, fs::Permissions::from_mode(0o600))
+                .expect("set reach file mode 0600");
+        }
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::record_reach_writes_and_closes_without_retaining_handle",
+            ])
+            .env(ISOLATED_WRITE_ENV, "1")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &reach_file)
+            .output()
+            .expect("run isolated record_reach write subprocess");
+        assert!(
+            out.status.success(),
+            "isolated write subprocess failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(out.stderr.is_empty());
+        let raw = fs::read_to_string(&reach_file).expect("read reach file");
+        let probe_line = PROBE_ID.to_string();
+        assert_eq!(
+            raw.lines().filter(|line| *line == probe_line).count(),
+            1,
+            "expected deduplicated reach line {probe_line:?}, got {raw:?}"
+        );
+        for line in raw.lines() {
+            assert!(
+                !line.is_empty()
+                    && !line.starts_with('0')
+                    && line.bytes().all(|b| b.is_ascii_digit()),
+                "unexpected malformed reach line: {line:?}"
+            );
         }
     }
 }

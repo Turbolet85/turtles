@@ -430,6 +430,23 @@ pub fn open_confined_truncate_writable(
     workspace_root: &Path,
     rel: &WorkspaceRelPath,
 ) -> Result<File, PathContainmentError> {
+    open_confined_truncate_writable_inner(workspace_root, rel, None)
+}
+
+pub fn open_confined_truncate_writable_with_owner_exec(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+    owner_executable: bool,
+) -> Result<File, PathContainmentError> {
+    let mode = if owner_executable { 0o700 } else { 0o600 };
+    open_confined_truncate_writable_inner(workspace_root, rel, Some(mode))
+}
+
+fn open_confined_truncate_writable_inner(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+    unix_mode: Option<u32>,
+) -> Result<File, PathContainmentError> {
     validate_workspace_root(workspace_root)?;
 
     let parent_dir = match rel.parent() {
@@ -446,12 +463,25 @@ pub fn open_confined_truncate_writable(
         }
     }
 
-    let file = open_nofollow_truncate_writable(&target, workspace_root)?;
+    let file = open_nofollow_truncate_writable(&target, workspace_root, unix_mode)?;
     let meta = match file.metadata() {
         Ok(meta) => meta,
         Err(err) => return Err(map_io_err(rel.as_str(), &err)),
     };
     check_regular_file_meta(rel, &meta)?;
+
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+            return Err(map_io_err(rel.as_str(), &err));
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
+    }
 
     #[cfg(windows)]
     if let Err(err) = file.set_len(0) {
@@ -614,6 +644,7 @@ fn open_nofollow_readonly(
 fn open_nofollow_truncate_writable(
     target: &Path,
     workspace_root: &Path,
+    unix_mode: Option<u32>,
 ) -> Result<File, PathContainmentError> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true);
@@ -622,6 +653,14 @@ fn open_nofollow_truncate_writable(
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.truncate(true).custom_flags(O_NOFOLLOW);
+        if let Some(mode) = unix_mode {
+            opts.mode(mode);
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = unix_mode;
     }
 
     #[cfg(windows)]
@@ -710,8 +749,9 @@ mod tests {
     use super::{
         WorkspaceRelPath, is_symlink_open_error, is_symlink_or_reparse, map_io_err, map_open_err,
         open_confined_append, open_confined_dir, open_confined_lock_file, open_confined_readonly,
-        open_confined_truncate_writable, open_nofollow_readonly, validate_confined_dir_root,
-        validate_no_symlink_components, validate_parent_no_symlink_components,
+        open_confined_truncate_writable, open_confined_truncate_writable_with_owner_exec,
+        open_nofollow_readonly, validate_confined_dir_root, validate_no_symlink_components,
+        validate_parent_no_symlink_components,
     };
     use crate::error::PathContainmentError;
 
@@ -1006,5 +1046,114 @@ mod tests {
             ));
             assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
         }
+    }
+
+    #[test]
+    fn open_confined_truncate_writable_with_owner_exec_enforces_owner_only_modes() {
+        let root = tempfile::tempdir().unwrap();
+
+        let exec_rel = WorkspaceRelPath::try_from("scripts/helper.sh").unwrap();
+        let mut exec_file =
+            open_confined_truncate_writable_with_owner_exec(root.path(), &exec_rel, true).unwrap();
+        exec_file.write_all(b"#!/bin/sh\necho ok\n").unwrap();
+        drop(exec_file);
+        assert_eq!(
+            fs::read_to_string(root.path().join("scripts/helper.sh")).unwrap(),
+            "#!/bin/sh\necho ok\n"
+        );
+
+        let plain_rel = WorkspaceRelPath::try_from("scripts/data.txt").unwrap();
+        let mut plain_file =
+            open_confined_truncate_writable_with_owner_exec(root.path(), &plain_rel, false)
+                .unwrap();
+        plain_file.write_all(b"plain").unwrap();
+        drop(plain_file);
+        assert_eq!(
+            fs::read_to_string(root.path().join("scripts/data.txt")).unwrap(),
+            "plain"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let exec_mode = fs::symlink_metadata(root.path().join("scripts/helper.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(exec_mode, 0o700);
+
+            let plain_mode = fs::symlink_metadata(root.path().join("scripts/data.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(plain_mode, 0o600);
+
+            // Flip existing file 0600 -> 0700 -> 0600 and tighten loose 0755 handle-only.
+            let mut flipped_exec =
+                open_confined_truncate_writable_with_owner_exec(root.path(), &plain_rel, true)
+                    .unwrap();
+            flipped_exec.write_all(b"now-exec").unwrap();
+            drop(flipped_exec);
+            assert_eq!(
+                fs::symlink_metadata(root.path().join("scripts/data.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o700
+            );
+            assert_eq!(
+                fs::read_to_string(root.path().join("scripts/data.txt")).unwrap(),
+                "now-exec"
+            );
+
+            let loose_handle = fs::OpenOptions::new()
+                .write(true)
+                .open(root.path().join("scripts/data.txt"))
+                .unwrap();
+            loose_handle
+                .set_permissions(fs::Permissions::from_mode(0o755))
+                .unwrap();
+            drop(loose_handle);
+
+            let mut flipped_plain =
+                open_confined_truncate_writable_with_owner_exec(root.path(), &plain_rel, false)
+                    .unwrap();
+            flipped_plain.write_all(b"back-plain").unwrap();
+            drop(flipped_plain);
+            assert_eq!(
+                fs::symlink_metadata(root.path().join("scripts/data.txt"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+            assert_eq!(
+                fs::read_to_string(root.path().join("scripts/data.txt")).unwrap(),
+                "back-plain"
+            );
+
+            // Symlink leaf is rejected fail-closed without modifying target.
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("target.sh");
+            fs::write(&outside_file, "keep").unwrap();
+            symlink(&outside_file, root.path().join("scripts/escape.sh")).unwrap();
+            let link_rel = WorkspaceRelPath::try_from("scripts/escape.sh").unwrap();
+            assert!(matches!(
+                open_confined_truncate_writable_with_owner_exec(root.path(), &link_rel, true),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "keep");
+        }
+
+        let dir_rel = WorkspaceRelPath::try_from("scripts").unwrap();
+        assert!(matches!(
+            open_confined_truncate_writable_with_owner_exec(root.path(), &dir_rel, true),
+            Err(PathContainmentError::NotAFile { .. })
+        ));
     }
 }

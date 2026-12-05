@@ -617,3 +617,174 @@ mod tests {
             .contains("turtles-runtime:")
     );
 }
+
+#[test]
+fn dual_cli_helper_script_exec_and_zero_fd_delta_e2e() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::create_dir_all(ws.path().join("scripts")).unwrap();
+
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"v2_exec_fd_e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("scripts/helper.sh"),
+        "#!/bin/sh\necho helper-ok\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("scripts/helper.cmd"), "@echo helper-ok\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            ws.path().join("scripts/helper.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    #[cfg(target_os = "linux")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .expect("read /dev/fd")
+            .count()
+    }
+
+    #[test]
+    fn runs_checked_in_helper_script() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(unix)]
+        let out = Command::new(manifest_dir.join("scripts/helper.sh"))
+            .output()
+            .expect("execute scripts/helper.sh");
+        #[cfg(windows)]
+        let out = Command::new("cmd")
+            .args([
+                "/C",
+                &manifest_dir.join("scripts/helper.cmd").to_string_lossy(),
+            ])
+            .output()
+            .expect("execute scripts/helper.cmd");
+
+        assert!(
+            out.status.success(),
+            "helper script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("helper-ok"));
+        assert_eq!(super::add(2, 3), 5);
+    }
+
+    #[test]
+    fn observes_zero_fd_or_handle_delta() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let before = count_open_fds();
+
+        let sum = super::add(10, 20);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(count_open_fds(), before, "open fd count must not grow");
+
+        #[cfg(target_os = "linux")]
+        if let Ok(reach_out) = std::env::var("TURTLES_REACH_OUT")
+            && let Some(target_name) = Path::new(&reach_out).file_name()
+        {
+            for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                if let Ok(entry) = entry
+                    && let Ok(link) = std::fs::read_link(entry.path())
+                {
+                    assert_ne!(link.file_name(), Some(target_name));
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Ok(reach_out) = std::env::var("TURTLES_REACH_OUT") {
+            use std::os::windows::fs::OpenOptionsExt;
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&reach_out)
+                .expect("exclusive open must succeed with zero retained reach handle");
+            drop(probe);
+        }
+
+        assert_eq!(sum, 30);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let before = snapshot_tree_blake3(ws.path());
+
+    let direct = turtles_bin()
+        .current_dir(ws.path())
+        .args(["-q", "run", "--output-dir", "target/turtles/v2-direct"])
+        .output()
+        .unwrap();
+    let via_cargo = cargo_turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "turtles",
+            "-q",
+            "run",
+            "--output-dir",
+            "target/turtles/v2-cargo",
+        ])
+        .output()
+        .unwrap();
+
+    for (label, out, out_dir) in [
+        ("turtles", &direct, "target/turtles/v2-direct"),
+        ("cargo-turtles", &via_cargo, "target/turtles/v2-cargo"),
+    ] {
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{label} must exit 0, stderr={:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{label} stdout must be empty");
+        assert!(out.stderr.is_empty(), "{label} stderr must be empty");
+
+        let report_path = ws.path().join(out_dir).join("report.json");
+        let report = read_report_json(fs::File::open(&report_path).unwrap()).unwrap();
+        assert_eq!(report.exit_code, ExitCode::Success);
+        assert!(report.baseline.ready);
+        assert!(report.baseline.passed);
+        assert!(
+            report.verdicts.caught > 0,
+            "{label} expected caught mutants > 0"
+        );
+        assert_eq!(report.verdicts.missed, 0);
+        assert_eq!(report.verdicts.no_coverage, 0);
+    }
+
+    assert_eq!(
+        snapshot_tree_blake3(ws.path()),
+        before,
+        "target workspace must remain BLAKE3-immutable"
+    );
+}

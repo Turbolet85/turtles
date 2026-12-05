@@ -2,7 +2,7 @@
 
 ### Epoch 1 — Foundation
 
-Scratch executable fidelity and zero-leak reach runtime — preserve owner-only POSIX executable bits in confined scratch mirrors and eliminate test-visible reach-collector file descriptor leaks
+[2026-12-05-scratch-executable-fidelity-and-zero-leak-re] Scratch executable fidelity and zero-leak reach runtime — preserve owner-only POSIX executable bits in confined scratch mirrors and eliminate test-visible reach-collector file descriptor leaks
 
 ### Epoch 2 — Safety exclusions, preview, and test filtering
 

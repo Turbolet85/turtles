@@ -433,3 +433,126 @@ fn main() {
         assert_eq!(fs::read(&file).expect("read file in bad dir").len(), 0);
     }
 }
+
+#[test]
+fn mid_run_reach_out_symlink_swap_or_mode_tamper_fails_closed() {
+    let tmp = TestTempDir::new("mid-run-tamper");
+    let reach_dir = tmp.path().join("reach_0700");
+    fs::create_dir_all(&reach_dir).expect("create reach_0700");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&reach_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+use std::path::PathBuf;
+
+fn main() {
+    let action = std::env::args().nth(1).expect("action arg");
+    let reach_path = PathBuf::from(std::env::var("TURTLES_REACH_OUT").expect("TURTLES_REACH_OUT"));
+
+    // First hit succeeds and closes its descriptor immediately.
+    __turtles_runtime::record_reach(1);
+
+    match action.as_str() {
+        "remove" => {
+            std::fs::remove_file(&reach_path).expect("remove closed reach file");
+        }
+        #[cfg(unix)]
+        "symlink" => {
+            let decoy = PathBuf::from(std::env::args().nth(2).expect("decoy path arg"));
+            std::fs::remove_file(&reach_path).expect("remove original reach file");
+            std::os::unix::fs::symlink(&decoy, &reach_path).expect("swap in symlink");
+        }
+        #[cfg(unix)]
+        "chmod" => {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&reach_path, std::fs::Permissions::from_mode(0o644))
+                .expect("loosen reach file permissions to 0644");
+        }
+        other => panic!("unexpected tamper action: {other}"),
+    }
+
+    let _ = std::panic::catch_unwind(|| {
+        __turtles_runtime::record_reach(2);
+        println!("UNEXPECTED_CONTINUE");
+    });
+    println!("UNEXPECTED_CAUGHT");
+}
+"#,
+    );
+
+    let create_reach_file = |name: &str| -> PathBuf {
+        let p = reach_dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&p).expect("create confined reach file");
+        drop(f);
+        p
+    };
+
+    let tmp_marker = tmp
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp dir name");
+
+    // 1. Cross-platform: deleting the closed reach file mid-run succeeds immediately and
+    //    the subsequent record_reach(2) fails closed with exit 101.
+    let removed_reach = create_reach_file("mid_remove.reach");
+    let remove_out = Command::new(&bin)
+        .arg("remove")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &removed_reach)
+        .output()
+        .expect("run mid-run remove tamper");
+    assert_fail_closed_exit_101(&remove_out, &[tmp_marker, "mid_remove", "UNEXPECTED"]);
+
+    #[cfg(unix)]
+    {
+        // 2. Unix: swapping TURTLES_REACH_OUT to a symlink after record_reach(1) fails closed
+        //    on record_reach(2) with zero bytes written to the symlink target.
+        let swap_reach = create_reach_file("mid_symlink.reach");
+        let decoy = reach_dir.join("decoy_target.reach");
+        fs::write(&decoy, b"").expect("create decoy file");
+        let swap_out = Command::new(&bin)
+            .args(["symlink", decoy.to_str().expect("utf8 decoy")])
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &swap_reach)
+            .output()
+            .expect("run mid-run symlink swap tamper");
+        assert_fail_closed_exit_101(
+            &swap_out,
+            &[tmp_marker, "mid_symlink", "decoy_target", "UNEXPECTED"],
+        );
+        assert_eq!(
+            fs::read(&decoy).expect("read decoy").len(),
+            0,
+            "mid-run symlink swap target must never receive writes"
+        );
+
+        // 3. Unix: loosening TURTLES_REACH_OUT permissions to 0o644 after record_reach(1)
+        //    fails closed on record_reach(2) without writing "2\n".
+        let chmod_reach = create_reach_file("mid_chmod.reach");
+        let chmod_out = Command::new(&bin)
+            .arg("chmod")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &chmod_reach)
+            .output()
+            .expect("run mid-run chmod tamper");
+        assert_fail_closed_exit_101(&chmod_out, &[tmp_marker, "mid_chmod", "UNEXPECTED"]);
+        assert_eq!(
+            fs::read_to_string(&chmod_reach).expect("read chmod reach"),
+            "1\n",
+            "only the pre-tamper hit 1 may be present in the reach file"
+        );
+    }
+}

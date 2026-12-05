@@ -503,3 +503,186 @@ fn rustflags_hashing_precedence_and_ambient_read_only_hash() {
     let ambient = hash_ambient_rustflags().expect("hash ambient rustflags");
     assert_eq!(ambient.as_str().len(), 64);
 }
+
+#[test]
+fn injected_runtime_baseline_and_mutant_runs_leave_zero_test_visible_fd_delta() {
+    let base = tempfile::tempdir().unwrap();
+    let pkg = base.path().join("fd_delta_pkg");
+    write_file(
+        &pkg.join("Cargo.toml"),
+        r#"[package]
+name = "fd-delta-pkg"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &pkg.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => a - b,
+        _ => a + b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .count()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn count_open_fds() -> usize {
+        std::fs::read_dir("/dev/fd")
+            .expect("read /dev/fd")
+            .count()
+    }
+
+    fn assert_zero_fd_delta_for_call() -> i32 {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let before = count_open_fds();
+
+        let result = super::add(10, 3);
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let after = count_open_fds();
+            assert_eq!(
+                after, before,
+                "FD_DELTA_DETECTED: before={before}, after={after}"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Ok(reach_out) = std::env::var("TURTLES_REACH_OUT")
+            && let Some(target_name) = std::path::Path::new(&reach_out).file_name()
+        {
+            for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                if let Ok(entry) = entry
+                    && let Ok(link) = std::fs::read_link(entry.path())
+                {
+                    assert_ne!(
+                        link.file_name(),
+                        Some(target_name),
+                        "FD_LEAK_TO_REACH_FILE: {}",
+                        link.display()
+                    );
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Ok(reach_out) = std::env::var("TURTLES_REACH_OUT") {
+            use std::os::windows::fs::OpenOptionsExt;
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&reach_out)
+                .expect("HANDLE_LEAK_DETECTED: exclusive share_mode(0) open failed");
+            drop(probe);
+        }
+
+        result
+    }
+
+    #[test]
+    fn zero_fd_delta_and_behavior() {
+        let result = assert_zero_fd_delta_for_call();
+        assert_eq!(result, 13, "BEHAVIOR_MISMATCH");
+    }
+
+    #[test]
+    fn zero_fd_delta_only() {
+        let _ = assert_zero_fd_delta_for_call();
+    }
+}
+"#,
+    );
+
+    let discovered = discover_workspace(
+        &pkg,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&discovered, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&discovered, 1).unwrap();
+
+    let bins = build_scratch_test_binaries(&scratch.workspace_root(), &scratch.cargo_target_dir());
+    let (_, pkg_bin) = bins
+        .iter()
+        .find(|(name, _)| name == "fd_delta_pkg" || name == "fd-delta-pkg")
+        .expect("fd-delta-pkg test binary");
+
+    let reach_dir = ensure_reach_dir(&scratch).unwrap();
+    let baseline_reach = reach_dir.create_reach_file("fd-baseline.reach").unwrap();
+
+    // 1. Baseline reach run passes zero-FD-delta test and records MutantId(1).
+    let mut base_cmd = Command::new(pkg_bin);
+    base_cmd.args([
+        "--exact",
+        "tests::zero_fd_delta_and_behavior",
+        "--test-threads=1",
+    ]);
+    ChildIpcEnv::baseline(Some(&baseline_reach)).apply(&mut base_cmd);
+    let base_out = base_cmd.output().expect("run baseline zero-fd test");
+    assert!(
+        base_out.status.success(),
+        "baseline zero-fd test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr),
+    );
+    assert_eq!(
+        baseline_reach.read_reached(1).unwrap(),
+        BTreeSet::from([MutantId::try_from(1).unwrap()])
+    );
+
+    // 2. Mutant 1 run catches behavior mismatch (not FD delta) and passes zero_fd_delta_only with zero reach writes.
+    let mutant_reach = reach_dir.create_reach_file("fd-mutant.reach").unwrap();
+    let mut kill_cmd = Command::new(pkg_bin);
+    kill_cmd.args([
+        "--exact",
+        "tests::zero_fd_delta_and_behavior",
+        "--test-threads=1",
+    ]);
+    kill_cmd.env("TURTLES_REACH_OUT", mutant_reach.path());
+    ChildIpcEnv::mutant(MutantId::try_from(1).unwrap()).apply(&mut kill_cmd);
+    let kill_out = kill_cmd.output().expect("run mutant 1 behavior test");
+    assert!(
+        !kill_out.status.success(),
+        "mutant 1 must be caught by zero_fd_delta_and_behavior"
+    );
+    let kill_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&kill_out.stdout),
+        String::from_utf8_lossy(&kill_out.stderr)
+    );
+    assert!(
+        kill_combined.contains("BEHAVIOR_MISMATCH"),
+        "expected mutant catch from behavior assertion, got: {kill_combined}"
+    );
+    assert!(!kill_combined.contains("FD_DELTA_DETECTED"));
+    assert!(!kill_combined.contains("HANDLE_LEAK_DETECTED"));
+
+    let mut delta_only_cmd = Command::new(pkg_bin);
+    delta_only_cmd.args(["--exact", "tests::zero_fd_delta_only", "--test-threads=1"]);
+    delta_only_cmd.env("TURTLES_REACH_OUT", mutant_reach.path());
+    ChildIpcEnv::mutant(MutantId::try_from(1).unwrap()).apply(&mut delta_only_cmd);
+    let delta_only_out = delta_only_cmd
+        .output()
+        .expect("run mutant 1 zero_fd_delta_only");
+    assert!(
+        delta_only_out.status.success(),
+        "mutant 1 zero_fd_delta_only failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&delta_only_out.stdout),
+        String::from_utf8_lossy(&delta_only_out.stderr),
+    );
+    assert_eq!(fs::read(mutant_reach.path()).unwrap().len(), 0);
+}

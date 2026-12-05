@@ -13,7 +13,8 @@ use tracing::{info_span, warn};
 use turtles_model::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_CONFIG_BYTES, MAX_WORKSPACE_MUTANT_SITES,
     PathContainmentError, WorkspaceRelPath, create_confined_dir_all, is_symlink_or_reparse,
-    open_confined_readonly, open_confined_truncate_writable, read_bounded_utf8,
+    open_confined_readonly, open_confined_truncate_writable,
+    open_confined_truncate_writable_with_owner_exec, read_bounded_utf8,
     sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
 };
 
@@ -665,6 +666,20 @@ pub(crate) fn validate_source_root(root: &Path, ctx: &CopyCtx<'_>) -> Result<(),
     Ok(())
 }
 
+pub(crate) fn source_file_owner_executable(src: &fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = src.metadata()?;
+        Ok((meta.permissions().mode() & 0o100) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src;
+        Ok(false)
+    }
+}
+
 /// Iteratively mirrors `source_root` into `dest_root` with a no-follow
 /// worklist bounded by `ctx.options.max_dir_depth`. Symlinks and reparse
 /// points anywhere under the tree reject fail-closed and unwind the TempDir.
@@ -744,8 +759,14 @@ pub(crate) fn copy_tree(
                     Ok(src) => src,
                     Err(err) => return Err(source_containment(source_root, &file_rel, ctx, err)),
                 };
-                let mut dst =
-                    open_confined_truncate_writable(dest_root, &file_rel).map_err(containment)?;
+                let owner_exec = match source_file_owner_executable(&src) {
+                    Ok(exec) => exec,
+                    Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
+                };
+                let mut dst = open_confined_truncate_writable_with_owner_exec(
+                    dest_root, &file_rel, owner_exec,
+                )
+                .map_err(containment)?;
                 let copied = match io::copy(&mut src, &mut dst) {
                     Ok(copied) => copied,
                     Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
@@ -1064,8 +1085,8 @@ mod tests {
         CopyCtx, ScratchMetrics, ScratchOptions, ScratchStats, containment,
         insert_runtime_dependency, map_manifest_bounded_err, measure_confined_tree_bytes,
         parent_label, prepare_scratch, read_scratch_manifest_toml, reject_confinement,
-        render_runtime_config, resolve_dep_scratch_dir, source_containment, validate_source_root,
-        verify_scratch_root_permissions,
+        render_runtime_config, resolve_dep_scratch_dir, source_containment,
+        source_file_owner_executable, validate_source_root, verify_scratch_root_permissions,
     };
     use crate::{
         DiscoverOptions, ExecError, SiblingDependency, TargetWorkspace, discover_workspace,
@@ -1462,6 +1483,43 @@ mod tests {
                 Err(ExecError::ScratchMirror { .. })
             ));
             fs::remove_file(&child_link).unwrap();
+        }
+    }
+
+    #[test]
+    fn source_file_owner_executable_checks_only_owner_exec_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("probe.sh");
+        fs::write(&file_path, b"#!/bin/sh\necho ok\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            for (mode, expected) in [
+                (0o755, true),
+                (0o700, true),
+                (0o555, true),
+                (0o777, true),
+                (0o644, false),
+                (0o600, false),
+                (0o655, false),
+            ] {
+                fs::set_permissions(&file_path, fs::Permissions::from_mode(mode)).unwrap();
+                let handle = fs::File::open(&file_path).unwrap();
+                assert_eq!(
+                    source_file_owner_executable(&handle).unwrap(),
+                    expected,
+                    "unexpected owner_executable result for mode {mode:#o}"
+                );
+            }
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[cfg(not(unix))]
+        {
+            let handle = fs::File::open(&file_path).unwrap();
+            assert!(!source_file_owner_executable(&handle).unwrap());
         }
     }
 }

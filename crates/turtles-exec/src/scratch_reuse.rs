@@ -20,16 +20,17 @@ use turtles_model::{
     CacheKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, FramedHasher, MAX_CONFIG_BYTES, MAX_JSON_NESTING_DEPTH,
     PathContainmentError, ReadBoundedError, SchemaError, TurtlesError, WorkspaceRelPath,
     create_confined_dir_all, exceeds_json_depth_limit, is_symlink_or_reparse,
-    open_confined_lock_file, open_confined_readonly, open_confined_truncate_writable, read_bounded,
-    sanitize_diagnostic_fragment, scrub_host_path, validate_confined_dir_root,
+    open_confined_lock_file, open_confined_readonly,
+    open_confined_truncate_writable_with_owner_exec, read_bounded, sanitize_diagnostic_fragment,
+    scrub_host_path, validate_confined_dir_root,
 };
 
 use crate::cache::write_and_persist_bytes;
 use crate::scratch::{
     CopyCtx, DEFAULT_MAX_DIR_DEPTH, ScratchMetrics, ScratchOptions, ScratchStats, ScratchWorkspace,
     containment, copy_tree, prepare_scratch, reject_confinement, rewrite_scratch_manifests,
-    scratch_io, scratch_mirror, source_containment, validate_source_root,
-    verify_scratch_root_permissions,
+    scratch_io, scratch_mirror, source_containment, source_file_owner_executable,
+    validate_source_root, verify_scratch_root_permissions,
 };
 use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
@@ -859,6 +860,21 @@ fn sync_tree_incremental(
     Ok(())
 }
 
+fn owner_mode_matches(dst: &fs::File, owner_exec: bool) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let expected = if owner_exec { 0o700 } else { 0o600 };
+        let actual = dst.metadata()?.permissions().mode() & 0o7777;
+        Ok(actual == expected)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dst, owner_exec);
+        Ok(true)
+    }
+}
+
 fn sync_single_file(
     source_root: &Path,
     dest_root: &Path,
@@ -888,12 +904,22 @@ fn sync_single_file(
                     Err(err) => return Err(source_containment(source_root, file_rel, ctx, err)),
                 };
                 let mut dst = open_confined_readonly(dest_root, file_rel).map_err(containment)?;
-                let same = match files_identical(&mut src, &mut dst) {
-                    Ok(same) => same,
+                let owner_exec = match source_file_owner_executable(&src) {
+                    Ok(exec) => exec,
                     Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
                 };
-                if same {
-                    needs_write = false;
+                let mode_matches = match owner_mode_matches(&dst, owner_exec) {
+                    Ok(matches) => matches,
+                    Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
+                };
+                if mode_matches {
+                    let same = match files_identical(&mut src, &mut dst) {
+                        Ok(same) => same,
+                        Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
+                    };
+                    if same {
+                        needs_write = false;
+                    }
                 }
             }
         }
@@ -906,7 +932,13 @@ fn sync_single_file(
             Ok(f) => f,
             Err(err) => return Err(source_containment(source_root, file_rel, ctx, err)),
         };
-        let mut dst = open_confined_truncate_writable(dest_root, file_rel).map_err(containment)?;
+        let owner_exec = match source_file_owner_executable(&src) {
+            Ok(exec) => exec,
+            Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
+        };
+        let mut dst =
+            open_confined_truncate_writable_with_owner_exec(dest_root, file_rel, owner_exec)
+                .map_err(containment)?;
         let copied = match io::copy(&mut src, &mut dst) {
             Ok(copied) => copied,
             Err(err) => return Err(scratch_io(file_rel.as_str(), &err)),
@@ -1261,7 +1293,7 @@ mod tests {
 
     use super::{
         SCRATCH_SLOT_SCHEMA_VERSION, ScratchReuseFallbackReason, ScratchReuseOptions, SlotPhase,
-        SlotState, cleanup_reusable_scratch_pool, compute_workspace_slot_key,
+        SlotState, cleanup_reusable_scratch_pool, compute_workspace_slot_key, owner_mode_matches,
         prepare_reusable_scratch,
     };
     use crate::{DiscoverOptions, ExecError, ScratchMetrics, discover_workspace};
@@ -1521,5 +1553,69 @@ mod tests {
         symlink(outside.path(), &subdir).unwrap();
         let err = prepare_reusable_scratch(&ws, &opts, Some(&metrics)).unwrap_err();
         assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    }
+
+    #[test]
+    fn incremental_sync_detects_owner_exec_mode_changes_on_identical_bytes() {
+        let base = tempfile::tempdir().unwrap();
+        let ws_dir = base.path().join("ws");
+        seed_ws(&ws_dir);
+        let script_path = ws_dir.join("scripts/run.sh");
+        fs::create_dir_all(script_path.parent().unwrap()).unwrap();
+        fs::write(&script_path, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let pool_dir = create_0700_pool(base.path(), "pool");
+        let ws = discover_workspace(&ws_dir, &DiscoverOptions::default()).unwrap();
+        let opts = ScratchReuseOptions::new(&pool_dir);
+
+        let mut first = prepare_reusable_scratch(&ws, &opts, None).unwrap();
+        let scratch_script = first.scratch.workspace_root().join("scripts/run.sh");
+        let dst_handle = fs::File::open(&scratch_script).unwrap();
+        assert!(owner_mode_matches(&dst_handle, false).unwrap());
+        drop(dst_handle);
+        first.scratch.mark_ready().unwrap();
+        drop(first);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Toggle +x with unchanged bytes -> incremental sync rewrites to 0o700.
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut second = prepare_reusable_scratch(&ws, &opts, None).unwrap();
+            assert!(second.reused);
+            assert_eq!(second.scratch.stats().files_copied, 1);
+            let mode_exec = fs::symlink_metadata(&scratch_script)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode_exec, 0o700);
+            let dst_exec = fs::File::open(&scratch_script).unwrap();
+            assert!(owner_mode_matches(&dst_exec, true).unwrap());
+            assert!(!owner_mode_matches(&dst_exec, false).unwrap());
+            drop(dst_exec);
+            second.scratch.mark_ready().unwrap();
+            drop(second);
+
+            // Toggle -x with unchanged bytes -> incremental sync rewrites to 0o600.
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut third = prepare_reusable_scratch(&ws, &opts, None).unwrap();
+            assert!(third.reused);
+            assert_eq!(third.scratch.stats().files_copied, 1);
+            let mode_plain = fs::symlink_metadata(&scratch_script)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode_plain, 0o600);
+            third.scratch.mark_ready().unwrap();
+            drop(third);
+        }
     }
 }
