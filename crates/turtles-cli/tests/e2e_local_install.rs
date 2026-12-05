@@ -167,6 +167,17 @@ fn resolve_real_cargo_home() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".cargo"))
 }
 
+fn resolve_real_rustup_home() -> Option<PathBuf> {
+    if let Some(rustup_home) = env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(rustup_home));
+    }
+    let home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+    let candidate = PathBuf::from(home).join(".rustup");
+    candidate.exists().then_some(candidate)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct FileSnapshot {
     exists: bool,
@@ -196,14 +207,25 @@ fn apply_isolated_install_env(
     cmd: &mut Command,
     root: &Path,
     fake_home: &Path,
+    runtime_dir: &Path,
     real_cargo_home: Option<&Path>,
+    real_rustup_home: Option<&Path>,
 ) {
     if let Some(cargo_home) = real_cargo_home {
         cmd.env("CARGO_HOME", cargo_home);
     }
+    if let Some(rustup_home) = real_rustup_home {
+        cmd.env("RUSTUP_HOME", rustup_home);
+    }
     cmd.env("HOME", fake_home)
         .env("USERPROFILE", fake_home)
-        .env("CARGO_TARGET_DIR", root.join("target"));
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("XDG_CACHE_HOME", runtime_dir.join("cache"))
+        .env("XDG_DATA_HOME", runtime_dir.join("data"))
+        .env("XDG_CONFIG_HOME", runtime_dir.join("config"))
+        .env("DOTNET_CLI_HOME", runtime_dir.join("dotnet"))
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off");
     for key in [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
@@ -218,6 +240,74 @@ fn apply_isolated_install_env(
     ] {
         cmd.env_remove(key);
     }
+}
+
+fn collect_relative_paths_no_follow(root: &Path) -> Vec<PathBuf> {
+    let mut discovered = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), PathBuf::new())];
+    while let Some((abs_dir, rel_dir)) = stack.pop() {
+        let entries = fs::read_dir(&abs_dir)
+            .unwrap_or_else(|err| panic!("read dir {}: {err}", abs_dir.display()));
+        for entry in entries {
+            let entry = entry
+                .unwrap_or_else(|err| panic!("read dir entry in {}: {err}", abs_dir.display()));
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|err| panic!("file_type for {}: {err}", entry.path().display()));
+            let rel_path = rel_dir.join(entry.file_name());
+            discovered.push(rel_path.clone());
+            if file_type.is_dir() && !file_type.is_symlink() {
+                stack.push((entry.path(), rel_path));
+            }
+        }
+    }
+    discovered.sort();
+    discovered
+}
+
+fn assert_no_install_artifacts_in_home(fake_home: &Path) {
+    const FORBIDDEN_NAMES: &[&str] = &[
+        ".cargo",
+        "turtles",
+        "turtles.exe",
+        "cargo-turtles",
+        "cargo-turtles.exe",
+        ".crates.toml",
+        ".crates2.json",
+    ];
+
+    let discovered = collect_relative_paths_no_follow(fake_home);
+    let mut violations = Vec::new();
+
+    for rel_path in &discovered {
+        if let Some(name) = rel_path.file_name() {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if FORBIDDEN_NAMES.contains(&lower.as_str()) {
+                violations.push(rel_path.display().to_string());
+                continue;
+            }
+        }
+        let components: Vec<String> = rel_path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if components.as_slice() == ["bin"] || components.as_slice() == [".cargo", "bin"] {
+            violations.push(rel_path.display().to_string());
+        }
+    }
+
+    assert!(
+        fs::symlink_metadata(fake_home.join("bin")).is_err(),
+        "isolated local install must never create HOME/bin; discovered relative paths: {discovered:?}"
+    );
+    assert!(
+        fs::symlink_metadata(fake_home.join(".cargo").join("bin")).is_err(),
+        "isolated local install must never create HOME/.cargo/bin; discovered relative paths: {discovered:?}"
+    );
+    assert!(
+        violations.is_empty(),
+        "isolated local install must never write install artifacts into HOME/USERPROFILE (violations: {violations:?}); discovered relative paths: {discovered:?}"
+    );
 }
 
 fn verify_installed_prefix(prefix: &Path, expected_version_line: &str) {
@@ -606,21 +696,30 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
     let temp = tempfile::tempdir().expect("tempdir for isolated local install");
     let install_root = temp.path().join("install-prefix");
     let fake_home = temp.path().join("fake-home");
+    let runtime_dir = temp.path().join("pwsh-runtime");
     fs::create_dir_all(&fake_home).expect("create fake_home");
+    for subdir in ["cache", "data", "config", "dotnet"] {
+        fs::create_dir_all(runtime_dir.join(subdir)).expect("create pwsh runtime subdir");
+    }
 
     let real_cargo_home = resolve_real_cargo_home();
+    let real_rustup_home = resolve_real_rustup_home();
     let real_bin_snapshots: Vec<(PathBuf, FileSnapshot)> = real_cargo_home
         .as_ref()
         .map(|ch| {
             let bin = ch.join("bin");
-            ["turtles", "cargo-turtles"]
-                .into_iter()
-                .map(|name| {
-                    let p = bin.join(installed_bin_name(name));
-                    let snap = snapshot_file(&p);
-                    (p, snap)
-                })
-                .collect()
+            [
+                bin.join(installed_bin_name("turtles")),
+                bin.join(installed_bin_name("cargo-turtles")),
+                ch.join(".crates.toml"),
+                ch.join(".crates2.json"),
+            ]
+            .into_iter()
+            .map(|p| {
+                let snap = snapshot_file(&p);
+                (p, snap)
+            })
+            .collect()
         })
         .unwrap_or_default();
 
@@ -633,7 +732,14 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
 
     // 1. First install into clean isolated prefix (offline by default).
     let mut cmd1 = primary_script.command(&root);
-    apply_isolated_install_env(&mut cmd1, &root, &fake_home, real_cargo_home.as_deref());
+    apply_isolated_install_env(
+        &mut cmd1,
+        &root,
+        &fake_home,
+        &runtime_dir,
+        real_cargo_home.as_deref(),
+        real_rustup_home.as_deref(),
+    );
     cmd1.args(["--root", install_root.to_str().expect("UTF-8 prefix")]);
     let out1 = cmd1.output().expect("run primary install script");
     assert!(
@@ -654,7 +760,14 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
 
     // 2. Idempotent repeat install into the same isolated prefix (--force).
     let mut cmd2 = primary_script.command(&root);
-    apply_isolated_install_env(&mut cmd2, &root, &fake_home, real_cargo_home.as_deref());
+    apply_isolated_install_env(
+        &mut cmd2,
+        &root,
+        &fake_home,
+        &runtime_dir,
+        real_cargo_home.as_deref(),
+        real_rustup_home.as_deref(),
+    );
     cmd2.args(["--root", install_root.to_str().expect("UTF-8 prefix")]);
     let out2 = cmd2.output().expect("run repeat install script");
     assert!(
@@ -668,13 +781,38 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
     assert_clean_plain_text(primary_script.label(), &out2.stdout);
     verify_installed_prefix(&install_root, &expected_version_line);
 
+    #[cfg(unix)]
+    {
+        let posix_home_entries: Vec<String> = fs::read_dir(&fake_home)
+            .expect("read fake_home after install-local.sh")
+            .map(|entry| {
+                entry
+                    .expect("read fake_home entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert!(
+            posix_home_entries.is_empty(),
+            "scripts/install-local.sh must never write into HOME/USERPROFILE; found entries: {posix_home_entries:?}"
+        );
+    }
+
     // 3. On Unix, when pwsh is present, also verify scripts/install-local.ps1 end to end
     // reusing the warm target/release build into a second isolated prefix.
     #[cfg(unix)]
     if pwsh_available() {
         let pwsh_root = temp.path().join("pwsh-prefix");
         let mut pwsh_cmd = InstallScript::PowerShell.command(&root);
-        apply_isolated_install_env(&mut pwsh_cmd, &root, &fake_home, real_cargo_home.as_deref());
+        apply_isolated_install_env(
+            &mut pwsh_cmd,
+            &root,
+            &fake_home,
+            &runtime_dir,
+            real_cargo_home.as_deref(),
+            real_rustup_home.as_deref(),
+        );
         pwsh_cmd.args(["--root", pwsh_root.to_str().expect("UTF-8 pwsh prefix")]);
         let pwsh_out = pwsh_cmd.output().expect("run install-local.ps1 via pwsh");
         assert!(
@@ -688,12 +826,8 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
         verify_installed_prefix(&pwsh_root, &expected_version_line);
     }
 
-    // 4. Confirm zero mutations to fake_home and real CARGO_HOME/bin.
-    assert_eq!(
-        fs::read_dir(&fake_home).expect("read fake_home").count(),
-        0,
-        "isolated local install must never write into HOME/USERPROFILE"
-    );
+    // 4. Confirm zero install artifacts in fake_home and zero mutations to real CARGO_HOME.
+    assert_no_install_artifacts_in_home(&fake_home);
     for (bin_path, before) in &real_bin_snapshots {
         let after = snapshot_file(bin_path);
         assert_eq!(
