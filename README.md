@@ -48,6 +48,28 @@ gh attestation verify turtles-cli-x86_64-unknown-linux-gnu.tar.xz --repo Turbole
 gh attestation verify SHA256SUMS.txt --repo Turbolet85/turtles
 ```
 
+### Local Release Build & Install (From Source)
+
+Build and install both `turtles` and `cargo-turtles` in a single command from a local checkout using the locked, offline-by-default release installer (default features only, verifying dual-binary version parity post-install):
+
+```bash
+# Linux / macOS (defaults to ${CARGO_HOME:-$HOME/.cargo})
+./scripts/install-local.sh
+
+# Custom isolated prefix
+./scripts/install-local.sh --root /path/to/prefix
+```
+
+```powershell
+# Windows / PowerShell 7 (defaults to $env:CARGO_HOME or ~/.cargo)
+pwsh -NoProfile -File scripts/install-local.ps1
+
+# Custom isolated prefix
+pwsh -NoProfile -File scripts/install-local.ps1 --root C:\path\to\prefix
+```
+
+Both scripts build `--locked --offline` with default features only; pass `--allow-network` on a cold workstation if locked crates are not yet cached locally.
+
 ## Trust Boundaries & Security Model
 
 > **Security Warning:** `turtles` compiles and executes the target workspace's `build.rs` build scripts, procedural macros (`proc-macros`), and compiled test binaries **with the invoking user's OS privileges**. Although `turtles` never mutates `build.rs` or proc-macros and confines its own scratch, cache, output, and IPC I/O, **untrusted repositories MUST be run inside an external sandbox** (container, VM, or ephemeral unprivileged runner).

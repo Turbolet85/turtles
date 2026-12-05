@@ -1,7 +1,7 @@
 # Commands — turtles
 
 ## Workspace Commands
-- **Build:** `cargo build --workspace` (dist profile: `cargo build --profile dist --locked -p turtles-cli --bin turtles --bin cargo-turtles`; Linux glibc 2.17 cross-target: `cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.17 --target aarch64-unknown-linux-gnu.2.17 --locked`)
+- **Build:** `cargo build --workspace` (dist profile: `cargo build --profile dist --locked -p turtles-cli --bin turtles --bin cargo-turtles`; Linux glibc 2.17 cross-target: `cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.17 --target aarch64-unknown-linux-gnu.2.17 --locked`; local release install: `scripts/install-local.sh` / `scripts/install-local.ps1` with optional `--root`/`--prefix` and `--allow-network` for locked offline-by-default release installs of `turtles` and `cargo-turtles`)
 - **Test (all):** `cargo test --workspace` / `cargo nextest run --workspace`
 - **Runtime standalone:** `cargo test -p turtles-runtime` (and `RUSTFLAGS="--cfg loom" cargo test -p turtles-runtime --lib loom_reach_bitset`)
 - **Opt-in features:** `cargo test -p turtles-model --features schema`; `cargo test -p turtles-exec --features chaos-failpoints` (opt-in only, excluded from default/CLI/release builds)
