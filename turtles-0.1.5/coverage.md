@@ -1,11 +1,8 @@
 # Coverage — turtles-0.1.5
 
-verified 12/13 · deferred 0 · planned 1 · implemented 0 · unclaimed 1
+verified 13/13 · deferred 0 · planned 0 · implemented 0 · unclaimed 0
 
-## planned, unclaimed (1)
-- v1-13 · Minimalist attested GitHub Releases artifact workflow
-
-## verified (12)
+## verified (13)
 - v1-01 · Multi-crate package and file scope targeting · 2026-12-04-multi-crate-package-and-file-scope-targeting
 - v1-02 · Clean CLI validation error rendering · 2026-12-04-clean-cli-errors-and-baseline-failure-excerp
 - v1-03 · Actionable sanitized baseline failure diagnostics · 2026-12-04-clean-cli-errors-and-baseline-failure-excerp
@@ -18,3 +15,4 @@ verified 12/13 · deferred 0 · planned 1 · implemented 0 · unclaimed 1
 - v1-10 · Verdict cache and workspace discovery branch coverage margin · 2026-12-05-coverage-safety-margin-and-shared-test-fixtu
 - v1-11 · Shared integration-test fixture consolidation · 2026-12-05-coverage-safety-margin-and-shared-test-fixtu
 - v1-12 · Single-command local release build, install, and verification · 2026-12-05-single-command-local-release-build-and-insta
+- v1-13 · Minimalist attested GitHub Releases artifact workflow · 2026-12-05-minimalist-attested-github-releases-workflow

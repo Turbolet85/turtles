@@ -41,7 +41,8 @@ All GitHub Actions workflows (`.github/workflows/ci.yml`, `stand-parity.yml`, `r
 - Full 40-character commit SHA pins on every `uses:` Action reference and `persist-credentials: false` on every `actions/checkout`.
 - Zero static `CARGO_REGISTRY_TOKEN` secrets and zero `pull_request` triggers on release workflows.
 - Hermetic release builds (no build cache restoration in `release-plz.yml` or `release.yml`) and pre-publish security gates (`cargo fmt`, `cargo clippy`, `cargo deny`, `cargo audit`, `cargo shear`, `gitleaks`, `zizmor --pedantic`, offline `cargo package`, `cargo dist plan`, and canonical `cargo-binstall` URL checks).
-- Strict `environment: release` reviewer protection on all jobs requesting `id-token: write` or `attestations: write`.
+- Strict `environment: release` reviewer protection on all jobs requesting `id-token: write` or `attestations: write`, preceded in `release.yml` by a dedicated read-only `verify-checksums` (`permissions: { contents: read }`) stage that validates all four cross-OS archives, dual-binary layouts, and `SHA256SUMS.txt` before entering `environment: release`.
+- Unconditional (`if: always()`) 30-day sanitized failure diagnostic uploads and `if: failure()` step summaries across all four jobs of `release.yml` (with zero ambient env dumps and explicit `actions/download-artifact` payload filters so diagnostic artifacts never enter release asset staging).
 - Workspace Cargo publication cooldown (`global-min-publish-age = "7 days"` in `.cargo/config.toml`).
 
 ### OIDC Trusted Publishing & One-Time v0.1.0 Bootstrap (RFC 3691)
@@ -57,7 +58,13 @@ Because crates.io Trusted Publishing (RFC 3691) requires each crate to exist on 
 
 ### Zero-PAT Tag Release Dispatch
 
-Because GitHub Actions suppresses `push: tags:` workflow triggers for tags pushed with `GITHUB_TOKEN`, maintainers trigger `.github/workflows/release.yml` via `workflow_dispatch` with the SemVer `tag` input (for example `v0.1.0`) — or push an annotated tag directly — without creating or storing any Personal Access Token (PAT).
+Because GitHub Actions suppresses `push: tags:` workflow triggers for tags pushed with `GITHUB_TOKEN`, maintainers trigger `.github/workflows/release.yml` via `workflow_dispatch` with the SemVer `tag` input (for example `v0.1.5`) — or push an annotated SemVer tag directly — without creating or storing any Personal Access Token (PAT) and **without requiring crates.io OIDC bootstrap first**.
+
+`.github/workflows/release.yml` supports three explicit `workflow_dispatch` modes validated fail-closed via `env:`:
+
+- **Dry-run verification** (`dry_run: true` or empty `tag`): runs `pre-publish-gate`, cross-OS `build-archives` (with native dual-binary `--version` smoke parity), and read-only `verify-checksums` (`SHA256SUMS.txt` + `release-checksums.json`) without entering `environment: release` or requesting write/OIDC/attestation permissions.
+- **Draft release** (`tag: vX.Y.Z`, `draft: true`, `dry_run: false`): attests release artifacts under `environment: release` and creates a GitHub Release with `--draft`.
+- **Published release** (SemVer tag push or `tag: vX.Y.Z`, `dry_run: false`, `draft: false`): attests release artifacts under `environment: release` and publishes the GitHub Release directly.
 
 ### Verifying Prebuilt Release Artifacts
 

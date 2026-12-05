@@ -37,7 +37,9 @@ cargo binstall turtles-cli
 
 ### Direct GitHub Releases Archives & Verification
 
-Prebuilt archives are published for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` (`.tar.xz`), and `x86_64-pc-windows-msvc` (`.zip`) alongside `SHA256SUMS.txt` and GitHub Artifact Attestations:
+`.github/workflows/release.yml` runs standalone via SemVer tag push (`vX.Y.Z`) or manual `workflow_dispatch` — supporting `dry_run` archive/checksum verification (or empty `tag`), `draft` releases (`draft: true`), and published releases — **without requiring crates.io OIDC bootstrap first**.
+
+Each cross-OS release archive (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` as `.tar.xz`, and `x86_64-pc-windows-msvc` as `.zip`) ships both `turtles` and `cargo-turtles` alongside `SHA256SUMS.txt`, `release-checksums.json`, and GitHub Artifact Attestations:
 
 ```bash
 # Verify SHA-256 checksum

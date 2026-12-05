@@ -7,10 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing SemVer release tag (e.g. v0.1.0) to build and attest"
+        description: "Existing SemVer release tag (e.g. v0.1.5) to build, attest, and publish; leave empty for dry-run verification"
         required: false
         default: ""
         type: string
+      dry_run:
+        description: "Run pre-publish gates, cross-OS archive builds, and SHA256SUMS.txt verification without attesting or publishing"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create the GitHub Release as a draft (--draft) when publishing via workflow_dispatch"
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -30,18 +40,52 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Validate dispatch tag format
+      - name: Validate trigger and dispatch inputs
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          if [ -n "${DISPATCH_TAG}" ]; then
-            if [[ ! "${DISPATCH_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "invalid release tag format: ${DISPATCH_TAG}" >&2
+          # BEGIN_VALIDATE_DISPATCH
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "invalid pushed release tag format: ${GITHUB_REF_NAME}" >&2
               exit 1
             fi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            case "${DRY_RUN}" in
+              ""|true|false) ;;
+              *)
+                echo "invalid dry_run boolean input: ${DRY_RUN}" >&2
+                exit 1
+                ;;
+            esac
+            case "${DRAFT}" in
+              ""|true|false) ;;
+              *)
+                echo "invalid draft boolean input: ${DRAFT}" >&2
+                exit 1
+                ;;
+            esac
+            if [ -n "${DISPATCH_TAG}" ]; then
+              if [[ ! "${DISPATCH_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "invalid release tag format: ${DISPATCH_TAG}" >&2
+                exit 1
+              fi
+            fi
+            if [ "${DRAFT}" = "true" ] && { [ "${DRY_RUN}" = "true" ] || [ -z "${DISPATCH_TAG}" ]; }; then
+              echo "draft=true requires a SemVer tag and dry_run=false" >&2
+              exit 1
+            fi
+          else
+            echo "unsupported workflow trigger event: ${EVENT_NAME}" >&2
+            exit 1
           fi
+          # END_VALIDATE_DISPATCH
 
       - name: Checkout target release ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +139,7 @@ jobs:
           cargo package --workspace --exclude turtles-runtime --locked --offline
 
           TREE_OUT="$(cargo tree -p turtles-cli -e normal --locked)"
-          if grep -qE '(^|[[:space:]])(faultkit|loom)[[:space:]]' <<< "${TREE_OUT}"; then
+          if grep -qE '(^|[[:space:]])(faultkit|loom|generator|serial_test|proptest|mockall|hdrhistogram)[[:space:]]' <<< "${TREE_OUT}"; then
             echo "release dependency graph contains forbidden test/chaos crate" >&2
             exit 1
           fi
@@ -120,6 +164,35 @@ jobs:
           path: dist-plan/dist-manifest.json
           retention-days: 14
 
+      - name: Write sanitized failure summary
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Pre-Publish Gate Failed"
+            if [ -f target/agent-harness/status.json ]; then
+              echo '```json'
+              head -c 4096 target/agent-harness/status.json
+              echo ""
+              echo '```'
+            else
+              echo "Pre-publish security, packaging, or dist-plan verification failed before status.json was written."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload pre-publish diagnostics unconditionally
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-pre-publish-gate
+          path: |
+            target/agent-harness/
+            target/turtles/
+            target/gitleaks.json
+          retention-days: 30
+          if-no-files-found: ignore
+
   build-archives:
     name: Build Release Archive (${{ matrix.target }})
     needs: [pre-publish-gate]
@@ -135,18 +208,22 @@ jobs:
             os: ubuntu-24.04
             archive_ext: tar.xz
             use_zigbuild: "true"
+            native_smoke: "true"
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04
             archive_ext: tar.xz
             use_zigbuild: "true"
+            native_smoke: "false"
           - target: aarch64-apple-darwin
             os: macos-15
             archive_ext: tar.xz
             use_zigbuild: "false"
+            native_smoke: "true"
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             archive_ext: zip
             use_zigbuild: "false"
+            native_smoke: "true"
     steps:
       - name: Checkout target release ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -166,12 +243,13 @@ jobs:
         with:
           tool: cargo-zigbuild@0.24.1
 
-      - name: Build and package Unix archive
+      - name: Build, smoke-verify, and package Unix archive
         if: runner.os != 'Windows'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
         run: |
           set -euo pipefail
           if [ "${USE_ZIGBUILD}" = "true" ]; then
@@ -190,13 +268,48 @@ jobs:
           STAGE_NAME="turtles-cli-${TARGET}"
           STAGE_DIR="${RUNNER_TEMP}/stage/${STAGE_NAME}"
           OUT_DIR="dist-artifacts"
+          DIAG_DIR="target/release-diagnostics"
           rm -rf "${STAGE_DIR}" "${OUT_DIR}"
-          mkdir -p "${STAGE_DIR}" "${OUT_DIR}"
+          mkdir -p "${STAGE_DIR}" "${OUT_DIR}" "${DIAG_DIR}"
 
           cp "target/${TARGET}/dist/turtles" "${STAGE_DIR}/turtles"
           cp "target/${TARGET}/dist/cargo-turtles" "${STAGE_DIR}/cargo-turtles"
           cp LICENSE-APACHE LICENSE-MIT README.md SECURITY.md "${STAGE_DIR}/"
           chmod 0755 "${STAGE_DIR}/turtles" "${STAGE_DIR}/cargo-turtles"
+
+          if [ ! -s "${STAGE_DIR}/turtles" ] || [ ! -s "${STAGE_DIR}/cargo-turtles" ]; then
+            echo "missing or empty staged release binary for ${TARGET}" >&2
+            exit 1
+          fi
+
+          VERSION_OUT="cross-compiled-skipped"
+          if [ "${NATIVE_SMOKE}" = "true" ]; then
+            SMOKE_DIR="${RUNNER_TEMP}/native-smoke-${TARGET}"
+            rm -rf "${SMOKE_DIR}"
+            mkdir -p "${SMOKE_DIR}"
+            (
+              unset RUST_LOG TURTLES_MUTANT_ID TURTLES_REACH_OUT
+              for otel_var in $(compgen -e OTEL_ || true); do
+                unset "${otel_var}"
+              done
+              "${STAGE_DIR}/turtles" --version >"${SMOKE_DIR}/turtles.out" 2>"${SMOKE_DIR}/turtles.err"
+              "${STAGE_DIR}/cargo-turtles" turtles --version >"${SMOKE_DIR}/cargo-turtles.out" 2>"${SMOKE_DIR}/cargo-turtles.err"
+            )
+            if [ -s "${SMOKE_DIR}/turtles.err" ] || [ -s "${SMOKE_DIR}/cargo-turtles.err" ]; then
+              echo "native --version smoke emitted unexpected stderr for ${TARGET}" >&2
+              exit 1
+            fi
+            VERSION_OUT="$(cat "${SMOKE_DIR}/turtles.out")"
+            CARGO_VERSION_OUT="$(cat "${SMOKE_DIR}/cargo-turtles.out")"
+            if [[ ! "${VERSION_OUT}" =~ ^turtles\ [0-9]+\.[0-9]+\.[0-9]+ ]]; then
+              echo "unexpected turtles --version output for ${TARGET}: ${VERSION_OUT}" >&2
+              exit 1
+            fi
+            if [ "${VERSION_OUT}" != "${CARGO_VERSION_OUT}" ]; then
+              echo "dual-binary --version mismatch for ${TARGET}: '${VERSION_OUT}' != '${CARGO_VERSION_OUT}'" >&2
+              exit 1
+            fi
+          fi
 
           ARCHIVE_NAME="${STAGE_NAME}.tar.xz"
           tar -cJf "${OUT_DIR}/${ARCHIVE_NAME}" -C "${RUNNER_TEMP}/stage" "${STAGE_NAME}"
@@ -208,12 +321,27 @@ jobs:
               shasum -a 256 "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256"
             fi
           )
+          ARCHIVE_SHA256="$(awk '{print $1}' "${OUT_DIR}/${ARCHIVE_NAME}.sha256")"
+          python3 - "${DIAG_DIR}/build-${TARGET}.json" "${TARGET}" "${ARCHIVE_NAME}" "${ARCHIVE_SHA256}" "${NATIVE_SMOKE}" "${VERSION_OUT}" <<'PY'
+          import json, pathlib, sys
+          out_path, target, archive, sha256, native_smoke, version_out = sys.argv[1:7]
+          payload = {
+              "target": target,
+              "archive": archive,
+              "sha256": sha256,
+              "native_smoke": native_smoke == "true",
+              "version_output": version_out,
+              "status": "ok",
+          }
+          pathlib.Path(out_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
 
-      - name: Build and package Windows archive
+      - name: Build, smoke-verify, and package Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TARGET: ${{ matrix.target }}
+          NATIVE_SMOKE: ${{ matrix.native_smoke }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --profile dist --locked -p turtles-cli --bin turtles --bin cargo-turtles --target $env:TARGET
@@ -223,15 +351,61 @@ jobs:
           $stageRoot = Join-Path $env:RUNNER_TEMP "stage"
           $stageDir = Join-Path $stageRoot $stageName
           $outDir = "dist-artifacts"
+          $diagDir = "target/release-diagnostics"
           if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
           if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $diagDir | Out-Null
 
           Copy-Item "target\$($env:TARGET)\dist\turtles.exe" (Join-Path $stageDir "turtles.exe")
           Copy-Item "target\$($env:TARGET)\dist\cargo-turtles.exe" (Join-Path $stageDir "cargo-turtles.exe")
           foreach ($doc in @("LICENSE-APACHE", "LICENSE-MIT", "README.md", "SECURITY.md")) {
             Copy-Item $doc (Join-Path $stageDir $doc)
+          }
+
+          foreach ($bin in @("turtles.exe", "cargo-turtles.exe")) {
+            $binPath = Join-Path $stageDir $bin
+            if (-not (Test-Path $binPath) -or (Get-Item $binPath).Length -le 0) {
+              throw "missing or empty staged release binary: $bin"
+            }
+          }
+
+          $versionOut = "cross-compiled-skipped"
+          if ($env:NATIVE_SMOKE -eq "true") {
+            function Invoke-CleanVersion([string]$exe, [string[]]$arguments) {
+              $psi = [System.Diagnostics.ProcessStartInfo]::new()
+              $psi.FileName = $exe
+              foreach ($arg in $arguments) { [void]$psi.ArgumentList.Add($arg) }
+              $psi.UseShellExecute = $false
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              foreach ($key in @("RUST_LOG", "TURTLES_MUTANT_ID", "TURTLES_REACH_OUT")) {
+                [void]$psi.Environment.Remove($key)
+              }
+              foreach ($key in @($psi.Environment.Keys | Where-Object { $_ -like "OTEL_*" })) {
+                [void]$psi.Environment.Remove($key)
+              }
+              $proc = [System.Diagnostics.Process]::Start($psi)
+              $stdout = $proc.StandardOutput.ReadToEnd()
+              $stderr = $proc.StandardError.ReadToEnd()
+              $proc.WaitForExit()
+              if ($proc.ExitCode -ne 0) {
+                throw "$exe exited with $($proc.ExitCode)"
+              }
+              if ($stderr.Length -ne 0) {
+                throw "$exe emitted unexpected stderr"
+              }
+              return $stdout.Trim()
+            }
+            $versionOut = Invoke-CleanVersion (Join-Path $stageDir "turtles.exe") @("--version")
+            $cargoVersionOut = Invoke-CleanVersion (Join-Path $stageDir "cargo-turtles.exe") @("turtles", "--version")
+            if ($versionOut -notmatch '^turtles [0-9]+\.[0-9]+\.[0-9]+') {
+              throw "unexpected turtles.exe --version output: $versionOut"
+            }
+            if ($versionOut -ne $cargoVersionOut) {
+              throw "dual-binary --version mismatch: '$versionOut' != '$cargoVersionOut'"
+            }
           }
 
           $archiveName = "$stageName.zip"
@@ -240,6 +414,16 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
           Set-Content -NoNewline -Encoding ascii -Path (Join-Path $outDir "$archiveName.sha256") -Value "$hash  $archiveName`n"
 
+          $summary = [ordered]@{
+            archive = $archiveName
+            native_smoke = ($env:NATIVE_SMOKE -eq "true")
+            sha256 = $hash
+            status = "ok"
+            target = $env:TARGET
+            version_output = $versionOut
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Encoding utf8 -Path (Join-Path $diagDir "build-$($env:TARGET).json") -Value $summary
+
       - name: Upload built archive and checksum
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -247,10 +431,224 @@ jobs:
           path: dist-artifacts/
           retention-days: 14
 
+      - name: Write sanitized Unix build failure summary
+        if: failure() && runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Build Release Archive Failed (${TARGET})"
+            echo "Release archive compilation, dual-binary smoke verification, or packaging failed for target \`${TARGET}\`."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Write sanitized Windows build failure summary
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @(
+            "### Build Release Archive Failed ($($env:TARGET))"
+            "Release archive compilation, dual-binary smoke verification, or packaging failed for target ``$($env:TARGET)``."
+          ) | Add-Content -Encoding utf8 -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload build diagnostics unconditionally
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-build-${{ matrix.target }}
+          path: target/release-diagnostics/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  verify-checksums:
+    name: Verify Cross-OS Archives & SHA256SUMS Dry-Run
+    needs: [pre-publish-gate, build-archives]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download built archives
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: archive-*
+          path: release-stage
+          merge-multiple: true
+
+      - name: Download planned dist manifest
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dist-manifest
+          path: release-stage
+
+      - name: Verify cross-OS archives, dual-binary layout, and assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/release-diagnostics
+          test -s release-stage/dist-manifest.json
+          (
+            cd release-stage
+            for archive in \
+              turtles-cli-aarch64-apple-darwin.tar.xz \
+              turtles-cli-aarch64-unknown-linux-gnu.tar.xz \
+              turtles-cli-x86_64-unknown-linux-gnu.tar.xz \
+              turtles-cli-x86_64-pc-windows-msvc.zip; do
+              test -s "${archive}"
+              test -s "${archive}.sha256"
+              sha256sum -c "${archive}.sha256"
+            done
+          )
+          python3 - release-stage target/release-diagnostics/checksum-summary.json <<'PY'
+          # BEGIN_VERIFY_ARCHIVES
+          import hashlib
+          import json
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          EXPECTED_TARGETS = [
+              ("aarch64-apple-darwin", "tar.xz", ""),
+              ("aarch64-unknown-linux-gnu", "tar.xz", ""),
+              ("x86_64-unknown-linux-gnu", "tar.xz", ""),
+              ("x86_64-pc-windows-msvc", "zip", ".exe"),
+          ]
+          REQUIRED_DOCS = ("LICENSE-APACHE", "LICENSE-MIT", "README.md", "SECURITY.md")
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          stage_dir = pathlib.Path(sys.argv[1])
+          summary_path = pathlib.Path(sys.argv[2])
+
+          checksum_lines = []
+          entries = {}
+          for target, ext, bin_ext in EXPECTED_TARGETS:
+              prefix = f"turtles-cli-{target}"
+              archive_name = f"{prefix}.{ext}"
+              archive_path = stage_dir / archive_name
+              sidecar_path = stage_dir / f"{archive_name}.sha256"
+              if not archive_path.is_file() or archive_path.stat().st_size == 0:
+                  raise SystemExit(f"missing or empty archive: {archive_name}")
+              if not sidecar_path.is_file() or sidecar_path.stat().st_size == 0:
+                  raise SystemExit(f"missing or empty sha256 sidecar: {archive_name}.sha256")
+
+              sidecar_line = sidecar_path.read_text(encoding="utf-8").strip()
+              parts = sidecar_line.split("  ", 1)
+              if len(parts) != 2 or parts[1] != archive_name:
+                  raise SystemExit(f"malformed sha256 sidecar for {archive_name}: {sidecar_line!r}")
+              actual_digest = sha256_file(archive_path)
+              if parts[0].lower() != actual_digest:
+                  raise SystemExit(
+                      f"sha256 mismatch for {archive_name}: sidecar={parts[0]} actual={actual_digest}"
+                  )
+
+              expected_members = {
+                  f"{prefix}/turtles{bin_ext}",
+                  f"{prefix}/cargo-turtles{bin_ext}",
+                  *(f"{prefix}/{doc}" for doc in REQUIRED_DOCS),
+              }
+              present_files = {}
+              if ext == "tar.xz":
+                  with tarfile.open(archive_path, "r:xz") as tf:
+                      for member in tf.getmembers():
+                          if member.isfile():
+                              norm = member.name.lstrip("./").replace("\\", "/")
+                              present_files[norm] = member.size
+              else:
+                  with zipfile.ZipFile(archive_path, "r") as zf:
+                      for info in zf.infolist():
+                          if not info.is_dir():
+                              norm = info.filename.lstrip("./").replace("\\", "/")
+                              present_files[norm] = info.file_size
+
+              for req in sorted(expected_members):
+                  if req not in present_files:
+                      raise SystemExit(f"{archive_name} missing required member {req}")
+                  if present_files[req] <= 0:
+                      raise SystemExit(f"{archive_name} has empty required member {req}")
+
+              checksum_lines.append(f"{actual_digest}  {archive_name}")
+              entries[archive_name] = actual_digest
+
+          sums_path = stage_dir / "SHA256SUMS.txt"
+          sums_path.write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              digest, name = line.split("  ", 1)
+              recheck = sha256_file(stage_dir / name)
+              if digest != recheck:
+                  raise SystemExit(f"SHA256SUMS.txt self-check failed for {name}")
+
+          (stage_dir / "release-checksums.json").write_text(
+              json.dumps({"algorithm": "sha256", "artifacts": entries}, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          summary_path.parent.mkdir(parents=True, exist_ok=True)
+          summary_path.write_text(
+              json.dumps(
+                  {
+                      "artifact_count": len(entries),
+                      "artifacts": entries,
+                      "status": "ok",
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          # END_VERIFY_ARCHIVES
+          PY
+          (
+            cd release-stage
+            LC_ALL=C sha256sum turtles-cli-*.tar.xz turtles-cli-*.zip > SHA256SUMS.expected
+            diff -u SHA256SUMS.expected SHA256SUMS.txt
+            rm -f SHA256SUMS.expected
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload verified release checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-checksums
+          path: |
+            release-stage/SHA256SUMS.txt
+            release-stage/release-checksums.json
+          retention-days: 14
+
+      - name: Write sanitized failure summary
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Cross-OS Archive & Checksum Verification Failed"
+            echo "One or more target archives, dual-binary layouts, or SHA256SUMS.txt digests failed verification."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload checksum verification diagnostics unconditionally
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-verify-checksums
+          path: target/release-diagnostics/
+          retention-days: 30
+          if-no-files-found: ignore
+
   publish-release:
     name: Attest Artifacts & Publish GitHub Release
-    needs: [pre-publish-gate, build-archives]
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    needs: [pre-publish-gate, build-archives, verify-checksums]
+    if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) && inputs.dry_run != true
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -259,32 +657,37 @@ jobs:
       id-token: write # mint OIDC token for GitHub Artifact Attestations
       attestations: write # publish build provenance attestations
     steps:
-      - name: Download built archives and planned dist manifest
+      - name: Download built archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: archive-*
           path: release-stage
           merge-multiple: true
 
-      - name: Verify per-archive SHA-256 digests and assemble SHA256SUMS.txt and release-checksums.json
+      - name: Download planned dist manifest
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dist-manifest
+          path: release-stage
+
+      - name: Download verified release checksums
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-checksums
+          path: release-stage
+
+      - name: Re-verify SHA256SUMS.txt and per-archive digests before attestation
         shell: bash
         run: |
           set -euo pipefail
           cd release-stage
-          for sumfile in *.sha256; do
+          test -s SHA256SUMS.txt
+          test -s release-checksums.json
+          test -s dist-manifest.json
+          for sumfile in turtles-cli-*.sha256; do
             sha256sum -c "${sumfile}"
           done
-          LC_ALL=C sha256sum turtles-cli-*.tar.xz turtles-cli-*.zip > SHA256SUMS.txt
-          python3 -c '
-          import json, pathlib
-          entries = {}
-          for line in pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
-              digest, name = line.split("  ", 1)
-              entries[name] = digest
-          pathlib.Path("release-checksums.json").write_text(
-              json.dumps({"algorithm": "sha256", "artifacts": entries}, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-          '
+          sha256sum -c SHA256SUMS.txt
 
       - name: Generate GitHub Artifact Attestations
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
@@ -301,6 +704,7 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
@@ -312,6 +716,12 @@ jobs:
             echo "invalid release tag: ${RELEASE_TAG}" >&2
             exit 1
           fi
+          RELEASE_FLAGS=(--title "turtles ${RELEASE_TAG}" --generate-notes)
+          IS_DRAFT="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRAFT}" = "true" ]; then
+            RELEASE_FLAGS+=(--draft)
+            IS_DRAFT="true"
+          fi
           gh release create "${RELEASE_TAG}" \
             release-stage/turtles-cli-*.tar.xz \
             release-stage/turtles-cli-*.zip \
@@ -319,5 +729,32 @@ jobs:
             release-stage/SHA256SUMS.txt \
             release-stage/release-checksums.json \
             release-stage/dist-manifest.json \
-            --title "turtles ${RELEASE_TAG}" \
-            --generate-notes
+            "${RELEASE_FLAGS[@]}"
+          mkdir -p target/release-diagnostics
+          python3 - target/release-diagnostics/publish-summary.json "${RELEASE_TAG}" "${IS_DRAFT}" <<'PY'
+          import json, pathlib, sys
+          out_path, tag, is_draft = sys.argv[1:4]
+          pathlib.Path(out_path).write_text(
+              json.dumps({"draft": is_draft == "true", "status": "published", "tag": tag}, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Write sanitized failure summary
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Attestation or GitHub Release Publish Failed"
+            echo "Pre-attestation verification, artifact attestation, or GitHub Release creation failed."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload publish diagnostics unconditionally
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-diagnostics-publish-release
+          path: target/release-diagnostics/
+          retention-days: 30
+          if-no-files-found: ignore

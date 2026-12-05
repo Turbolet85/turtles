@@ -345,9 +345,14 @@ fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_she
     let rel_jobs = extract_jobs(rel_raw);
     assert_eq!(
         rel_jobs.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        ["pre-publish-gate", "build-archives", "publish-release"]
-            .into_iter()
-            .collect()
+        [
+            "pre-publish-gate",
+            "build-archives",
+            "verify-checksums",
+            "publish-release",
+        ]
+        .into_iter()
+        .collect()
     );
     let build = &rel_jobs["build-archives"];
     assert!(build.contains("needs: [pre-publish-gate]"));
@@ -364,12 +369,36 @@ fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_she
         );
     }
 
+    let verify = &rel_jobs["verify-checksums"];
+    assert!(verify.contains("needs: [pre-publish-gate, build-archives]"));
+    assert!(verify.contains("contents: read"));
+    assert!(!verify.contains("contents: write"));
+    assert!(!verify.contains("id-token: write"));
+    assert!(!verify.contains("attestations: write"));
+    assert!(!verify.contains("environment: release"));
+    assert!(verify.contains("SHA256SUMS.txt"));
+    assert!(verify.contains("release-checksums.json"));
+
     let publish = &rel_jobs["publish-release"];
-    assert!(publish.contains("needs: [pre-publish-gate, build-archives]"));
+    assert!(publish.contains("needs: [pre-publish-gate, build-archives, verify-checksums]"));
     assert!(publish.contains("environment: release"));
     assert!(publish.contains("contents: write"));
     assert!(publish.contains("id-token: write"));
     assert!(publish.contains("attestations: write"));
+    for line in publish.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains(": write") {
+            let Some((_, comment)) = trimmed.split_once('#') else {
+                panic!(
+                    "release.yml publish-release write permission missing inline comment: {trimmed}"
+                );
+            };
+            assert!(
+                !comment.trim().is_empty(),
+                "release.yml publish-release write permission has empty inline comment: {trimmed}"
+            );
+        }
+    }
     assert!(publish.contains("actions/attest-build-provenance@"));
     assert!(publish.contains("SHA256SUMS.txt"));
     assert!(publish.contains("release-checksums.json"));
@@ -995,4 +1024,638 @@ mod tests {
         "poisoned side binaries must never be invoked during turtles run; marker contents: {:?}",
         fs::read_to_string(&marker_path).ok()
     );
+}
+
+fn extract_marked_block(raw: &str, begin_marker: &str, end_marker: &str) -> String {
+    let mut lines = Vec::new();
+    let mut capturing = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == begin_marker {
+            capturing = true;
+            continue;
+        }
+        if trimmed == end_marker {
+            break;
+        }
+        if capturing {
+            lines.push(line);
+        }
+    }
+    assert!(
+        !lines.is_empty(),
+        "failed to extract marked block {begin_marker}..{end_marker}"
+    );
+    let min_indent = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| leading_spaces(line))
+        .min()
+        .unwrap_or(0);
+    lines
+        .into_iter()
+        .map(|line| {
+            if line.len() >= min_indent {
+                &line[min_indent..]
+            } else {
+                ""
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn find_python3() -> (String, Vec<String>) {
+    let candidates: &[(&str, &[&str])] = &[("python3", &[]), ("python", &[]), ("py", &["-3"])];
+    for &(prog, prefix) in candidates {
+        let mut cmd = Command::new(prog);
+        cmd.args(prefix).args([
+            "-c",
+            "import hashlib, json, lzma, sys, tarfile, zipfile; assert sys.version_info >= (3, 10); print('ok')",
+        ]);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+        {
+            return (
+                prog.to_owned(),
+                prefix.iter().map(|s| (*s).to_owned()).collect(),
+            );
+        }
+    }
+    panic!(
+        "python3 (>= 3.10 with lzma/tarfile/zipfile/hashlib) is required for release dry-run verification test"
+    );
+}
+
+fn is_valid_semver_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn validate_dispatch_inputs_model(
+    event_name: &str,
+    github_ref_name: &str,
+    dispatch_tag: &str,
+    dry_run: &str,
+    draft: &str,
+) -> bool {
+    match event_name {
+        "push" => is_valid_semver_tag(github_ref_name),
+        "workflow_dispatch" => {
+            if !matches!(dry_run, "" | "true" | "false") {
+                return false;
+            }
+            if !matches!(draft, "" | "true" | "false") {
+                return false;
+            }
+            if !dispatch_tag.is_empty() && !is_valid_semver_tag(dispatch_tag) {
+                return false;
+            }
+            if draft == "true" && (dry_run == "true" || dispatch_tag.is_empty()) {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn minimalist_release_workflow_enforces_dispatch_dry_run_attestation_scoping_and_diagnostics() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml");
+    let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
+    let security = fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md");
+
+    // Top-level least-privilege, concurrency, and trigger contracts.
+    assert!(raw.lines().any(|line| line == "permissions: {}"));
+    assert!(raw.contains("cancel-in-progress: false"));
+    assert!(raw.contains("\"v[0-9]+.[0-9]+.[0-9]+\""));
+    assert!(raw.contains("workflow_dispatch:"));
+    for input_decl in [
+        "tag:",
+        "type: string",
+        "dry_run:",
+        "draft:",
+        "type: boolean",
+    ] {
+        assert!(
+            raw.contains(input_decl),
+            "release.yml missing workflow_dispatch input declaration {input_decl}"
+        );
+    }
+
+    // Forbidden patterns (crates.io OIDC independence, hermetic build, no static secrets/PATs).
+    for forbidden in [
+        "Swatinem/rust-cache",
+        "actions/cache",
+        "CARGO_REGISTRY_TOKEN",
+        "GH_PAT",
+        "PERSONAL_ACCESS_TOKEN",
+        "chaos-failpoints",
+        "cargo publish",
+        "release-plz",
+        "archive: false",
+        "pull_request",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "release.yml must not contain forbidden pattern {forbidden:?}"
+        );
+    }
+
+    // Zero unsafe template interpolation or ambient env dumps in any run: block.
+    for (start_line, run_body) in extract_run_blocks(&raw) {
+        for forbidden_expr in [
+            "${{ inputs.",
+            "${{ github.event.",
+            "${{ github.ref_name",
+            "${{ matrix.",
+        ] {
+            assert!(
+                !run_body.contains(forbidden_expr),
+                "release.yml run block at line {start_line} must not interpolate {forbidden_expr}"
+            );
+        }
+        for line in run_body.lines() {
+            let trimmed = line.trim();
+            assert!(
+                !trimmed.contains("printenv")
+                    && !trimmed.contains("export -p")
+                    && !trimmed.contains("Get-ChildItem Env:")
+                    && trimmed != "env"
+                    && trimmed != "set",
+                "release.yml run block at line {start_line} must not dump ambient env: {trimmed}"
+            );
+        }
+    }
+
+    // Every uses: pinned to exact 40-char lowercase hex SHA, every checkout disables credential persistence,
+    // and every actions/download-artifact explicitly filters payload artifacts (never downloading diagnostics).
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut download_count = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("uses:") {
+            let action_ref = rest.split('#').next().unwrap_or("").trim();
+            let (action, sha) = action_ref
+                .rsplit_once('@')
+                .unwrap_or_else(|| panic!("release.yml uses missing @sha: {action_ref}"));
+            assert!(
+                is_40_char_lower_hex(sha),
+                "release.yml uses must pin 40-char SHA: {action_ref}"
+            );
+            if action == "actions/checkout" {
+                let window = &lines[idx..lines.len().min(idx + 7)];
+                assert!(
+                    window
+                        .iter()
+                        .any(|l| l.trim() == "persist-credentials: false"),
+                    "release.yml checkout at line {} missing persist-credentials: false",
+                    idx + 1
+                );
+            }
+            if action == "actions/download-artifact" {
+                download_count += 1;
+                let window = &lines[idx..lines.len().min(idx + 8)];
+                let has_explicit_filter = window.iter().any(|l| {
+                    let t = l.trim();
+                    t == "pattern: archive-*"
+                        || t == "name: dist-manifest"
+                        || t == "name: release-checksums"
+                });
+                assert!(
+                    has_explicit_filter,
+                    "release.yml actions/download-artifact at line {} must explicitly filter release payloads",
+                    idx + 1
+                );
+            }
+        }
+    }
+    assert_eq!(
+        download_count, 5,
+        "expected 5 filtered actions/download-artifact steps across verify-checksums (2) and publish-release (3)"
+    );
+
+    let jobs = extract_jobs(&raw);
+    assert_eq!(
+        jobs.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        [
+            "pre-publish-gate",
+            "build-archives",
+            "verify-checksums",
+            "publish-release",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // Every job must upload diagnostics unconditionally (if: always(), 30-day retention, SHA-pinned)
+    // and write a sanitized failure summary (if: failure() -> GITHUB_STEP_SUMMARY).
+    for (job_name, body) in &jobs {
+        assert!(
+            body.contains("if: always()")
+                && body
+                    .contains("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9")
+                && body.contains("name: release-diagnostics-")
+                && body.contains("retention-days: 30")
+                && body.contains("if-no-files-found: ignore"),
+            "release.yml job {job_name} missing unconditional SHA-pinned 30-day diagnostic upload"
+        );
+        assert!(
+            body.contains("if: failure()") && body.contains("GITHUB_STEP_SUMMARY"),
+            "release.yml job {job_name} missing sanitized if: failure() GITHUB_STEP_SUMMARY step"
+        );
+    }
+
+    // pre-publish-gate contracts.
+    let gate = &jobs["pre-publish-gate"];
+    for env_binding in [
+        "EVENT_NAME: ${{ github.event_name }}",
+        "GITHUB_REF_NAME: ${{ github.ref_name }}",
+        "DISPATCH_TAG: ${{ inputs.tag }}",
+        "DRY_RUN: ${{ inputs.dry_run }}",
+        "DRAFT: ${{ inputs.draft }}",
+    ] {
+        assert!(
+            gate.contains(env_binding),
+            "pre-publish-gate missing env-bound input validation {env_binding}"
+        );
+    }
+    for forbidden_dep in [
+        "faultkit",
+        "loom",
+        "generator",
+        "serial_test",
+        "proptest",
+        "mockall",
+        "hdrhistogram",
+    ] {
+        assert!(
+            gate.contains(forbidden_dep),
+            "pre-publish-gate normal dependency check missing forbidden crate {forbidden_dep}"
+        );
+    }
+
+    // build-archives contracts.
+    let build = &jobs["build-archives"];
+    assert!(build.contains("--bin turtles --bin cargo-turtles"));
+    assert!(build.contains("native_smoke: \"true\""));
+    assert!(build.contains("native_smoke: \"false\""));
+    assert!(build.contains("NATIVE_SMOKE: ${{ matrix.native_smoke }}"));
+    assert!(build.contains("--version"));
+    assert!(build.contains("TURTLES_MUTANT_ID"));
+    assert!(build.contains("TURTLES_REACH_OUT"));
+
+    // verify-checksums contracts.
+    let verify = &jobs["verify-checksums"];
+    for required in [
+        "needs: [pre-publish-gate, build-archives]",
+        "contents: read",
+        "tarfile",
+        "zipfile",
+        "SHA256SUMS.txt",
+        "release-checksums.json",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+        "README.md",
+        "SECURITY.md",
+        "cargo-turtles",
+        "name: release-checksums",
+    ] {
+        assert!(
+            verify.contains(required),
+            "verify-checksums missing required token {required}"
+        );
+    }
+    assert!(!verify.contains(": write"));
+    assert!(!verify.contains("environment: release"));
+
+    // publish-release contracts.
+    let publish = &jobs["publish-release"];
+    for required in [
+        "needs: [pre-publish-gate, build-archives, verify-checksums]",
+        "inputs.dry_run != true",
+        "environment: release",
+        "contents: write #",
+        "id-token: write #",
+        "attestations: write #",
+        "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8",
+        "DRAFT: ${{ inputs.draft }}",
+        "--draft",
+        "gh release create",
+    ] {
+        assert!(
+            publish.contains(required),
+            "publish-release missing required token {required}"
+        );
+    }
+
+    // Documentation parity in README.md and SECURITY.md.
+    for required in [
+        ".github/workflows/release.yml",
+        "workflow_dispatch",
+        "dry_run",
+        "draft",
+        "without requiring crates.io OIDC bootstrap first",
+        "cargo-turtles",
+        "SHA256SUMS.txt",
+        "release-checksums.json",
+        "gh attestation verify",
+    ] {
+        assert!(
+            readme.contains(required),
+            "README.md missing minimalist release workflow detail: {required}"
+        );
+    }
+    for required in [
+        "dry_run",
+        "draft",
+        "verify-checksums",
+        "without requiring crates.io OIDC bootstrap first",
+        "if: always()",
+        "if: failure()",
+        "actions/download-artifact",
+    ] {
+        assert!(
+            security.contains(required),
+            "SECURITY.md missing minimalist release security detail: {required}"
+        );
+    }
+}
+
+#[test]
+fn release_checksum_and_archive_dry_run_verification_succeeds_locally() {
+    let root = workspace_root();
+    let release_raw = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml");
+    let verify_script = extract_marked_block(
+        &release_raw,
+        "# BEGIN_VERIFY_ARCHIVES",
+        "# END_VERIFY_ARCHIVES",
+    );
+    let (py_prog, py_prefix) = find_python3();
+
+    let temp = tempfile::tempdir().expect("create tempdir");
+    let verify_py_path = temp.path().join("verify_archives.py");
+    fs::write(&verify_py_path, &verify_script).expect("write verify_archives.py");
+
+    let builder_py_path = temp.path().join("build_synthetic_archives.py");
+    fs::write(
+        &builder_py_path,
+        r#"import hashlib, io, pathlib, sys, tarfile, zipfile
+
+stage = pathlib.Path(sys.argv[1])
+omit_target = sys.argv[2] if len(sys.argv) > 2 else ""
+stage.mkdir(parents=True, exist_ok=True)
+
+targets = [
+    ("aarch64-apple-darwin", "tar.xz", ""),
+    ("aarch64-unknown-linux-gnu", "tar.xz", ""),
+    ("x86_64-unknown-linux-gnu", "tar.xz", ""),
+    ("x86_64-pc-windows-msvc", "zip", ".exe"),
+]
+docs = ["LICENSE-APACHE", "LICENSE-MIT", "README.md", "SECURITY.md"]
+
+for target, ext, bin_ext in targets:
+    prefix = f"turtles-cli-{target}"
+    archive_name = f"{prefix}.{ext}"
+    archive_path = stage / archive_name
+    members = [(f"{prefix}/turtles{bin_ext}", b"synthetic-turtles-binary\n")]
+    if target != omit_target:
+        members.append((f"{prefix}/cargo-turtles{bin_ext}", b"synthetic-cargo-turtles-binary\n"))
+    for doc in docs:
+        members.append((f"{prefix}/{doc}", f"synthetic-{doc}\n".encode("utf-8")))
+
+    if ext == "tar.xz":
+        with tarfile.open(archive_path, "w:xz") as tf:
+            for rel, data in members:
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+    else:
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel, data in members:
+                zf.writestr(rel, data)
+
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    (stage / f"{archive_name}.sha256").write_text(f"{digest}  {archive_name}\n", encoding="utf-8")
+"#,
+    )
+    .expect("write build_synthetic_archives.py");
+
+    let run_py = |args: &[&Path], extra: &[&str]| -> std::process::Output {
+        let mut cmd = Command::new(&py_prog);
+        cmd.args(&py_prefix);
+        for p in args {
+            cmd.arg(p);
+        }
+        cmd.args(extra);
+        cmd.output().expect("execute python helper")
+    };
+
+    // 1. Positive path: all 4 archives with dual binaries + docs + valid .sha256 sidecars.
+    let stage_ok = temp.path().join("stage-ok");
+    let summary_ok = temp.path().join("diag-ok/checksum-summary.json");
+    let build_ok = run_py(&[&builder_py_path, &stage_ok], &[]);
+    assert!(
+        build_ok.status.success(),
+        "synthetic archive builder failed: {}",
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
+
+    let verify_ok = run_py(&[&verify_py_path, &stage_ok, &summary_ok], &[]);
+    assert!(
+        verify_ok.status.success(),
+        "release archive dry-run verifier failed: {}",
+        String::from_utf8_lossy(&verify_ok.stderr)
+    );
+
+    let sums_raw =
+        fs::read_to_string(stage_ok.join("SHA256SUMS.txt")).expect("read SHA256SUMS.txt");
+    let sum_lines: Vec<&str> = sums_raw.lines().collect();
+    assert_eq!(
+        sum_lines.len(),
+        4,
+        "expected 4 checksum entries in SHA256SUMS.txt"
+    );
+    let expected_archives = [
+        "turtles-cli-aarch64-apple-darwin.tar.xz",
+        "turtles-cli-aarch64-unknown-linux-gnu.tar.xz",
+        "turtles-cli-x86_64-unknown-linux-gnu.tar.xz",
+        "turtles-cli-x86_64-pc-windows-msvc.zip",
+    ];
+    let mut expected_digests = BTreeMap::new();
+    for (line, expected_name) in sum_lines.iter().zip(expected_archives.iter()) {
+        let (digest, name) = line
+            .split_once("  ")
+            .expect("SHA256SUMS.txt line formatted as '<sha256>  <name>'");
+        assert_eq!(name, *expected_name);
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        expected_digests.insert(name.to_owned(), digest.to_owned());
+    }
+
+    let checksums_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(stage_ok.join("release-checksums.json"))
+            .expect("read release-checksums.json"),
+    )
+    .expect("parse release-checksums.json");
+    assert_eq!(checksums_json["algorithm"].as_str(), Some("sha256"));
+    let artifacts = checksums_json["artifacts"]
+        .as_object()
+        .expect("artifacts object");
+    assert_eq!(artifacts.len(), 4);
+    for (name, digest) in &expected_digests {
+        assert_eq!(
+            artifacts.get(name).and_then(serde_json::Value::as_str),
+            Some(digest.as_str())
+        );
+    }
+
+    let summary_raw = fs::read_to_string(&summary_ok).expect("read checksum-summary.json");
+    assert_no_host_paths("checksum-summary.json", &summary_raw);
+    let summary_json: serde_json::Value =
+        serde_json::from_str(&summary_raw).expect("parse checksum-summary.json");
+    assert_eq!(summary_json["status"].as_str(), Some("ok"));
+    assert_eq!(summary_json["artifact_count"].as_u64(), Some(4));
+
+    #[cfg(unix)]
+    {
+        if let Ok(check_out) = Command::new("sha256sum")
+            .current_dir(&stage_ok)
+            .args(["-c", "SHA256SUMS.txt"])
+            .output()
+        {
+            assert!(
+                check_out.status.success(),
+                "sha256sum -c SHA256SUMS.txt failed: {}",
+                String::from_utf8_lossy(&check_out.stderr)
+            );
+        }
+    }
+
+    // 2a. Negative path: missing cargo-turtles binary inside Unix (.tar.xz) and Windows (.zip) archives.
+    for (missing_target, expected_bin) in [
+        ("x86_64-unknown-linux-gnu", "cargo-turtles"),
+        ("x86_64-pc-windows-msvc", "cargo-turtles.exe"),
+    ] {
+        let stage_missing = temp.path().join(format!("stage-missing-{missing_target}"));
+        let summary_missing = temp
+            .path()
+            .join(format!("diag-missing-{missing_target}.json"));
+        let build_missing = run_py(&[&builder_py_path, &stage_missing], &[missing_target]);
+        assert!(build_missing.status.success());
+
+        let verify_missing = run_py(&[&verify_py_path, &stage_missing, &summary_missing], &[]);
+        assert!(
+            !verify_missing.status.success(),
+            "verifier must fail closed when {expected_bin} is missing from {missing_target}"
+        );
+        let stderr = String::from_utf8_lossy(&verify_missing.stderr);
+        assert!(
+            stderr.contains(expected_bin),
+            "expected missing-binary diagnostic mentioning {expected_bin}, got: {stderr}"
+        );
+    }
+
+    // 2b. Negative path: tampered archive byte / SHA-256 mismatch.
+    let tampered_zip = stage_ok.join("turtles-cli-x86_64-pc-windows-msvc.zip");
+    let mut bytes = fs::read(&tampered_zip).expect("read windows zip");
+    let last = bytes.last_mut().expect("non-empty zip");
+    *last ^= 0xFF;
+    fs::write(&tampered_zip, &bytes).expect("write tampered zip");
+
+    let summary_tampered = temp.path().join("diag-tampered/checksum-summary.json");
+    let verify_tampered = run_py(&[&verify_py_path, &stage_ok, &summary_tampered], &[]);
+    assert!(
+        !verify_tampered.status.success(),
+        "verifier must fail closed on tampered archive byte / SHA-256 mismatch"
+    );
+    let tamper_stderr = String::from_utf8_lossy(&verify_tampered.stderr);
+    assert!(
+        tamper_stderr.contains("sha256 mismatch"),
+        "expected sha256 mismatch diagnostic, got: {tamper_stderr}"
+    );
+
+    // 2c. Negative & positive dispatch input validation (both model check across all OSes
+    // and live bash execution of the exact extracted workflow validation block on Unix).
+    let dispatch_cases = [
+        ("push", "v0.1.5", "", "", "", true),
+        ("workflow_dispatch", "main", "", "true", "false", true),
+        ("workflow_dispatch", "main", "", "false", "false", true),
+        ("workflow_dispatch", "main", "v0.1.5", "true", "false", true),
+        ("workflow_dispatch", "main", "v0.1.5", "false", "true", true),
+        (
+            "workflow_dispatch",
+            "main",
+            "v0.1.5",
+            "false",
+            "false",
+            true,
+        ),
+        (
+            "workflow_dispatch",
+            "main",
+            "v1.0;rm -rf /",
+            "false",
+            "false",
+            false,
+        ),
+        ("push", "main", "", "", "", false),
+        ("workflow_dispatch", "main", "v0.1.5", "yes", "false", false),
+        ("workflow_dispatch", "main", "v0.1.5", "false", "1", false),
+        ("workflow_dispatch", "main", "v0.1.5", "true", "true", false),
+        ("workflow_dispatch", "main", "", "false", "true", false),
+        ("pull_request", "main", "", "", "", false),
+    ];
+
+    for &(event_name, ref_name, tag, dry_run, draft, expected_ok) in &dispatch_cases {
+        assert_eq!(
+            validate_dispatch_inputs_model(event_name, ref_name, tag, dry_run, draft),
+            expected_ok,
+            "dispatch validation model mismatch for ({event_name}, {ref_name}, {tag}, {dry_run}, {draft})"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let dispatch_script = format!(
+            "set -euo pipefail\n{}",
+            extract_marked_block(
+                &release_raw,
+                "# BEGIN_VALIDATE_DISPATCH",
+                "# END_VALIDATE_DISPATCH",
+            )
+        );
+        for &(event_name, ref_name, tag, dry_run, draft, expected_ok) in &dispatch_cases {
+            let out = Command::new("bash")
+                .args(["-c", &dispatch_script])
+                .env("EVENT_NAME", event_name)
+                .env("GITHUB_REF_NAME", ref_name)
+                .env("DISPATCH_TAG", tag)
+                .env("DRY_RUN", dry_run)
+                .env("DRAFT", draft)
+                .output()
+                .expect("run workflow dispatch validation bash block");
+            assert_eq!(
+                out.status.success(),
+                expected_ok,
+                "workflow dispatch bash validation mismatch for ({event_name}, {ref_name}, {tag}, {dry_run}, {draft}); stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
