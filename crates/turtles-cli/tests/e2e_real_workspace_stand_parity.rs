@@ -1,10 +1,16 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
 use assert_cmd::Command as AssertCommand;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
+use common::{
+    dp_has_str_attr, histogram_sample_count, load_v2_validator, parse_diagnostics_stream,
+    slo_scale, sum_metric_counter, turtles_bin_path as turtles_bin, write_file,
+};
 use serde_json::Value as JsonValue;
 use turtles_cli::stand::{
     StandBudgetConfig, StandEnvConfig, StandError, StandParityInput, StandWorkspaceKind,
@@ -19,155 +25,6 @@ use turtles_report::{
     CargoMutantsDiffExport, ExternalCargoMutantsOutcome, ReportMetrics,
     parse_cargo_mutants_outcomes_json, read_outcomes_jsonl, read_report_json,
 };
-
-fn turtles_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn slo_scale() -> f64 {
-    if cfg!(debug_assertions) { 10.0 } else { 1.0 }
-}
-
-fn load_v2_validator() -> jsonschema::Validator {
-    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/schemas/mutation-testing-report-schema-v2.0.json");
-    let raw = fs::read_to_string(&schema_path).expect("read vendored Stryker v2.0 schema");
-    let schema_json: JsonValue = serde_json::from_str(&raw).expect("parse vendored v2.0 schema");
-    jsonschema::validator_for(&schema_json).expect("compile vendored v2.0 schema offline")
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
-
-fn parse_diagnostics_stream(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(
-        !raw.trim().is_empty(),
-        "diagnostics.jsonl must not be empty"
-    );
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
-
-fn dp_has_str_attr(dp: &JsonValue, key: &str, expected: &str) -> bool {
-    dp.get("attributes")
-        .and_then(JsonValue::as_array)
-        .is_some_and(|attrs| {
-            attrs.iter().any(|a| {
-                a.get("key").and_then(JsonValue::as_str) == Some(key)
-                    && a.get("value")
-                        .and_then(|v| v.get("stringValue"))
-                        .and_then(JsonValue::as_str)
-                        == Some(expected)
-            })
-        })
-}
-
-fn sum_metric_counter(records: &[JsonValue], metric_name: &str, attr: Option<(&str, &str)>) -> u64 {
-    let mut total = 0u64;
-    for rec in records {
-        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for rm in rms {
-            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for sm in sms {
-                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for metric in metrics {
-                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
-                        continue;
-                    }
-                    let Some(dps) = metric
-                        .get("sum")
-                        .and_then(|s| s.get("dataPoints"))
-                        .and_then(JsonValue::as_array)
-                    else {
-                        continue;
-                    };
-                    for dp in dps {
-                        let matched = match attr {
-                            Some((k, v)) => dp_has_str_attr(dp, k, v),
-                            None => true,
-                        };
-                        if matched {
-                            let val = dp
-                                .get("asInt")
-                                .and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                })
-                                .unwrap_or(0);
-                            total += val;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    total
-}
-
-fn histogram_sample_count(
-    records: &[JsonValue],
-    metric_name: &str,
-    attr: Option<(&str, &str)>,
-) -> u64 {
-    let mut total = 0u64;
-    for rec in records {
-        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for rm in rms {
-            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for sm in sms {
-                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for metric in metrics {
-                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
-                        continue;
-                    }
-                    let Some(dps) = metric
-                        .get("histogram")
-                        .and_then(|h| h.get("dataPoints"))
-                        .and_then(JsonValue::as_array)
-                    else {
-                        continue;
-                    };
-                    for dp in dps {
-                        let matched = match attr {
-                            Some((k, v)) => dp_has_str_attr(dp, k, v),
-                            None => true,
-                        };
-                        if matched {
-                            let count = dp
-                                .get("count")
-                                .and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                })
-                                .unwrap_or(0);
-                            total += count;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    total
-}
 
 fn has_span_with_attr(records: &[JsonValue], span_name: &str, key: &str, expected: &str) -> bool {
     for rec in records {

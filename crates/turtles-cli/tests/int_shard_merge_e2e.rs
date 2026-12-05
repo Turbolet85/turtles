@@ -1,107 +1,14 @@
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
-use std::path::Path;
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    assert_clean_clap_stderr, assert_clean_single_line_stderr, cargo_turtles_bin,
+    parse_diagnostics_jsonl, snapshot_tree_blake3, turtles_bin,
+};
 use serde_json::Value as JsonValue;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, FramedHasher, OutcomeRecord, Verdict};
+use turtles_model::{ExitCode, OutcomeRecord, Verdict};
 use turtles_report::{read_outcomes_jsonl, read_report_json};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
-fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "target" {
-                continue;
-            }
-            let full = dir.join(&name);
-            let child_rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if child_rel == ".turtles/cache" || child_rel.starts_with(".turtles/cache-") {
-                continue;
-            }
-            let meta = fs::symlink_metadata(&full).unwrap();
-            if meta.file_type().is_dir() {
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let bytes = fs::read(&full).unwrap();
-                let mut hasher = FramedHasher::new("turtles:shard-e2e-tree-snapshot:v1");
-                hasher.update_bytes(&bytes);
-                map.insert(child_rel, hasher.finalize_hex());
-            }
-        }
-    }
-    map
-}
-
-fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches(['\n', '\r']);
-    assert!(!trimmed.is_empty(), "expected non-empty stderr");
-    assert!(
-        trimmed.starts_with("turtles: error: "),
-        "clap stderr must start with single prefix, got: {trimmed:?}"
-    );
-    assert!(!trimmed.contains("turtles: error: error:"));
-    assert!(
-        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
-        "expected Usage or help guidance: {trimmed:?}"
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
-        "stderr contained control/escape bytes: {trimmed:?}"
-    );
-}
-
-fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches(['\n', '\r']);
-    assert!(!trimmed.is_empty(), "expected non-empty stderr");
-    assert_eq!(
-        trimmed.lines().count(),
-        1,
-        "stderr must be a single line, got: {trimmed:?}"
-    );
-    assert!(
-        stderr.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES,
-        "stderr length {} exceeded {}",
-        stderr.len(),
-        DEFAULT_MAX_DIAGNOSTIC_BYTES
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b < 0x20 || b == 0x7f),
-        "stderr contained control/escape bytes: {trimmed:?}"
-    );
-}
-
-fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(!raw.contains('\x1b'), "diagnostics.jsonl contained ESC");
-    assert!(!raw.contains('\x07'), "diagnostics.jsonl contained BEL");
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
 
 type CanonicalOutcomeProjection = (
     u32,

@@ -1,7 +1,9 @@
+mod common;
+
 use std::fs;
 use std::process::Command;
 
-use assert_cmd::Command as AssertCommand;
+use common::{assert_clean_clap_stderr, cargo_turtles_bin, turtles_bin};
 use predicates::prelude::*;
 use turtles_cli::map_error_to_exit_code;
 use turtles_exec::ExecError;
@@ -13,14 +15,6 @@ use turtles_model::{
 };
 use turtles_report::ReportError;
 use turtles_rewrite::RewriteError;
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
 
 fn assert_clean_sanitized_stderr(stderr_bytes: &[u8]) {
     let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be valid UTF-8");
@@ -54,45 +48,6 @@ fn assert_clean_sanitized_stderr(stderr_bytes: &[u8]) {
             && !trimmed.contains("std::panicking")
             && !trimmed.contains("RUST_BACKTRACE"),
         "stderr leaked backtrace information: {trimmed:?}"
-    );
-}
-
-fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be valid UTF-8");
-    let trimmed = stderr.trim_end_matches(['\n', '\r']);
-    assert!(!trimmed.is_empty(), "expected non-empty clap stderr");
-    assert!(
-        trimmed.starts_with("turtles: error: "),
-        "clap stderr must start with a single turtles: error: prefix, got: {trimmed:?}"
-    );
-    assert!(
-        !trimmed.contains("turtles: error: error:") && !trimmed.contains("error: error:"),
-        "clap stderr must never duplicate error prefixes, got: {trimmed:?}"
-    );
-    assert!(
-        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
-        "clap stderr must preserve structured usage guidance, got: {trimmed:?}"
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
-        "clap stderr contained raw control or escape bytes: {trimmed:?}"
-    );
-    assert!(
-        !trimmed.chars().any(|c| {
-            let code = u32::from(c);
-            (0x80..=0x9f).contains(&code)
-                || (0x202a..=0x202e).contains(&code)
-                || (0x2066..=0x2069).contains(&code)
-        }),
-        "clap stderr contained C1 or Bidi control characters: {trimmed:?}"
-    );
-    assert!(
-        !trimmed.contains("stack backtrace:")
-            && !trimmed.contains("std::panicking")
-            && !trimmed.contains("RUST_BACKTRACE"),
-        "clap stderr leaked backtrace information: {trimmed:?}"
     );
 }
 

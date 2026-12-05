@@ -1,5 +1,6 @@
+mod common;
+
 use std::collections::BTreeSet;
-use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
@@ -10,6 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use cargo_metadata::Message;
+use common::{cargo_bin, write_file};
 use turtles_exec::{
     CancellationToken, ChildIpcEnv, DiscoverOptions, ExecError, IsolatedCommandSpec, MUTANT_ID_ENV,
     RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX, STRIPPED_OTEL_ENV_VARS, ScratchOptions,
@@ -18,19 +20,6 @@ use turtles_exec::{
     run_isolated_command,
 };
 use turtles_model::{MAX_BUILD_STDERR_BYTES, MAX_REACH_FILE_BYTES, MutantId, WorkspaceRelPath};
-
-fn cargo_bin() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
 
 fn build_scratch_test_binaries(workspace_dir: &Path, target_dir: &Path) -> Vec<(String, PathBuf)> {
     let out = Command::new(cargo_bin())

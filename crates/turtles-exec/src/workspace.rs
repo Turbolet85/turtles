@@ -1439,5 +1439,337 @@ harness = false
             .collect();
         assert_eq!(macro_extra, vec!["crates/macros/src/lib.rs"]);
         assert_eq!(macros.excluded.proc_macro, 1);
+
+        let all_summary = discovered.excluded_targets_summary();
+        assert_eq!(all_summary.proc_macro, 1);
+        assert_eq!(all_summary.custom_build, 1);
+        assert_eq!(all_summary.test, 1);
+
+        let app_summary = discovered.excluded_targets_summary_for_packages(&["app".to_owned()]);
+        assert_eq!(app_summary.proc_macro, 0);
+        assert_eq!(app_summary.custom_build, 1);
+        assert_eq!(app_summary.test, 1);
+
+        let none_summary = discovered.excluded_targets_summary_for_packages(&["ghost".to_owned()]);
+        assert!(none_summary.is_empty());
+    }
+
+    #[test]
+    fn lexical_path_and_segment_edge_cases_cover_all_error_and_normalization_branches() {
+        // parse_normalized_segments: relative/unanchored, repeated `/`, `.`, `..` pop & underflow, Windows drives.
+        assert_eq!(super::parse_normalized_segments("rel/path"), None);
+        assert_eq!(
+            super::parse_normalized_segments("/a//./b/../c/./Cargo.toml"),
+            Some((
+                "/".to_owned(),
+                vec!["a".into(), "c".into(), "Cargo.toml".into()]
+            ))
+        );
+        assert_eq!(super::parse_normalized_segments("/a/../../escape"), None);
+        assert_eq!(
+            super::parse_normalized_segments("C:/ws/./sub/../Cargo.toml"),
+            Some(("c:/".to_owned(), vec!["ws".into(), "Cargo.toml".into()]))
+        );
+
+        // lexical_relative_posix_or_windows: unanchored inputs, mismatched drives/roots, shorter target, equal paths.
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("rel", "/a/b"),
+            None
+        );
+        assert_eq!(super::lexical_relative_posix_or_windows("/a", "rel"), None);
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("C:/a", "D:/a/b"),
+            None
+        );
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("/a", "C:/a/b"),
+            None
+        );
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("/a/b/c", "/a/b"),
+            None
+        );
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("/a/b", "/a/b"),
+            None
+        );
+        assert_eq!(
+            super::lexical_relative_posix_or_windows("/a/b", "/a/b/c/Cargo.toml"),
+            Some("c/Cargo.toml".to_owned())
+        );
+
+        // manifest_rel_from_workspace_root: /private mismatch returns None; non-slash root skips /private block.
+        assert_eq!(
+            super::manifest_rel_from_workspace_root(
+                Path::new("/private/a/b"),
+                Path::new("/other/c/Cargo.toml")
+            ),
+            None
+        );
+        assert_eq!(
+            super::manifest_rel_from_workspace_root(
+                Path::new("rel/root"),
+                Path::new("/abs/Cargo.toml")
+            ),
+            None
+        );
+
+        // LexParts::parse CurDir, relative inputs to lexical_resolve / lexical_relative / lexical_is_under / lexical_common_ancestor.
+        assert_eq!(super::LexParts::parse(Path::new("./rel")), None);
+        assert_eq!(lexical_resolve(Path::new("rel"), "sub"), None);
+        #[cfg(unix)]
+        assert_eq!(
+            lexical_resolve(Path::new("/w/proj"), "./sub"),
+            Some(PathBuf::from("/w/proj/sub"))
+        );
+        assert_eq!(lexical_relative(Path::new("rel"), Path::new("/abs")), None);
+        assert_eq!(lexical_relative(Path::new("/abs"), Path::new("rel")), None);
+        assert!(!lexical_is_under(Path::new("rel"), Path::new("/abs")));
+        assert_eq!(
+            lexical_common_ancestor(Path::new("rel"), Path::new("/abs")),
+            None
+        );
+        assert_eq!(
+            lexical_common_ancestor(Path::new("/abs"), Path::new("rel")),
+            None
+        );
+
+        // rel_from_root when lexical_relative yields None.
+        assert!(matches!(
+            rel_from_root(Path::new("rel"), Path::new("/abs")),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // anchor_absolute deep relative root escape.
+        assert!(matches!(
+            anchor_absolute(Path::new(
+                "../../../../../../../../../../../../../../../../../../../../escape"
+            )),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // validate_sibling_manifest with relative/no-common-ancestor paths.
+        assert!(matches!(
+            validate_sibling_manifest(Path::new("rel"), Path::new("/abs/sib"), "../sib"),
+            Err(ExecError::SiblingPathRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn extract_harness_false_and_local_path_deps_cover_malformed_and_fallback_toml() {
+        // Non-table root TOML values.
+        assert!(super::extract_harness_false_targets(&toml::Value::Integer(1), "pkg").is_empty());
+        assert!(local_path_deps(&toml::Value::Integer(1)).is_empty());
+
+        // [lib] explicit name + harness=true false-arm + non-table array element + fallback to package_name.
+        let m_true: toml::Value = toml::from_str(
+            r#"
+bin = ["not-a-table", { harness = false }]
+test = [{ harness = false }]
+
+[lib]
+name = "explicit_lib"
+harness = true
+"#,
+        )
+        .unwrap();
+        let hf_true = super::extract_harness_false_targets(&m_true, "fallback_pkg");
+        assert!(!hf_true.contains(&("lib".to_owned(), "explicit_lib".to_owned())));
+        assert!(hf_true.contains(&("bin".to_owned(), "fallback_pkg".to_owned())));
+        assert!(hf_true.contains(&("test".to_owned(), "fallback_pkg".to_owned())));
+
+        let m_lib: toml::Value = toml::from_str(
+            r#"
+[lib]
+name = "custom_lib_name"
+harness = false
+"#,
+        )
+        .unwrap();
+        let hf_lib = super::extract_harness_false_targets(&m_lib, "ignored_pkg");
+        assert!(hf_lib.contains(&("lib".to_owned(), "custom_lib_name".to_owned())));
+
+        // [target] with non-table entry skipped cleanly.
+        let m_target: toml::Value = toml::from_str(
+            r#"
+[target]
+bad_entry = 123
+"#,
+        )
+        .unwrap();
+        assert!(local_path_deps(&m_target).is_empty());
+    }
+
+    #[test]
+    fn discover_workspace_siblings_depth_escape_dedup_tiebreak_and_multi_bin() {
+        // 1. Multi-[[bin]] sharing identical src/main.rs path exercises build_member name tie-break sort.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws_bins");
+            fs::create_dir_all(ws.join("src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                r#"[package]
+name = "multi-bin"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "z_bin"
+path = "src/main.rs"
+
+[[bin]]
+name = "a_bin"
+path = "src/main.rs"
+"#,
+            )
+            .unwrap();
+            fs::write(ws.join("src/main.rs"), "fn main() {}\n").unwrap();
+            let discovered = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+            let names: Vec<&str> = discovered.members[0]
+                .targets
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["a_bin", "z_bin"]);
+        }
+
+        // 2. Root workspace manifest [workspace.dependencies] escaping filesystem root -> SiblingPathRejected.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ws = dir.path().join("ws_esc");
+            fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                r#"[workspace]
+members = ["crates/a"]
+resolver = "2"
+
+[workspace.dependencies]
+escape = { path = "../../../../../../../../../../../../../../../../../../../../escape" }
+"#,
+            )
+            .unwrap();
+            write_crate(&ws.join("crates/a"), "a", "2021");
+            let err = discover_workspace(&ws, &DiscoverOptions::default()).unwrap_err();
+            assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+        }
+
+        // 3. Transitive sibling chain exceeding MAX_SIBLING_MANIFEST_DEPTH (16) -> SiblingPathRejected.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            for idx in 0..=17usize {
+                let sib = dir.path().join(format!("s{idx:02}"));
+                let dep = if idx < 17 {
+                    format!(
+                        "\n[dependencies]\ns{:02} = {{ path = \"../s{:02}\" }}\n",
+                        idx + 1,
+                        idx + 1
+                    )
+                } else {
+                    String::new()
+                };
+                fs::create_dir_all(sib.join("src")).unwrap();
+                fs::write(
+                    sib.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"s{idx:02}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{dep}"
+                    ),
+                )
+                .unwrap();
+                fs::write(sib.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            }
+            let ws = dir.path().join("ws_chain");
+            fs::create_dir_all(ws.join("src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[package]\nname = \"ws_chain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ns00 = { path = \"../s00\" }\n",
+            )
+            .unwrap();
+            fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            let err = discover_workspace(&ws, &DiscoverOptions::default()).unwrap_err();
+            assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+        }
+
+        // 4. Transitive sibling escaping root -> SiblingPathRejected.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sib = dir.path().join("sib_esc");
+            fs::create_dir_all(sib.join("src")).unwrap();
+            fs::write(
+                sib.join("Cargo.toml"),
+                "[package]\nname = \"sib_esc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nbad = { path = \"../../../../../../../../../../../../../../../../../../../../escape\" }\n",
+            )
+            .unwrap();
+            fs::write(sib.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+            let ws = dir.path().join("ws_sib_esc");
+            fs::create_dir_all(ws.join("src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[package]\nname = \"ws_sib_esc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsib_esc = { path = \"../sib_esc\" }\n",
+            )
+            .unwrap();
+            fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            let err = discover_workspace(&ws, &DiscoverOptions::default()).unwrap_err();
+            assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+        }
+
+        // 5. Same-name siblings (path tie-break), deduplicated sibling, and transitive sibling pointing back into ws.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sib_z = dir.path().join("sib_z");
+            let sib_a = dir.path().join("sib_a");
+            fs::create_dir_all(sib_z.join("src")).unwrap();
+            fs::write(
+                sib_z.join("Cargo.toml"),
+                "[package]\nname = \"same-name\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nback = { path = \"../ws_dedup\" }\n",
+            )
+            .unwrap();
+            fs::write(sib_z.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            write_crate(&sib_a, "same-name", "2021");
+
+            let ws = dir.path().join("ws_dedup");
+            fs::create_dir_all(ws.join("crates/m1/src")).unwrap();
+            fs::create_dir_all(ws.join("crates/m2/src")).unwrap();
+            fs::write(
+                ws.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/m1\", \"crates/m2\"]\nresolver = \"2\"\n",
+            )
+            .unwrap();
+            fs::write(
+                ws.join("crates/m1/Cargo.toml"),
+                "[package]\nname = \"m1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep_z = { package = \"same-name\", path = \"../../../sib_z\" }\ndep_a = { package = \"same-name\", path = \"../../../sib_a\" }\n",
+            )
+            .unwrap();
+            fs::write(ws.join("crates/m1/src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            fs::write(
+                ws.join("crates/m2/Cargo.toml"),
+                "[package]\nname = \"m2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndep_a = { package = \"same-name\", path = \"../../../sib_a\" }\n",
+            )
+            .unwrap();
+            fs::write(ws.join("crates/m2/src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+
+            let discovered = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+            assert_eq!(discovered.siblings.len(), 2);
+            assert!(discovered.siblings[0].source_root.ends_with("sib_a"));
+            assert!(discovered.siblings[1].source_root.ends_with("sib_z"));
+        }
+
+        // 6. Symlinked common ancestor rejected by validate_sibling_manifest (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let real_root = dir.path().join("real_root");
+            fs::create_dir_all(real_root.join("ws")).unwrap();
+            fs::create_dir_all(real_root.join("sib")).unwrap();
+            let link_root = dir.path().join("link_root");
+            symlink(&real_root, &link_root).unwrap();
+            let err =
+                validate_sibling_manifest(&link_root.join("ws"), &link_root.join("sib"), "../sib")
+                    .unwrap_err();
+            assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+        }
     }
 }

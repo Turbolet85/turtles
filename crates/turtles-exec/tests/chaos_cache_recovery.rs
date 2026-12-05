@@ -1,18 +1,18 @@
+mod common;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Barrier, Weak};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
+use common::{TestManualReader, counter_sum};
 use opentelemetry::metrics::MeterProvider as _;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
-};
 use serial_test::file_serial;
 use turtles_exec::{
     COMPACTION_MIN_LINES, CacheMetrics, CacheShardDescriptor, CancellationToken,
@@ -26,55 +26,6 @@ use turtles_model::{
 const CHAOS_WORKER_GATE: &str = "TURTLES_TEST_CHAOS_LOCK_WORKER";
 const CHAOS_WORKER_ROOT: &str = "TURTLES_TEST_CHAOS_LOCK_ROOT";
 const CHAOS_WORKER_ID: &str = "TURTLES_TEST_CHAOS_LOCK_ID";
-
-#[derive(Debug, Clone)]
-struct TestManualReader(Arc<ManualReader>);
-
-impl TestManualReader {
-    fn new() -> Self {
-        Self(Arc::new(ManualReader::builder().build()))
-    }
-}
-
-impl MetricReader for TestManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
-        self.0.collect(rm)
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
-}
-
-fn counter_sum(reader: &TestManualReader, metric_name: &str) -> u64 {
-    let mut rm = ResourceMetrics::default();
-    reader.collect(&mut rm).unwrap();
-    let mut total = 0u64;
-    for scope in rm.scope_metrics() {
-        for metric in scope.metrics() {
-            if metric.name() == metric_name
-                && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
-            {
-                for dp in sum.data_points() {
-                    total += dp.value();
-                }
-            }
-        }
-    }
-    total
-}
 
 fn histogram_count(reader: &TestManualReader, metric_name: &str) -> u64 {
     let mut rm = ResourceMetrics::default();

@@ -1,57 +1,17 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
 
+use common::{TestManualReader, write_file};
 use opentelemetry::metrics::MeterProvider;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
-};
 use turtles_exec::{
     DiscoverOptions, ExecError, ScratchMetrics, ScratchOptions, discover_workspace, prepare_scratch,
 };
-
-#[derive(Debug, Clone)]
-struct SharedManualReader(Arc<ManualReader>);
-
-impl SharedManualReader {
-    fn new() -> Self {
-        Self(Arc::new(ManualReader::builder().build()))
-    }
-}
-
-impl MetricReader for SharedManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
-        self.0.collect(rm)
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
 
 fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
     write_file(
@@ -95,7 +55,7 @@ fn hash_regular_files_blake3(root: &Path) -> BTreeMap<String, blake3::Hash> {
     map
 }
 
-fn read_confinement_rejected_total(reader: &SharedManualReader) -> u64 {
+fn read_confinement_rejected_total(reader: &TestManualReader) -> u64 {
     let mut rm = ResourceMetrics::default();
     reader.collect(&mut rm).expect("collect metrics");
     let mut total = 0u64;
@@ -125,7 +85,7 @@ fn valid_scratch_enforces_0700_permissions_and_zero_leak_on_drop() {
     fs::create_dir_all(&scratch_parent).unwrap();
     write_minimal_crate(&ws, "clean-ws", "");
 
-    let reader = SharedManualReader::new();
+    let reader = TestManualReader::new();
     let provider = SdkMeterProvider::builder()
         .with_reader(reader.clone())
         .build();
@@ -166,7 +126,7 @@ fn valid_scratch_enforces_0700_permissions_and_zero_leak_on_drop() {
 fn vector3_rejects_file_dir_multihop_and_dangling_symlinks_with_zero_leaks() {
     use std::os::unix::fs::symlink;
 
-    let reader = SharedManualReader::new();
+    let reader = TestManualReader::new();
     let provider = SdkMeterProvider::builder()
         .with_reader(reader.clone())
         .build();
@@ -292,7 +252,7 @@ fn vector3_rejects_symlinked_lockfile_and_manifest_in_discovery() {
 fn vector3_rejects_sibling_internal_symlink_and_ancestor_leg_symlinks() {
     use std::os::unix::fs::symlink;
 
-    let reader = SharedManualReader::new();
+    let reader = TestManualReader::new();
     let provider = SdkMeterProvider::builder()
         .with_reader(reader.clone())
         .build();

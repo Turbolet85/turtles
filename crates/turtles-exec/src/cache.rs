@@ -3438,4 +3438,710 @@ dependencies = [
             ));
         }
     }
+
+    fn make_metrics_pair() -> (TestManualReader, SdkMeterProvider, CacheMetrics) {
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        (reader, provider, metrics)
+    }
+
+    #[cfg(unix)]
+    struct RestoreModeGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for RestoreModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[test]
+    fn shard_for_workspace_file_covers_root_bin_lib_tiebreak_prefix_and_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = sample_workspace(dir.path());
+        ws.members = vec![
+            WorkspaceMember {
+                name: "multi".to_owned(),
+                manifest_rel: WorkspaceRelPath::try_from("Cargo.toml").unwrap(),
+                targets: vec![
+                    MutationTarget {
+                        name: "root_bin".to_owned(),
+                        kind: TargetKind::Bin,
+                        rel_path: WorkspaceRelPath::try_from("root.rs").unwrap(),
+                    },
+                    MutationTarget {
+                        name: "sub_bin".to_owned(),
+                        kind: TargetKind::Bin,
+                        rel_path: WorkspaceRelPath::try_from("src/sub/bin.rs").unwrap(),
+                    },
+                    MutationTarget {
+                        name: "sub_lib".to_owned(),
+                        kind: TargetKind::Lib,
+                        rel_path: WorkspaceRelPath::try_from("src/sub/lib.rs").unwrap(),
+                    },
+                    MutationTarget {
+                        name: "sub_bin_after".to_owned(),
+                        kind: TargetKind::Bin,
+                        rel_path: WorkspaceRelPath::try_from("src/sub/other.rs").unwrap(),
+                    },
+                    MutationTarget {
+                        name: "deep_bin".to_owned(),
+                        kind: TargetKind::Bin,
+                        rel_path: WorkspaceRelPath::try_from("src/sub/deep/main.rs").unwrap(),
+                    },
+                    MutationTarget {
+                        name: "unrelated_bin".to_owned(),
+                        kind: TargetKind::Bin,
+                        rel_path: WorkspaceRelPath::try_from("other/cli.rs").unwrap(),
+                    },
+                ],
+                extra_target_paths: Vec::new(),
+                excluded: ExcludedTargets::default(),
+                harness_false_targets: BTreeSet::new(),
+            },
+            WorkspaceMember {
+                name: "disjoint".to_owned(),
+                manifest_rel: WorkspaceRelPath::try_from("disjoint/Cargo.toml").unwrap(),
+                targets: vec![MutationTarget {
+                    name: "only_sub".to_owned(),
+                    kind: TargetKind::Bin,
+                    rel_path: WorkspaceRelPath::try_from("disjoint/src/main.rs").unwrap(),
+                }],
+                extra_target_paths: Vec::new(),
+                excluded: ExcludedTargets::default(),
+                harness_false_targets: BTreeSet::new(),
+            },
+        ];
+
+        // Exact bin target match.
+        let exact_bin = shard_for_workspace_file(
+            &ws,
+            "multi",
+            &WorkspaceRelPath::try_from("other/cli.rs").unwrap(),
+        );
+        assert_eq!(
+            exact_bin,
+            CacheShardDescriptor::new("multi", "bin", "unrelated_bin")
+        );
+
+        // Same-directory Bin vs Lib tie-break prefers Lib over Bin regardless of order.
+        let sub_helper = shard_for_workspace_file(
+            &ws,
+            "multi",
+            &WorkspaceRelPath::try_from("src/sub/helper.rs").unwrap(),
+        );
+        assert_eq!(
+            sub_helper,
+            CacheShardDescriptor::new("multi", "lib", "sub_lib")
+        );
+
+        // Longer nested prefix wins over shallower Lib target.
+        let deep_helper = shard_for_workspace_file(
+            &ws,
+            "multi",
+            &WorkspaceRelPath::try_from("src/sub/deep/helper.rs").unwrap(),
+        );
+        assert_eq!(
+            deep_helper,
+            CacheShardDescriptor::new("multi", "bin", "deep_bin")
+        );
+
+        // Root-level target (parent() == None) catches unmatched top-level file.
+        let root_fallback = shard_for_workspace_file(
+            &ws,
+            "multi",
+            &WorkspaceRelPath::try_from("top_helper.rs").unwrap(),
+        );
+        assert_eq!(
+            root_fallback,
+            CacheShardDescriptor::new("multi", "bin", "root_bin")
+        );
+
+        // Member with no matching target prefix falls back to (package, "lib", package).
+        let no_match = shard_for_workspace_file(
+            &ws,
+            "disjoint",
+            &WorkspaceRelPath::try_from("outside/file.rs").unwrap(),
+        );
+        assert_eq!(
+            no_match,
+            CacheShardDescriptor::new("disjoint", "lib", "disjoint")
+        );
+
+        // Unknown package falls back to (package, "lib", package).
+        let unknown = shard_for_workspace_file(
+            &ws,
+            "ghost",
+            &WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        );
+        assert_eq!(unknown, CacheShardDescriptor::new("ghost", "lib", "ghost"));
+    }
+
+    #[test]
+    fn cargo_lock_toml_variants_runtime_dep_forms_and_error_paths() {
+        // Exercises Integer, Float, Boolean, Datetime, Array, Table, non-table package skip,
+        // versioned runtime dep stripping, and non-runtime prefix preservation.
+        let lock_with_runtime = r#"
+version = 4
+package = [
+  "not-a-table",
+  { name = "__turtles_runtime", version = "0.1.0" },
+  { name = "app", version = "0.1.0", dependencies = ["__turtles_runtime 0.1.0", "__turtles_runtime_peer", "serde"] }
+]
+
+[metadata]
+count = 42
+ratio = 3.5
+enabled = true
+built = 2026-12-05T00:00:00Z
+tags = ["x", 1, false]
+"#;
+        let lock_clean = r#"
+version = 4
+package = [
+  { name = "app", version = "0.1.0", dependencies = ["serde", "__turtles_runtime_peer"] }
+]
+
+[metadata]
+count = 42
+ratio = 3.5
+enabled = true
+built = 2026-12-05T00:00:00Z
+tags = ["x", 1, false]
+"#;
+        assert_eq!(
+            hash_normalized_cargo_lock_str(lock_with_runtime).unwrap(),
+            hash_normalized_cargo_lock_str(lock_clean).unwrap()
+        );
+        // Lockfile without any `package` array hashes cleanly.
+        assert!(hash_normalized_cargo_lock_str("version = 4\n").is_ok());
+        // Invalid TOML returns WorkspaceDiscovery error.
+        assert!(matches!(
+            hash_normalized_cargo_lock_str("not = [valid"),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // File-level error branches in hash_normalized_cargo_lock.
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = sample_workspace(dir.path());
+
+        // 1. Missing lockfile when has_lockfile = true -> PathContainment.
+        fs::remove_file(dir.path().join("Cargo.lock")).unwrap();
+        assert!(matches!(
+            hash_normalized_cargo_lock(&ws, None),
+            Err(ExecError::Model(TurtlesError::PathContainment(_)))
+        ));
+
+        // 2. Oversized sparse Cargo.lock -> WorkspaceDiscovery limit error.
+        let big = fs::File::create(dir.path().join("Cargo.lock")).unwrap();
+        big.set_len(super::MAX_REACH_FILE_BYTES as u64 + 1).unwrap();
+        drop(big);
+        assert!(matches!(
+            hash_normalized_cargo_lock(&ws, None),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // 3. Invalid UTF-8 Cargo.lock -> WorkspaceDiscovery UTF-8 error.
+        fs::write(dir.path().join("Cargo.lock"), [0xff, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            hash_normalized_cargo_lock(&ws, None),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // 4. has_lockfile = false with scratch fallback absent vs present.
+        ws.has_lockfile = false;
+        let scratch = tempfile::tempdir().unwrap();
+        let no_lock_key = hash_normalized_cargo_lock(&ws, Some(scratch.path())).unwrap();
+        assert_eq!(no_lock_key, hash_normalized_cargo_lock(&ws, None).unwrap());
+        fs::write(
+            scratch.path().join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let scratch_lock_key = hash_normalized_cargo_lock(&ws, Some(scratch.path())).unwrap();
+        assert_ne!(no_lock_key, scratch_lock_key);
+    }
+
+    #[test]
+    fn reaching_test_inputs_fallback_and_query_rustc_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let snap = hash_workspace_and_sibling_sources(&ws, &cache_rel, &out_rel, None).unwrap();
+
+        let mid1 = MutantId::try_from(1).unwrap();
+        let t_known = CanonicalTestKey::try_from("demo::lib::demo::tests::a").unwrap();
+        let t_unknown_pkg = CanonicalTestKey::try_from("unlisted::lib::u::tests::b").unwrap();
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid1],
+            BTreeMap::from([
+                (t_known.clone(), BTreeSet::from([mid1])),
+                (t_unknown_pkg.clone(), BTreeSet::from([mid1])),
+            ]),
+        );
+        // Empty discovered_tests forces split_once("::") fallback; "unlisted" hits absent prefix else arm.
+        let prefixes_empty = BTreeMap::from([("demo".to_owned(), String::new())]);
+        let prefixes_nested = BTreeMap::from([("demo".to_owned(), "src".to_owned())]);
+        let k1 = hash_reaching_test_inputs(mid1, &graph, &BTreeMap::new(), &prefixes_empty, &snap);
+        let k2 = hash_reaching_test_inputs(mid1, &graph, &BTreeMap::new(), &prefixes_nested, &snap);
+        assert_ne!(k1, k2);
+
+        // Pre-cancelled token aborts query_rustc_version_verbose cleanly.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            query_rustc_version_verbose(dir.path(), &cancel),
+            Err(ExecError::Cancelled)
+        ));
+
+        // parse_rustc_host_triple skips blank host lines and rejects missing host lines.
+        assert_eq!(
+            parse_rustc_host_triple("rustc 1.89.0\nhost:   \nhost: x86_64-unknown-linux-gnu\n")
+                .unwrap(),
+            "x86_64-unknown-linux-gnu"
+        );
+        assert!(matches!(
+            parse_rustc_host_triple("rustc 1.89.0\nhost:   \n"),
+            Err(ExecError::IpcContract { .. })
+        ));
+    }
+
+    #[test]
+    fn store_confinement_oversized_shard_key_basis_and_persist_errors_with_and_without_metrics() {
+        let (reader, _provider, metrics) = make_metrics_pair();
+        reader.force_flush().unwrap();
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let shard = CacheShardDescriptor::new("demo", "lib", "demo");
+
+        // Exercise both Some(metrics) and None so every `if let Some(m)` hits both branches.
+        for with_metrics in [true, false] {
+            let m = with_metrics.then(|| metrics.clone());
+
+            // 1. VerdictCacheStore::open fails closed when cache_dir is a regular file.
+            let bad_dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(bad_dir.path().join(".turtles")).unwrap();
+            fs::write(bad_dir.path().join(".turtles/cache"), b"file").unwrap();
+            assert!(matches!(
+                VerdictCacheStore::open(bad_dir.path(), &cache_rel, m.clone()),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            assert!(matches!(
+                VerdictCacheStore::open_existing_readonly(bad_dir.path(), &cache_rel, m.clone()),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::NotADirectory { .. }
+                )))
+            ));
+
+            // 2. Clean store: cache_dir_rel, lock-is-dir, shard-is-dir, oversized shard, key-basis faults.
+            let dir = tempfile::tempdir().unwrap();
+            let store = VerdictCacheStore::open(dir.path(), &cache_rel, m.clone()).unwrap();
+            assert_eq!(store.cache_dir_rel(), &cache_rel);
+
+            // Empty shard + CRLF/blank + truncated single line + all SchemaError variants.
+            let shard_abs = shard.shard_rel_path().to_confined_path(store.cache_root());
+            fs::write(&shard_abs, b"").unwrap();
+            assert_eq!(store.load_shard(&shard).unwrap().total_lines, 0);
+
+            fs::write(&shard_abs, b"{\"truncated_no_newline\":1").unwrap();
+            assert_eq!(store.load_shard(&shard).unwrap().corrupt_lines, 1);
+            assert_eq!(store.load_shard_quiet(&shard).unwrap().corrupt_lines, 1);
+
+            let valid_line = sample_entry('a', Verdict::Caught).to_json_line().unwrap();
+            let bad_ver = valid_line.replace("\"schema_version\":1", "\"schema_version\":99");
+            let uncacheable =
+                valid_line.replace("\"verdict\":\"caught\"", "\"verdict\":\"timeout\"");
+            let deep = format!("{}{}", "[".repeat(135), "]".repeat(135));
+            let oversized = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_NDJSON_LINE_BYTES + 32));
+            let mixed = format!(
+                "\r\n{valid_line}\r\n\n{bad_ver}\n{uncacheable}\n{deep}\n{oversized}\nnot-json\n{{\"tail"
+            );
+            fs::write(&shard_abs, mixed.as_bytes()).unwrap();
+            let snap = store.load_shard(&shard).unwrap();
+            assert_eq!(snap.entries.len(), 1);
+            assert_eq!(snap.corrupt_lines, 6);
+            let qsnap = store.load_shard_quiet(&shard).unwrap();
+            assert_eq!(qsnap.corrupt_lines, 6);
+
+            // Oversized sparse shard (> MAX_CACHE_SHARD_BYTES) degrades fail-closed.
+            let sparse = fs::File::create(&shard_abs).unwrap();
+            sparse
+                .set_len(super::MAX_CACHE_SHARD_BYTES as u64 + 1)
+                .unwrap();
+            drop(sparse);
+            assert_eq!(store.load_shard(&shard).unwrap().corrupt_lines, 1);
+            assert_eq!(store.load_shard_quiet(&shard).unwrap().corrupt_lines, 1);
+            fs::remove_file(&shard_abs).unwrap();
+
+            // Non-cacheable + invalid schema_version entry skipped cleanly.
+            let mut invalid_entry = sample_entry('b', Verdict::Caught);
+            invalid_entry.schema_version = 99;
+            assert!(
+                !store
+                    .append_and_maybe_compact(&shard, &invalid_entry)
+                    .unwrap()
+                    .written
+            );
+            assert!(
+                !store
+                    .append_and_maybe_compact(&shard, &sample_entry('c', Verdict::Timeout))
+                    .unwrap()
+                    .written
+            );
+
+            // Directory at shard path triggers confinement error on load & append.
+            fs::create_dir_all(&shard_abs).unwrap();
+            assert!(matches!(
+                store.load_shard(&shard),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            assert!(matches!(
+                store.append_and_maybe_compact(&shard, &sample_entry('d', Verdict::Caught)),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            fs::remove_dir(&shard_abs).unwrap();
+
+            // Directory at .lock triggers open_lock_file confinement error.
+            let lock_abs = shard.lock_rel_path().to_confined_path(store.cache_root());
+            if lock_abs.exists() {
+                fs::remove_file(&lock_abs).unwrap();
+            }
+            fs::create_dir_all(&lock_abs).unwrap();
+            assert!(matches!(
+                store.load_shard(&shard),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            fs::remove_dir(&lock_abs).unwrap();
+
+            // Key-basis fault paths: oversized, invalid JSON, depth limit, dir-as-basis persist error, dir-as-lock.
+            let basis_abs = store.cache_root().join("key-basis.json");
+            let basis_lock_abs = store.cache_root().join("key-basis.lock");
+            let big_basis = fs::File::create(&basis_abs).unwrap();
+            big_basis
+                .set_len(super::MAX_CONFIG_BYTES as u64 + 1)
+                .unwrap();
+            drop(big_basis);
+            assert!(store.load_key_basis().unwrap().is_none());
+
+            fs::write(&basis_abs, b"not-json").unwrap();
+            assert!(store.load_key_basis().unwrap().is_none());
+
+            fs::write(
+                &basis_abs,
+                format!("{}{}", "[".repeat(135), "]".repeat(135)),
+            )
+            .unwrap();
+            assert!(store.load_key_basis().unwrap().is_none());
+            fs::remove_file(&basis_abs).unwrap();
+
+            // Directory at key-basis.json triggers persist_key_basis atomic persist error & load confinement error.
+            fs::create_dir_all(&basis_abs).unwrap();
+            let k = CacheKey::try_from("a".repeat(64)).unwrap();
+            let basis = CacheKeyBasis {
+                schema_version: 1,
+                cache_format_version: CACHE_FORMAT_VERSION,
+                turtles_version: "0.1.5".to_owned(),
+                rustc_version_blake3: k.clone(),
+                toolchain_files_blake3: k.clone(),
+                cargo_config_blake3: k.clone(),
+                encoded_rustflags_blake3: k.clone(),
+                build_config_blake3: k.clone(),
+                build_packages_blake3: k.clone(),
+                cargo_lock_blake3: k.clone(),
+                manifests_blake3: k.clone(),
+                build_scripts_blake3: k.clone(),
+                path_deps_blake3: k.clone(),
+                assets_blake3: k.clone(),
+                test_sources_blake3: k.clone(),
+                rust_sources_blake3: k.clone(),
+                combined_sources_blake3: k,
+            };
+            assert!(matches!(
+                store.load_key_basis(),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            // persist_key_basis treats advisory persist failure as non-fatal Ok(()) while recording metric.
+            store.persist_key_basis(&basis).unwrap();
+            fs::remove_dir(&basis_abs).unwrap();
+
+            // Directory at key-basis.lock rejects both load_key_basis and persist_key_basis.
+            if basis_lock_abs.exists() {
+                fs::remove_file(&basis_lock_abs).unwrap();
+            }
+            fs::create_dir_all(&basis_lock_abs).unwrap();
+            assert!(matches!(
+                store.load_key_basis(),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            assert!(matches!(
+                store.persist_key_basis(&basis),
+                Err(ExecError::Model(TurtlesError::PathContainment(_)))
+            ));
+            fs::remove_dir(&basis_lock_abs).unwrap();
+
+            // Direct non-chaos write_and_persist_compacted failure arms (temp create, serialize, persist).
+            let mut entries = BTreeMap::new();
+            entries.insert(invalid_entry.cache_key.clone(), invalid_entry.clone());
+            assert_eq!(
+                super::write_and_persist_compacted(
+                    &dir.path().join("missing"),
+                    &shard_abs,
+                    &entries
+                )
+                .unwrap_err()
+                .0,
+                "compaction_temp_create_failed"
+            );
+            assert_eq!(
+                super::write_and_persist_compacted(store.v1_dir(), &shard_abs, &entries)
+                    .unwrap_err()
+                    .0,
+                "compaction_serialize_failed"
+            );
+            entries.clear();
+            let valid = sample_entry('e', Verdict::Missed);
+            entries.insert(valid.cache_key.clone(), valid.clone());
+            fs::create_dir_all(&shard_abs).unwrap();
+            assert_eq!(
+                super::write_and_persist_compacted(store.v1_dir(), &shard_abs, &entries)
+                    .unwrap_err()
+                    .0,
+                "compaction_persist_failed"
+            );
+            fs::remove_dir(&shard_abs).unwrap();
+
+            // Unix-only real filesystem symlink + read-only v1 compaction persist-error paths.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{PermissionsExt, symlink};
+
+                // Intermediate symlink in cache_dir rejected by open_existing_readonly.
+                let outside = tempfile::tempdir().unwrap();
+                symlink(outside.path(), dir.path().join("link_parent")).unwrap();
+                let nested_link = WorkspaceRelPath::try_from("link_parent/cache").unwrap();
+                assert!(matches!(
+                    VerdictCacheStore::open_existing_readonly(dir.path(), &nested_link, m.clone()),
+                    Err(ExecError::Model(TurtlesError::PathContainment(
+                        PathContainmentError::SymlinkDetected { .. }
+                    )))
+                ));
+                let _ = fs::remove_file(dir.path().join("link_parent"));
+
+                // Symlinked key-basis.json rejected by persist_key_basis.
+                let secret = outside.path().join("secret.json");
+                fs::write(&secret, b"{}").unwrap();
+                symlink(&secret, &basis_abs).unwrap();
+                assert!(matches!(
+                    store.persist_key_basis(&basis),
+                    Err(ExecError::Model(TurtlesError::PathContainment(
+                        PathContainmentError::SymlinkDetected { .. }
+                    )))
+                ));
+                fs::remove_file(&basis_abs).unwrap();
+
+                // Read-only v1 dir after creating .lock & .ndjson exercises non-chaos compact_shard persist_error.
+                store.append_and_maybe_compact(&shard, &valid).unwrap();
+                let _guard = RestoreModeGuard {
+                    path: store.v1_dir().to_path_buf(),
+                    mode: 0o700,
+                };
+                fs::set_permissions(store.v1_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+                let res = store.compact_shard(&shard, true).unwrap();
+                assert!(!res.compacted);
+                assert!(res.persist_error);
+                drop(_guard);
+            }
+        }
+
+        assert!(collect_counter_sum(&reader, "storage.atomic_persist.error_total") >= 1);
+        assert!(collect_counter_sum(&reader, "storage.confinement.rejected_total") >= 5);
+        assert!(collect_counter_sum(&reader, "cache.corrupt_line_discarded_total") >= 7);
+    }
+
+    #[test]
+    fn key_basis_from_json_bytes_rejects_every_malformed_field_and_session_helpers() {
+        let k_a = CacheKey::try_from("a".repeat(64)).unwrap();
+        let base = CacheKeyBasis {
+            schema_version: 1,
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: "0.1.5".to_owned(),
+            rustc_version_blake3: k_a.clone(),
+            toolchain_files_blake3: k_a.clone(),
+            cargo_config_blake3: k_a.clone(),
+            encoded_rustflags_blake3: k_a.clone(),
+            build_config_blake3: k_a.clone(),
+            build_packages_blake3: k_a.clone(),
+            cargo_lock_blake3: k_a.clone(),
+            manifests_blake3: k_a.clone(),
+            build_scripts_blake3: k_a.clone(),
+            path_deps_blake3: k_a.clone(),
+            assets_blake3: k_a.clone(),
+            test_sources_blake3: k_a.clone(),
+            rust_sources_blake3: k_a.clone(),
+            combined_sources_blake3: k_a,
+        };
+        let raw_json: serde_json::Value =
+            serde_json::from_slice(&base.to_json_bytes().unwrap()).unwrap();
+
+        // Missing or invalid scalar fields + u32 overflow + non-string.
+        for (field, bad_val) in [
+            ("schema_version", serde_json::json!(u64::from(u32::MAX) + 1)),
+            ("schema_version", serde_json::json!("str")),
+            ("cache_format_version", serde_json::json!("str")),
+            ("turtles_version", serde_json::json!(123)),
+        ] {
+            let mut obj = raw_json.as_object().unwrap().clone();
+            obj.insert(field.to_owned(), bad_val);
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap();
+            assert_eq!(CacheKeyBasis::from_json_bytes(&bytes), Err("invalid_field"));
+        }
+
+        // Remove each of the 14 CacheKey fields in turn to exercise every `?` error branch.
+        for field in [
+            "rustc_version_blake3",
+            "toolchain_files_blake3",
+            "cargo_config_blake3",
+            "encoded_rustflags_blake3",
+            "build_config_blake3",
+            "build_packages_blake3",
+            "cargo_lock_blake3",
+            "manifests_blake3",
+            "build_scripts_blake3",
+            "path_deps_blake3",
+            "assets_blake3",
+            "test_sources_blake3",
+            "rust_sources_blake3",
+            "combined_sources_blake3",
+        ] {
+            let mut obj = raw_json.as_object().unwrap().clone();
+            obj.remove(field);
+            let bytes = serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap();
+            assert_eq!(CacheKeyBasis::from_json_bytes(&bytes), Err("invalid_field"));
+        }
+
+        // VerdictCacheSession: from_parts, store(), lookup(), unknown mutant fallback, missing unit source,
+        // classify_miss_reason arms, and non-cacheable / repeated record_verdict.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let store = VerdictCacheStore::open(dir.path(), &cache_rel, None).unwrap();
+        let snap = hash_workspace_and_sibling_sources(&ws, &cache_rel, &out_rel, None).unwrap();
+        let env = CacheKeyEnvironment {
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: "0.1.5".to_owned(),
+            rustc_version_verbose: "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            cargo_profile: "test".to_owned(),
+            sorted_cargo_features: vec!["b".to_owned(), "a".to_owned()],
+            encoded_rustflags_blake3: hash_effective_rustflags_values(
+                "x86_64-unknown-linux-gnu",
+                None,
+                None,
+                None,
+                None,
+            ),
+            cargo_lock_blake3: hash_normalized_cargo_lock(&ws, None).unwrap(),
+            source_snapshot: snap,
+            member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
+            build_packages: Vec::new(),
+        };
+        let mut session = VerdictCacheSession::from_parts(store, env, BTreeMap::new());
+        assert_eq!(session.store().cache_dir_rel(), &cache_rel);
+
+        let missing_desc = MutantDescriptor {
+            mutant_id: MutantId::try_from(77).unwrap(),
+            fingerprint: Fingerprint::try_from("b".repeat(64)).unwrap(),
+            file: WorkspaceRelPath::try_from("src/untracked.rs").unwrap(),
+            line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(2),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+        };
+        let graph = ReachGraph::from_active_and_hits(&[missing_desc.mutant_id], BTreeMap::new());
+        let (shard, key) = session
+            .compute_key(&missing_desc, &graph, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            shard,
+            CacheShardDescriptor::new("workspace", "lib", "workspace")
+        );
+        assert!(session.lookup(&shard, &key).unwrap().is_none());
+
+        // Non-cacheable verdict skipped; two cacheable verdicts hit both !basis_persisted arms.
+        assert!(
+            !session
+                .record_verdict(
+                    &shard,
+                    &key,
+                    &missing_desc.fingerprint,
+                    Verdict::Timeout,
+                    5,
+                    None
+                )
+                .unwrap()
+                .written
+        );
+        assert!(
+            session
+                .record_verdict(
+                    &shard,
+                    &key,
+                    &missing_desc.fingerprint,
+                    Verdict::NoCoverage,
+                    0,
+                    None
+                )
+                .unwrap()
+                .written
+        );
+        let key2 = CacheKey::try_from("c".repeat(64)).unwrap();
+        assert!(
+            session
+                .record_verdict(
+                    &shard,
+                    &key2,
+                    &missing_desc.fingerprint,
+                    Verdict::Missed,
+                    3,
+                    None
+                )
+                .unwrap()
+                .written
+        );
+        assert!(session.lookup(&shard, &key).unwrap().is_some());
+
+        // Miss classification when shard has entries: matching fp -> ReachingTestsChanged, else -> KeyChanged.
+        let miss_key = CacheKey::try_from("d".repeat(64)).unwrap();
+        let r_reach = session
+            .lookup_with_reason(&shard, &miss_key, Some(&missing_desc.fingerprint))
+            .unwrap();
+        assert_eq!(
+            r_reach.invalidation_reason,
+            CacheInvalidationReason::ReachingTestsChanged
+        );
+        let other_fp = Fingerprint::try_from("e".repeat(64)).unwrap();
+        let r_key = session
+            .lookup_with_reason(&shard, &miss_key, Some(&other_fp))
+            .unwrap();
+        assert_eq!(
+            r_key.invalidation_reason,
+            CacheInvalidationReason::KeyChanged
+        );
+
+        // Unloaded shard stem -> ColdMiss.
+        assert_eq!(
+            session.classify_miss_reason("unloaded-stem", None),
+            CacheInvalidationReason::ColdMiss
+        );
+    }
 }

@@ -1,27 +1,13 @@
+mod common;
+
 use std::fs;
 use std::path::Path;
 
-use assert_cmd::Command as AssertCommand;
+use common::{cargo_turtles_bin, parse_diagnostics_jsonl as parse_jsonl, turtles_bin};
 use serde_json::Value as JsonValue;
 use turtles_cli::run_from_args;
 use turtles_model::{ExitCode, RunReport, WorkspaceRelPath};
 use turtles_report::{read_outcomes_jsonl, read_report_json};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
-fn parse_jsonl(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|entry| entry.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
 
 fn read_report(path: &Path) -> RunReport {
     read_report_json(fs::File::open(path).expect("open report.json")).expect("parse report.json")

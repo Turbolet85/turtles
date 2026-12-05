@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -8,63 +9,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    build_git_stripped_path, cargo_turtles_bin, parse_diagnostics_jsonl, snapshot_tree_blake3,
+    sum_metric_counter, try_create_escape_symlink, turtles_bin,
+};
 use serde_json::Value as JsonValue;
 use turtles_cli::run_from_args_with_cancel;
 use turtles_exec::CancellationToken;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, FramedHasher};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
-fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "target" {
-                continue;
-            }
-            let full = dir.join(&name);
-            let child_rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if child_rel == ".turtles/cache" {
-                continue;
-            }
-            let meta = fs::symlink_metadata(&full).unwrap();
-            if meta.file_type().is_dir() {
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let bytes = fs::read(&full).unwrap();
-                let mut hasher = FramedHasher::new("turtles:test-tree-snapshot:v1");
-                hasher.update_bytes(&bytes);
-                map.insert(child_rel, hasher.finalize_hex());
-            }
-        }
-    }
-    map
-}
-
-fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(!raw.contains('\x1b'), "diagnostics.jsonl contained ESC");
-    assert!(!raw.contains('\x07'), "diagnostics.jsonl contained BEL");
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
+use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode};
 
 fn sum_metric_by_attr(
     records: &[JsonValue],
@@ -72,62 +24,7 @@ fn sum_metric_by_attr(
     attr_key: Option<&str>,
     attr_val: Option<&str>,
 ) -> u64 {
-    let mut total = 0u64;
-    for rec in records {
-        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for rm in rms {
-            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for sm in sms {
-                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for metric in metrics {
-                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
-                        continue;
-                    }
-                    let Some(dps) = metric
-                        .get("sum")
-                        .and_then(|s| s.get("dataPoints"))
-                        .and_then(JsonValue::as_array)
-                    else {
-                        continue;
-                    };
-                    for dp in dps {
-                        let matched = match (attr_key, attr_val) {
-                            (Some(k), Some(v)) => dp
-                                .get("attributes")
-                                .and_then(JsonValue::as_array)
-                                .is_some_and(|attrs| {
-                                    attrs.iter().any(|a| {
-                                        a.get("key").and_then(JsonValue::as_str) == Some(k)
-                                            && a.get("value")
-                                                .and_then(|val| val.get("stringValue"))
-                                                .and_then(JsonValue::as_str)
-                                                == Some(v)
-                                    })
-                                }),
-                            _ => true,
-                        };
-                        if matched {
-                            let val = dp
-                                .get("asInt")
-                                .and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                })
-                                .unwrap_or(0);
-                            total += val;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    total
+    sum_metric_counter(records, metric_name, attr_key.zip(attr_val))
 }
 
 fn count_spans_named(records: &[JsonValue], span_name: &str) -> usize {
@@ -849,45 +746,6 @@ fn write_poison_git_shim(trap_bin: &Path, marker_path: &Path) {
     fs::write(&shim_path, script).expect("write windows poison git shim");
 }
 
-fn build_git_stripped_path(clean_bin: &Path) -> OsString {
-    fs::create_dir_all(clean_bin).expect("create clean_bin dir");
-    let git_names: BTreeSet<&str> = if cfg!(windows) {
-        ["git.exe", "git.cmd", "git.bat"].into_iter().collect()
-    } else {
-        ["git"].into_iter().collect()
-    };
-
-    let mut path_entries = Vec::new();
-    if let Some(existing_path) = env::var_os("PATH") {
-        for dir in env::split_paths(&existing_path) {
-            let has_git = git_names.iter().any(|name| dir.join(name).exists());
-            if !has_git {
-                path_entries.push(dir);
-            } else if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let lower = fname.to_string_lossy().to_ascii_lowercase();
-                    if git_names.contains(lower.as_str()) {
-                        continue;
-                    }
-                    let src = entry.path();
-                    if src.is_file() {
-                        let dst = clean_bin.join(&fname);
-                        if !dst.exists() {
-                            #[cfg(unix)]
-                            let _ = std::os::unix::fs::symlink(&src, &dst);
-                            #[cfg(windows)]
-                            let _ = fs::copy(&src, &dst);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    path_entries.push(clean_bin.to_path_buf());
-    env::join_paths(&path_entries).expect("join git-stripped PATH")
-}
-
 fn build_poisoned_git_path(trap_bin: &Path, clean_bin: &Path) -> OsString {
     let stripped = build_git_stripped_path(clean_bin);
     let mut entries = vec![trap_bin.to_path_buf()];
@@ -917,21 +775,6 @@ fn invoke_git_probe(
         .current_dir(target_dir)
         .env("PATH", path_env)
         .output()
-}
-
-#[cfg(unix)]
-fn try_create_escape_symlink(target: &Path, link: &Path) -> bool {
-    std::os::unix::fs::symlink(target, link).unwrap();
-    true
-}
-
-#[cfg(windows)]
-fn try_create_escape_symlink(target: &Path, link: &Path) -> bool {
-    match std::os::windows::fs::symlink_file(target, link) {
-        Ok(()) => true,
-        Err(err) if err.raw_os_error() == Some(1314) => false,
-        Err(err) => panic!("failed to create Windows symlink: {err}"),
-    }
 }
 
 #[test]

@@ -1,67 +1,20 @@
-use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+mod common;
 
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use common::{TestManualReader, cargo_bin, write_file};
 use opentelemetry::metrics::MeterProvider;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
-};
 use turtles_exec::{
     DiscoverOptions, ExcludedTargets, ExcludedTargetsSummary, ExecError, RUNTIME_CRATE_NAME,
     ScratchMetrics, ScratchOptions, TargetKind, discover_workspace, prepare_scratch,
 };
 use turtles_model::MAX_WORKSPACE_MUTANT_SITES;
-
-#[derive(Debug, Clone)]
-struct SharedManualReader(Arc<ManualReader>);
-
-impl SharedManualReader {
-    fn new() -> Self {
-        Self(Arc::new(ManualReader::builder().build()))
-    }
-}
-
-impl MetricReader for SharedManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
-        self.0.collect(rm)
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
-}
-
-fn cargo_bin() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
 
 fn hash_tree_blake3(root: &Path) -> BTreeMap<String, blake3::Hash> {
     let mut map = BTreeMap::new();
@@ -170,7 +123,7 @@ publish = false
     assert_eq!(single_excluded.total_targets(), 0);
     assert!(discovered.siblings.is_empty());
 
-    let reader = SharedManualReader::new();
+    let reader = TestManualReader::new();
     let provider = SdkMeterProvider::builder()
         .with_reader(reader.clone())
         .build();
@@ -825,4 +778,129 @@ mod tests {
         hash_tree_blake3(&single),
         "target single-package repo must stay byte-for-byte immutable"
     );
+}
+
+#[test]
+fn discovery_branch_margin_transitive_depth_cap_same_name_tiebreak_and_multi_bin() {
+    // 1. Transitive sibling chain exceeding MAX_SIBLING_MANIFEST_DEPTH (16) fails closed.
+    let depth_base = tempfile::tempdir().unwrap();
+    for idx in 0..=17usize {
+        let sib = depth_base.path().join(format!("chain_{idx:02}"));
+        let next_dep = if idx < 17 {
+            format!(
+                "\n[dependencies]\nchain_{:02} = {{ path = \"../chain_{:02}\" }}\n",
+                idx + 1,
+                idx + 1
+            )
+        } else {
+            String::new()
+        };
+        write_file(
+            &sib.join("Cargo.toml"),
+            &format!(
+                "[package]\nname = \"chain_{idx:02}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{next_dep}"
+            ),
+        );
+        write_file(&sib.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n");
+    }
+    let ws_depth = depth_base.path().join("ws_depth");
+    write_file(
+        &ws_depth.join("Cargo.toml"),
+        "[package]\nname = \"ws_depth\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nchain_00 = { path = \"../chain_00\" }\n",
+    );
+    write_file(&ws_depth.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n");
+    let err = discover_workspace(
+        &ws_depth,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+
+    // 2. Multi-[[bin]] sharing identical src/main.rs path + same-name renamed sibling tie-break.
+    let tie_base = tempfile::tempdir().unwrap();
+    for (dir_name, val) in [("sib_z", 1), ("sib_a", 2)] {
+        let sib = tie_base.path().join(dir_name);
+        write_file(
+            &sib.join("Cargo.toml"),
+            "[package]\nname = \"dup-sib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(
+            &sib.join("src/lib.rs"),
+            &format!("pub fn v() -> i32 {{ {val} }}\n"),
+        );
+    }
+    let ws_tie = tie_base.path().join("ws_tie");
+    write_file(
+        &ws_tie.join("Cargo.toml"),
+        r#"[package]
+name = "ws_tie"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "zeta"
+path = "src/main.rs"
+
+[[bin]]
+name = "alpha"
+path = "src/main.rs"
+
+[dependencies]
+dz = { package = "dup-sib", path = "../sib_z" }
+da = { package = "dup-sib", path = "../sib_a" }
+"#,
+    );
+    write_file(&ws_tie.join("src/main.rs"), "fn main() {}\n");
+    let discovered = discover_workspace(
+        &ws_tie,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let bin_names: Vec<&str> = discovered.members[0]
+        .targets
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect();
+    assert_eq!(bin_names, vec!["alpha", "zeta"]);
+    assert_eq!(discovered.siblings.len(), 2);
+    assert!(discovered.siblings[0].source_root.ends_with("sib_a"));
+    assert!(discovered.siblings[1].source_root.ends_with("sib_z"));
+
+    // 3. Excluded target summary filtering by package name.
+    let filtered = discovered.excluded_targets_summary_for_packages(&["ws_tie".to_owned()]);
+    assert!(filtered.is_empty());
+
+    // 4. Symlinked ancestor directory on sibling path fails closed on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_base = tempfile::tempdir().unwrap();
+        let real_parent = sym_base.path().join("real_parent");
+        let real_ws = real_parent.join("ws");
+        let real_sib = real_parent.join("sib");
+        write_file(
+            &real_sib.join("Cargo.toml"),
+            "[package]\nname = \"sib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write_file(&real_sib.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n");
+        write_file(
+            &real_ws.join("Cargo.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nsib = { path = \"../sib\" }\n",
+        );
+        write_file(&real_ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n");
+        let link_parent = sym_base.path().join("link_parent");
+        symlink(&real_parent, &link_parent).unwrap();
+        let err = discover_workspace(
+            &link_parent.join("ws"),
+            &DiscoverOptions {
+                cargo_path: Some(cargo_bin()),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::SiblingPathRejected { .. }));
+    }
 }

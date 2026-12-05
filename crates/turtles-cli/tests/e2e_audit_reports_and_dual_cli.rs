@@ -1,9 +1,15 @@
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use assert_cmd::Command as AssertCommand;
+use common::{
+    cargo_turtles_bin_path as cargo_turtles_bin,
+    hash_tree_blake3_excluding_outputs as hash_tree_blake3, load_v2_validator,
+    turtles_bin_path as turtles_bin, write_file,
+};
 use serde_json::Value as JsonValue;
 use turtles_model::{ExitCode, Verdict};
 use turtles_report::{
@@ -11,63 +17,6 @@ use turtles_report::{
     SCORE_SERIES_FILENAME, compare_cargo_mutants_parity, parse_cargo_mutants_outcomes_json,
     read_outcomes_jsonl, read_report_json,
 };
-
-fn turtles_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
-fn load_v2_validator() -> jsonschema::Validator {
-    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/schemas/mutation-testing-report-schema-v2.0.json");
-    let raw = fs::read_to_string(&schema_path).expect("read vendored Stryker v2.0 schema");
-    let schema_json: JsonValue = serde_json::from_str(&raw).expect("parse vendored v2.0 schema");
-    jsonschema::validator_for(&schema_json).expect("compile vendored v2.0 schema offline")
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
-
-fn hash_tree_blake3(root: &Path) -> BTreeMap<String, String> {
-    let mut hashes = BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir)
-            .expect("read_dir")
-            .map(|e| e.expect("entry"))
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if matches!(name.as_str(), "target" | ".turtles" | "out" | "exports") {
-                continue;
-            }
-            let full = dir.join(&name);
-            let child_rel = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            let meta = fs::symlink_metadata(&full).expect("symlink_metadata");
-            if meta.file_type().is_dir() {
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let bytes = fs::read(&full).expect("read file");
-                let mut hasher = turtles_model::FramedHasher::new("turtles.e2e.hash.v1");
-                hasher.update_bytes(&bytes);
-                hashes.insert(child_rel, hasher.finalize_hex());
-            }
-        }
-    }
-    hashes
-}
 
 fn build_multi_crate_fixture(root: &Path) {
     write_file(

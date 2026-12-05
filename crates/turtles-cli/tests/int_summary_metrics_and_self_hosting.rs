@@ -4,50 +4,25 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    cargo_turtles_bin, parse_diagnostics_stream, turtles_bin, workspace_root as repo_root,
+};
 use serde_json::Value as JsonValue;
 use turtles_exec::RUNTIME_STDERR_PREFIX;
 use turtles_model::FramedHasher;
 use turtles_report::{MUTATION_TESTING_SCHEMA_V2_VERSION, read_outcomes_jsonl, read_report_json};
 
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
 fn cargo_bin() -> PathBuf {
     std::env::var_os("CARGO")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn parse_diagnostics_stream(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(
-        !raw.trim().is_empty(),
-        "diagnostics.jsonl must not be empty"
-    );
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("every line in diagnostics.jsonl must be valid JSON"))
-        .collect()
 }
 
 fn find_log_by_stage<'a>(records: &'a [JsonValue], stage: &str) -> &'a JsonValue {

@@ -3,7 +3,7 @@
 - **Tier & Surfaces:** Comprehensive (2) 6-layer pyramid (Unit, Integration, E2E, Property-based, Perf/Load, Chaos/Fault) across 3 surfaces (`cli`, `ipc-internal`, `library-only`; 0 UI).
 - **Agent Harness:** Identical `scripts/agent-run.sh` and `scripts/agent-run.ps1` over `${TURTLES_HARNESS_STATE_DIR:-target/agent-harness}` (`0700` / user-only ACLs) exposing `boot`, `run`, `status`, `cleanup`, `logs` with atomic `status.json` and NDJSON logs (0 daemons, 0 HTTP).
 - **Standing Gates:**
-  - Coverage (`cargo-llvm-cov`): `>= 85%` line, `>= 80%` branch, `>= 95%` function.
+  - Coverage (`cargo-llvm-cov`): `>= 85%` line, `>= 80%` branch, `>= 95%` function, plus `>= 85%` nightly branch floors on `crates/turtles-exec/src/cache.rs` and `crates/turtles-exec/src/workspace.rs`.
   - Flakiness: `retries = 0` in `.config/nextest.toml`; zero retry-once on turtles' own tests.
   - Schemas & Parity: offline Draft 2020-12 v2.0 validation (`jsonschema`), `--features schema`, synthetic & live `cargo-mutants` 27.1.0 parity with **0 false `caught`**, self-mutation `unviable <= caught`, and self-hosting `-p turtles-runtime` reach isolation (`int_summary_metrics_and_self_hosting.rs`, `outer_stub/` `-L dependency=` stub rlib, child `TURTLES_REACH_OUT` stripping, 0 outer reach collision).
   - Concurrency & Chaos: `loom` (`turtles-runtime`), `shuttle` (`turtles-exec`), `proptest` (committed regressions), `faultkit` interrupted persist rollback (opt-in `--features turtles-exec/chaos-failpoints`, excluded from default/release/CLI builds).

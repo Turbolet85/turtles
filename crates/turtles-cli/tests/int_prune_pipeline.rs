@@ -1,86 +1,15 @@
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
-use std::path::Path;
 use std::time::Duration;
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    assert_clean_single_line_stderr, parse_diagnostics_jsonl, snapshot_tree_blake3, turtles_bin,
+};
 use serde_json::Value as JsonValue;
 use turtles_cli::pipeline::{PipelineOptions, prepare_and_prune_workspace};
 use turtles_exec::CancellationToken;
-use turtles_model::{
-    CliConfigOverrides, DEFAULT_MAX_DIAGNOSTIC_BYTES, FramedHasher, ResolvedRunConfig,
-};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "target" {
-                continue;
-            }
-            let full = dir.join(&name);
-            let child_rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if child_rel == ".turtles/cache" {
-                continue;
-            }
-            let meta = fs::symlink_metadata(&full).unwrap();
-            if meta.file_type().is_dir() {
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let bytes = fs::read(&full).unwrap();
-                let mut hasher = FramedHasher::new("turtles:test-tree-snapshot:v1");
-                hasher.update_bytes(&bytes);
-                map.insert(child_rel, hasher.finalize_hex());
-            }
-        }
-    }
-    map
-}
-
-fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches('\n');
-    assert!(!trimmed.is_empty(), "expected non-empty stderr");
-    assert_eq!(
-        trimmed.lines().count(),
-        1,
-        "stderr must be a single line under -q, got: {trimmed:?}"
-    );
-    assert!(
-        stderr.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES,
-        "stderr length {} exceeded {} bytes: {stderr:?}",
-        stderr.len(),
-        DEFAULT_MAX_DIAGNOSTIC_BYTES
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b < 0x20 || b == 0x7f),
-        "stderr contained control/escape bytes: {trimmed:?}"
-    );
-}
-
-fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(!raw.contains('\x1b'), "diagnostics.jsonl contained ESC");
-    assert!(!raw.contains('\x07'), "diagnostics.jsonl contained BEL");
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
+use turtles_model::{CliConfigOverrides, ResolvedRunConfig};
 
 #[test]
 fn surgical_per_arm_pruning_and_wrapper_level_collapse_end_to_end() {

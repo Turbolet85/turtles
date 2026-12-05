@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
-use std::env;
+mod common;
+
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::{NoopResplicer, cargo_bin, mid, rel, write_file};
 use turtles_exec::{
     BaselineCheckOutcome, BaselineCommandRunner, BaselineRunConfig, CancellationToken,
     DiscoverOptions, ExecError, IsolatedCommandOutput, IsolatedCommandSpec, MUTANT_ID_ENV,
@@ -14,46 +14,9 @@ use turtles_exec::{
     run_isolated_command,
 };
 use turtles_model::{
-    AttributionSpan, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MutantId,
-    MutantSpanKind, PruneResplicer, RespliceResult, TimeoutMultiplier, TurtlesError,
-    WorkspaceAttributionMap, WorkspaceRelPath,
+    AttributionSpan, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MutantSpanKind,
+    TimeoutMultiplier, WorkspaceAttributionMap,
 };
-
-fn cargo_bin() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
-
-fn mid(raw: u32) -> MutantId {
-    MutantId::try_from(raw).unwrap()
-}
-
-fn rel(raw: &str) -> WorkspaceRelPath {
-    WorkspaceRelPath::try_from(raw).unwrap()
-}
-
-struct NoopResplicer(WorkspaceAttributionMap, Vec<MutantId>);
-
-impl PruneResplicer for NoopResplicer {
-    fn resplice_disabled(
-        &mut self,
-        _disabled_ids: &BTreeSet<MutantId>,
-    ) -> Result<RespliceResult, TurtlesError> {
-        Ok(RespliceResult {
-            updated_files: vec![],
-            active_mutant_ids: self.1.clone(),
-            attribution_map: self.0.clone(),
-        })
-    }
-}
 
 #[test]
 fn multi_crate_parallel_baseline_keys_filters_cargo_env_sibling_expansion_and_zero_reach() {

@@ -256,6 +256,7 @@ jobs:
           cargo llvm-cov report --lcov --output-path target/lcov.info --ignore-filename-regex "${IGNORE_REGEX}"
           cargo llvm-cov report --json --output-path target/coverage.json --ignore-filename-regex "${IGNORE_REGEX}" --fail-under-lines 85 --fail-under-functions 95
           "${JQ_BIN}" -e '.data[0].totals.branches | (.count > 0 and .percent >= 80)' target/coverage.json
+          "${JQ_BIN}" -e '([.data[0].files[] | select(.filename | endswith("crates/turtles-exec/src/cache.rs"))] | length == 1 and (.[0].summary.branches | .count > 0 and .percent >= 85)) and ([.data[0].files[] | select(.filename | endswith("crates/turtles-exec/src/workspace.rs"))] | length == 1 and (.[0].summary.branches | .count > 0 and .percent >= 85))' target/coverage.json
 
       - name: Upload coverage artifacts
         if: always()

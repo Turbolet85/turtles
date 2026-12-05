@@ -1,83 +1,21 @@
-use std::collections::BTreeSet;
-use std::env;
+mod common;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    assert_clean_clap_stderr, assert_clean_single_line_stderr, cargo_turtles_bin,
+    parse_diagnostics_jsonl, turtles_bin, write_file,
+};
 use serde_json::Value as JsonValue;
 use turtles_cli::run_from_args_with_io;
 use turtles_exec::CancellationToken;
 use turtles_model::{
-    DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger, ExitCode,
-    Verdict, WorkspaceRelPath,
+    DEFAULT_EQUIVALENTS_REL_PATH, EquivalentsLedger, ExitCode, Verdict, WorkspaceRelPath,
 };
 use turtles_report::{read_outcomes_jsonl, read_report_json};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
-
-fn assert_clean_clap_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches(['\n', '\r']);
-    assert!(!trimmed.is_empty(), "expected non-empty stderr");
-    assert!(
-        trimmed.starts_with("turtles: error: "),
-        "clap stderr must start with single prefix, got: {trimmed:?}"
-    );
-    assert!(!trimmed.contains("turtles: error: error:"));
-    assert!(
-        trimmed.contains("Usage:") || trimmed.contains("For more information, try '--help'."),
-        "expected Usage or help guidance: {trimmed:?}"
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\r')),
-        "stderr contained control/escape bytes: {trimmed:?}"
-    );
-}
-
-fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
-    let stderr = std::str::from_utf8(stderr_bytes).expect("stderr must be UTF-8");
-    let trimmed = stderr.trim_end_matches(['\n', '\r']);
-    assert!(!trimmed.is_empty(), "expected non-empty stderr");
-    assert_eq!(
-        trimmed.lines().count(),
-        1,
-        "stderr must be a single line, got: {trimmed:?}"
-    );
-    assert!(
-        stderr.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES,
-        "stderr length {} exceeded {}",
-        stderr.len(),
-        DEFAULT_MAX_DIAGNOSTIC_BYTES
-    );
-    assert!(
-        !trimmed
-            .bytes()
-            .any(|b| b == 0x1b || b == 0x07 || b < 0x20 || b == 0x7f),
-        "stderr contained control/escape bytes: {trimmed:?}"
-    );
-}
-
-fn parse_diagnostics_jsonl(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(!raw.contains('\x1b'), "diagnostics.jsonl contained ESC");
-    assert!(!raw.contains('\x07'), "diagnostics.jsonl contained BEL");
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|item| item.expect("valid JSON line in diagnostics.jsonl"))
-        .collect()
-}
 
 fn count_files_recursive(dir: &Path) -> usize {
     if !dir.exists() {
@@ -104,85 +42,13 @@ struct GitStrippedPath {
     path_env: OsString,
 }
 
-#[cfg(unix)]
 fn build_git_stripped_path() -> GitStrippedPath {
-    use std::os::unix::fs::symlink;
-
     let shim_dir = tempfile::tempdir().unwrap();
-    let mut seen = BTreeSet::<OsString>::new();
-    if let Some(current_path) = env::var_os("PATH") {
-        for dir in env::split_paths(&current_path) {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name == "git" {
-                    continue;
-                }
-                if !seen.insert(name.clone()) {
-                    continue;
-                }
-                let src = entry.path();
-                let dst = shim_dir.path().join(&name);
-                let _ = symlink(&src, &dst);
-            }
-        }
-    }
-    assert!(
-        !shim_dir.path().join("git").exists(),
-        "shim PATH dir must not contain git"
-    );
-    let path_env = shim_dir.path().as_os_str().to_os_string();
+    let path_env = common::build_git_stripped_path(shim_dir.path());
     GitStrippedPath {
         _shim_dir: shim_dir,
         path_env,
     }
-}
-
-#[cfg(windows)]
-fn build_git_stripped_path() -> GitStrippedPath {
-    let shim_dir = tempfile::tempdir().unwrap();
-    let mut kept_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(current_path) = env::var_os("PATH") {
-        for dir in env::split_paths(&current_path) {
-            let has_git = ["git.exe", "git.cmd", "git.bat"]
-                .iter()
-                .any(|name| dir.join(name).exists());
-            if !has_git {
-                kept_dirs.push(dir);
-            } else if let Ok(entries) = fs::read_dir(&dir) {
-                // Copy non-git binaries from any shared dir without requiring Windows symlink privileges.
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let lower = fname.to_string_lossy().to_ascii_lowercase();
-                    if lower == "git.exe" || lower == "git.cmd" || lower == "git.bat" {
-                        continue;
-                    }
-                    let src = entry.path();
-                    if src.is_file() {
-                        let dst = shim_dir.path().join(&fname);
-                        if !dst.exists() {
-                            let _ = fs::copy(&src, &dst);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    kept_dirs.push(shim_dir.path().to_path_buf());
-    let path_env = env::join_paths(kept_dirs).unwrap();
-    GitStrippedPath {
-        _shim_dir: shim_dir,
-        path_env,
-    }
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, content).unwrap();
 }
 
 #[test]

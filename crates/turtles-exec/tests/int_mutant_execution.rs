@@ -1,145 +1,22 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+mod common;
+
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use common::{TestManualReader, build_fixture_workspace, fp, mid, rel, write_file};
 use opentelemetry::metrics::MeterProvider as _;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
-};
 use turtles_exec::{
-    BaselineRunConfig, CancellationToken, DiscoverOptions, ExecError, ExecMetrics,
-    MutantDescriptor, MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner,
-    PruneConfig, ScratchOptions, SystemClock, discover_workspace, execute_mutants,
-    execute_mutants_with_cache_and_sink, order_reaching_tests, prepare_scratch,
-    prune_and_build_workspace, run_baseline_with_targets,
+    BaselineRunConfig, CancellationToken, ExecError, ExecMetrics, MutantDescriptor,
+    MutantRunConfig, ProcessBaselineCommandRunner, SystemClock, execute_mutants,
+    execute_mutants_with_cache_and_sink, order_reaching_tests, run_baseline_with_targets,
 };
 use turtles_model::{
-    AttributionSpan, ExitCode, Fingerprint, MutantId, MutantSpanKind, OutcomeRecord, OutcomeSink,
-    PruneResplicer, RespliceResult, TurtlesError, Verdict, WorkspaceAttributionMap,
-    WorkspaceRelPath,
+    AttributionSpan, ExitCode, MutantSpanKind, OutcomeRecord, OutcomeSink, TurtlesError, Verdict,
+    WorkspaceAttributionMap,
 };
-
-#[derive(Debug, Clone)]
-struct TestManualReader(Arc<ManualReader>);
-
-impl TestManualReader {
-    fn new() -> Self {
-        Self(Arc::new(ManualReader::builder().build()))
-    }
-}
-
-impl MetricReader for TestManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
-        self.0.collect(rm)
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
-}
-
-fn cargo_bin() -> PathBuf {
-    env::var_os("CARGO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("cargo"))
-}
-
-fn write_file(path: &Path, content: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).expect("create parent dirs");
-    }
-    fs::write(path, content).expect("write fixture file");
-}
-
-fn mid(raw: u32) -> MutantId {
-    MutantId::try_from(raw).unwrap()
-}
-
-fn rel(raw: &str) -> WorkspaceRelPath {
-    WorkspaceRelPath::try_from(raw).unwrap()
-}
-
-fn fp(seed: u8) -> Fingerprint {
-    let ch = char::from(b'a' + (seed % 6));
-    Fingerprint::try_from(ch.to_string().repeat(64)).unwrap()
-}
-
-struct NoopResplicer(WorkspaceAttributionMap, Vec<MutantId>);
-
-impl PruneResplicer for NoopResplicer {
-    fn resplice_disabled(
-        &mut self,
-        _disabled_ids: &BTreeSet<MutantId>,
-    ) -> Result<RespliceResult, TurtlesError> {
-        Ok(RespliceResult {
-            updated_files: vec![],
-            active_mutant_ids: self.1.clone(),
-            attribution_map: self.0.clone(),
-        })
-    }
-}
-
-fn build_fixture_workspace(
-    ws_root: &Path,
-    max_mutant_id: u32,
-    active_ids: Vec<MutantId>,
-    attr_map: WorkspaceAttributionMap,
-) -> (
-    turtles_exec::TargetWorkspace,
-    turtles_exec::ScratchWorkspace,
-    turtles_exec::PruneBuildOutcome,
-) {
-    let workspace = discover_workspace(
-        ws_root,
-        &DiscoverOptions {
-            cargo_path: Some(cargo_bin()),
-        },
-    )
-    .expect("discover fixture workspace");
-    let scratch =
-        prepare_scratch(&workspace, &ScratchOptions::default(), None).expect("prepare scratch");
-    scratch
-        .inject_runtime(&workspace, max_mutant_id)
-        .expect("inject runtime");
-
-    let mut resplicer = NoopResplicer(attr_map.clone(), active_ids.clone());
-    let prune = prune_and_build_workspace(
-        &scratch,
-        &mut resplicer,
-        attr_map,
-        active_ids,
-        &ProcessCargoBuildRunner,
-        &PruneConfig {
-            cargo_path: Some(cargo_bin()),
-            offline: true,
-            build_timeout: Duration::from_secs(120),
-            ..PruneConfig::default()
-        },
-        &CancellationToken::new(),
-        None,
-    )
-    .expect("single-build prune");
-
-    (workspace, scratch, prune)
-}
 
 #[test]
 fn reach_filtered_fastest_first_fail_fast_no_coverage_parallel_env_and_metrics() {

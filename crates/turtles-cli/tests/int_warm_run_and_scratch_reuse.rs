@@ -4,12 +4,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod common;
+
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use assert_cmd::Command as AssertCommand;
+use common::{
+    cargo_turtles_bin, metric_gauge_values as gauge_values,
+    parse_diagnostics_jsonl as parse_diagnostics, snapshot_tree_blake3 as hash_target_repo_blake3,
+    sum_metric_counter as sum_counter, turtles_bin,
+};
 use serde_json::Value as JsonValue;
 use serial_test::file_serial;
 use turtles_cli::pipeline::{
@@ -19,16 +25,8 @@ use turtles_exec::{
     CancellationToken, DiscoverOptions, ExecError, ScratchReuseFallbackReason, ScratchReuseOptions,
     cleanup_reusable_scratch_pool, discover_workspace, prepare_reusable_scratch,
 };
-use turtles_model::{CliConfigOverrides, FramedHasher, ResolvedRunConfig};
+use turtles_model::{CliConfigOverrides, ResolvedRunConfig};
 use turtles_report::{read_outcomes_jsonl, read_report_json};
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
-
-fn cargo_turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_cargo-turtles"))
-}
 
 fn create_0700_dir(parent: &Path, name: &str) -> PathBuf {
     let dir = parent.join(name);
@@ -39,53 +37,6 @@ fn create_0700_dir(parent: &Path, name: &str) -> PathBuf {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     }
     dir
-}
-
-fn hash_target_repo_blake3(root: &Path) -> BTreeMap<String, String> {
-    let mut hashes = BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir)
-            .expect("read_dir")
-            .map(|e| e.expect("entry"))
-            .collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if prefix.is_empty() && name == "target" {
-                continue;
-            }
-            let full = dir.join(&name);
-            let child_rel = if prefix.is_empty() {
-                name
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if child_rel == ".turtles/cache" {
-                continue;
-            }
-            let meta = fs::symlink_metadata(&full).expect("symlink_metadata");
-            if meta.file_type().is_dir() {
-                stack.push((full, child_rel));
-            } else if meta.file_type().is_file() {
-                let bytes = fs::read(&full).expect("read file");
-                let mut h = FramedHasher::new("turtles:v1-06-tree:v1");
-                h.update_str(&child_rel).update_bytes(&bytes);
-                hashes.insert(child_rel, h.finalize_hex());
-            }
-        }
-    }
-    hashes
-}
-
-fn parse_diagnostics(path: &Path) -> Vec<JsonValue> {
-    let raw = fs::read_to_string(path).expect("read diagnostics.jsonl");
-    assert!(!raw.contains('\x1b'));
-    assert!(!raw.contains('\x07'));
-    serde_json::Deserializer::from_str(&raw)
-        .into_iter::<JsonValue>()
-        .map(|v| v.expect("valid diagnostics JSON line"))
-        .collect()
 }
 
 fn collect_spans(records: &[JsonValue]) -> BTreeSet<String> {
@@ -111,102 +62,6 @@ fn collect_spans(records: &[JsonValue]) -> BTreeSet<String> {
         }
     }
     spans
-}
-
-fn sum_counter(records: &[JsonValue], metric_name: &str, attr: Option<(&str, &str)>) -> u64 {
-    let mut total = 0u64;
-    for rec in records {
-        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for rm in rms {
-            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for sm in sms {
-                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for metric in metrics {
-                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
-                        continue;
-                    }
-                    let Some(dps) = metric
-                        .get("sum")
-                        .and_then(|s| s.get("dataPoints"))
-                        .and_then(JsonValue::as_array)
-                    else {
-                        continue;
-                    };
-                    for dp in dps {
-                        let matched = match attr {
-                            Some((k, v)) => dp
-                                .get("attributes")
-                                .and_then(JsonValue::as_array)
-                                .is_some_and(|attrs| {
-                                    attrs.iter().any(|a| {
-                                        a.get("key").and_then(JsonValue::as_str) == Some(k)
-                                            && a.get("value")
-                                                .and_then(|val| val.get("stringValue"))
-                                                .and_then(JsonValue::as_str)
-                                                == Some(v)
-                                    })
-                                }),
-                            None => true,
-                        };
-                        if matched {
-                            let val = dp
-                                .get("asInt")
-                                .and_then(|v| {
-                                    v.as_u64()
-                                        .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-                                })
-                                .unwrap_or(0);
-                            total += val;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    total
-}
-
-fn gauge_values(records: &[JsonValue], metric_name: &str) -> Vec<f64> {
-    let mut vals = Vec::new();
-    for rec in records {
-        let Some(rms) = rec.get("resourceMetrics").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for rm in rms {
-            let Some(sms) = rm.get("scopeMetrics").and_then(JsonValue::as_array) else {
-                continue;
-            };
-            for sm in sms {
-                let Some(metrics) = sm.get("metrics").and_then(JsonValue::as_array) else {
-                    continue;
-                };
-                for metric in metrics {
-                    if metric.get("name").and_then(JsonValue::as_str) != Some(metric_name) {
-                        continue;
-                    }
-                    let Some(dps) = metric
-                        .get("gauge")
-                        .and_then(|g| g.get("dataPoints"))
-                        .and_then(JsonValue::as_array)
-                    else {
-                        continue;
-                    };
-                    for dp in dps {
-                        if let Some(v) = dp.get("asDouble").and_then(JsonValue::as_f64) {
-                            vals.push(v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    vals
 }
 
 fn assert_warm_fast_path_spans(records: &[JsonValue]) {

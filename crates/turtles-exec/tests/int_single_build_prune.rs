@@ -1,9 +1,12 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::{mid, rel};
 use turtles_exec::{
     CancellationToken, DiscoverOptions, ExecError, ProcessCargoBuildRunner, PruneConfig,
     ScratchOptions, discover_workspace, prepare_scratch, prune_and_build_workspace,
@@ -12,14 +15,6 @@ use turtles_model::{
     AttributionSpan, ExitCode, MutantId, MutantSpanKind, PruneResplicer, RespliceResult,
     TurtlesError, WorkspaceAttributionMap, WorkspaceRelPath, open_confined_truncate_writable,
 };
-
-fn mid(raw: u32) -> MutantId {
-    MutantId::try_from(raw).unwrap()
-}
-
-fn rel(raw: &str) -> WorkspaceRelPath {
-    WorkspaceRelPath::try_from(raw).unwrap()
-}
 
 fn snapshot_tree_blake3(root: &Path) -> BTreeMap<String, [u8; 32]> {
     let mut map = BTreeMap::new();

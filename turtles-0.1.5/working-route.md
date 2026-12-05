@@ -18,6 +18,6 @@
 
 ### Epoch 4 — Polish & ship
 
-Coverage safety margin and shared test fixtures — strengthened verdict cache and workspace discovery branch margin plus consolidated integration-test fixture helpers
+[2026-12-05-coverage-safety-margin-and-shared-test-fixtu] Coverage safety margin and shared test fixtures — strengthened verdict cache and workspace discovery branch margin plus consolidated integration-test fixture helpers
 Single-command local release build and install — repeatable local release build, dual-binary installation, and verification flow for daily dogfooding
 Minimalist attested GitHub Releases workflow — hermetic tag and manual cross-OS releases with release-scoped attestations, checksums, SHA pins, and security gates

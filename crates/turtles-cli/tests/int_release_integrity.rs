@@ -1,10 +1,12 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-use assert_cmd::Command as AssertCommand;
+use common::{turtles_bin, workspace_root};
 use turtles_model::FramedHasher;
 use turtles_report::read_report_json;
 
@@ -20,19 +22,6 @@ const EXPECTED_TARGETS: [&str; 4] = [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc",
 ];
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn turtles_bin() -> AssertCommand {
-    AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
-}
 
 fn is_40_char_lower_hex(value: &str) -> bool {
     value.len() == 40

@@ -1,19 +1,19 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier, Weak};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use opentelemetry::metrics::MeterProvider as _;
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
-use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
+use common::{
+    TestManualReader, counter_sum, try_create_file_symlink, write_file as write_test_file,
 };
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use serial_test::file_serial;
 use turtles_exec::{
     COMPACTION_MIN_LINES, CacheInvalidationReason, CacheMetrics, CacheShardDescriptor,
@@ -32,55 +32,6 @@ use turtles_model::{
 const WORKER_ENV_GATE: &str = "TURTLES_TEST_LOCK_WORKER";
 const WORKER_ROOT_ENV: &str = "TURTLES_TEST_LOCK_ROOT";
 const WORKER_ID_ENV: &str = "TURTLES_TEST_LOCK_ID";
-
-#[derive(Debug, Clone)]
-struct TestManualReader(Arc<ManualReader>);
-
-impl TestManualReader {
-    fn new() -> Self {
-        Self(Arc::new(ManualReader::builder().build()))
-    }
-}
-
-impl MetricReader for TestManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
-        self.0.collect(rm)
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
-}
-
-fn counter_sum(reader: &TestManualReader, metric_name: &str) -> u64 {
-    let mut rm = ResourceMetrics::default();
-    reader.collect(&mut rm).unwrap();
-    let mut total = 0u64;
-    for scope in rm.scope_metrics() {
-        for metric in scope.metrics() {
-            if metric.name() == metric_name
-                && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
-            {
-                for dp in sum.data_points() {
-                    total += dp.value();
-                }
-            }
-        }
-    }
-    total
-}
 
 fn make_entry(key_hex: &str, verdict: Verdict, duration_ms: u64) -> CacheEntry {
     CacheEntry {
@@ -570,28 +521,6 @@ fn concurrent_multi_thread_and_multi_process_lock_contention_and_compaction_lose
     assert!(!forced.persist_error);
     assert_eq!(forced.lines_after, 126);
     assert_eq!(store.load_shard(&shard).unwrap().entries.len(), 126);
-}
-
-fn write_test_file(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, body).unwrap();
-}
-
-#[cfg(unix)]
-fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
-    std::os::unix::fs::symlink(target, link).unwrap();
-    true
-}
-
-#[cfg(windows)]
-fn try_create_file_symlink(target: &Path, link: &Path) -> bool {
-    match std::os::windows::fs::symlink_file(target, link) {
-        Ok(()) => true,
-        Err(err) if err.raw_os_error() == Some(1314) => false,
-        Err(err) => panic!("failed to create Windows file symlink: {err}"),
-    }
 }
 
 #[test]
@@ -1202,5 +1131,130 @@ fn escaping_symlinks_at_root_and_in_stray_dirs_fail_closed() {
             counter_sum(&reader, "storage.confinement.rejected_total"),
             expected_rejects
         );
+    }
+}
+
+#[test]
+fn real_filesystem_oversized_shard_symlink_sidecars_and_non_chaos_compaction_persist_faults() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.txt");
+    write_test_file(&secret, "do-not-touch");
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let store = VerdictCacheStore::open(dir.path(), &cache_rel, Some(metrics)).unwrap();
+
+    // 1. Oversized sparse shard (> MAX_CACHE_SHARD_BYTES) degrades fail-closed to cache misses.
+    let big_shard = CacheShardDescriptor::new("big_pkg", "lib", "big_pkg");
+    let big_abs = big_shard
+        .shard_rel_path()
+        .to_confined_path(store.cache_root());
+    let f = fs::File::create(&big_abs).unwrap();
+    f.set_len(turtles_model::MAX_CACHE_SHARD_BYTES as u64 + 1)
+        .unwrap();
+    drop(f);
+    let snap = store.load_shard(&big_shard).unwrap();
+    assert!(snap.entries.is_empty());
+    assert_eq!(snap.corrupt_lines, 1);
+    assert_eq!(
+        counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+        1
+    );
+    let quiet_snap = store.load_shard_quiet(&big_shard).unwrap();
+    assert_eq!(quiet_snap.corrupt_lines, 1);
+    assert_eq!(
+        counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+        1,
+        "load_shard_quiet must not double-count oversized_shard"
+    );
+
+    // 2. Symlinked .lock and .ndjson sidecars fail closed with PathContainment.
+    let lock_shard = CacheShardDescriptor::new("lock_sym", "lib", "lock_sym");
+    let lock_abs = lock_shard
+        .lock_rel_path()
+        .to_confined_path(store.cache_root());
+    let mut expected_confinement = 0u64;
+    if try_create_file_symlink(&secret, &lock_abs) {
+        let err = store.load_shard(&lock_shard).unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        expected_confinement += 1;
+        assert_eq!(
+            counter_sum(&reader, "storage.confinement.rejected_total"),
+            expected_confinement
+        );
+    }
+
+    let ndjson_shard = CacheShardDescriptor::new("ndjson_sym", "lib", "ndjson_sym");
+    let ndjson_abs = ndjson_shard
+        .shard_rel_path()
+        .to_confined_path(store.cache_root());
+    if try_create_file_symlink(&secret, &ndjson_abs) {
+        let err = store.load_shard(&ndjson_shard).unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        expected_confinement += 1;
+        assert_eq!(
+            counter_sum(&reader, "storage.confinement.rejected_total"),
+            expected_confinement
+        );
+    }
+
+    // 3. Real non-chaos atomic compaction persist failure preserves the previous shard intact.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let compact_shard = CacheShardDescriptor::new("ro_compact", "lib", "ro_compact");
+        let e1 = make_entry(&hex_key(11), Verdict::Caught, 4);
+        let e2 = make_entry(&hex_key(12), Verdict::Missed, 6);
+        store.append_and_maybe_compact(&compact_shard, &e1).unwrap();
+        store.append_and_maybe_compact(&compact_shard, &e2).unwrap();
+        let shard_abs = compact_shard
+            .shard_rel_path()
+            .to_confined_path(store.cache_root());
+        let before_bytes = fs::read(&shard_abs).unwrap();
+
+        let _restore = RestorePerm(store.v1_dir().to_path_buf());
+        fs::set_permissions(store.v1_dir(), fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = store.compact_shard(&compact_shard, true).unwrap();
+        assert!(!failed.compacted);
+        assert!(failed.persist_error);
+        drop(_restore);
+
+        assert_eq!(
+            fs::read(&shard_abs).unwrap(),
+            before_bytes,
+            "non-chaos compaction failure must preserve previous shard byte-for-byte"
+        );
+        assert_eq!(
+            counter_sum(&reader, "storage.atomic_persist.error_total"),
+            1
+        );
+
+        let recovered = store.compact_shard(&compact_shard, true).unwrap();
+        assert!(recovered.compacted);
+        assert!(!recovered.persist_error);
+        assert_eq!(store.load_shard(&compact_shard).unwrap().entries.len(), 2);
     }
 }
