@@ -7,14 +7,14 @@ paths:
 # Rust Workspace & Rewriting Rules
 
 ## 1. Crate DAG & Dependencies
-- Keep the 6-crate DAG acyclic (`runtime`->`model`->`rewrite`/`exec`/`report`->`cli`); 5 crates `publish = true` (offline `cargo package`), `turtles-runtime` `publish/release = false`, `[profile.dist]` `lto = "thin"`, canonical `binstall`, `global-min-publish-age = "7 days"`.
-- `turtles-runtime` keeps 0 normal/build deps & 0-dep `runtime_template/Cargo.toml.tmpl` (`std`-only; `cfg(loom)` `loom` 0.7.3, `const fn ReachBitset::new()`); `record_reach` uses `OnceLock` path + `Mutex<()>` confined `0o600` open-append-flush-drop (0 FD).
+- 6-crate acyclic DAG (`runtime`->`model`->`rewrite`/`exec`/`report`->`cli`): 5 `publish=true` (`cfg(coverage_nightly)` inline tests, offline pkg), `runtime` `publish/release=false`; all 6 inherit `repository`/`readme`; `dist` `lto=thin`, `binstall`, `global-min-publish-age=7d`.
+- `turtles-runtime`: 0 deps (`std`-only; `cfg(loom)` 0.7.3, `const fn ReachBitset::new`); `record_reach` `OnceLock`+`Mutex` `0o600` append-drop (0FD); `inject_runtime` writes `../__turtles_runtime` (`workspace.exclude`) via `Cargo.toml.tmpl` (not `.toml`, `--offline --locked`).
 - Enforce `unsafe_code = "forbid"`; 0 C/C++ `-sys` crates (`deny.toml` `cc` wrappers `["blake3","generator"]` for dev-only `cfg(loom)`, 0 normal/release `cc`/`loom`/`generator`/`faultkit` edges), 0 async runtimes, `ctrlc` (`build=false`) in `turtles-cli`.
 - Separate errors/L1 scrubbing: domain `thiserror` enums; `anyhow` + `format_clap_error`/`format_sanitized_error` (`<=2048B` baseline/flaky, `<=256B` else, 0 writes/backtraces) in `turtles-cli`; `anstyle-parse` in `turtles-model` (0 `std::env::vars()`).
 - Gate optional `faultkit` (`dep:faultkit`) strictly on `turtles-exec` behind opt-in `chaos-failpoints` (`default = []`); never enable it in `turtles-cli`, default features, or release profiles.
 
 ## 2. Line-Preserving Mutant Rewriting
-- Splice switchable mutations directly by `proc_macro2` byte/line spans so every original line stays on its exact line number (`line!()`, `file!()`, snapshots).
+- In `turtles-rewrite` (`source.rs`), splice switchable mutations by `proc_macro2` byte/line spans so every original line stays on its exact line number (`line!()`, `file!()`, snapshots); `turtles-exec` owns `workspace.rs` & `scratch.rs`.
 - Evaluate operands once, preserve short-circuiting (`&&`, `||`), borrow-check both arms, and preserve control flow (`return`, `break`, `?`).
 - Skip `unsafe` (`allow_unsafe=false`; CLI>`.turtles.toml`), `const`/`static`/`const fn`, arrays, patterns, guards, macros, `#[cfg(test)]`/`#[test]`, proc-macros, `build.rs`, & disjoint bitflags `| -> ^` (`bitflag.rs`) — report `skips_by_category` & `excluded_targets`.
 - Pure-Rust `DiffScope` (`MAX_DIFF_BYTES`, strict hunks, `WorkspaceRelPath`, no `git`); apply `WorkspaceFilter` (`files`/`exclude_files`/`exclude_re`) pre-splice before diff/equivalents/`max_mutants`, sharing `preview_workspace_mutations` for `--list`/`--dry-run`.
@@ -27,7 +27,4 @@ paths:
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).
-- Workspace discovery (workspace.rs) and scratch mirroring (scratch.rs) live in turtles-exec (not turtles-rewrite); turtles-rewrite owns source.rs line-preserving span splicing (defer syn until Chunk 4 for cargo-shear).
-- Materialize __turtles_runtime as sibling <scratch>/__turtles_runtime/ (adding "../__turtles_runtime" to [workspace].exclude) via explicit ScratchWorkspace::inject_runtime and bundled Cargo.toml.tmpl (never literal Cargo.toml) so prepare_scratch stays --offline --locked safe.
-- Keep cfg(coverage_nightly) strictly on inline #[cfg(test)] mod tests in the 5 non-runtime crates and out of turtles-runtime/runtime_template (target repos lack root check-cfg); inherit repository/readme workspace fields in all 6 crate manifests.
 - Skip harness = false targets before --list by parsing member Cargo.toml in discover_workspace (Cargo marks them test=true, so --list runs fn main()); map compiled test binaries to members lexically via manifest_path, never package_id strings.
