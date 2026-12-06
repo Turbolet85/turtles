@@ -784,6 +784,18 @@ pub struct CacheKeyEnvironment {
     pub source_snapshot: WorkspaceSourceSnapshot,
     pub member_dir_prefixes: BTreeMap<String, String>,
     pub build_packages: Vec<String>,
+    pub exclude_files: Vec<String>,
+    pub exclude_re: Vec<String>,
+    pub test_filters: Vec<String>,
+    pub exclude_tests: Vec<String>,
+}
+
+fn frame_sorted_strings(hasher: &mut FramedHasher, items: &[String]) {
+    let canonical: BTreeSet<&str> = items.iter().map(String::as_str).collect();
+    hasher.update_u64(canonical.len() as u64);
+    for item in canonical {
+        hasher.update_str(item);
+    }
 }
 
 /// Computes the length-framed conservative BLAKE3 verdict cache key over all
@@ -815,6 +827,10 @@ pub fn compute_verdict_cache_key(
     for pkg in &build_packages {
         hasher.update_str(pkg);
     }
+    frame_sorted_strings(&mut hasher, &env.exclude_files);
+    frame_sorted_strings(&mut hasher, &env.exclude_re);
+    frame_sorted_strings(&mut hasher, &env.test_filters);
+    frame_sorted_strings(&mut hasher, &env.exclude_tests);
     hasher
         .update_str(env.encoded_rustflags_blake3.as_str())
         .update_str(env.cargo_lock_blake3.as_str())
@@ -1625,6 +1641,10 @@ impl CacheKeyBasis {
         for pkg in build_pkgs {
             scope_hasher.update_str(pkg);
         }
+        frame_sorted_strings(&mut scope_hasher, &env.exclude_files);
+        frame_sorted_strings(&mut scope_hasher, &env.exclude_re);
+        frame_sorted_strings(&mut scope_hasher, &env.test_filters);
+        frame_sorted_strings(&mut scope_hasher, &env.exclude_tests);
 
         let cats = &env.source_snapshot.category_digests;
         Self {
@@ -2069,6 +2089,10 @@ impl VerdictCacheSession {
             source_snapshot,
             member_dir_prefixes,
             build_packages: Vec::new(),
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
         };
         let current_basis = CacheKeyBasis::from_env(&env);
 
@@ -2088,6 +2112,40 @@ impl VerdictCacheSession {
     pub fn with_build_packages(mut self, packages: Vec<String>) -> Self {
         let canonical: BTreeSet<String> = packages.into_iter().collect();
         self.env.build_packages = canonical.into_iter().collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches canonical sorted unique exclusion and test-filter lists to this session's
+    /// cache key environment so filtered runs never share cache entries with unfiltered or
+    /// differently-filtered runs.
+    pub fn with_scope_filters(
+        mut self,
+        exclude_files: Vec<String>,
+        exclude_re: Vec<String>,
+        test_filters: Vec<String>,
+        exclude_tests: Vec<String>,
+    ) -> Self {
+        self.env.exclude_files = exclude_files
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.env.exclude_re = exclude_re
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.env.test_filters = test_filters
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.env.exclude_tests = exclude_tests
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         self.current_basis = CacheKeyBasis::from_env(&self.env);
         self
     }
@@ -3092,6 +3150,10 @@ dependencies = [
                 },
                 member_dir_prefixes: BTreeMap::new(),
                 build_packages: Vec::new(),
+                exclude_files: Vec::new(),
+                exclude_re: Vec::new(),
+                test_filters: Vec::new(),
+                exclude_tests: Vec::new(),
             };
             let k1 = compute_verdict_cache_key(&env, &fp, &op_a, &rep_a, &dummy, &dummy);
             let k1_again = compute_verdict_cache_key(&env, &fp, &op_a, &rep_a, &dummy, &dummy);
@@ -4052,6 +4114,10 @@ tags = ["x", 1, false]
             source_snapshot: snap,
             member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
             build_packages: Vec::new(),
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
         };
         let mut session = VerdictCacheSession::from_parts(store, env, BTreeMap::new());
         assert_eq!(session.store().cache_dir_rel(), &cache_rel);
@@ -4142,6 +4208,130 @@ tags = ["x", 1, false]
         assert_eq!(
             session.classify_miss_reason("unloaded-stem", None),
             CacheInvalidationReason::ColdMiss
+        );
+    }
+
+    #[test]
+    fn verdict_cache_key_and_basis_isolate_exclusions_and_test_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let dummy = CacheKey::try_from("1".repeat(64)).unwrap();
+        let fp = Fingerprint::try_from("2".repeat(64)).unwrap();
+
+        let base_session = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            dummy.clone(),
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+
+        let base_env = base_session.environment().clone();
+        let base_key = compute_verdict_cache_key(&base_env, &fp, "+", "-", &dummy, &dummy);
+        let base_basis = CacheKeyBasis::from_env(&base_env);
+
+        // Canonicalization: duplicates and different input order produce identical keys & basis.
+        let filtered_a = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            dummy.clone(),
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap()
+        .with_scope_filters(
+            vec![
+                "src/b.rs".to_owned(),
+                "src/a.rs".to_owned(),
+                "src/a.rs".to_owned(),
+            ],
+            vec!["re_b".to_owned(), "re_a".to_owned()],
+            vec!["t_b".to_owned(), "t_a".to_owned()],
+            vec!["x_b".to_owned(), "x_a".to_owned()],
+        );
+        assert_eq!(
+            filtered_a.environment().exclude_files,
+            vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]
+        );
+        assert_eq!(
+            filtered_a.environment().exclude_re,
+            vec!["re_a".to_owned(), "re_b".to_owned()]
+        );
+        assert_eq!(
+            filtered_a.environment().test_filters,
+            vec!["t_a".to_owned(), "t_b".to_owned()]
+        );
+        assert_eq!(
+            filtered_a.environment().exclude_tests,
+            vec!["x_a".to_owned(), "x_b".to_owned()]
+        );
+
+        let mut env_reordered = base_env.clone();
+        env_reordered.exclude_files = vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()];
+        env_reordered.exclude_re = vec!["re_a".to_owned(), "re_b".to_owned()];
+        env_reordered.test_filters = vec!["t_a".to_owned(), "t_b".to_owned()];
+        env_reordered.exclude_tests = vec!["x_a".to_owned(), "x_b".to_owned()];
+        assert_eq!(
+            compute_verdict_cache_key(filtered_a.environment(), &fp, "+", "-", &dummy, &dummy),
+            compute_verdict_cache_key(&env_reordered, &fp, "+", "-", &dummy, &dummy)
+        );
+        assert_eq!(
+            CacheKeyBasis::from_env(filtered_a.environment()),
+            CacheKeyBasis::from_env(&env_reordered)
+        );
+
+        // Each filter dimension individually alters both cache key and CacheKeyBasis::ScopeChanged.
+        let mut with_ef = base_env.clone();
+        with_ef.exclude_files = vec!["src/gen.rs".to_owned()];
+        let mut with_er = base_env.clone();
+        with_er.exclude_re = vec!["^demo::legacy_".to_owned()];
+        let mut with_tf = base_env.clone();
+        with_tf.test_filters = vec!["math::add".to_owned()];
+        let mut with_et = base_env.clone();
+        with_et.exclude_tests = vec!["slow_test".to_owned()];
+
+        for (label, env) in [
+            ("exclude_files", &with_ef),
+            ("exclude_re", &with_er),
+            ("test_filters", &with_tf),
+            ("exclude_tests", &with_et),
+        ] {
+            let key = compute_verdict_cache_key(env, &fp, "+", "-", &dummy, &dummy);
+            assert_ne!(key, base_key, "{label} must isolate verdict cache key");
+            let basis = CacheKeyBasis::from_env(env);
+            assert_eq!(
+                basis.classify_diff(&base_basis),
+                Some(CacheInvalidationReason::ScopeChanged),
+                "{label} must classify as ScopeChanged"
+            );
+            // Round-trip key-basis.json v1 codec unchanged.
+            let encoded = basis.to_json_bytes().unwrap();
+            assert_eq!(CacheKeyBasis::from_json_bytes(&encoded).unwrap(), basis);
+        }
+
+        // Cross-field framing resists moving a value from test_filters to exclude_tests.
+        let mut tf_same = base_env.clone();
+        tf_same.test_filters = vec!["same".to_owned()];
+        let mut et_same = base_env.clone();
+        et_same.exclude_tests = vec!["same".to_owned()];
+        assert_ne!(
+            compute_verdict_cache_key(&tf_same, &fp, "+", "-", &dummy, &dummy),
+            compute_verdict_cache_key(&et_same, &fp, "+", "-", &dummy, &dummy)
         );
     }
 }

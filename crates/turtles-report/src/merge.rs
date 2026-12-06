@@ -572,6 +572,30 @@ fn validate_and_order_shards(
                 detail: format!("mismatched scope.files in shard {spec}"),
             });
         }
+        if rep.scope.exclude_files != first_report.scope.exclude_files {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.exclude_files in shard {spec}"),
+            });
+        }
+        if rep.scope.exclude_re != first_report.scope.exclude_re {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.exclude_re in shard {spec}"),
+            });
+        }
+        if rep.scope.test_filters != first_report.scope.test_filters {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.test_filters in shard {spec}"),
+            });
+        }
+        if rep.scope.exclude_tests != first_report.scope.exclude_tests {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.exclude_tests in shard {spec}"),
+            });
+        }
         if rep.scope.diff_scoped != first_report.scope.diff_scoped {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
@@ -602,6 +626,12 @@ fn validate_and_order_shards(
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
                 detail: format!("mismatched excluded_targets in shard {spec}"),
+            });
+        }
+        if rep.user_exclusions != first_report.user_exclusions {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched user_exclusions in shard {spec}"),
             });
         }
         if rep.score_series_break != first_report.score_series_break {
@@ -924,11 +954,16 @@ fn recompute_merged_report(
             shard_set_digest: None,
             packages: first.scope.packages.clone(),
             files: first.scope.files.clone(),
+            exclude_files: first.scope.exclude_files.clone(),
+            exclude_re: first.scope.exclude_re.clone(),
+            test_filters: first.scope.test_filters.clone(),
+            exclude_tests: first.scope.exclude_tests.clone(),
             diff_scoped: first.scope.diff_scoped,
         },
         verdicts,
         skips_by_category: first.skips_by_category,
         excluded_targets: first.excluded_targets,
+        user_exclusions: first.user_exclusions,
         score_series_break: first.score_series_break.clone(),
         declined_reason,
         equivalent_ids,
@@ -1178,11 +1213,16 @@ mod tests {
                 shard_set_digest: Some(digest),
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: Vec::new(),

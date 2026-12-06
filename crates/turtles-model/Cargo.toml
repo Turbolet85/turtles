@@ -18,6 +18,7 @@ schema = ["dep:schemars"]
 [dependencies]
 anstyle-parse = { workspace = true }
 blake3 = { workspace = true }
+regex = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

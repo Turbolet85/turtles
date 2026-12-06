@@ -17,9 +17,9 @@ use turtles_model::{
     BaselineSummary, CacheKey, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger,
     Fingerprint, FramedHasher, MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId,
     OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError, ReadBoundedError, SchemaError,
-    ShardSpec, SkipsByCategory, TurtlesError, Verdict, WorkspaceRelPath, exceeds_json_depth_limit,
-    is_symlink_or_reparse, open_confined_lock_file, open_confined_readonly, read_bounded,
-    sanitize_diagnostic_fragment,
+    ShardSpec, SkipsByCategory, TurtlesError, UserExclusionSummary, Verdict, WorkspaceRelPath,
+    exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_lock_file,
+    open_confined_readonly, read_bounded, sanitize_diagnostic_fragment,
 };
 
 use crate::cache::{
@@ -68,6 +68,10 @@ pub struct WarmScopeDescriptor {
     pub selected_packages: Vec<String>,
     pub build_packages: Vec<String>,
     pub selected_files: Vec<WorkspaceRelPath>,
+    pub exclude_files: Vec<String>,
+    pub exclude_re: Vec<String>,
+    pub test_filters: Vec<String>,
+    pub exclude_tests: Vec<String>,
     pub is_scoped: bool,
     pub allow_unsafe: bool,
     pub exclude_flaky: bool,
@@ -92,6 +96,10 @@ impl WarmScopeDescriptor {
             .iter()
             .map(WorkspaceRelPath::as_str)
             .collect();
+        let exclude_files: BTreeSet<&str> = self.exclude_files.iter().map(String::as_str).collect();
+        let exclude_re: BTreeSet<&str> = self.exclude_re.iter().map(String::as_str).collect();
+        let test_filters: BTreeSet<&str> = self.test_filters.iter().map(String::as_str).collect();
+        let exclude_tests: BTreeSet<&str> = self.exclude_tests.iter().map(String::as_str).collect();
 
         let mut hasher = FramedHasher::new("turtles:warm-scope:v1");
         hasher.update_u64(selected_packages.len() as u64);
@@ -105,6 +113,22 @@ impl WarmScopeDescriptor {
         hasher.update_u64(selected_files.len() as u64);
         for file in selected_files {
             hasher.update_str(file);
+        }
+        hasher.update_u64(exclude_files.len() as u64);
+        for pat in exclude_files {
+            hasher.update_str(pat);
+        }
+        hasher.update_u64(exclude_re.len() as u64);
+        for pat in exclude_re {
+            hasher.update_str(pat);
+        }
+        hasher.update_u64(test_filters.len() as u64);
+        for pat in test_filters {
+            hasher.update_str(pat);
+        }
+        hasher.update_u64(exclude_tests.len() as u64);
+        for pat in exclude_tests {
+            hasher.update_str(pat);
         }
         hasher
             .update_u32(u32::from(self.is_scoped))
@@ -350,6 +374,7 @@ pub struct WarmRunSnapshot {
     pub baseline_summary: BaselineSummary,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
+    pub user_exclusions: UserExclusionSummary,
     pub unviable_outcomes: Vec<OutcomeRecord>,
     pub equivalent_outcomes: Vec<OutcomeRecord>,
     pub viable_mutants: Vec<WarmViableMutant>,
@@ -432,6 +457,20 @@ impl WarmRunSnapshot {
             "excluded_inline_test_items".to_owned(),
             JsonValue::from(self.excluded_inline_test_items),
         );
+        let mut ux_map = JsonMap::new();
+        ux_map.insert(
+            "files_excluded".to_owned(),
+            JsonValue::from(self.user_exclusions.files_excluded),
+        );
+        ux_map.insert(
+            "file_sites_excluded".to_owned(),
+            JsonValue::from(self.user_exclusions.file_sites_excluded),
+        );
+        ux_map.insert(
+            "regex_sites_excluded".to_owned(),
+            JsonValue::from(self.user_exclusions.regex_sites_excluded),
+        );
+        map.insert("user_exclusions".to_owned(), JsonValue::Object(ux_map));
         map.insert(
             "unviable_outcomes".to_owned(),
             serde_json::to_value(&self.unviable_outcomes).map_err(map_serde_err)?,
@@ -502,6 +541,23 @@ impl WarmRunSnapshot {
         let skips_by_category: SkipsByCategory =
             serde_json::from_value(skips_val).map_err(|_| "invalid_field")?;
         let excluded_inline_test_items = take_u64(&mut map, "excluded_inline_test_items")?;
+        let user_exclusions = match map.remove("user_exclusions") {
+            Some(JsonValue::Object(mut ux_map)) => {
+                let files_excluded = take_u64(&mut ux_map, "files_excluded")?;
+                let file_sites_excluded = take_u64(&mut ux_map, "file_sites_excluded")?;
+                let regex_sites_excluded = take_u64(&mut ux_map, "regex_sites_excluded")?;
+                if !ux_map.is_empty() {
+                    return Err("unknown_field");
+                }
+                UserExclusionSummary {
+                    files_excluded,
+                    file_sites_excluded,
+                    regex_sites_excluded,
+                }
+            }
+            Some(_) => return Err("invalid_field"),
+            None => UserExclusionSummary::default(),
+        };
 
         let unviable_val = map.remove("unviable_outcomes").ok_or("invalid_field")?;
         let unviable_outcomes: Vec<OutcomeRecord> =
@@ -558,6 +614,7 @@ impl WarmRunSnapshot {
             baseline_summary,
             skips_by_category,
             excluded_inline_test_items,
+            user_exclusions,
             unviable_outcomes,
             equivalent_outcomes,
             viable_mutants,
@@ -590,6 +647,7 @@ pub struct WarmCacheResolution {
     pub baseline_summary: BaselineSummary,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
+    pub user_exclusions: UserExclusionSummary,
     pub diff_scoped: bool,
     pub unviable_outcomes: Vec<OutcomeRecord>,
     pub equivalent_outcomes: Vec<OutcomeRecord>,
@@ -752,6 +810,38 @@ pub fn resolve_warm_cache_prebuild(
         source_snapshot,
         member_dir_prefixes,
         build_packages,
+        exclude_files: req
+            .scope
+            .exclude_files
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        exclude_re: req
+            .scope
+            .exclude_re
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        test_filters: req
+            .scope
+            .test_filters
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        exclude_tests: req
+            .scope
+            .exclude_tests
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     };
 
     let mut peeked_shards: BTreeMap<String, ShardSnapshot> = BTreeMap::new();
@@ -841,6 +931,7 @@ pub fn resolve_warm_cache_prebuild(
         baseline_summary: snapshot.baseline_summary,
         skips_by_category: snapshot.skips_by_category,
         excluded_inline_test_items: snapshot.excluded_inline_test_items,
+        user_exclusions: snapshot.user_exclusions,
         diff_scoped: snapshot.diff_scoped,
         unviable_outcomes: snapshot.unviable_outcomes,
         equivalent_outcomes: snapshot.equivalent_outcomes,
@@ -1182,7 +1273,7 @@ mod tests {
         BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, CacheKey, CanonicalTestKey,
         EquivalentEntry, EquivalentsLedger, Fingerprint, FramedHasher, MAX_REACH_FILE_BYTES,
         MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc,
-        ShardSpec, SkipsByCategory, Verdict, WorkspaceRelPath,
+        ShardSpec, SkipsByCategory, UserExclusionSummary, Verdict, WorkspaceRelPath,
     };
 
     use super::{
@@ -1293,6 +1384,10 @@ mod tests {
             selected_packages: vec!["warm_demo".to_owned()],
             build_packages: vec!["warm_demo".to_owned()],
             selected_files: Vec::new(),
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
             is_scoped: false,
             allow_unsafe: false,
             exclude_flaky: false,
@@ -1364,6 +1459,10 @@ mod tests {
             source_snapshot: source_snap.clone(),
             member_dir_prefixes: prefixes,
             build_packages: Vec::new(),
+            exclude_files: scope.exclude_files.clone(),
+            exclude_re: scope.exclude_re.clone(),
+            test_filters: scope.test_filters.clone(),
+            exclude_tests: scope.exclude_tests.clone(),
         };
 
         let store = VerdictCacheStore::open(&ws.root, cache_dir, None).unwrap();
@@ -1410,6 +1509,7 @@ mod tests {
             },
             skips_by_category: SkipsByCategory::default(),
             excluded_inline_test_items: 1,
+            user_exclusions: UserExclusionSummary::default(),
             unviable_outcomes: Vec::new(),
             equivalent_outcomes: Vec::new(),
             viable_mutants: mutants,
@@ -1839,5 +1939,106 @@ mod tests {
             WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&root_val).unwrap()),
             Err("unknown_field")
         );
+    }
+
+    #[test]
+    fn warm_scope_key_and_snapshot_isolate_exclusions_and_test_filters() {
+        let base = sample_scope();
+
+        let mut with_ef = base.clone();
+        with_ef.exclude_files = vec!["src/gen/**".to_owned()];
+        assert_ne!(base.scope_key(), with_ef.scope_key());
+
+        let mut with_er = base.clone();
+        with_er.exclude_re = vec!["^demo::legacy_".to_owned()];
+        assert_ne!(base.scope_key(), with_er.scope_key());
+
+        let mut with_tf = base.clone();
+        with_tf.test_filters = vec!["math::add".to_owned()];
+        assert_ne!(base.scope_key(), with_tf.scope_key());
+
+        let mut with_et = base.clone();
+        with_et.exclude_tests = vec!["slow".to_owned()];
+        assert_ne!(base.scope_key(), with_et.scope_key());
+
+        // Canonicalization: duplicate/reordered entries produce identical scope keys.
+        let mut unordered = base.clone();
+        unordered.exclude_files = vec!["b.rs".to_owned(), "a.rs".to_owned(), "a.rs".to_owned()];
+        let mut ordered = base.clone();
+        ordered.exclude_files = vec!["a.rs".to_owned(), "b.rs".to_owned()];
+        assert_eq!(unordered.scope_key(), ordered.scope_key());
+
+        // WarmRunSnapshot closed-field codec round-trips user_exclusions and rejects unknown/invalid fields.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+        let (mut snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &with_tf,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        snapshot.user_exclusions = UserExclusionSummary {
+            files_excluded: 2,
+            file_sites_excluded: 5,
+            regex_sites_excluded: 3,
+        };
+        let bytes = snapshot.to_json_bytes().unwrap();
+        let decoded = WarmRunSnapshot::from_json_bytes(&bytes).unwrap();
+        assert_eq!(decoded.user_exclusions, snapshot.user_exclusions);
+
+        // Unknown field inside user_exclusions fails closed.
+        let mut bad_ux: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        bad_ux["user_exclusions"]
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".to_owned(), serde_json::Value::from(1_u64));
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_ux).unwrap()),
+            Err("unknown_field")
+        );
+
+        // Non-object user_exclusions fails closed.
+        let mut bad_ux_type: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        bad_ux_type["user_exclusions"] = serde_json::Value::from(1_u64);
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_ux_type).unwrap()),
+            Err("invalid_field")
+        );
+
+        // Pre-build resolution hits strictly for matching filter scope and falls back for unfiltered scope.
+        persist_warm_snapshot(&ws.root, &cache_dir, &with_tf, &snapshot, None).unwrap();
+        let hit_probe = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &with_tf,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            encoded_rustflags_blake3: &rustflags,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        let WarmProbeOutcome::Hit(res) = resolve_warm_cache_prebuild(&hit_probe).unwrap() else {
+            panic!("expected warm cache hit for matching test_filters scope");
+        };
+        assert_eq!(res.user_exclusions, snapshot.user_exclusions);
+
+        let unfiltered_probe = WarmProbeRequest {
+            scope: &base,
+            ..hit_probe
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&unfiltered_probe).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
     }
 }

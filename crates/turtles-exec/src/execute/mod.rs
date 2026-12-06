@@ -476,6 +476,10 @@ pub(super) mod test_support {
             },
             member_dir_prefixes: BTreeMap::from([("demo".to_owned(), String::new())]),
             build_packages: Vec::new(),
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
         };
         let shards = ids
             .iter()

@@ -15,7 +15,7 @@ use opentelemetry::metrics::{Counter, Histogram, Meter};
 use tracing::info_span;
 use turtles_model::{
     AttributionSpan, Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, ScoreSeriesBreak,
-    ScoreSeriesBreakReason, SkipsByCategory, WorkspaceRelPath,
+    ScoreSeriesBreakReason, SkipsByCategory, UserExclusionKind, WorkspaceRelPath,
 };
 
 use crate::RewriteError;
@@ -109,6 +109,13 @@ impl RewriteMetrics {
                 self.skips_total
                     .add(count, &[KeyValue::new("category", category.as_str())]);
             }
+        }
+    }
+
+    pub fn record_user_exclusion(&self, kind: UserExclusionKind, count: u64) {
+        if count > 0 {
+            self.skips_total
+                .add(count, &[KeyValue::new("category", kind.as_str())]);
         }
     }
 

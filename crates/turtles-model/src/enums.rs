@@ -147,6 +147,46 @@ impl ScoreSeriesBreakReason {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum UserExclusionKind {
+    ExcludeFile,
+    ExcludeRe,
+}
+
+impl UserExclusionKind {
+    pub const ALL: [Self; 2] = [Self::ExcludeFile, Self::ExcludeRe];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExcludeFile => "exclude_file",
+            Self::ExcludeRe => "exclude_re",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum PreviewExclusionReason {
+    ExcludeFile,
+    ExcludeRe,
+    Equivalent,
+}
+
+impl PreviewExclusionReason {
+    pub const ALL: [Self; 3] = [Self::ExcludeFile, Self::ExcludeRe, Self::Equivalent];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExcludeFile => "exclude_file",
+            Self::ExcludeRe => "exclude_re",
+            Self::Equivalent => "equivalent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -238,7 +278,8 @@ impl TryFrom<u8> for ExitCode {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::{
-        ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,
+        ExecutionMode, ExitCode, PreviewExclusionReason, ScoreSeriesBreakReason, SkipCategory,
+        SkipMetricCategory, UserExclusionKind, Verdict,
     };
 
     #[test]
@@ -374,6 +415,42 @@ mod tests {
                 format!("\"{expected}\"")
             );
             let parsed: ScoreSeriesBreakReason =
+                serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
+
+        let expected_user_exclusions = [
+            (UserExclusionKind::ExcludeFile, "exclude_file"),
+            (UserExclusionKind::ExcludeRe, "exclude_re"),
+        ];
+        assert_eq!(UserExclusionKind::ALL.len(), expected_user_exclusions.len());
+        for (variant, expected) in expected_user_exclusions {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: UserExclusionKind =
+                serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
+
+        let expected_preview_reasons = [
+            (PreviewExclusionReason::ExcludeFile, "exclude_file"),
+            (PreviewExclusionReason::ExcludeRe, "exclude_re"),
+            (PreviewExclusionReason::Equivalent, "equivalent"),
+        ];
+        assert_eq!(
+            PreviewExclusionReason::ALL.len(),
+            expected_preview_reasons.len()
+        );
+        for (variant, expected) in expected_preview_reasons {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: PreviewExclusionReason =
                 serde_json::from_str(&format!("\"{expected}\"")).unwrap();
             assert_eq!(parsed, variant);
         }

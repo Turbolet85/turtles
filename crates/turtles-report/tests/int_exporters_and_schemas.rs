@@ -19,20 +19,22 @@ use opentelemetry_sdk::metrics::{
 };
 use serde_json::Value as JsonValue;
 use turtles_model::{
-    BaselineSummary, CanonicalTestKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
-    Fingerprint, MAX_SOURCE_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    OutcomeSink, PathContainmentError, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreSeriesSnapshot,
-    SkipsByCategory, Verdict, VerdictSummary, WorkspaceRelPath,
+    BaselineSummary, CanonicalTestKey, DryRunPreview, ExcludeFilePattern, ExcludeRegexPattern,
+    ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, MAX_SOURCE_FILE_BYTES, MutantId,
+    OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, PathContainmentError,
+    PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason, REPORT_SCHEMA_VERSION,
+    Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak,
+    ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory, TestFilterPattern,
+    UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath,
 };
 use turtles_report::{
     CARGO_MUTANTS_COMPAT_VERSION, CargoMutantsOutcomeSummary, ExternalCargoMutantsOutcome,
     MUTATION_TESTING_SCHEMA_V2_VERSION, ReportError, ReportMetrics, StreamingOutcomesWriter,
     V2MutantStatus, build_cargo_mutants_diff, build_v2_report, compare_cargo_mutants_parity,
     parse_cargo_mutants_outcomes_json, read_optional_prior_report_metadata,
-    read_optional_score_series_snapshot, read_outcomes_jsonl, render_human_report,
-    render_json_report, write_cargo_mutants_diff_atomic, write_score_series_snapshot_atomic,
-    write_v2_export_atomic,
+    read_optional_score_series_snapshot, read_outcomes_jsonl, render_human_preview,
+    render_human_report, render_json_preview, render_json_report, write_cargo_mutants_diff_atomic,
+    write_score_series_snapshot_atomic, write_v2_export_atomic,
 };
 
 #[derive(Debug, Clone)]
@@ -164,6 +166,10 @@ fn sample_report() -> RunReport {
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: false,
         },
         verdicts: VerdictSummary {
@@ -177,6 +183,7 @@ fn sample_report() -> RunReport {
         },
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
         score_series_break: Some(ScoreSeriesBreak {
             previous_series_id: fp(0),
             current_series_id: fp(1),
@@ -660,4 +667,104 @@ fn scoped_report_renders_files_and_exports_valid_stryker_v2_schema() {
         panic!("scoped v2.0 export failed official Stryker schema validation: {err}");
     }
     assert!(v2.files.contains_key("crates/alpha/src/math.rs"));
+}
+
+#[test]
+fn preview_renderers_and_report_schema_validate_offline() {
+    let mut report = sample_report();
+    report.scope.exclude_files = vec![ExcludeFilePattern::try_from("src/gen/**").unwrap()];
+    report.scope.exclude_re = vec![ExcludeRegexPattern::try_from("^demo::legacy_").unwrap()];
+    report.scope.test_filters = vec![TestFilterPattern::try_from("math::").unwrap()];
+    report.scope.exclude_tests = vec![TestFilterPattern::try_from("slow").unwrap()];
+    report.user_exclusions = UserExclusionSummary {
+        files_excluded: 1,
+        file_sites_excluded: 3,
+        regex_sites_excluded: 2,
+    };
+
+    let human_report = render_human_report(&report, &[]);
+    assert!(!human_report.contains('\x1b'));
+    assert!(!human_report.contains('\x07'));
+    assert!(human_report.contains("exclude_files=[src/gen/**]"));
+    assert!(human_report.contains("exclude_re=[^demo::legacy_]"));
+    assert!(human_report.contains("test_filters=[math::]"));
+    assert!(human_report.contains("exclude_tests=[slow]"));
+    assert!(human_report.contains("user_exclusions: files=1 file_sites=3 regex_sites=2"));
+
+    let json_report = render_json_report(&report).unwrap();
+    let parsed_report = RunReport::from_json_reader(json_report.as_bytes()).unwrap();
+    assert_eq!(parsed_report, report);
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: Some(ShardSpec::new(1, 2).unwrap()),
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: vec!["demo\x1b[31m".to_owned()],
+            files: vec![rel("src/lib.rs")],
+            exclude_files: report.scope.exclude_files.clone(),
+            exclude_re: report.scope.exclude_re.clone(),
+            test_filters: report.scope.test_filters.clone(),
+            exclude_tests: report.scope.exclude_tests.clone(),
+            diff_scoped: false,
+        },
+        in_scope_files: vec![rel("src/lib.rs")],
+        excluded_files: vec![rel("src/gen/auto.rs")],
+        excluded_sites: vec![PreviewExcludedSite {
+            package: "demo".to_owned(),
+            file: rel("src/lib.rs"),
+            line: 9,
+            column: 5,
+            enclosing_item_path: "legacy_fn".to_owned(),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            fingerprint: fp(1),
+            reason: PreviewExclusionReason::ExcludeRe,
+        }],
+        candidate_mutants: vec![PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: rel("src/lib.rs"),
+            line: 3,
+            column: 5,
+            end_line: 3,
+            end_column: 10,
+            enclosing_item_path: "add".to_owned(),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            fingerprint: fp(2),
+        }],
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: report.user_exclusions,
+        would_decline: true,
+        declined_reason: Some("candidate mutant count 1 exceeds max_mutants 0".to_owned()),
+    };
+
+    let human_preview = render_human_preview(&preview);
+    assert!(!human_preview.contains('\x1b'));
+    assert!(!human_preview.contains('\x07'));
+    assert!(
+        human_preview.contains("turtles mutation preview (schema v1, mode: single_build_schemata)")
+    );
+    assert!(human_preview.contains("files: in_scope=1 excluded=1"));
+    assert!(human_preview.contains("mutants: candidates=1 excluded_sites=1"));
+    assert!(human_preview.contains("would_decline: true"));
+    assert!(human_preview.contains("in_scope_files:\n  src/lib.rs\n"));
+    assert!(human_preview.contains("excluded_files:\n  src/gen/auto.rs\n"));
+    assert!(human_preview.contains("[exclude_re] src/lib.rs:9:5 legacy_fn + -> -"));
+    assert!(human_preview.contains("  src/lib.rs:3:5 add + -> -"));
+
+    let json_preview = render_json_preview(&preview).unwrap();
+    assert!(json_preview.ends_with('\n'));
+    let reparsed_preview = DryRunPreview::from_json_reader(json_preview.as_bytes()).unwrap();
+    assert_eq!(reparsed_preview, preview);
+
+    let mut invalid_preview = preview;
+    invalid_preview.schema_version = 99;
+    assert!(matches!(
+        render_json_preview(&invalid_preview),
+        Err(ReportError::Schema(_))
+    ));
 }

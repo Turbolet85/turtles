@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, ExecutionMode, OutcomeRecord, RunReport, Verdict,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, DryRunPreview, ExecutionMode, OutcomeRecord, RunReport, Verdict,
     sanitize_diagnostic_fragment,
 };
 
@@ -112,6 +112,42 @@ pub fn render_human_report_with_summary(
             .collect();
         let _ = write!(out, " files=[{}]", files.join(", "));
     }
+    if !report.scope.exclude_files.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .exclude_files
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_files=[{}]", vals.join(", "));
+    }
+    if !report.scope.exclude_re.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .exclude_re
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_re=[{}]", vals.join(", "));
+    }
+    if !report.scope.test_filters.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .test_filters
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " test_filters=[{}]", vals.join(", "));
+    }
+    if !report.scope.exclude_tests.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .exclude_tests
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_tests=[{}]", vals.join(", "));
+    }
     if let Some(shard) = report.scope.shard {
         let _ = write!(out, " shard={shard}");
     }
@@ -167,6 +203,15 @@ pub fn render_human_report_with_summary(
         e.bench,
         e.inline_test_items
     );
+
+    if !report.user_exclusions.is_empty() {
+        let ux = &report.user_exclusions;
+        let _ = writeln!(
+            out,
+            "user_exclusions: files={} file_sites={} regex_sites={}",
+            ux.files_excluded, ux.file_sites_excluded, ux.regex_sites_excluded
+        );
+    }
 
     if let Some(series_break) = &report.score_series_break {
         let reasons: Vec<&str> = series_break.reasons.iter().map(|r| r.as_str()).collect();
@@ -237,6 +282,184 @@ pub fn render_json_report(report: &RunReport) -> Result<String, ReportError> {
     Ok(json)
 }
 
+/// Renders a deterministic, pipe-safe, ANSI/OSC-free plain-text dry-run preview over
+/// a [`DryRunPreview`] with workspace-relative POSIX paths.
+pub fn render_human_preview(preview: &DryRunPreview) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "turtles mutation preview (schema v{}, mode: {})",
+        preview.schema_version,
+        execution_mode_str(preview.scope.mode),
+    );
+
+    let packages: Vec<String> = preview.scope.packages.iter().map(|p| sanitize(p)).collect();
+    let _ = write!(
+        out,
+        "scope: packages=[{}] diff_scoped={}",
+        packages.join(", "),
+        preview.scope.diff_scoped
+    );
+    if !preview.scope.files.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .files
+            .iter()
+            .map(|f| sanitize(f.as_str()))
+            .collect();
+        let _ = write!(out, " files=[{}]", vals.join(", "));
+    }
+    if !preview.scope.exclude_files.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .exclude_files
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_files=[{}]", vals.join(", "));
+    }
+    if !preview.scope.exclude_re.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .exclude_re
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_re=[{}]", vals.join(", "));
+    }
+    if !preview.scope.test_filters.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .test_filters
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " test_filters=[{}]", vals.join(", "));
+    }
+    if !preview.scope.exclude_tests.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .exclude_tests
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " exclude_tests=[{}]", vals.join(", "));
+    }
+    if let Some(shard) = preview.scope.shard {
+        let _ = write!(out, " shard={shard}");
+    }
+    out.push('\n');
+
+    let _ = writeln!(
+        out,
+        "files: in_scope={} excluded={}",
+        preview.in_scope_files.len(),
+        preview.excluded_files.len()
+    );
+    let _ = writeln!(
+        out,
+        "mutants: candidates={} excluded_sites={}",
+        preview.candidate_mutants.len(),
+        preview.excluded_sites.len()
+    );
+    let ux = &preview.user_exclusions;
+    let _ = writeln!(
+        out,
+        "user_exclusions: files={} file_sites={} regex_sites={}",
+        ux.files_excluded, ux.file_sites_excluded, ux.regex_sites_excluded
+    );
+
+    let s = &preview.skips_by_category;
+    let _ = writeln!(
+        out,
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={})",
+        s.total(),
+        s.const_context,
+        s.array_length,
+        s.pattern,
+        s.match_guard,
+        s.unsafe_block,
+        s.macro_invocation,
+        s.non_switchable_operator
+    );
+
+    let e = &preview.excluded_targets;
+    let _ = writeln!(
+        out,
+        "excluded_targets: total={} (proc_macro={}, custom_build={}, test={}, example={}, bench={}, inline_test_items={})",
+        e.total(),
+        e.proc_macro,
+        e.custom_build,
+        e.test,
+        e.example,
+        e.bench,
+        e.inline_test_items
+    );
+
+    if preview.would_decline {
+        let _ = writeln!(out, "would_decline: true");
+        if let Some(reason) = &preview.declined_reason {
+            let _ = writeln!(out, "declined_reason: {}", sanitize(reason));
+        }
+    }
+
+    if !preview.in_scope_files.is_empty() {
+        out.push_str("in_scope_files:\n");
+        for file in &preview.in_scope_files {
+            let _ = writeln!(out, "  {}", sanitize(file.as_str()));
+        }
+    }
+
+    if !preview.excluded_files.is_empty() {
+        out.push_str("excluded_files:\n");
+        for file in &preview.excluded_files {
+            let _ = writeln!(out, "  {}", sanitize(file.as_str()));
+        }
+    }
+
+    if !preview.excluded_sites.is_empty() {
+        out.push_str("excluded_sites:\n");
+        for site in &preview.excluded_sites {
+            let _ = writeln!(
+                out,
+                "  [{}] {}:{}:{} {} {} -> {}",
+                site.reason.as_str(),
+                sanitize(site.file.as_str()),
+                site.line,
+                site.column,
+                sanitize(&site.enclosing_item_path),
+                sanitize(&site.operator),
+                sanitize(&site.replacement),
+            );
+        }
+    }
+
+    if !preview.candidate_mutants.is_empty() {
+        out.push_str("candidates:\n");
+        for site in &preview.candidate_mutants {
+            let _ = writeln!(
+                out,
+                "  {}:{}:{} {} {} -> {}",
+                sanitize(site.file.as_str()),
+                site.line,
+                site.column,
+                sanitize(&site.enclosing_item_path),
+                sanitize(&site.operator),
+                sanitize(&site.replacement),
+            );
+        }
+    }
+
+    out
+}
+
+/// Validates and renders a [`DryRunPreview`] as canonical pretty-printed UTF-8 JSON ending with `\n`.
+pub fn render_json_preview(preview: &DryRunPreview) -> Result<String, ReportError> {
+    let mut json = preview.to_json_pretty()?;
+    json.push('\n');
+    Ok(json)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -276,6 +499,10 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo\x1b[31m".to_owned()],
                 files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: true,
             },
             verdicts: VerdictSummary {
@@ -289,6 +516,7 @@ mod tests {
             },
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: Some(ScoreSeriesBreak {
                 previous_series_id: Fingerprint::try_from("1".repeat(64)).unwrap(),
                 current_series_id: Fingerprint::try_from("2".repeat(64)).unwrap(),

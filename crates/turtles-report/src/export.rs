@@ -868,6 +868,10 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary {
@@ -881,6 +885,7 @@ mod tests {
             },
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: Some("cap".to_owned()),
             equivalent_ids: vec![],

@@ -8,6 +8,7 @@ pub mod hash;
 pub mod ids;
 pub mod limits;
 pub mod path;
+pub mod patterns;
 pub mod prune;
 pub mod report;
 pub mod sanitize;
@@ -19,7 +20,8 @@ pub use config::{
     ResolvedRunConfig, validate_package_name,
 };
 pub use enums::{
-    ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, Verdict,
+    ExecutionMode, ExitCode, PreviewExclusionReason, ScoreSeriesBreakReason, SkipCategory,
+    SkipMetricCategory, UserExclusionKind, Verdict,
 };
 pub use error::{
     BaselineFailureError, CacheCorruptError, ConfigError, DeclinedError, FlakyBaselineError,
@@ -48,16 +50,22 @@ pub use path::{
     validate_confined_dir_root, validate_no_symlink_components,
     validate_parent_no_symlink_components,
 };
+pub use patterns::{
+    ExcludeFilePattern, ExcludeRegexPattern, MAX_EXCLUDE_PATTERNS, MAX_GLOB_WILDCARD_TOKENS,
+    MAX_PATTERN_BYTES, MAX_PATTERN_NEST_LIMIT, MAX_PATTERN_REGEX_BYTES, TestFilterPattern,
+    validate_exclude_file_confinement,
+};
 pub use prune::{
     AttributionSpan, FileAttributionMap, MutantSpanKind, PruneResplicer, RespliceResult,
     WorkspaceAttributionMap,
 };
 pub use report::{
     BaselineSummary, BaselineVerificationOutcome, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry,
-    ExcludedTargetsSummary, MAX_JSON_NESTING_DEPTH, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    OutcomeSink, REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, SkipsByCategory,
-    TestBaselineTiming, VerdictSummary, compute_viable_set_digest, exceeds_json_depth_limit,
+    DryRunPreview, ExcludedTargetsSummary, MAX_JSON_NESTING_DEPTH, OUTCOME_SCHEMA_VERSION,
+    OutcomeRecord, OutcomeSink, PreviewCandidateMutant, PreviewExcludedSite, REPORT_SCHEMA_VERSION,
+    ReachGraph, RespliceHook, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak,
+    ScoreSeriesSnapshot, SkipsByCategory, TestBaselineTiming, UserExclusionSummary, VerdictSummary,
+    compute_viable_set_digest, exceeds_json_depth_limit,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, REDACTED_SECRET, normalize_relative_posix_paths_in_text,

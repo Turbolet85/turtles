@@ -6,18 +6,20 @@ use std::io::Write;
 
 use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
-    DEFAULT_EQUIVALENTS_REL_PATH, EquivalentEntry, EquivalentsLedger, ExcludedTargetsSummary,
-    ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CONFIG_BYTES,
-    MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES,
+    DEFAULT_EQUIVALENTS_REL_PATH, DryRunPreview, EquivalentEntry, EquivalentsLedger,
+    ExcludeFilePattern, ExcludeRegexPattern, ExcludedTargetsSummary, ExecutionMode, ExitCode,
+    Fingerprint, FramedHasher, MAX_CONFIG_BYTES, MAX_EQUIVALENT_META_BYTES,
+    MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES, MAX_EXCLUDE_PATTERNS,
     MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES,
-    MAX_WORKSPACE_MUTANT_SITES, MutantId, OutcomeRecord, PathContainmentError, ProjectConfig,
+    MAX_WORKSPACE_MUTANT_SITES, MutantId, OutcomeRecord, PathContainmentError,
+    PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason, ProjectConfig,
     REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason,
     ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory, SkipsByCategory,
-    TimeoutMultiplier, TurtlesError, Verdict, VerdictSummary, WorkspaceRelPath,
-    compute_site_fingerprint, compute_viable_set_digest, create_confined_dir_all,
-    exceeds_json_depth_limit, open_confined_append, open_confined_lock_file,
-    open_confined_truncate_writable, validate_package_name,
+    TestFilterPattern, TimeoutMultiplier, TurtlesError, UserExclusionSummary, Verdict,
+    VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
+    create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
+    open_confined_lock_file, open_confined_truncate_writable, validate_package_name,
 };
 #[cfg(unix)]
 use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
@@ -188,11 +190,16 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: true,
         },
         verdicts: VerdictSummary::default(),
         skips_by_category: skips,
         excluded_targets: excluded,
+        user_exclusions: UserExclusionSummary::default(),
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
@@ -1054,11 +1061,16 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
             shard_set_digest: None,
             packages: vec![],
             files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: false,
         },
         verdicts,
         skips_by_category: skips_a,
         excluded_targets: excl_a,
+        user_exclusions: UserExclusionSummary::default(),
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
@@ -1587,11 +1599,16 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
@@ -1817,4 +1834,311 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
     }"#;
     let parsed_legacy = RunReport::from_json_reader(legacy_report_json.as_bytes()).unwrap();
     assert!(parsed_legacy.scope.files.is_empty());
+    assert!(parsed_legacy.scope.exclude_files.is_empty());
+    assert!(parsed_legacy.scope.exclude_re.is_empty());
+    assert!(parsed_legacy.scope.test_filters.is_empty());
+    assert!(parsed_legacy.scope.exclude_tests.is_empty());
+    assert!(parsed_legacy.user_exclusions.is_empty());
+}
+
+#[test]
+fn config_and_report_schema_cover_exclusions_preview_and_test_filters() {
+    let raw = r#"
+schema_version = 1
+exclude_files = ["crates\\gen\\**", "src/generated.rs", "src/generated.rs"]
+exclude_re = ["^demo::legacy_", "helper$"]
+tests = ["math::", "add"]
+exclude_tests = ["slow_"]
+"#;
+    let file_cfg = ProjectConfig::from_toml_reader(raw.as_bytes()).unwrap();
+    let from_file =
+        ResolvedRunConfig::resolve(Some(&file_cfg), &CliConfigOverrides::default()).unwrap();
+    assert_eq!(
+        from_file
+            .exclude_files
+            .iter()
+            .map(ExcludeFilePattern::as_str)
+            .collect::<Vec<_>>(),
+        vec!["crates/gen/**", "src/generated.rs"]
+    );
+    assert_eq!(
+        from_file
+            .exclude_re
+            .iter()
+            .map(ExcludeRegexPattern::as_str)
+            .collect::<Vec<_>>(),
+        vec!["^demo::legacy_", "helper$"]
+    );
+    assert_eq!(
+        from_file
+            .test_filters
+            .iter()
+            .map(TestFilterPattern::as_str)
+            .collect::<Vec<_>>(),
+        vec!["add", "math::"]
+    );
+    assert_eq!(
+        from_file
+            .exclude_tests
+            .iter()
+            .map(TestFilterPattern::as_str)
+            .collect::<Vec<_>>(),
+        vec!["slow_"]
+    );
+
+    // CLI overrides .turtles.toml precedence cleanly.
+    let cli = CliConfigOverrides {
+        exclude_files: Some(vec![ExcludeFilePattern::try_from("src/only.rs").unwrap()]),
+        exclude_re: Some(vec![ExcludeRegexPattern::try_from("only_fn").unwrap()]),
+        tests: Some(vec![TestFilterPattern::try_from("smoke").unwrap()]),
+        exclude_tests: Some(vec![TestFilterPattern::try_from("flaky").unwrap()]),
+        ..CliConfigOverrides::default()
+    };
+    let resolved = ResolvedRunConfig::resolve(Some(&file_cfg), &cli).unwrap();
+    assert_eq!(resolved.exclude_files.len(), 1);
+    assert_eq!(resolved.exclude_files[0].as_str(), "src/only.rs");
+    assert_eq!(resolved.exclude_re[0].as_str(), "only_fn");
+    assert_eq!(resolved.test_filters[0].as_str(), "smoke");
+    assert_eq!(resolved.exclude_tests[0].as_str(), "flaky");
+
+    // Empty lists and >MAX_EXCLUDE_PATTERNS fail closed.
+    for empty_toml in [
+        "schema_version = 1\nexclude_files = []\n",
+        "schema_version = 1\nexclude_re = []\n",
+        "schema_version = 1\ntests = []\n",
+        "schema_version = 1\nexclude_tests = []\n",
+    ] {
+        assert!(matches!(
+            ProjectConfig::from_toml_reader(empty_toml.as_bytes()),
+            Err(ConfigError::InvalidField { .. })
+        ));
+    }
+
+    let over_cap: Vec<TestFilterPattern> = (0..=MAX_EXCLUDE_PATTERNS)
+        .map(|i| TestFilterPattern::try_from(format!("t_{i}")).unwrap())
+        .collect();
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                tests: Some(over_cap),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField { field: "tests", .. })
+    ));
+
+    // UserExclusionSummary accounting and merge.
+    let mut ux = UserExclusionSummary::default();
+    assert!(ux.is_empty());
+    assert_eq!(ux.total_sites(), 0);
+    ux.merge(&UserExclusionSummary {
+        files_excluded: 1,
+        file_sites_excluded: 3,
+        regex_sites_excluded: 2,
+    });
+    assert!(!ux.is_empty());
+    assert_eq!(ux.total_sites(), 5);
+
+    // DryRunPreview round-trip, deny_unknown_fields, depth limit, and invariant validation.
+    let fp1 = Fingerprint::try_from("1".repeat(64)).unwrap();
+    let fp2 = Fingerprint::try_from("2".repeat(64)).unwrap();
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: vec!["demo".to_owned()],
+            files: vec![],
+            exclude_files: resolved.exclude_files.clone(),
+            exclude_re: resolved.exclude_re.clone(),
+            test_filters: resolved.test_filters.clone(),
+            exclude_tests: resolved.exclude_tests.clone(),
+            diff_scoped: false,
+        },
+        in_scope_files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
+        excluded_files: vec![WorkspaceRelPath::try_from("src/only.rs").unwrap()],
+        excluded_sites: vec![PreviewExcludedSite {
+            package: "demo".to_owned(),
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 10,
+            column: 5,
+            enclosing_item_path: "only_fn".to_owned(),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            fingerprint: fp1.clone(),
+            reason: PreviewExclusionReason::ExcludeRe,
+        }],
+        candidate_mutants: vec![PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 4,
+            column: 9,
+            end_line: 4,
+            end_column: 14,
+            enclosing_item_path: "add".to_owned(),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            fingerprint: fp2,
+        }],
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: ux,
+        would_decline: false,
+        declined_reason: None,
+    };
+
+    let preview_json = preview.to_json_pretty().unwrap();
+    assert_eq!(
+        DryRunPreview::from_json_reader(preview_json.as_bytes()).unwrap(),
+        preview
+    );
+
+    let unknown_preview = preview_json.replacen(
+        "\"would_decline\": false",
+        "\"would_decline\": false, \"extra\": 1",
+        1,
+    );
+    assert!(matches!(
+        DryRunPreview::from_json_reader(unknown_preview.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
+    assert!(matches!(
+        DryRunPreview::from_json_reader(deep.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    let bad_ver_preview = DryRunPreview {
+        schema_version: 9,
+        ..preview.clone()
+    };
+    assert!(matches!(
+        bad_ver_preview.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "preview.json",
+            found: 9,
+            expected: 1,
+        })
+    ));
+
+    let unsorted_in_scope = DryRunPreview {
+        in_scope_files: vec![
+            WorkspaceRelPath::try_from("src/b.rs").unwrap(),
+            WorkspaceRelPath::try_from("src/a.rs").unwrap(),
+        ],
+        ..preview.clone()
+    };
+    assert!(matches!(
+        unsorted_in_scope.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let unsorted_excluded_files = DryRunPreview {
+        excluded_files: vec![
+            WorkspaceRelPath::try_from("src/b.rs").unwrap(),
+            WorkspaceRelPath::try_from("src/a.rs").unwrap(),
+        ],
+        ..preview.clone()
+    };
+    assert!(matches!(
+        unsorted_excluded_files.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let mut bad_candidate = preview.clone();
+    bad_candidate.candidate_mutants[0].line = 0;
+    assert!(matches!(
+        bad_candidate.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let mut bad_candidate_end = preview.clone();
+    bad_candidate_end.candidate_mutants[0].end_column = 1;
+    assert!(matches!(
+        bad_candidate_end.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let mut bad_excluded_site = preview.clone();
+    bad_excluded_site.excluded_sites[0].column = 0;
+    assert!(matches!(
+        bad_excluded_site.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let bad_declined = DryRunPreview {
+        would_decline: true,
+        declined_reason: Some("bad\nline".to_owned()),
+        ..preview.clone()
+    };
+    assert!(matches!(
+        bad_declined.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    #[cfg(feature = "schema")]
+    {
+        let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+        let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+        let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+        let cfg_props = cfg_schema["properties"].as_object().unwrap();
+        for key in ["exclude_files", "exclude_re", "tests", "exclude_tests"] {
+            assert!(
+                cfg_props.contains_key(key),
+                "ProjectConfig schema missing {key}"
+            );
+        }
+        let report_props = report_schema["properties"].as_object().unwrap();
+        assert!(report_props.contains_key("user_exclusions"));
+        let report_text = serde_json::to_string(&report_schema).unwrap();
+        for key in [
+            "exclude_files",
+            "exclude_re",
+            "test_filters",
+            "exclude_tests",
+            "files_excluded",
+            "file_sites_excluded",
+            "regex_sites_excluded",
+        ] {
+            assert!(report_text.contains(key), "RunReport schema missing {key}");
+        }
+
+        let cfg_validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
+        assert!(cfg_validator.is_valid(&serde_json::to_value(&file_cfg).unwrap()));
+        assert!(!cfg_validator.is_valid(&serde_json::json!({"schema_version": 1, "unknown": 1})));
+
+        let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+        assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+        assert!(!preview_validator.is_valid(&serde_json::json!({"unexpected": true})));
+
+        let sample_report = RunReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::try_from("2026-12-06T00:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::Success,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 1,
+                failed_tests: vec![],
+                excluded_flaky_tests: vec![],
+                duration_ms: 5,
+            },
+            scope: preview.scope.clone(),
+            verdicts: VerdictSummary::default(),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: ux,
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: vec![],
+        };
+        let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+        assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
+    }
 }

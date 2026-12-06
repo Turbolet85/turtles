@@ -45,7 +45,8 @@ pub use merge::{
 };
 
 pub use render::{
-    RunSummaryMetrics, render_human_report, render_human_report_with_summary, render_json_report,
+    RunSummaryMetrics, render_human_preview, render_human_report, render_human_report_with_summary,
+    render_json_preview, render_json_report,
 };
 
 pub use series::{
@@ -328,8 +329,8 @@ mod tests {
         BaselineSummary, CacheEntry, CacheKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
         Fingerprint, MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord, PathContainmentError,
         ReadBoundedError, Rfc3339Utc, RunReport, RunScope, SchemaError, ScoreSeriesBreak,
-        ScoreSeriesBreakReason, SkipCategory, SkipsByCategory, Verdict, VerdictSummary,
-        WorkspaceRelPath,
+        ScoreSeriesBreakReason, SkipCategory, SkipsByCategory, UserExclusionSummary, Verdict,
+        VerdictSummary, WorkspaceRelPath,
     };
 
     #[test]
@@ -355,11 +356,16 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
@@ -514,11 +520,16 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
             skips_by_category: skips,
             excluded_targets: excluded,
+            user_exclusions: UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],

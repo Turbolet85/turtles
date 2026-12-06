@@ -55,6 +55,7 @@ predicates = "3.1.4"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["std", "process-group", "job-object"] }
 proptest = "1.12.0"
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
 rstest = "0.29.0"
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }

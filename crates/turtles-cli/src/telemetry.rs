@@ -81,6 +81,8 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "error.category",
     "error.type",
     "exclude_flaky",
+    "excluded_files_count",
+    "excluded_sites_count",
     "execution_mode",
     "exit_code",
     "exporter",

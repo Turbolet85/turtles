@@ -1,13 +1,20 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::sync::Arc;
 
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+use opentelemetry_sdk::metrics::reader::MetricReader;
+use opentelemetry_sdk::metrics::{ManualReader, SdkMeterProvider};
 use proptest::prelude::*;
 use turtles_model::{
-    EquivalentEntry, EquivalentsLedger, PruneResplicer, Rfc3339Utc, WorkspaceRelPath,
+    EquivalentEntry, EquivalentsLedger, ExcludeFilePattern, ExcludeRegexPattern,
+    PreviewExclusionReason, PruneResplicer, Rfc3339Utc, WorkspaceRelPath,
 };
 use turtles_rewrite::{
-    DiffScope, RewriteError, RewriteTargetRoot, WorkspaceFilter, WorkspaceResplicer,
-    WorkspaceRewriteConfig, WorkspaceRewriteOutcome, scan_workspace_active_sites,
+    DiffScope, RewriteError, RewriteMetrics, RewriteTargetRoot, WorkspaceFilter,
+    WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteOutcome,
+    preview_workspace_mutations, scan_workspace_active_sites,
 };
 
 fn rel(raw: &str) -> WorkspaceRelPath {
@@ -74,6 +81,7 @@ pub fn second(a: i32, b: i32) -> i32 {
             diff_scope: Some(scope),
             equivalents: None,
             max_mutants: None,
+            ..WorkspaceFilter::default()
         },
         None,
     )
@@ -165,6 +173,7 @@ fn line_shift_preserves_fingerprint_and_equivalents_ledger_suppresses_pre_splice
             diff_scope: None,
             equivalents: Some(ledger),
             max_mutants: None,
+            ..WorkspaceFilter::default()
         },
         None,
     )
@@ -207,6 +216,7 @@ fn max_mutants_declines_pre_splice_without_mutating_scratch_files() {
             diff_scope: None,
             equivalents: None,
             max_mutants: Some(1),
+            ..WorkspaceFilter::default()
         },
         None,
     )
@@ -305,6 +315,7 @@ mod math_tests {
             diff_scope: None,
             equivalents: None,
             max_mutants: None,
+            ..WorkspaceFilter::default()
         },
         None,
     )
@@ -372,6 +383,7 @@ mod math_tests {
             diff_scope: Some(diff_scope),
             equivalents: Some(ledger),
             max_mutants: None,
+            ..WorkspaceFilter::default()
         },
         None,
     )
@@ -400,6 +412,240 @@ mod math_tests {
         .filter(|s| s.enclosing_item_path == "math_mul")
         .count();
     assert_eq!(combined_summary.out_of_diff_count, mul_sites_count as u64);
+}
+
+#[derive(Debug, Clone)]
+struct TestMetricReader(Arc<ManualReader>);
+
+impl MetricReader for TestMetricReader {
+    fn register_pipeline(&self, pipeline: std::sync::Weak<opentelemetry_sdk::metrics::Pipeline>) {
+        self.0.register_pipeline(pipeline);
+    }
+
+    fn collect(&self, rm: &mut ResourceMetrics) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.collect(rm)
+    }
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.force_flush()
+    }
+
+    fn shutdown_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.shutdown_with_timeout(timeout)
+    }
+
+    fn temporality(
+        &self,
+        kind: opentelemetry_sdk::metrics::InstrumentKind,
+    ) -> opentelemetry_sdk::metrics::Temporality {
+        self.0.temporality(kind)
+    }
+}
+
+fn collect_skips_by_category_label(reader: &TestMetricReader) -> BTreeMap<String, u64> {
+    let mut rm = ResourceMetrics::default();
+    reader.collect(&mut rm).unwrap();
+    let mut counts = BTreeMap::new();
+    for metric in rm.scope_metrics().flat_map(|sm| sm.metrics()) {
+        if metric.name() != "turtles.rewrite.skips_total" {
+            continue;
+        }
+        if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+            for dp in sum.data_points() {
+                for kv in dp.attributes() {
+                    if kv.key.as_str() == "category" {
+                        *counts.entry(kv.value.as_str().into_owned()).or_insert(0) += dp.value();
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+fn negative_exclusions_and_readonly_preview_compose_with_file_diff_and_equivalents() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src/generated")).unwrap();
+
+    let lib_src = "\
+pub mod generated;
+pub mod core;
+pub fn root_keep(a: i32, b: i32) -> i32 {
+    a + b
+}
+";
+    let gen_src = "\
+pub fn gen_calc(a: i32, b: i32) -> i32 {
+    a * b
+}
+";
+    let core_src = "\
+pub fn legacy_skip(a: i32, b: i32) -> i32 {
+    a - b
+}
+pub fn active_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+pub fn out_of_diff_fn(a: i32, b: i32) -> i32 {
+    a * b
+}
+";
+    fs::write(ws.path().join("src/lib.rs"), lib_src).unwrap();
+    fs::write(ws.path().join("src/generated/mod.rs"), gen_src).unwrap();
+    fs::write(ws.path().join("src/core.rs"), core_src).unwrap();
+
+    let targets = vec![RewriteTargetRoot {
+        package_name: "demo".to_owned(),
+        root_file: rel("src/lib.rs"),
+    }];
+    let cfg = WorkspaceRewriteConfig::default();
+
+    let scan = scan_workspace_active_sites(ws.path(), &targets, &cfg).unwrap();
+    let active_add_sites: Vec<_> = scan
+        .sites
+        .iter()
+        .filter(|s| s.file == rel("src/core.rs") && s.enclosing_item_path == "active_add")
+        .collect();
+    assert!(active_add_sites.len() >= 2);
+    let eq_fp = active_add_sites[0].fingerprint.clone();
+
+    let mut ledger = EquivalentsLedger::empty();
+    ledger
+        .upsert(EquivalentEntry {
+            fingerprint: eq_fp.clone(),
+            reason: "proved equivalent".to_owned(),
+            marked_at: Rfc3339Utc::try_from("2026-12-06T00:00:00Z").unwrap(),
+            file: Some(rel("src/core.rs")),
+            package: Some("demo".to_owned()),
+            operator: Some("+".to_owned()),
+        })
+        .unwrap();
+
+    // Diff covers lines 1..=6 of src/core.rs (legacy_skip and active_add, excluding out_of_diff_fn).
+    let diff_text = concat!(
+        "--- a/src/core.rs\n",
+        "+++ b/src/core.rs\n",
+        "@@ -0,0 +1,6 @@\n",
+        "+pub fn legacy_skip(a: i32, b: i32) -> i32 {\n",
+        "+    a - b\n",
+        "+}\n",
+        "+pub fn active_add(a: i32, b: i32) -> i32 {\n",
+        "+    a + b\n",
+        "+}\n",
+    );
+    let diff_scope = DiffScope::parse_str(diff_text).unwrap();
+
+    let filter = WorkspaceFilter {
+        files: Some(BTreeSet::from([
+            rel("src/generated/mod.rs"),
+            rel("src/core.rs"),
+        ])),
+        exclude_files: vec![ExcludeFilePattern::try_from("src/generated/**").unwrap()],
+        exclude_re: vec![ExcludeRegexPattern::try_from("^demo::legacy_").unwrap()],
+        diff_scope: Some(diff_scope),
+        equivalents: Some(ledger),
+        max_mutants: Some(10),
+    };
+
+    // 1. Read-only preview computes exact intersection with zero disk writes.
+    let preview = preview_workspace_mutations(ws.path(), &targets, &cfg, &filter).unwrap();
+    assert_eq!(preview.in_scope_files, vec![rel("src/core.rs")]);
+    assert_eq!(preview.excluded_files, vec![rel("src/generated/mod.rs")]);
+    assert_eq!(preview.user_exclusions.files_excluded, 1);
+    assert!(preview.user_exclusions.file_sites_excluded >= 2);
+    assert!(preview.user_exclusions.regex_sites_excluded >= 2);
+    assert!(!preview.would_decline);
+    assert!(preview.declined_reason.is_none());
+    assert!(
+        preview
+            .excluded_sites
+            .iter()
+            .any(|s| s.reason == PreviewExclusionReason::ExcludeFile)
+    );
+    assert!(
+        preview
+            .excluded_sites
+            .iter()
+            .any(|s| s.reason == PreviewExclusionReason::ExcludeRe)
+    );
+    assert!(
+        preview
+            .excluded_sites
+            .iter()
+            .any(|s| s.reason == PreviewExclusionReason::Equivalent)
+    );
+    assert_eq!(preview.candidate_sites.len() + 1, active_add_sites.len());
+    assert!(
+        preview
+            .candidate_sites
+            .iter()
+            .all(|s| s.enclosing_item_path == "active_add" && s.fingerprint != eq_fp)
+    );
+
+    // Target files untouched byte-for-byte after preview.
+    assert_eq!(
+        fs::read_to_string(ws.path().join("src/lib.rs")).unwrap(),
+        lib_src
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("src/generated/mod.rs")).unwrap(),
+        gen_src
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("src/core.rs")).unwrap(),
+        core_src
+    );
+
+    // Preview with max_mutants = 0 reports would_decline = true without erroring or writing.
+    let mut declining_filter = filter.clone();
+    declining_filter.max_mutants = Some(0);
+    let declined_preview =
+        preview_workspace_mutations(ws.path(), &targets, &cfg, &declining_filter).unwrap();
+    assert!(declined_preview.would_decline);
+    assert!(declined_preview.declined_reason.is_some());
+
+    // 2. Rewrite with identical filter emits closed-enum OTel `exclude_file` and `exclude_re` labels only.
+    let reader = TestMetricReader(Arc::new(ManualReader::builder().build()));
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-rewrite-test");
+    let metrics = RewriteMetrics::new(&meter);
+
+    let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
+        ws.path(),
+        &targets,
+        &cfg,
+        &filter,
+        Some(&metrics),
+    )
+    .unwrap();
+    let WorkspaceRewriteOutcome::Ready { summary, .. } = outcome else {
+        panic!("expected Ready outcome");
+    };
+    assert_eq!(summary.rewritten_files, vec![rel("src/core.rs")]);
+    assert_eq!(summary.user_exclusions, preview.user_exclusions);
+    assert_eq!(summary.sites.len(), preview.candidate_sites.len());
+
+    let skip_labels = collect_skips_by_category_label(&reader);
+    assert_eq!(
+        skip_labels.get("exclude_file").copied(),
+        Some(summary.user_exclusions.file_sites_excluded)
+    );
+    assert_eq!(
+        skip_labels.get("exclude_re").copied(),
+        Some(summary.user_exclusions.regex_sites_excluded)
+    );
+    for key in skip_labels.keys() {
+        assert!(
+            !key.contains("generated") && !key.contains("legacy_"),
+            "OTel label must never contain raw user pattern: {key}"
+        );
+    }
 }
 
 proptest! {

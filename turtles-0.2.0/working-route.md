@@ -6,7 +6,7 @@
 
 ### Epoch 2 — Safety exclusions, preview, and test filtering
 
-Negative exclusions, dry-run preview, and test filtering — support bounded file/regex exclusions, zero-write scope preview, and transparent cache-sound test filters in CLI and config
+[2026-12-06-negative-exclusions-dry-run-preview-and-test] Negative exclusions, dry-run preview, and test filtering — support bounded file/regex exclusions, zero-write scope preview, and transparent cache-sound test filters in CLI and config
 
 ### Epoch 3 — Polish & ship
 

@@ -9,10 +9,11 @@ use std::time::Instant;
 
 use tracing::info_span;
 use turtles_model::{
-    EquivalentsLedger, Fingerprint, MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError,
+    EquivalentsLedger, ExcludeFilePattern, ExcludeRegexPattern, Fingerprint,
+    MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError, PreviewExclusionReason,
     PruneResplicer, RespliceResult, SkipsByCategory, TurtlesError, UnviableBuildError,
-    WorkspaceAttributionMap, WorkspaceRelPath, is_symlink_or_reparse,
-    validate_no_symlink_components,
+    UserExclusionKind, UserExclusionSummary, WorkspaceAttributionMap, WorkspaceRelPath,
+    is_symlink_or_reparse, validate_no_symlink_components,
 };
 
 use crate::RewriteError;
@@ -56,6 +57,8 @@ impl Default for WorkspaceRewriteConfig {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFilter {
     pub files: Option<BTreeSet<WorkspaceRelPath>>,
+    pub exclude_files: Vec<ExcludeFilePattern>,
+    pub exclude_re: Vec<ExcludeRegexPattern>,
     pub diff_scope: Option<DiffScope>,
     pub equivalents: Option<EquivalentsLedger>,
     pub max_mutants: Option<u32>,
@@ -68,6 +71,27 @@ pub struct EquivalentSiteMatch {
     pub reason: String,
 }
 
+/// A mutant site excluded during read-only preview or pre-splice filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSiteExclusion {
+    pub site: MutantSite,
+    pub reason: PreviewExclusionReason,
+}
+
+/// Result of a read-only zero-write workspace mutation preview pass.
+#[derive(Debug, Clone)]
+pub struct WorkspacePreviewSummary {
+    pub in_scope_files: Vec<WorkspaceRelPath>,
+    pub excluded_files: Vec<WorkspaceRelPath>,
+    pub excluded_sites: Vec<PreviewSiteExclusion>,
+    pub candidate_sites: Vec<MutantSite>,
+    pub skips_by_category: SkipsByCategory,
+    pub user_exclusions: UserExclusionSummary,
+    pub excluded_inline_test_items: u64,
+    pub would_decline: bool,
+    pub declined_reason: Option<String>,
+}
+
 /// Aggregate summary of an initial workspace schemata rewrite pass.
 #[derive(Debug, Clone)]
 pub struct WorkspaceRewriteSummary {
@@ -76,6 +100,7 @@ pub struct WorkspaceRewriteSummary {
     pub rewritten_files: Vec<WorkspaceRelPath>,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
+    pub user_exclusions: UserExclusionSummary,
     pub attribution_map: WorkspaceAttributionMap,
     pub equivalent_matches: Vec<EquivalentSiteMatch>,
     pub out_of_diff_count: u64,
@@ -97,6 +122,7 @@ pub enum WorkspaceRewriteOutcome {
         out_of_diff_count: u64,
         skips_by_category: SkipsByCategory,
         excluded_inline_test_items: u64,
+        user_exclusions: UserExclusionSummary,
     },
 }
 
@@ -242,6 +268,247 @@ pub fn scan_workspace_active_sites(
     })
 }
 
+struct FilteredWorkspacePlan {
+    disabled_ids: BTreeSet<MutantId>,
+    in_scope_files: Vec<WorkspaceRelPath>,
+    excluded_files: Vec<WorkspaceRelPath>,
+    excluded_sites: Vec<PreviewSiteExclusion>,
+    candidate_sites: Vec<MutantSite>,
+    equivalent_matches: Vec<EquivalentSiteMatch>,
+    out_of_diff_count: u64,
+    skips_by_category: SkipsByCategory,
+    excluded_inline_test_items: u64,
+    user_exclusions: UserExclusionSummary,
+    declined: Option<(u32, String)>,
+}
+
+fn apply_workspace_filter(
+    planned_files: &[PlannedWorkspaceFile],
+    filter: &WorkspaceFilter,
+    metrics: Option<&RewriteMetrics>,
+) -> FilteredWorkspacePlan {
+    let mut disabled_ids: BTreeSet<MutantId> = BTreeSet::new();
+    let mut in_scope_files_set: BTreeSet<WorkspaceRelPath> = BTreeSet::new();
+    let mut excluded_files_set: BTreeSet<WorkspaceRelPath> = BTreeSet::new();
+    let mut excluded_sites: Vec<PreviewSiteExclusion> = Vec::new();
+    let mut skips_by_category = SkipsByCategory::default();
+    let mut excluded_inline_test_items = 0u64;
+    let mut user_exclusions = UserExclusionSummary::default();
+    let mut out_of_diff_count = 0u64;
+
+    // Step 1 & 2: Positive `-f` allowlist followed by negative `--exclude-file` exclusions.
+    {
+        let span = info_span!(
+            "rewrite.filter_file_scope",
+            "otel.kind" = "internal",
+            count = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        let mut out_of_file_scope_count = 0u64;
+
+        for entry in planned_files {
+            let rel_path = entry.source.rel_path();
+            if let Some(allowed_files) = &filter.files
+                && !allowed_files.contains(rel_path)
+            {
+                for site in entry.plan.sites() {
+                    disabled_ids.insert(site.id);
+                    out_of_file_scope_count = out_of_file_scope_count.saturating_add(1);
+                }
+                continue;
+            }
+
+            let matches_exclude_file = filter
+                .exclude_files
+                .iter()
+                .any(|pattern| pattern.is_match(rel_path));
+            if matches_exclude_file {
+                excluded_files_set.insert(rel_path.clone());
+                user_exclusions.files_excluded = user_exclusions.files_excluded.saturating_add(1);
+                for site in entry.plan.sites() {
+                    disabled_ids.insert(site.id);
+                    user_exclusions.file_sites_excluded =
+                        user_exclusions.file_sites_excluded.saturating_add(1);
+                    excluded_sites.push(PreviewSiteExclusion {
+                        site: site.clone(),
+                        reason: PreviewExclusionReason::ExcludeFile,
+                    });
+                }
+                continue;
+            }
+
+            in_scope_files_set.insert(rel_path.clone());
+            merge_skips(&mut skips_by_category, entry.plan.skips());
+            excluded_inline_test_items =
+                excluded_inline_test_items.saturating_add(entry.plan.excluded_test_items());
+            if let Some(metrics) = metrics {
+                metrics.record_skips(entry.plan.skip_breakdown());
+            }
+        }
+
+        if let Some(metrics) = metrics {
+            metrics.record_user_exclusion(
+                UserExclusionKind::ExcludeFile,
+                user_exclusions.file_sites_excluded,
+            );
+        }
+        span.record("count", out_of_file_scope_count);
+    }
+
+    // Step 3: Negative `--exclude-re` item/function path matching.
+    if !filter.exclude_re.is_empty() {
+        let span = info_span!(
+            "rewrite.filter_exclude_re",
+            "otel.kind" = "internal",
+            count = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        for entry in planned_files {
+            for site in entry.plan.sites() {
+                if disabled_ids.contains(&site.id) {
+                    continue;
+                }
+                let qualified = format!("{}::{}", site.package, site.enclosing_item_path);
+                let matched = filter
+                    .exclude_re
+                    .iter()
+                    .any(|re| re.is_match(&site.enclosing_item_path) || re.is_match(&qualified));
+                if matched {
+                    disabled_ids.insert(site.id);
+                    user_exclusions.regex_sites_excluded =
+                        user_exclusions.regex_sites_excluded.saturating_add(1);
+                    excluded_sites.push(PreviewSiteExclusion {
+                        site: site.clone(),
+                        reason: PreviewExclusionReason::ExcludeRe,
+                    });
+                }
+            }
+        }
+        if let Some(metrics) = metrics {
+            metrics.record_user_exclusion(
+                UserExclusionKind::ExcludeRe,
+                user_exclusions.regex_sites_excluded,
+            );
+        }
+        span.record("count", user_exclusions.regex_sites_excluded);
+    }
+
+    // Step 4: `--in-diff` line-range intersection.
+    if let Some(diff_scope) = &filter.diff_scope {
+        let span = info_span!(
+            "rewrite.filter_diff_scope",
+            "otel.kind" = "internal",
+            count = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        for entry in planned_files {
+            for site in entry.plan.sites() {
+                if disabled_ids.contains(&site.id) {
+                    continue;
+                }
+                let (start_line, end_line) = site_line_range(&entry.source, site);
+                if !diff_scope.matches_line_range(&site.file, start_line, end_line) {
+                    disabled_ids.insert(site.id);
+                    out_of_diff_count = out_of_diff_count.saturating_add(1);
+                }
+            }
+        }
+        span.record("count", out_of_diff_count);
+    }
+
+    // Step 5: `.turtles/equivalents.toml` fingerprint suppression.
+    let mut equivalent_matches: Vec<EquivalentSiteMatch> = Vec::new();
+    if let Some(equivalents) = &filter.equivalents {
+        let span = info_span!(
+            "ledger.match_equivalents",
+            "otel.kind" = "internal",
+            count = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        for entry in planned_files {
+            for site in entry.plan.sites() {
+                if disabled_ids.contains(&site.id) {
+                    continue;
+                }
+                if let Some(ledger_entry) = equivalents.get(&site.fingerprint) {
+                    disabled_ids.insert(site.id);
+                    equivalent_matches.push(EquivalentSiteMatch {
+                        site: site.clone(),
+                        reason: ledger_entry.reason.clone(),
+                    });
+                    excluded_sites.push(PreviewSiteExclusion {
+                        site: site.clone(),
+                        reason: PreviewExclusionReason::Equivalent,
+                    });
+                }
+            }
+        }
+        span.record("count", equivalent_matches.len() as u64);
+    }
+
+    // Step 6: Candidate sites and pre-splice `max_mutants` check.
+    let candidate_sites: Vec<MutantSite> = planned_files
+        .iter()
+        .flat_map(|entry| entry.plan.sites().iter())
+        .filter(|site| !disabled_ids.contains(&site.id))
+        .cloned()
+        .collect();
+
+    let declined = filter.max_mutants.and_then(|cap| {
+        (candidate_sites.len() > cap as usize).then(|| {
+            (
+                cap,
+                format!(
+                    "candidate mutant count {} exceeds max_mutants {cap}",
+                    candidate_sites.len()
+                ),
+            )
+        })
+    });
+
+    FilteredWorkspacePlan {
+        disabled_ids,
+        in_scope_files: in_scope_files_set.into_iter().collect(),
+        excluded_files: excluded_files_set.into_iter().collect(),
+        excluded_sites,
+        candidate_sites,
+        equivalent_matches,
+        out_of_diff_count,
+        skips_by_category,
+        excluded_inline_test_items,
+        user_exclusions,
+        declined,
+    }
+}
+
+/// Performs a strictly read-only, zero-write workspace AST scan and applies the exact same
+/// deterministic filtering pipeline (`-f` -> `--exclude-file` -> `--exclude-re` -> `--in-diff`
+/// -> `equivalents.toml` -> `max_mutants`) without splicing or creating any files on disk.
+pub fn preview_workspace_mutations(
+    workspace_root: &Path,
+    targets: &[RewriteTargetRoot],
+    config: &WorkspaceRewriteConfig,
+    filter: &WorkspaceFilter,
+) -> Result<WorkspacePreviewSummary, RewriteError> {
+    let (planned_files, _, _) = plan_workspace_files(workspace_root, targets, config)?;
+    let filtered = apply_workspace_filter(&planned_files, filter, None);
+    let (would_decline, declined_reason) = match filtered.declined {
+        Some((_, reason)) => (true, Some(reason)),
+        None => (false, None),
+    };
+    Ok(WorkspacePreviewSummary {
+        in_scope_files: filtered.in_scope_files,
+        excluded_files: filtered.excluded_files,
+        excluded_sites: filtered.excluded_sites,
+        candidate_sites: filtered.candidate_sites,
+        skips_by_category: filtered.skips_by_category,
+        user_exclusions: filtered.user_exclusions,
+        excluded_inline_test_items: filtered.excluded_inline_test_items,
+        would_decline,
+        declined_reason,
+    })
+}
+
 /// Stateful workspace rewriter and resplicer for iterative single-build pruning.
 ///
 /// Retains pre-parsed `RewritePlan`s per file so subsequent pruning rounds re-render
@@ -289,115 +556,28 @@ impl WorkspaceResplicer {
         filter: &WorkspaceFilter,
         metrics: Option<&RewriteMetrics>,
     ) -> Result<WorkspaceRewriteOutcome, RewriteError> {
-        let (planned_files, mut skips_by_category, mut excluded_inline_test_items) =
-            plan_workspace_files(scratch_workspace_root, targets, config)?;
+        let (planned_files, _, _) = plan_workspace_files(scratch_workspace_root, targets, config)?;
+        let filtered = apply_workspace_filter(&planned_files, filter, metrics);
 
-        let mut disabled_ids: BTreeSet<MutantId> = BTreeSet::new();
-        let mut out_of_diff_count = 0u64;
-
-        if let Some(allowed_files) = &filter.files {
-            let span = info_span!(
-                "rewrite.filter_file_scope",
-                "otel.kind" = "internal",
-                count = tracing::field::Empty,
-            );
-            let _entered = span.enter();
-            let mut out_of_file_scope_count = 0u64;
-            skips_by_category = SkipsByCategory::default();
-            excluded_inline_test_items = 0;
-            for entry in &planned_files {
-                if allowed_files.contains(entry.source.rel_path()) {
-                    merge_skips(&mut skips_by_category, entry.plan.skips());
-                    excluded_inline_test_items =
-                        excluded_inline_test_items.saturating_add(entry.plan.excluded_test_items());
-                    if let Some(metrics) = metrics {
-                        metrics.record_skips(entry.plan.skip_breakdown());
-                    }
-                } else {
-                    for site in entry.plan.sites() {
-                        disabled_ids.insert(site.id);
-                        out_of_file_scope_count = out_of_file_scope_count.saturating_add(1);
-                    }
-                }
-            }
-            span.record("count", out_of_file_scope_count);
-        } else if let Some(metrics) = metrics {
-            for entry in &planned_files {
-                metrics.record_skips(entry.plan.skip_breakdown());
-            }
-        }
-
-        if let Some(diff_scope) = &filter.diff_scope {
-            let span = info_span!(
-                "rewrite.filter_diff_scope",
-                "otel.kind" = "internal",
-                count = tracing::field::Empty,
-            );
-            let _entered = span.enter();
-            for entry in &planned_files {
-                for site in entry.plan.sites() {
-                    if disabled_ids.contains(&site.id) {
-                        continue;
-                    }
-                    let (start_line, end_line) = site_line_range(&entry.source, site);
-                    if !diff_scope.matches_line_range(&site.file, start_line, end_line) {
-                        disabled_ids.insert(site.id);
-                        out_of_diff_count = out_of_diff_count.saturating_add(1);
-                    }
-                }
-            }
-            span.record("count", out_of_diff_count);
-        }
-
-        let mut equivalent_matches: Vec<EquivalentSiteMatch> = Vec::new();
-        if let Some(equivalents) = &filter.equivalents {
-            let span = info_span!(
-                "ledger.match_equivalents",
-                "otel.kind" = "internal",
-                count = tracing::field::Empty,
-            );
-            let _entered = span.enter();
-            for entry in &planned_files {
-                for site in entry.plan.sites() {
-                    if disabled_ids.contains(&site.id) {
-                        continue;
-                    }
-                    if let Some(ledger_entry) = equivalents.get(&site.fingerprint) {
-                        disabled_ids.insert(site.id);
-                        equivalent_matches.push(EquivalentSiteMatch {
-                            site: site.clone(),
-                            reason: ledger_entry.reason.clone(),
-                        });
-                    }
-                }
-            }
-            span.record("count", equivalent_matches.len() as u64);
-        }
-
-        let candidate_sites: Vec<MutantSite> = planned_files
-            .iter()
-            .flat_map(|entry| entry.plan.sites().iter())
-            .filter(|site| !disabled_ids.contains(&site.id))
-            .cloned()
-            .collect();
-
-        if let Some(cap) = filter.max_mutants
-            && candidate_sites.len() > cap as usize
-        {
-            let reason = format!(
-                "candidate mutant count {} exceeds max_mutants {cap}",
-                candidate_sites.len()
-            );
+        if let Some((cap, reason)) = filtered.declined {
             return Ok(WorkspaceRewriteOutcome::Declined {
                 reason,
                 max_mutants: cap,
-                candidate_sites,
-                equivalent_matches,
-                out_of_diff_count,
-                skips_by_category,
-                excluded_inline_test_items,
+                candidate_sites: filtered.candidate_sites,
+                equivalent_matches: filtered.equivalent_matches,
+                out_of_diff_count: filtered.out_of_diff_count,
+                skips_by_category: filtered.skips_by_category,
+                excluded_inline_test_items: filtered.excluded_inline_test_items,
+                user_exclusions: filtered.user_exclusions,
             });
         }
+
+        let disabled_ids = filtered.disabled_ids;
+        let skips_by_category = filtered.skips_by_category;
+        let excluded_inline_test_items = filtered.excluded_inline_test_items;
+        let user_exclusions = filtered.user_exclusions;
+        let equivalent_matches = filtered.equivalent_matches;
+        let out_of_diff_count = filtered.out_of_diff_count;
 
         let mut sites: Vec<MutantSite> = Vec::new();
         let mut rewritten_files: Vec<WorkspaceRelPath> = Vec::new();
@@ -451,6 +631,7 @@ impl WorkspaceResplicer {
             rewritten_files,
             skips_by_category,
             excluded_inline_test_items,
+            user_exclusions,
             attribution_map: attribution_map.clone(),
             equivalent_matches,
             out_of_diff_count,
@@ -969,6 +1150,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
             diff_scope: Some(diff_scope.clone()),
             equivalents: Some(ledger.clone()),
             max_mutants: Some(0),
+            ..WorkspaceFilter::default()
         };
         let declined = WorkspaceResplicer::rewrite_workspace_filtered(
             scratch.path(),
@@ -987,6 +1169,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
             diff_scope: Some(diff_scope),
             equivalents: Some(ledger),
             max_mutants: Some(100),
+            ..WorkspaceFilter::default()
         };
         let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
             scratch.path(),
@@ -1015,6 +1198,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
                 diff_scope: None,
                 equivalents: None,
                 max_mutants: None,
+                ..WorkspaceFilter::default()
             },
             Some(&metrics),
         )

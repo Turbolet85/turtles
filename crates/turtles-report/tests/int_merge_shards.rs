@@ -11,11 +11,12 @@ use opentelemetry_sdk::metrics::{
 };
 use proptest::prelude::*;
 use turtles_model::{
-    BaselineSummary, CanonicalTestKey, ExcludedTargetsSummary, ExecutionMode, ExitCode,
-    Fingerprint, FramedHasher, MAX_NDJSON_LINE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION,
-    OutcomeRecord, PathContainmentError, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope,
-    ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SkipCategory, SkipsByCategory, Verdict,
-    VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
+    BaselineSummary, CanonicalTestKey, ExcludeFilePattern, ExcludeRegexPattern,
+    ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
+    MAX_NDJSON_LINE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError,
+    REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, ScoreSeriesBreak,
+    ScoreSeriesBreakReason, ShardSpec, SkipCategory, SkipsByCategory, TestFilterPattern,
+    UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
 };
 use turtles_report::{
     MergeOutputPaths, ReportError, ReportMetrics, ShardInputData, merge_shard_inputs,
@@ -206,11 +207,16 @@ fn make_shard_data(
             shard_set_digest: Some(set_digest),
             packages: vec!["demo".to_owned()],
             files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: false,
         },
         verdicts,
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
         score_series_break: None,
         declined_reason: None,
         equivalent_ids,
@@ -1305,4 +1311,112 @@ fn scoped_shards_merge_preserving_scope_and_abort_fail_closed_on_package_or_file
     ));
     assert!(!ws.path().join("out_bad_pkgs").exists());
     assert_eq!(counter_sum(&reader, "merge.abort_total") - aborts_before, 2);
+}
+
+#[test]
+fn merge_rejects_mismatched_exclusions_and_test_filters() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let m1 = make_outcome(1, 1, Verdict::Caught, 10);
+    let m2 = make_outcome(2, 2, Verdict::Missed, 12);
+    let digest = compute_viable_set_digest([
+        (m1.mutant_id.unwrap(), &m1.fingerprint),
+        (m2.mutant_id.unwrap(), &m2.fingerprint),
+    ]);
+
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![m1],
+        passing_baseline(2, 20),
+        false,
+    );
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![m2],
+        passing_baseline(2, 22),
+        false,
+    );
+
+    let ef = vec![ExcludeFilePattern::try_from("src/gen/**").unwrap()];
+    let er = vec![ExcludeRegexPattern::try_from("^demo::legacy_").unwrap()];
+    let tf = vec![TestFilterPattern::try_from("math::").unwrap()];
+    let et = vec![TestFilterPattern::try_from("slow").unwrap()];
+    let ux = UserExclusionSummary {
+        files_excluded: 1,
+        file_sites_excluded: 4,
+        regex_sites_excluded: 2,
+    };
+
+    for shard in [&mut s1, &mut s2] {
+        shard.report.scope.exclude_files = ef.clone();
+        shard.report.scope.exclude_re = er.clone();
+        shard.report.scope.test_filters = tf.clone();
+        shard.report.scope.exclude_tests = et.clone();
+        shard.report.user_exclusions = ux;
+    }
+
+    let s1_dir = WorkspaceRelPath::try_from("filt_s1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("filt_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    // Matching exclusions and test filters merge cleanly and preserve all metadata.
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("out_filt_ok").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert_eq!(merged.report.scope.exclude_files, ef);
+    assert_eq!(merged.report.scope.exclude_re, er);
+    assert_eq!(merged.report.scope.test_filters, tf);
+    assert_eq!(merged.report.scope.exclude_tests, et);
+    assert_eq!(merged.report.user_exclusions, ux);
+
+    // Every individual mismatch must abort fail-closed with zero disk output.
+    type ShardMutator = fn(&mut ShardInputData);
+    let mismatches: [(&str, ShardMutator); 5] = [
+        ("exclude_files", |s| {
+            s.report.scope.exclude_files =
+                vec![ExcludeFilePattern::try_from("src/other.rs").unwrap()];
+        }),
+        ("exclude_re", |s| {
+            s.report.scope.exclude_re = vec![ExcludeRegexPattern::try_from("other_fn").unwrap()];
+        }),
+        ("test_filters", |s| {
+            s.report.scope.test_filters = vec![TestFilterPattern::try_from("other_test").unwrap()];
+        }),
+        ("exclude_tests", |s| {
+            s.report.scope.exclude_tests = vec![TestFilterPattern::try_from("fast").unwrap()];
+        }),
+        ("user_exclusions", |s| {
+            s.report.user_exclusions.regex_sites_excluded += 1;
+        }),
+    ];
+
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let expected_aborts = mismatches.len() as u64;
+    for (label, mutate) in mismatches {
+        let mut bad_s2 = s2.clone();
+        mutate(&mut bad_s2);
+        let bad_dir = WorkspaceRelPath::try_from(format!("bad_{label}")).unwrap();
+        write_run_artifacts_atomic(ws.path(), &bad_dir, &bad_s2.report, &bad_s2.outcomes).unwrap();
+        let out_rel = WorkspaceRelPath::try_from(format!("out_bad_{label}")).unwrap();
+        let out_paths = MergeOutputPaths::from_output_dir(out_rel).unwrap();
+        let err = merge_shard_inputs(ws.path(), &[s1_dir.clone(), bad_dir], &out_paths, &metrics)
+            .unwrap_err();
+        assert!(
+            matches!(err, ReportError::MergeAborted { .. }),
+            "expected MergeAborted for {label}, got {err:?}"
+        );
+        assert!(!ws.path().join(format!("out_bad_{label}")).exists());
+    }
+    assert_eq!(
+        counter_sum(&reader, "merge.abort_total") - aborts_before,
+        expected_aborts
+    );
 }

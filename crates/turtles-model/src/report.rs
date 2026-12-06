@@ -4,7 +4,9 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 
 use crate::config::MAX_EQUIVALENT_REASON_BYTES;
-use crate::enums::{ExecutionMode, ExitCode, ScoreSeriesBreakReason, SkipCategory, Verdict};
+use crate::enums::{
+    ExecutionMode, ExitCode, PreviewExclusionReason, ScoreSeriesBreakReason, SkipCategory, Verdict,
+};
 use crate::error::{SchemaError, TurtlesError};
 use crate::hash::FramedHasher;
 use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
@@ -12,6 +14,7 @@ use crate::limits::{
     MAX_CACHE_SHARD_BYTES, MAX_NDJSON_LINE_BYTES, MAX_REPORT_JSON_BYTES, read_bounded,
 };
 use crate::path::WorkspaceRelPath;
+use crate::patterns::{ExcludeFilePattern, ExcludeRegexPattern, TestFilterPattern};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const OUTCOME_SCHEMA_VERSION: u32 = 1;
@@ -123,6 +126,14 @@ pub struct RunScope {
     pub packages: Vec<String>,
     #[serde(default)]
     pub files: Vec<WorkspaceRelPath>,
+    #[serde(default)]
+    pub exclude_files: Vec<ExcludeFilePattern>,
+    #[serde(default)]
+    pub exclude_re: Vec<ExcludeRegexPattern>,
+    #[serde(default)]
+    pub test_filters: Vec<TestFilterPattern>,
+    #[serde(default)]
+    pub exclude_tests: Vec<TestFilterPattern>,
     pub diff_scoped: bool,
 }
 
@@ -274,6 +285,36 @@ impl ExcludedTargetsSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UserExclusionSummary {
+    pub files_excluded: u64,
+    pub file_sites_excluded: u64,
+    pub regex_sites_excluded: u64,
+}
+
+impl UserExclusionSummary {
+    pub const fn total_sites(&self) -> u64 {
+        self.file_sites_excluded
+            .saturating_add(self.regex_sites_excluded)
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.files_excluded == 0 && self.total_sites() == 0
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.files_excluded = self.files_excluded.saturating_add(other.files_excluded);
+        self.file_sites_excluded = self
+            .file_sites_excluded
+            .saturating_add(other.file_sites_excluded);
+        self.regex_sites_excluded = self
+            .regex_sites_excluded
+            .saturating_add(other.regex_sites_excluded);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -379,6 +420,8 @@ pub struct RunReport {
     pub verdicts: VerdictSummary,
     pub skips_by_category: SkipsByCategory,
     pub excluded_targets: ExcludedTargetsSummary,
+    #[serde(default)]
+    pub user_exclusions: UserExclusionSummary,
     pub score_series_break: Option<ScoreSeriesBreak>,
     #[serde(default)]
     pub declined_reason: Option<String>,
@@ -466,6 +509,127 @@ impl RunReport {
         let report: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
         report.validate()?;
         Ok(report)
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, SchemaError> {
+        self.validate()?;
+        serde_json::to_string_pretty(self).map_err(map_parse_err)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PreviewCandidateMutant {
+    pub package: String,
+    pub file: WorkspaceRelPath,
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+    pub enclosing_item_path: String,
+    pub operator: String,
+    pub replacement: String,
+    pub fingerprint: Fingerprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PreviewExcludedSite {
+    pub package: String,
+    pub file: WorkspaceRelPath,
+    pub line: u32,
+    pub column: u32,
+    pub enclosing_item_path: String,
+    pub operator: String,
+    pub replacement: String,
+    pub fingerprint: Fingerprint,
+    pub reason: PreviewExclusionReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DryRunPreview {
+    pub schema_version: u32,
+    pub scope: RunScope,
+    pub in_scope_files: Vec<WorkspaceRelPath>,
+    pub excluded_files: Vec<WorkspaceRelPath>,
+    pub excluded_sites: Vec<PreviewExcludedSite>,
+    pub candidate_mutants: Vec<PreviewCandidateMutant>,
+    pub skips_by_category: SkipsByCategory,
+    pub excluded_targets: ExcludedTargetsSummary,
+    pub user_exclusions: UserExclusionSummary,
+    pub would_decline: bool,
+    #[serde(default)]
+    pub declined_reason: Option<String>,
+}
+
+impl DryRunPreview {
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if self.schema_version != REPORT_SCHEMA_VERSION {
+            return Err(SchemaError::UnsupportedSchemaVersion {
+                artifact: "preview.json",
+                found: self.schema_version,
+                expected: REPORT_SCHEMA_VERSION,
+            });
+        }
+        if self
+            .in_scope_files
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "in_scope_files must be strictly sorted and unique".to_owned(),
+            });
+        }
+        if self
+            .excluded_files
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "excluded_files must be strictly sorted and unique".to_owned(),
+            });
+        }
+        for site in &self.candidate_mutants {
+            if site.line == 0 || site.column == 0 || site.end_column == 0 {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "preview candidate coordinates must be >= 1".to_owned(),
+                });
+            }
+            if site.end_line < site.line
+                || (site.end_line == site.line && site.end_column < site.column)
+            {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "preview candidate end coordinates must not precede start".to_owned(),
+                });
+            }
+        }
+        for site in &self.excluded_sites {
+            if site.line == 0 || site.column == 0 {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "preview excluded site coordinates must be >= 1".to_owned(),
+                });
+            }
+        }
+        if let Some(reason) = &self.declined_reason {
+            validate_bounded_reason("declined_reason", reason)?;
+        }
+        Ok(())
+    }
+
+    pub fn from_json_reader<R: Read>(reader: R) -> Result<Self, SchemaError> {
+        let bytes = read_bounded(reader, MAX_REPORT_JSON_BYTES)?;
+        if exceeds_json_depth_limit(&bytes, MAX_JSON_NESTING_DEPTH) {
+            return Err(SchemaError::ParseFailed {
+                detail: format!("recursion limit exceeded (depth > {MAX_JSON_NESTING_DEPTH})"),
+            });
+        }
+        let preview: Self = serde_json::from_slice(&bytes).map_err(map_parse_err)?;
+        preview.validate()?;
+        Ok(preview)
     }
 
     pub fn to_json_pretty(&self) -> Result<String, SchemaError> {

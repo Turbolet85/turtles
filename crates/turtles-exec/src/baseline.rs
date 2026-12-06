@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, info_span};
 use turtles_model::{
     BaselineFailureError, BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey,
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MIN_TIMEOUT_MS, FlakyBaselineError,
+    ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MIN_TIMEOUT_MS, FlakyBaselineError,
     MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES, MutantId, ReachGraph, ResolvedRunConfig,
-    TestBaselineTiming, TimeoutMultiplier, sanitize_diagnostic_with_paths,
+    TestBaselineTiming, TestFilterPattern, TimeoutMultiplier, TurtlesError,
+    sanitize_diagnostic_with_paths,
 };
 
 use crate::baseline_excerpt::{
@@ -55,6 +56,8 @@ pub struct BaselineRunConfig {
     pub baseline_test_timeout: Duration,
     pub list_timeout: Duration,
     pub jobs: usize,
+    pub test_filters: Vec<TestFilterPattern>,
+    pub exclude_tests: Vec<TestFilterPattern>,
 }
 
 impl Default for BaselineRunConfig {
@@ -66,6 +69,8 @@ impl Default for BaselineRunConfig {
             baseline_test_timeout: Duration::from_millis(DEFAULT_BASELINE_TEST_TIMEOUT_MS),
             list_timeout: Duration::from_millis(DEFAULT_TEST_LIST_TIMEOUT_MS),
             jobs: default_jobs(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
         }
     }
 }
@@ -86,6 +91,8 @@ impl BaselineRunConfig {
             ),
             list_timeout: Duration::from_millis(DEFAULT_TEST_LIST_TIMEOUT_MS),
             jobs,
+            test_filters: cfg.test_filters.clone(),
+            exclude_tests: cfg.exclude_tests.clone(),
         }
     }
 }
@@ -108,6 +115,7 @@ pub struct BaselineDiscoveryOutcome {
     pub skipped_benchmarks: u64,
     pub skipped_harness_false: u64,
     pub skipped_other_kinds: u64,
+    pub filtered_out_tests: u64,
 }
 
 /// Complete baseline verification result retaining discovered test binary metadata
@@ -321,6 +329,7 @@ pub fn discover_baseline_tests(
     let mut skipped_benchmarks = 0u64;
     let mut skipped_harness_false = 0u64;
     let mut skipped_other_kinds = 0u64;
+    let mut filtered_out_tests = 0u64;
 
     for bin in compiled_test_binaries {
         if cancel.is_cancelled() {
@@ -422,6 +431,20 @@ pub fn discover_baseline_tests(
                 });
             }
 
+            let included = config.test_filters.is_empty()
+                || config
+                    .test_filters
+                    .iter()
+                    .any(|pat| pat.is_match(key.as_str()) || pat.is_match(test_name.as_str()));
+            let excluded = config
+                .exclude_tests
+                .iter()
+                .any(|pat| pat.is_match(key.as_str()) || pat.is_match(test_name.as_str()));
+            if !included || excluded {
+                filtered_out_tests = filtered_out_tests.saturating_add(1);
+                continue;
+            }
+
             tests.push(DiscoveredBaselineTest {
                 key,
                 package_name: member.name.clone(),
@@ -440,6 +463,7 @@ pub fn discover_baseline_tests(
         skipped_benchmarks,
         skipped_harness_false,
         skipped_other_kinds,
+        filtered_out_tests,
     })
 }
 
@@ -711,6 +735,25 @@ pub fn run_baseline_checked(
         config,
         cancel,
     )?;
+
+    if (!config.test_filters.is_empty() || !config.exclude_tests.is_empty())
+        && discovery.tests.is_empty()
+    {
+        error!(
+            input_rejected_reason = "invalid_flag",
+            exit_code = 1_u64,
+            "active test filters matched zero discovered tests"
+        );
+        return Err(ExecError::Model(TurtlesError::Config(
+            ConfigError::InvalidField {
+                field: "test_filters",
+                detail: format!(
+                    "active test filters matched zero discovered tests ({} discovered before filtering)",
+                    discovery.filtered_out_tests
+                ),
+            },
+        )));
+    }
 
     let reach_dir = ensure_reach_dir(scratch)?;
     let scratch_ws_root = scratch.workspace_root();

@@ -26,8 +26,9 @@ pub use operators::{
     OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement, operator_pairs_digest,
 };
 pub use prune::{
-    EquivalentSiteMatch, RewriteTargetRoot, WorkspaceFilter, WorkspaceResplicer,
-    WorkspaceRewriteConfig, WorkspaceRewriteOutcome, WorkspaceRewriteSummary, WorkspaceScanSummary,
+    EquivalentSiteMatch, PreviewSiteExclusion, RewriteTargetRoot, WorkspaceFilter,
+    WorkspacePreviewSummary, WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteOutcome,
+    WorkspaceRewriteSummary, WorkspaceScanSummary, preview_workspace_mutations,
     scan_workspace_active_sites,
 };
 pub use schemata::{

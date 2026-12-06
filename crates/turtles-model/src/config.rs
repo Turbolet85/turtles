@@ -11,6 +11,9 @@ use crate::limits::{
     MAX_MIN_TIMEOUT_MS, MAX_PRUNE_ITERATIONS, MAX_WORKSPACE_MUTANT_SITES, read_bounded_utf8,
 };
 use crate::path::{WorkspaceRelPath, open_confined_readonly};
+use crate::patterns::{
+    ExcludeFilePattern, ExcludeRegexPattern, MAX_EXCLUDE_PATTERNS, TestFilterPattern,
+};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const EQUIVALENTS_SCHEMA_VERSION: u32 = 1;
@@ -51,6 +54,14 @@ pub struct ProjectConfig {
     pub packages: Option<Vec<String>>,
     #[serde(default)]
     pub files: Option<Vec<WorkspaceRelPath>>,
+    #[serde(default)]
+    pub exclude_files: Option<Vec<ExcludeFilePattern>>,
+    #[serde(default)]
+    pub exclude_re: Option<Vec<ExcludeRegexPattern>>,
+    #[serde(default)]
+    pub tests: Option<Vec<TestFilterPattern>>,
+    #[serde(default)]
+    pub exclude_tests: Option<Vec<TestFilterPattern>>,
 }
 
 fn map_toml_parse_err(err: toml::de::Error) -> ConfigError {
@@ -106,6 +117,18 @@ impl ProjectConfig {
         if let Some(files) = &self.files {
             validate_file_list(files)?;
         }
+        if let Some(exclude_files) = &self.exclude_files {
+            validate_pattern_list("exclude_files", exclude_files)?;
+        }
+        if let Some(exclude_re) = &self.exclude_re {
+            validate_pattern_list("exclude_re", exclude_re)?;
+        }
+        if let Some(tests) = &self.tests {
+            validate_pattern_list("tests", tests)?;
+        }
+        if let Some(exclude_tests) = &self.exclude_tests {
+            validate_pattern_list("exclude_tests", exclude_tests)?;
+        }
         Ok(())
     }
 }
@@ -124,6 +147,10 @@ pub struct CliConfigOverrides {
     pub shard: Option<ShardSpec>,
     pub packages: Option<Vec<String>>,
     pub files: Option<Vec<WorkspaceRelPath>>,
+    pub exclude_files: Option<Vec<ExcludeFilePattern>>,
+    pub exclude_re: Option<Vec<ExcludeRegexPattern>>,
+    pub tests: Option<Vec<TestFilterPattern>>,
+    pub exclude_tests: Option<Vec<TestFilterPattern>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +167,10 @@ pub struct ResolvedRunConfig {
     pub shard: Option<ShardSpec>,
     pub packages: Vec<String>,
     pub files: Vec<WorkspaceRelPath>,
+    pub exclude_files: Vec<ExcludeFilePattern>,
+    pub exclude_re: Vec<ExcludeRegexPattern>,
+    pub test_filters: Vec<TestFilterPattern>,
+    pub exclude_tests: Vec<TestFilterPattern>,
 }
 
 impl ResolvedRunConfig {
@@ -236,6 +267,30 @@ impl ResolvedRunConfig {
             None => Vec::new(),
         };
 
+        let exclude_files = resolve_pattern_list(
+            "exclude_files",
+            cli.exclude_files.as_deref(),
+            file_cfg.and_then(|c| c.exclude_files.as_deref()),
+        )?;
+
+        let exclude_re = resolve_pattern_list(
+            "exclude_re",
+            cli.exclude_re.as_deref(),
+            file_cfg.and_then(|c| c.exclude_re.as_deref()),
+        )?;
+
+        let test_filters = resolve_pattern_list(
+            "tests",
+            cli.tests.as_deref(),
+            file_cfg.and_then(|c| c.tests.as_deref()),
+        )?;
+
+        let exclude_tests = resolve_pattern_list(
+            "exclude_tests",
+            cli.exclude_tests.as_deref(),
+            file_cfg.and_then(|c| c.exclude_tests.as_deref()),
+        )?;
+
         Ok(Self {
             exclude_flaky,
             allow_unsafe,
@@ -249,6 +304,10 @@ impl ResolvedRunConfig {
             shard,
             packages,
             files,
+            exclude_files,
+            exclude_re,
+            test_filters,
+            exclude_tests,
         })
     }
 }
@@ -494,4 +553,37 @@ fn validate_file_list(files: &[WorkspaceRelPath]) -> Result<(), ConfigError> {
         });
     }
     Ok(())
+}
+
+fn validate_pattern_list<T>(field: &'static str, patterns: &[T]) -> Result<(), ConfigError> {
+    if patterns.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!("{field} must not be empty"),
+        });
+    }
+    if patterns.len() > MAX_EXCLUDE_PATTERNS {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!("{field} exceeds maximum of {MAX_EXCLUDE_PATTERNS} patterns"),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_pattern_list<T: Ord + Clone>(
+    field: &'static str,
+    cli: Option<&[T]>,
+    file: Option<&[T]>,
+) -> Result<Vec<T>, ConfigError> {
+    match cli.or(file) {
+        Some(list) => {
+            validate_pattern_list(field, list)?;
+            let mut canonical = list.to_vec();
+            canonical.sort();
+            canonical.dedup();
+            Ok(canonical)
+        }
+        None => Ok(Vec::new()),
+    }
 }

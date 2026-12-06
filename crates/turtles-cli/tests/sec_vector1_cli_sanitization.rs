@@ -582,11 +582,16 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             shard_set_digest: None,
             packages: vec!["demo".to_owned()],
             files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: turtles_model::UserExclusionSummary::default(),
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
@@ -635,4 +640,46 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
     assert_eq!(bad_merge.status.code(), Some(1));
     assert!(bad_merge.stdout.is_empty());
     assert_clean_sanitized_stderr(&bad_merge.stderr);
+
+    // 4. Vector-1 sanitization and zero-write rejection for invalid exclusion and test-filter inputs.
+    let filter_dir = tempfile::tempdir().unwrap();
+    for bad_args in [
+        vec!["run", "--exclude-file", "../escape.rs"],
+        vec!["run", "--exclude-file", "/etc/passwd"],
+        vec!["run", "--exclude-file", "C:\\secret\\a.rs"],
+        vec!["run", "--exclude-file", "src/\x1b[31mred.rs"],
+        vec!["run", "--exclude-re", "[unclosed\x1b[31m"],
+        vec!["run", "--exclude-re", "a{100000}"],
+        vec!["run", "--test", "(unclosed\x1b[31m"],
+        vec!["run", "--exclude-test", "a{100000}"],
+    ] {
+        let out = turtles_bin()
+            .current_dir(filter_dir.path())
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {bad_args:?}"
+        );
+        assert!(out.stdout.is_empty());
+        assert_clean_clap_stderr(&out.stderr);
+    }
+
+    fs::write(
+        filter_dir.path().join(".turtles.toml"),
+        "schema_version = 1\nexclude_files = [\"../escape.rs\"]\n",
+    )
+    .unwrap();
+    let bad_cfg = turtles_bin()
+        .current_dir(filter_dir.path())
+        .args(["run", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg.status.code(), Some(1));
+    assert!(bad_cfg.stdout.is_empty());
+    assert_clean_sanitized_stderr(&bad_cfg.stderr);
+    assert!(!filter_dir.path().join("target").exists());
+    assert!(!filter_dir.path().join(".turtles").exists());
 }

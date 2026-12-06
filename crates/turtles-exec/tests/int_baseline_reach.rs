@@ -14,8 +14,8 @@ use turtles_exec::{
     run_isolated_command,
 };
 use turtles_model::{
-    AttributionSpan, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MutantSpanKind,
-    TimeoutMultiplier, WorkspaceAttributionMap,
+    AttributionSpan, CanonicalTestKey, ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode,
+    MutantSpanKind, TestFilterPattern, TimeoutMultiplier, TurtlesError, WorkspaceAttributionMap,
 };
 
 #[test]
@@ -975,5 +975,174 @@ mod tests {
             assert_eq!(error.exit_code(), ExitCode::BaselineFailure);
         }
         BaselineCheckOutcome::Passed(_) => panic!("expected baseline timeout failure"),
+    }
+}
+
+#[test]
+fn baseline_test_filters_isolate_tests_block_flag_injection_and_reject_zero_matches() {
+    use std::sync::Mutex;
+
+    struct RecordingRunner {
+        seen_args: Mutex<Vec<Vec<OsString>>>,
+    }
+
+    impl BaselineCommandRunner for RecordingRunner {
+        fn run_command(
+            &self,
+            spec: &IsolatedCommandSpec,
+            cancel: &CancellationToken,
+        ) -> Result<IsolatedCommandOutput, ExecError> {
+            self.seen_args.lock().unwrap().push(spec.args.clone());
+            run_isolated_command(spec, cancel)
+        }
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("filter_ws");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        "[package]\nname = \"filterpkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n",
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => a - b,
+        _ => a + b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn math_add_fast() {
+        assert_eq!(super::add(2, 3), 5);
+    }
+
+    #[test]
+    fn math_add_slow() {
+        assert_eq!(super::add(10, 20), 30);
+    }
+
+    #[test]
+    fn other_case() {
+        assert_eq!(super::add(0, 0), 0);
+    }
+
+    #[test]
+    #[ignore = "must never execute even when --test=--ignored is passed"]
+    fn ignored_trap() {
+        panic!("flag injection triggered ignored test");
+    }
+}
+"#,
+    );
+
+    let ws = discover_workspace(
+        &ws_root,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&ws, 1).unwrap();
+    let mut resplicer = NoopResplicer(WorkspaceAttributionMap::new(), vec![mid(1)]);
+    let cancel = CancellationToken::new();
+    let prune = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        WorkspaceAttributionMap::new(),
+        vec![mid(1)],
+        &ProcessCargoBuildRunner,
+        &PruneConfig {
+            cargo_path: Some(cargo_bin()),
+            offline: true,
+            ..PruneConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .unwrap();
+
+    // 1. Include `math_add` and exclude `slow` -> runs ONLY `tests::math_add_fast`.
+    let recorder = RecordingRunner {
+        seen_args: Mutex::new(Vec::new()),
+    };
+    let filtered_cfg = BaselineRunConfig {
+        test_filters: vec![TestFilterPattern::try_from("math_add").unwrap()],
+        exclude_tests: vec![TestFilterPattern::try_from("slow").unwrap()],
+        jobs: 1,
+        ..BaselineRunConfig::default()
+    };
+    let outcome = run_baseline_checked(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &recorder,
+        &SystemClock::new(),
+        &filtered_cfg,
+        &cancel,
+    )
+    .unwrap();
+    let BaselineCheckOutcome::Passed(result) = outcome else {
+        panic!("expected Passed baseline outcome");
+    };
+    let fast_key =
+        CanonicalTestKey::from_parts("filterpkg", "lib", "filterpkg", "tests::math_add_fast")
+            .unwrap();
+    assert_eq!(result.outcome.active_tests, vec![fast_key]);
+    assert_eq!(result.outcome.summary.tests_total, 1);
+
+    // Child argv must contain ONLY `--list ...` or `--exact <test_name>` — never user patterns.
+    let recorded = recorder.seen_args.lock().unwrap();
+    assert!(!recorded.is_empty());
+    for argv in recorded.iter() {
+        assert!(
+            argv.first()
+                .is_some_and(|a| a == "--list" || a == "--exact"),
+            "unexpected child argv: {argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a == "math_add" || a == "slow"));
+    }
+
+    // 2. Dash-prefixed pattern `--ignored` is NEVER forwarded to child argv -> matches 0 tests -> fail closed exit 1.
+    let _ = fs::remove_dir_all(scratch.scratch_root().join("reach"));
+    let dash_recorder = RecordingRunner {
+        seen_args: Mutex::new(Vec::new()),
+    };
+    let dash_cfg = BaselineRunConfig {
+        test_filters: vec![TestFilterPattern::try_from("--ignored").unwrap()],
+        jobs: 1,
+        ..BaselineRunConfig::default()
+    };
+    let err = run_baseline_checked(
+        &ws,
+        &scratch,
+        &prune,
+        1,
+        &dash_recorder,
+        &SystemClock::new(),
+        &dash_cfg,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
+            field: "test_filters",
+            ..
+        }))
+    ));
+    assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+    assert!(err.to_string().contains("matched zero discovered tests"));
+    assert!(err.to_string().contains("3 discovered before filtering"));
+    for argv in dash_recorder.seen_args.lock().unwrap().iter() {
+        assert!(
+            argv.first().is_some_and(|a| a == "--list"),
+            "zero-match filter must never invoke --exact execution: {argv:?}"
+        );
     }
 }

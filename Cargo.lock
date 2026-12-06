@@ -1883,6 +1883,7 @@ dependencies = [
  "blake3",
  "jsonschema",
  "proptest",
+ "regex",
  "rstest",
  "schemars",
  "serde",

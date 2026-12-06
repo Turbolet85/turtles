@@ -20,11 +20,12 @@ use turtles_exec::{
     run_baseline_checked, run_baseline_with_targets, shard_for_workspace_file,
 };
 use turtles_model::{
-    BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, EquivalentsLedger,
-    ExecutionMode, ExitCode, Fingerprint, FramedHasher, MutantId, OUTCOME_SCHEMA_VERSION,
-    OutcomeRecord, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, DryRunPreview,
+    EquivalentsLedger, ExecutionMode, ExitCode, Fingerprint, FramedHasher, MutantId,
+    OUTCOME_SCHEMA_VERSION, OutcomeRecord, PreviewCandidateMutant, PreviewExcludedSite,
+    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
     SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
-    Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
+    UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
 };
 use turtles_report::{
     StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic,
@@ -36,7 +37,7 @@ use turtles_rewrite::{
     DiffScope, EquivalentSiteMatch, MutantSite, OperatorRegistry, RewriteMetrics,
     RewriteTargetRoot, SKIP_RULE_VERSION, ScoreSeriesDescriptor, WorkspaceFilter,
     WorkspaceResplicer, WorkspaceRewriteConfig, WorkspaceRewriteOutcome, WorkspaceRewriteSummary,
-    detect_and_record_score_series_breaks,
+    detect_and_record_score_series_breaks, preview_workspace_mutations,
 };
 
 const DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS: u64 = 600;
@@ -106,6 +107,7 @@ pub struct DeclinedWorkspaceRun {
     pub diff_scoped: bool,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
+    pub user_exclusions: UserExclusionSummary,
 }
 
 /// Result of filtered workspace preparation, distinguishing ready builds from pre-splice declines.
@@ -218,6 +220,8 @@ pub fn prepare_and_prune_workspace_filtered(
     let ws_filter = WorkspaceFilter {
         files: (!scope.selected_files.is_empty())
             .then(|| scope.selected_files.iter().cloned().collect()),
+        exclude_files: resolved.exclude_files.clone(),
+        exclude_re: resolved.exclude_re.clone(),
         diff_scope: filter.diff_scope.clone(),
         equivalents: filter.equivalents.clone(),
         max_mutants: resolved.max_mutants,
@@ -244,6 +248,7 @@ pub fn prepare_and_prune_workspace_filtered(
             equivalent_matches,
             skips_by_category,
             excluded_inline_test_items,
+            user_exclusions,
             ..
         } => {
             let _precond = tracing::info_span!(
@@ -265,6 +270,7 @@ pub fn prepare_and_prune_workspace_filtered(
                     diff_scoped,
                     skips_by_category,
                     excluded_inline_test_items,
+                    user_exclusions,
                 },
             )));
         }
@@ -657,11 +663,16 @@ pub fn emit_declined_workspace_run_with_series_break(
             shard_set_digest: resolved.shard.map(|_| empty_digest),
             packages,
             files: declined.scope.selected_files.clone(),
+            exclude_files: resolved.exclude_files.clone(),
+            exclude_re: resolved.exclude_re.clone(),
+            test_filters: resolved.test_filters.clone(),
+            exclude_tests: resolved.exclude_tests.clone(),
             diff_scoped: declined.diff_scoped,
         },
         verdicts,
         skips_by_category: declined.skips_by_category,
         excluded_targets,
+        user_exclusions: declined.user_exclusions,
         score_series_break,
         declined_reason: Some(declined.reason),
         equivalent_ids,
@@ -745,6 +756,7 @@ pub fn build_run_report_with_series_break(
         build.diff_scoped,
         build.rewrite.skips_by_category,
         build.rewrite.excluded_inline_test_items,
+        build.rewrite.user_exclusions,
         score_series_break,
     )
 }
@@ -761,6 +773,7 @@ fn build_run_report_from_parts(
     diff_scoped: bool,
     skips_by_category: SkipsByCategory,
     excluded_inline_test_items: u64,
+    user_exclusions: UserExclusionSummary,
     score_series_break: Option<ScoreSeriesBreak>,
 ) -> RunReport {
     let packages = scope.selected_packages.clone();
@@ -808,11 +821,16 @@ fn build_run_report_from_parts(
             shard_set_digest: resolved.shard.map(|_| partition.viable_set_digest.clone()),
             packages,
             files: scope.selected_files.clone(),
+            exclude_files: resolved.exclude_files.clone(),
+            exclude_re: resolved.exclude_re.clone(),
+            test_filters: resolved.test_filters.clone(),
+            exclude_tests: resolved.exclude_tests.clone(),
             diff_scoped,
         },
         verdicts,
         skips_by_category,
         excluded_targets,
+        user_exclusions,
         score_series_break,
         declined_reason: None,
         equivalent_ids,
@@ -849,6 +867,26 @@ fn build_warm_scope_descriptor(
         selected_packages: scope.selected_packages.clone(),
         build_packages: scope.build_packages.clone(),
         selected_files: scope.selected_files.clone(),
+        exclude_files: resolved
+            .exclude_files
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        exclude_re: resolved
+            .exclude_re
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        test_filters: resolved
+            .test_filters
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        exclude_tests: resolved
+            .exclude_tests
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
         is_scoped: scope.is_scoped,
         allow_unsafe: resolved.allow_unsafe,
         exclude_flaky: resolved.exclude_flaky,
@@ -1041,6 +1079,7 @@ pub fn try_resolve_warm_run_prebuild(
         resolution.diff_scoped,
         resolution.skips_by_category,
         resolution.excluded_inline_test_items,
+        resolution.user_exclusions,
         score_series_break,
     );
 
@@ -1224,7 +1263,29 @@ pub fn execute_sharded_workspace_run_with_metrics(
         pruned.scope.build_packages.clone()
     } else {
         Vec::new()
-    });
+    })
+    .with_scope_filters(
+        resolved
+            .exclude_files
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        resolved
+            .exclude_re
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        resolved
+            .test_filters
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+        resolved
+            .exclude_tests
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+    );
 
     check_cancelled(cancel)?;
     let outcomes_rel =
@@ -1311,6 +1372,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
             baseline_summary: baseline_summary.clone(),
             skips_by_category: pruned.rewrite.skips_by_category,
             excluded_inline_test_items: pruned.rewrite.excluded_inline_test_items,
+            user_exclusions: pruned.rewrite.user_exclusions,
             unviable_outcomes,
             equivalent_outcomes,
             viable_mutants,
@@ -1357,4 +1419,140 @@ pub fn execute_sharded_workspace_run_with_metrics(
         total_viable: partition.total_viable,
         selected_viable,
     })
+}
+
+/// Runs a strictly read-only, zero-write workspace scope and exclusion preview without
+/// creating scratch directories, invoking `cargo build`/`test`/`rustc`, or touching
+/// `cache_dir` or `output_dir`.
+pub fn run_dry_run_preview(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    options: &PipelineOptions,
+    filter: &WorkspaceRunFilter,
+    cancel: &CancellationToken,
+) -> anyhow::Result<DryRunPreview> {
+    check_cancelled(cancel)?;
+    let workspace = discover_workspace(
+        workspace_root,
+        &DiscoverOptions {
+            cargo_path: options.cargo_path.clone(),
+        },
+    )?;
+    let scope = resolve_workspace_scope(&workspace, &resolved.packages, &resolved.files)?;
+    check_cancelled(cancel)?;
+
+    let build_pkg_set: BTreeSet<String> = scope.build_packages.iter().cloned().collect();
+    let mut targets: Vec<RewriteTargetRoot> = Vec::new();
+    for member in &workspace.members {
+        if !build_pkg_set.contains(member.name.as_str()) {
+            continue;
+        }
+        for target in &member.targets {
+            targets.push(RewriteTargetRoot {
+                package_name: member.name.clone(),
+                root_file: target.rel_path.clone(),
+            });
+        }
+    }
+
+    let ws_filter = WorkspaceFilter {
+        files: (!scope.selected_files.is_empty())
+            .then(|| scope.selected_files.iter().cloned().collect()),
+        exclude_files: resolved.exclude_files.clone(),
+        exclude_re: resolved.exclude_re.clone(),
+        diff_scope: filter.diff_scope.clone(),
+        equivalents: filter.equivalents.clone(),
+        max_mutants: resolved.max_mutants,
+    };
+
+    let rewrite_cfg = WorkspaceRewriteConfig {
+        allow_unsafe: resolved.allow_unsafe,
+        ..WorkspaceRewriteConfig::default()
+    };
+
+    let summary = preview_workspace_mutations(workspace_root, &targets, &rewrite_cfg, &ws_filter)?;
+    check_cancelled(cancel)?;
+
+    let mut excluded_targets =
+        workspace.excluded_targets_summary_for_packages(&scope.selected_packages);
+    excluded_targets.inline_test_items = excluded_targets
+        .inline_test_items
+        .saturating_add(summary.excluded_inline_test_items);
+
+    let mut excluded_sites: Vec<PreviewExcludedSite> = summary
+        .excluded_sites
+        .into_iter()
+        .map(|ex| PreviewExcludedSite {
+            package: ex.site.package,
+            file: ex.site.file,
+            line: ex.site.location.line,
+            column: ex.site.location.column,
+            enclosing_item_path: ex.site.enclosing_item_path,
+            operator: ex.site.operator.source_token().to_owned(),
+            replacement: ex.site.replacement.label.to_owned(),
+            fingerprint: ex.site.fingerprint,
+            reason: ex.reason,
+        })
+        .collect();
+    excluded_sites.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+
+    let mut candidate_mutants: Vec<PreviewCandidateMutant> = summary
+        .candidate_sites
+        .into_iter()
+        .map(|site| PreviewCandidateMutant {
+            package: site.package,
+            file: site.file,
+            line: site.location.line,
+            column: site.location.column,
+            end_line: site.end_location.line,
+            end_column: site.end_location.column,
+            enclosing_item_path: site.enclosing_item_path,
+            operator: site.operator.source_token().to_owned(),
+            replacement: site.replacement.label.to_owned(),
+            fingerprint: site.fingerprint,
+        })
+        .collect();
+    candidate_mutants.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.column.cmp(&b.column))
+            .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+    });
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: resolved.shard,
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: scope.selected_packages,
+            files: scope.selected_files,
+            exclude_files: resolved.exclude_files.clone(),
+            exclude_re: resolved.exclude_re.clone(),
+            test_filters: resolved.test_filters.clone(),
+            exclude_tests: resolved.exclude_tests.clone(),
+            diff_scoped: filter.diff_scope.is_some(),
+        },
+        in_scope_files: summary.in_scope_files,
+        excluded_files: summary.excluded_files,
+        excluded_sites,
+        candidate_mutants,
+        skips_by_category: summary.skips_by_category,
+        excluded_targets,
+        user_exclusions: summary.user_exclusions,
+        would_decline: summary.would_decline,
+        declined_reason: summary.declined_reason,
+    };
+    preview
+        .validate()
+        .map_err(turtles_model::TurtlesError::from)?;
+    Ok(preview)
 }

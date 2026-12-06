@@ -25,17 +25,19 @@ use turtles_exec::{
 };
 use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_OUTPUT_DIR,
-    EquivalentEntry, EquivalentsLedger, ExitCode, Fingerprint, FramedHasher, OutcomeRecord,
-    PathContainmentError, ProjectConfig, ResolvedRunConfig, Rfc3339Utc, RunReport, ShardSpec,
-    TimeoutMultiplier, TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
+    EquivalentEntry, EquivalentsLedger, ExcludeFilePattern, ExcludeRegexPattern, ExitCode,
+    Fingerprint, FramedHasher, OutcomeRecord, PathContainmentError, ProjectConfig,
+    ResolvedRunConfig, Rfc3339Utc, RunReport, ShardSpec, TestFilterPattern, TimeoutMultiplier,
+    TurtlesError, Verdict, WorkspaceRelPath, open_confined_readonly,
     sanitize_diagnostic_with_paths, scrub_host_path, validate_confined_dir_root,
-    validate_no_symlink_components, validate_package_name,
+    validate_exclude_file_confinement, validate_no_symlink_components, validate_package_name,
 };
 use turtles_report::{
     MergeOutputPaths, ReportError, ReportMetrics, RunSummaryMetrics, build_cargo_mutants_diff,
     build_v2_report, persist_merged_shards, prepare_merged_shards,
-    read_optional_equivalents_ledger, render_human_report_with_summary, render_json_report,
-    write_cargo_mutants_diff_atomic, write_equivalents_ledger_atomic, write_v2_export_atomic,
+    read_optional_equivalents_ledger, render_human_preview, render_human_report_with_summary,
+    render_json_preview, render_json_report, write_cargo_mutants_diff_atomic,
+    write_equivalents_ledger_atomic, write_v2_export_atomic,
 };
 use turtles_rewrite::{
     DiffScope, RewriteError, RewriteMetrics, RewriteTargetRoot, WorkspaceRewriteConfig,
@@ -69,7 +71,7 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run mutation testing against the current Rust workspace
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// Manage the equivalent-mutant ledger
     Equivalent(EquivalentArgs),
     /// Merge sharded mutation reports
@@ -99,6 +101,30 @@ pub struct RunArgs {
     /// Target one or more workspace-relative Rust source files (repeatable; overrides .turtles.toml)
     #[arg(short = 'f', long = "file", value_name = "PATH", value_parser = parse_workspace_rel_path)]
     pub file: Vec<WorkspaceRelPath>,
+
+    /// Exclude workspace-relative Rust source paths or globs (repeatable; overrides .turtles.toml)
+    #[arg(long = "exclude-file", value_name = "GLOB", value_parser = parse_exclude_file_pattern)]
+    pub exclude_file: Vec<ExcludeFilePattern>,
+
+    /// Exclude mutant sites whose item/function path matches this linear-time regex (repeatable; overrides .turtles.toml)
+    #[arg(long = "exclude-re", value_name = "REGEX", value_parser = parse_exclude_regex_pattern)]
+    pub exclude_re: Vec<ExcludeRegexPattern>,
+
+    /// Run only discovered tests matching this linear-time pattern (repeatable; overrides .turtles.toml)
+    #[arg(long = "test", value_name = "PATTERN", value_parser = parse_test_filter_pattern)]
+    pub test: Vec<TestFilterPattern>,
+
+    /// Exclude discovered tests matching this linear-time pattern (repeatable; overrides .turtles.toml)
+    #[arg(long = "exclude-test", value_name = "PATTERN", value_parser = parse_test_filter_pattern)]
+    pub exclude_test: Vec<TestFilterPattern>,
+
+    /// List in-scope files, exclusions, and candidate mutant sites without building or writing to disk
+    #[arg(long = "list")]
+    pub list: bool,
+
+    /// Preview scope, exclusions, and candidate mutant sites without building or writing to disk
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
 
     /// Shard specification in '<index>/<total>' form (1-indexed)
     #[arg(long, value_parser = parse_shard_spec)]
@@ -245,6 +271,21 @@ fn parse_workspace_rel_path(raw: &str) -> Result<WorkspaceRelPath, String> {
         Ok(val) => Ok(val),
         Err(err) => Err(err.to_string()),
     }
+}
+
+fn parse_exclude_file_pattern(raw: &str) -> Result<ExcludeFilePattern, String> {
+    raw.parse::<ExcludeFilePattern>()
+        .map_err(|err| err.to_string())
+}
+
+fn parse_exclude_regex_pattern(raw: &str) -> Result<ExcludeRegexPattern, String> {
+    raw.parse::<ExcludeRegexPattern>()
+        .map_err(|err| err.to_string())
+}
+
+fn parse_test_filter_pattern(raw: &str) -> Result<TestFilterPattern, String> {
+    raw.parse::<TestFilterPattern>()
+        .map_err(|err| err.to_string())
 }
 
 fn parse_in_diff_arg(raw: &str) -> Result<InDiffArg, String> {
@@ -534,7 +575,7 @@ fn execute_command(
 
     match command {
         Command::Run(args) => execute_run(
-            args,
+            *args,
             workspace_root,
             stdin,
             stdout,
@@ -766,6 +807,8 @@ fn finalize_run_artifacts_and_emit(
         shard_total = resolved.shard.map(ShardSpec::total),
         exit_code = i64::from(artifacts.report.exit_code.as_i32()),
         count = artifacts.outcomes.len() as u64,
+        excluded_files_count = artifacts.report.user_exclusions.files_excluded,
+        excluded_sites_count = artifacts.report.user_exclusions.total_sites(),
         prune_rounds = artifacts.prune_rounds,
         build_duration_ms = artifacts.build_duration_ms,
         cache_hits = artifacts.cache_hits,
@@ -853,6 +896,10 @@ fn execute_run(
             shard: args.shard,
             packages: (!args.package.is_empty()).then_some(args.package),
             files: (!args.file.is_empty()).then_some(args.file),
+            exclude_files: (!args.exclude_file.is_empty()).then_some(args.exclude_file),
+            exclude_re: (!args.exclude_re.is_empty()).then_some(args.exclude_re),
+            tests: (!args.test.is_empty()).then_some(args.test),
+            exclude_tests: (!args.exclude_test.is_empty()).then_some(args.exclude_test),
         };
 
         let resolved = ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides)
@@ -860,6 +907,9 @@ fn execute_run(
 
         for rel in &resolved.files {
             let _ = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
+        }
+        for pat in &resolved.exclude_files {
+            validate_exclude_file_confinement(workspace_root, pat).map_err(TurtlesError::from)?;
         }
 
         if let Some(ref export_v2) = args.export_v2 {
@@ -902,6 +952,34 @@ fn execute_run(
 
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled.into());
+    }
+
+    // Route --list / --dry-run strictly BEFORE ActiveTelemetryGuard::init so zero writes
+    // occur anywhere (target repo, scratch, cache_dir, output_dir, or diagnostics.jsonl).
+    if args.list || args.dry_run {
+        let run_filter = pipeline::WorkspaceRunFilter {
+            diff_scope,
+            diff_source,
+            equivalents,
+        };
+        let pipeline_opts = pipeline::PipelineOptions::default();
+        let preview = pipeline::run_dry_run_preview(
+            workspace_root,
+            &resolved,
+            &pipeline_opts,
+            &run_filter,
+            cancel,
+        )?;
+        let rendered = match output_format {
+            Some(CliOutputFormat::Json) => render_json_preview(&preview)?,
+            Some(CliOutputFormat::Human) | None => render_human_preview(&preview),
+        };
+        stdout
+            .write_all(rendered.as_bytes())
+            .map_err(|err| ReportError::Io {
+                detail: err.kind().to_string(),
+            })?;
+        return Ok(ExitCode::Success);
     }
 
     let telemetry_cfg = TelemetryConfig {
@@ -1181,7 +1259,7 @@ fn execute_run(
                 matches!(
                     e,
                     ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
-                        field: "packages",
+                        field: "packages" | "test_filters",
                         ..
                     }))
                 )
@@ -1985,11 +2063,16 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
@@ -2362,11 +2445,16 @@ mod tests {
                 shard_set_digest: None,
                 packages: vec!["demo".to_owned()],
                 files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: Vec::new(),
