@@ -17,13 +17,13 @@ paths:
 - Splice switchable mutations directly by `proc_macro2` byte/line spans so every original line stays on its exact line number (`line!()`, `file!()`, snapshots).
 - Evaluate operands once, preserve short-circuiting (`&&`, `||`), borrow-check both arms, and preserve control flow (`return`, `break`, `?`).
 - Skip `unsafe` (`allow_unsafe=false`; CLI overrides `.turtles.toml`), `const`/`static`/`const fn`, array lengths, patterns, guards, macros, `#[cfg(test)]`/`#[test]`, proc-macros, and `build.rs` — report `skips_by_category` and `excluded_targets`.
-- Use pure-Rust `DiffScope` for `--in-diff` (never `git`) with `MAX_DIFF_BYTES` `Read::take(LIMIT+1)`, strict hunks, and `WorkspaceRelPath`; apply `WorkspaceFilter.files` pre-splice (before `--in-diff`/equivalents/`max_mutants`) leaving equivalent sites unspliced.
+- Pure-Rust `DiffScope` (`MAX_DIFF_BYTES`, strict hunks, `WorkspaceRelPath`, no `git`); apply `WorkspaceFilter` (`files`/`exclude_files`/`exclude_re`) pre-splice before diff/equivalents/`max_mutants`, sharing `preview_workspace_mutations` for `--list`/`--dry-run`.
 
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline fails closed (`exclude_flaky=false`, exit 4); use `run_baseline_checked` (`<=256B` excerpts, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`, no re-discovery); abort via `CancellationToken::child()`, keep non-`Cancelled` errors, skip if `N>|viable|`.
 - Record zero-reach sites as `no_coverage` (0 runs, exit `2`; `MissedMutant` only in `cargo-mutants`); shard via `partition_viable_mutants` (`<= MAX_SHARDS`) and run via `SingleBuildExecutionBackend` (`ExecutionBackend`) fastest-first with fail-fast by `MutantId`.
 - Cache via `VerdictCacheSession` (`lookup_with_reason`, `.lock`, no `timeout`/`declined`), `key-basis.json` (v1), & pre-build `warm-*.{json,lock}` (quiet peek, 100%-hit 0-build); confine cache/scope (`-p`/`-f`, CLI>`.turtles.toml`); check `turtles-runtime:` 101 first.
-- Frame BLAKE3 (`build_packages`, pure-Rust stray-file-immune `SourceCategoryDigests`/`extra_target_paths`, `is_symlink_or_reparse` depth<=128, never read stray files); validate merges in memory; confine `turtles-report` I/O, `FnValue` parity, `RunSummaryMetrics`.
+- Frame BLAKE3 (`build_packages`, canonical `with_scope_filters` exclusions/tests, stray-file-immune `SourceCategoryDigests`/`extra_target_paths`, `is_symlink_or_reparse`<=128); in-memory merges; confine `turtles-report` I/O, `FnValue`, `RunSummaryMetrics`.
 
 ## Session Additions
 - Pin toml = "1.2.3" without +spec-1.1.0 build metadata in Cargo.toml (Cargo ignores build metadata and warns; Cargo.lock resolves 1.2.3+spec-1.1.0).

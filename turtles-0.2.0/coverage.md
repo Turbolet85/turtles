@@ -1,11 +1,6 @@
 # Coverage — turtles-0.2.0
 
-verified 2/12 · deferred 0 · planned 7 · implemented 3 · unclaimed 7
-
-## implemented (3)
-- v2-03 · Safe negative file and regex exclusions · 2026-12-06-negative-exclusions-dry-run-preview-and-test
-- v2-04 · Fast zero-write pre-run scope and exclusion preview · 2026-12-06-negative-exclusions-dry-run-preview-and-test
-- v2-05 · Deterministic cache-sound test filtering with report transparency · 2026-12-06-negative-exclusions-dry-run-preview-and-test
+verified 5/12 · deferred 0 · planned 7 · implemented 0 · unclaimed 7
 
 ## planned, unclaimed (7)
 - v2-06 · Disjoint bitflag equivalence control
@@ -16,6 +11,9 @@ verified 2/12 · deferred 0 · planned 7 · implemented 3 · unclaimed 7
 - v2-11 · Computed report totals, mutation score, and schema parity
 - v2-12 · Restricted compact diagnostics logs and safe automatic cache gitignore
 
-## verified (2)
+## verified (5)
 - v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
 - v2-02 · Zero test-visible reach-collector FD leak · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
+- v2-03 · Safe negative file and regex exclusions · 2026-12-06-negative-exclusions-dry-run-preview-and-test
+- v2-04 · Fast zero-write pre-run scope and exclusion preview · 2026-12-06-negative-exclusions-dry-run-preview-and-test
+- v2-05 · Deterministic cache-sound test filtering with report transparency · 2026-12-06-negative-exclusions-dry-run-preview-and-test
