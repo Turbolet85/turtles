@@ -29,7 +29,7 @@ fn telemetry_stage0_errors_and_version_produce_zero_external_writes_and_pure_std
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.1.0\n"))
+        .stdout(predicate::eq("turtles 0.2.0\n"))
         .stderr(predicate::str::is_empty());
     assert!(
         !workspace.path().join("target").exists(),
@@ -991,5 +991,62 @@ mod tests {{
         !metrics_blob.contains("baseline.failure_summary")
             && !metrics_blob.contains("UNIQUE_NOISY_FAIL_MARKER"),
         "dynamic baseline failure summary must never leak into OTel metric labels"
+    );
+}
+
+#[test]
+fn telemetry_version_reports_0_2_0_across_cli_and_diagnostics() {
+    let workspace = tempfile::tempdir().unwrap();
+
+    turtles_bin()
+        .current_dir(workspace.path())
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicate::eq("turtles 0.2.0\n"))
+        .stderr(predicate::str::is_empty());
+
+    cargo_turtles_bin()
+        .current_dir(workspace.path())
+        .args(["turtles", "--version"])
+        .assert()
+        .success()
+        .stdout(predicate::eq("turtles 0.2.0\n"))
+        .stderr(predicate::str::is_empty());
+
+    let out = turtles_bin()
+        .current_dir(workspace.path())
+        .args(["--deployment-env", "ci", "run"])
+        .output()
+        .expect("run turtles for diagnostics service.version check");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+
+    let diag_path = workspace.path().join("target/turtles/diagnostics.jsonl");
+    let records = parse_diagnostics_stream(&diag_path);
+    let log_record = records
+        .iter()
+        .find(|r| r.get("span_name").and_then(JsonValue::as_str) == Some("cli.run"))
+        .expect("NDJSON log record inside cli.run span");
+    assert_eq!(log_record["service.version"], "0.2.0");
+
+    let trace_record = records
+        .iter()
+        .find(|r| r.get("resourceSpans").is_some())
+        .expect("OTLP/JSON resourceSpans record");
+    assert!(
+        trace_record.to_string().contains("\"service.version\"")
+            && trace_record.to_string().contains("\"0.2.0\""),
+        "resourceSpans must carry service.version 0.2.0: {trace_record}"
+    );
+
+    let metrics_record = records
+        .iter()
+        .find(|r| r.get("resourceMetrics").is_some())
+        .expect("OTLP/JSON resourceMetrics record");
+    assert!(
+        metrics_record.to_string().contains("\"service.version\"")
+            && metrics_record.to_string().contains("\"0.2.0\""),
+        "resourceMetrics must carry service.version 0.2.0: {metrics_record}"
     );
 }

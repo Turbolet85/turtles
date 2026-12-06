@@ -28,8 +28,33 @@ pub const DURATION_BUCKET_FACTOR: u64 = 4;
 /// tests (`0..=10ms`) batch naturally together.
 pub const DURATION_BUCKET_FLOOR_MS: u64 = 10;
 
-const MULTI_BATCH_BASE_ARGS_BYTES: usize =
-    "--exact".len() + 1 + "--test-threads=1".len() + 1 + "--".len() + 1;
+/// Maximum per-batch `libtest` `--test-threads=<N>` concurrency for Tier 2 slow batches.
+pub const MAX_PARALLEL_TEST_THREADS: usize = 8;
+
+fn multi_batch_base_args_bytes(test_threads: usize) -> usize {
+    "--exact".len() + 1 + format!("--test-threads={test_threads}").len() + 1 + "--".len() + 1
+}
+
+/// Computes bounded `--test-threads=<N>` concurrency for a planned test batch.
+///
+/// Tier 1 fast fail-fast batches, single-test invocations, `-j 1`, and single-CPU hosts
+/// strictly use `--test-threads=1`. Tier 2 slow multi-test batches under `jobs >= 2` and
+/// `available_cpus >= 2` use bounded parallelism (`>= 2` up to `MAX_PARALLEL_TEST_THREADS`
+/// and `batch_len`) scaled by `available_cpus / effective_workers` to avoid oversubscription.
+pub(super) fn compute_batch_test_threads(
+    jobs: usize,
+    effective_workers: usize,
+    available_cpus: usize,
+    batch_len: usize,
+    is_slow_tier: bool,
+) -> usize {
+    if !is_slow_tier || batch_len <= 1 || jobs <= 1 || available_cpus <= 1 {
+        return 1;
+    }
+    let per_worker = available_cpus / effective_workers.max(1);
+    let upper = available_cpus.min(MAX_PARALLEL_TEST_THREADS);
+    per_worker.max(2).min(upper).min(batch_len)
+}
 
 /// One reaching test scheduled inside a [`PlannedTestBatch`].
 #[derive(Debug, Clone, Copy)]
@@ -40,8 +65,8 @@ pub(super) struct PlannedBatchTest<'a> {
     pub(super) effective_timeout_ms: u64,
 }
 
-/// A contiguous fastest-first slice of tests sharing one compiled test binary,
-/// member working directory, and package name.
+/// A bounded slice of tests sharing one compiled test binary, member working directory,
+/// and package name.
 #[derive(Debug, Clone)]
 pub(super) struct PlannedTestBatch<'a> {
     pub(super) executable: &'a Path,
@@ -50,30 +75,38 @@ pub(super) struct PlannedTestBatch<'a> {
     pub(super) tests: Vec<PlannedBatchTest<'a>>,
     pub(super) min_baseline_ms: u64,
     pub(super) total_baseline_ms: u64,
+    pub(super) sum_timeout_ms: u64,
+    pub(super) max_single_timeout_ms: u64,
     pub(super) total_timeout_ms: u64,
+    pub(super) test_threads: usize,
     args_bytes: usize,
 }
 
 impl<'a> PlannedTestBatch<'a> {
     pub(super) fn single(first: PlannedBatchTest<'a>) -> Self {
-        Self::new(first)
+        Self::new(first, 1)
     }
 
-    fn new(first: PlannedBatchTest<'a>) -> Self {
-        let first_arg_bytes = MULTI_BATCH_BASE_ARGS_BYTES + first.discovered.test_name.len() + 1;
+    fn new(first: PlannedBatchTest<'a>, reserved_threads_for_budget: usize) -> Self {
+        let first_arg_bytes = multi_batch_base_args_bytes(reserved_threads_for_budget)
+            + first.discovered.test_name.len()
+            + 1;
         Self {
             executable: first.discovered.executable.as_path(),
             member_dir: first.discovered.member_dir.as_path(),
             package_name: first.discovered.package_name.as_str(),
             min_baseline_ms: first.timing.baseline_duration_ms,
             total_baseline_ms: first.timing.baseline_duration_ms,
+            sum_timeout_ms: first.effective_timeout_ms,
+            max_single_timeout_ms: first.effective_timeout_ms,
             total_timeout_ms: first.effective_timeout_ms,
+            test_threads: 1,
             args_bytes: first_arg_bytes,
             tests: vec![first],
         }
     }
 
-    fn can_accept(&self, next: &PlannedBatchTest<'a>) -> bool {
+    fn can_accept_fast(&self, next: &PlannedBatchTest<'a>) -> bool {
         if self.executable != next.discovered.executable.as_path()
             || self.member_dir != next.discovered.member_dir.as_path()
             || self.package_name != next.discovered.package_name.as_str()
@@ -101,31 +134,98 @@ impl<'a> PlannedTestBatch<'a> {
         next.timing.baseline_duration_ms <= bucket_cap
     }
 
+    fn can_accept_slow(&self, next: &PlannedBatchTest<'a>) -> bool {
+        if self.executable != next.discovered.executable.as_path()
+            || self.member_dir != next.discovered.member_dir.as_path()
+            || self.package_name != next.discovered.package_name.as_str()
+        {
+            return false;
+        }
+        if self.tests.len() >= MAX_BATCH_TESTS {
+            return false;
+        }
+        let next_args_bytes = self
+            .args_bytes
+            .saturating_add(next.discovered.test_name.len())
+            .saturating_add(1);
+        if next_args_bytes > MAX_BATCH_ARGS_BYTES {
+            return false;
+        }
+        let bucket_cap = DURATION_BUCKET_FACTOR
+            .saturating_mul(self.min_baseline_ms.max(DURATION_BUCKET_FLOOR_MS));
+        next.timing.baseline_duration_ms <= bucket_cap
+    }
+
     fn push(&mut self, next: PlannedBatchTest<'a>) {
         self.min_baseline_ms = self.min_baseline_ms.min(next.timing.baseline_duration_ms);
         self.total_baseline_ms = self
             .total_baseline_ms
             .saturating_add(next.timing.baseline_duration_ms);
-        self.total_timeout_ms = self
-            .total_timeout_ms
+        self.sum_timeout_ms = self
+            .sum_timeout_ms
             .saturating_add(next.effective_timeout_ms);
+        self.max_single_timeout_ms = self.max_single_timeout_ms.max(next.effective_timeout_ms);
+        self.total_timeout_ms = self.sum_timeout_ms;
         self.args_bytes = self
             .args_bytes
             .saturating_add(next.discovered.test_name.len())
             .saturating_add(1);
         self.tests.push(next);
     }
+
+    fn finalize_schedule(
+        &mut self,
+        jobs: usize,
+        effective_workers: usize,
+        available_cpus: usize,
+        is_slow_tier: bool,
+    ) {
+        self.test_threads = compute_batch_test_threads(
+            jobs,
+            effective_workers,
+            available_cpus,
+            self.tests.len(),
+            is_slow_tier,
+        );
+        self.args_bytes = multi_batch_base_args_bytes(self.test_threads)
+            + self
+                .tests
+                .iter()
+                .map(|t| t.discovered.test_name.len() + 1)
+                .sum::<usize>();
+        self.total_timeout_ms = if self.test_threads <= 1 {
+            self.sum_timeout_ms
+        } else {
+            self.sum_timeout_ms
+                .div_ceil(self.test_threads as u64)
+                .max(self.max_single_timeout_ms)
+        };
+    }
 }
 
-/// Partitions fastest-first reaching tests into contiguous bounded same-binary batches.
+/// Partitions fastest-first reaching tests into two-tier same-binary batches:
+///
+/// - **Tier 1 (fast fail-fast):** Contiguous same-binary batches of tests with
+///   `baseline_duration_ms <= MAX_BATCH_BASELINE_MS`, strictly `--test-threads=1`,
+///   executed first so fast killers short-circuit immediately.
+/// - **Tier 2 (parallel slow tier):** Remaining slower tests (`> MAX_BATCH_BASELINE_MS`)
+///   grouped by `(executable, member_dir, package_name)` in fastest-first order,
+///   partitioned by `MAX_BATCH_TESTS`, `MAX_BATCH_ARGS_BYTES`, and slow duration-bucket
+///   spread, and scheduled with bounded `--test-threads=<N>` concurrency.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_same_binary_batches<'a>(
     mutant_id: MutantId,
     ordered_tests: &'a [CanonicalTestKey],
     timings: &'a BTreeMap<CanonicalTestKey, TestBaselineTiming>,
     discovered_tests: &'a BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
     timeout_override_ms: Option<u64>,
+    jobs: usize,
+    effective_workers: usize,
+    available_cpus: usize,
 ) -> Result<Vec<PlannedTestBatch<'a>>, ExecError> {
-    let mut batches: Vec<PlannedTestBatch<'a>> = Vec::new();
+    let mut fast_items: Vec<PlannedBatchTest<'a>> = Vec::new();
+    let mut slow_by_binary: BTreeMap<(&'a Path, &'a Path, &'a str), Vec<PlannedBatchTest<'a>>> =
+        BTreeMap::new();
 
     for test_key in ordered_tests {
         let Some(timing) = timings.get(test_key) else {
@@ -154,21 +254,76 @@ pub(super) fn plan_same_binary_batches<'a>(
             effective_timeout_ms,
         };
 
-        if let Some(current) = batches.last_mut()
-            && current.can_accept(&item)
-        {
-            current.push(item);
+        if timing.baseline_duration_ms <= MAX_BATCH_BASELINE_MS {
+            fast_items.push(item);
         } else {
-            batches.push(PlannedTestBatch::new(item));
+            slow_by_binary
+                .entry((
+                    discovered.executable.as_path(),
+                    discovered.member_dir.as_path(),
+                    discovered.package_name.as_str(),
+                ))
+                .or_default()
+                .push(item);
         }
     }
 
+    // Tier 1: contiguous fastest-first fast fail-fast batches (`--test-threads=1`).
+    let mut batches: Vec<PlannedTestBatch<'a>> = Vec::new();
+    for item in fast_items {
+        if let Some(current) = batches.last_mut()
+            && current.can_accept_fast(&item)
+        {
+            current.push(item);
+        } else {
+            batches.push(PlannedTestBatch::new(item, 1));
+        }
+    }
+    for batch in &mut batches {
+        batch.finalize_schedule(jobs, effective_workers, available_cpus, false);
+    }
+
+    // Tier 2: slow same-binary batches ordered by each batch's minimum baseline duration.
+    let mut slow_groups: Vec<Vec<PlannedBatchTest<'a>>> = slow_by_binary.into_values().collect();
+    slow_groups.sort_by(|a, b| {
+        a[0].timing
+            .baseline_duration_ms
+            .cmp(&b[0].timing.baseline_duration_ms)
+            .then_with(|| a[0].key.cmp(b[0].key))
+    });
+
+    let mut slow_batches: Vec<PlannedTestBatch<'a>> = Vec::new();
+    for group in slow_groups {
+        let start_idx = slow_batches.len();
+        for item in group {
+            if slow_batches.len() > start_idx
+                && let Some(current) = slow_batches.last_mut()
+                && current.can_accept_slow(&item)
+            {
+                current.push(item);
+            } else {
+                slow_batches.push(PlannedTestBatch::new(item, MAX_PARALLEL_TEST_THREADS));
+            }
+        }
+    }
+
+    slow_batches.sort_by(|a, b| {
+        a.min_baseline_ms
+            .cmp(&b.min_baseline_ms)
+            .then_with(|| a.tests[0].key.cmp(b.tests[0].key))
+    });
+
+    for batch in &mut slow_batches {
+        batch.finalize_schedule(jobs, effective_workers, available_cpus, true);
+    }
+
+    batches.extend(slow_batches);
     Ok(batches)
 }
 
 /// Builds MSRV-safe `libtest` arguments for a single test or multi-test batch.
 ///
-/// Multi-test batches pass `["--exact", "--test-threads=1", "--", name1, name2, ...]`
+/// Multi-test batches pass `["--exact", "--test-threads=<N>", "--", name1, name2, ...]`
 /// (never passing unstable/post-1.89 flags such as `--fail-fast`), isolating all test
 /// names behind `"--"` so dash-prefixed names cannot be parsed as flags.
 pub(super) fn build_batch_args(batch: &PlannedTestBatch<'_>) -> Vec<OsString> {
@@ -186,7 +341,10 @@ pub(super) fn build_batch_args(batch: &PlannedTestBatch<'_>) -> Vec<OsString> {
     } else {
         let mut args = Vec::with_capacity(batch.tests.len() + 3);
         args.push(OsString::from("--exact"));
-        args.push(OsString::from("--test-threads=1"));
+        args.push(OsString::from(format!(
+            "--test-threads={}",
+            batch.test_threads.max(1)
+        )));
         args.push(OsString::from("--"));
         for test in &batch.tests {
             args.push(OsString::from(&test.discovered.test_name));
@@ -264,8 +422,9 @@ mod tests {
     use turtles_model::{CanonicalTestKey, MutantId, TestBaselineTiming};
 
     use super::{
-        MAX_BATCH_ARGS_BYTES, MAX_BATCH_TESTS, build_batch_args, parse_libtest_failed_tests,
-        plan_same_binary_batches, select_fastest_failing_test,
+        MAX_BATCH_ARGS_BYTES, MAX_BATCH_TESTS, MAX_PARALLEL_TEST_THREADS, build_batch_args,
+        compute_batch_test_threads, parse_libtest_failed_tests, plan_same_binary_batches,
+        select_fastest_failing_test,
     };
     use crate::baseline::DiscoveredBaselineTest;
 
@@ -329,7 +488,8 @@ mod tests {
         ]);
 
         let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None).unwrap();
+            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, 4, 2, 8)
+                .unwrap();
         // Batch 0: [k1, k2] (/bin/a, 5+12=17ms)
         // Batch 1: [k3] (/bin/b, interrupts contiguity!)
         // Batch 2: [k4] (/bin/a, 18ms)
@@ -367,7 +527,8 @@ mod tests {
             ordered.push(k);
         }
         let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None).unwrap();
+            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, 4, 2, 8)
+                .unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].tests.len(), MAX_BATCH_TESTS);
         assert_eq!(batches[1].tests.len(), 4);
@@ -390,9 +551,17 @@ mod tests {
             (kb.clone(), make_disc(&kb, "/bin/a", "demo", &long_b)),
             (kc.clone(), make_disc(&kc, "/bin/a", "demo", &long_c)),
         ]);
-        let long_batches =
-            plan_same_binary_batches(mid(1), &long_ordered, &long_timings, &long_disc, None)
-                .unwrap();
+        let long_batches = plan_same_binary_batches(
+            mid(1),
+            &long_ordered,
+            &long_timings,
+            &long_disc,
+            None,
+            4,
+            2,
+            8,
+        )
+        .unwrap();
         assert_eq!(long_batches.len(), 2);
         assert!(long_batches[0].args_bytes <= MAX_BATCH_ARGS_BYTES);
         assert!(long_batches[1].args_bytes <= MAX_BATCH_ARGS_BYTES);
@@ -410,6 +579,9 @@ mod tests {
             &dash_timings,
             &dash_disc,
             None,
+            4,
+            2,
+            8,
         )
         .unwrap();
         assert_eq!(
@@ -442,7 +614,8 @@ mod tests {
             ),
         ]);
         let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None).unwrap();
+            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, 4, 2, 8)
+                .unwrap();
         assert_eq!(batches.len(), 1);
 
         // libtest executes alphabetically (`a_slow` before `z_fast`), both fail.
@@ -480,6 +653,135 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
         assert_eq!(
             select_fastest_failing_test(&batches[0].tests, &truncated_failed),
             None
+        );
+    }
+
+    #[test]
+    fn plans_two_tier_parallel_slow_batches_and_bounds_test_threads() {
+        // 1. Direct verification of compute_batch_test_threads bounds.
+        assert_eq!(compute_batch_test_threads(4, 2, 8, 4, false), 1);
+        assert_eq!(compute_batch_test_threads(4, 2, 8, 1, true), 1);
+        assert_eq!(compute_batch_test_threads(1, 1, 8, 4, true), 1);
+        assert_eq!(compute_batch_test_threads(4, 2, 1, 4, true), 1);
+        assert_eq!(compute_batch_test_threads(4, 2, 8, 6, true), 4);
+        assert_eq!(compute_batch_test_threads(4, 4, 8, 6, true), 2);
+        assert_eq!(compute_batch_test_threads(8, 8, 4, 6, true), 2);
+        assert_eq!(
+            compute_batch_test_threads(2, 1, 32, 16, true),
+            MAX_PARALLEL_TEST_THREADS
+        );
+        assert_eq!(compute_batch_test_threads(2, 1, 16, 3, true), 3);
+
+        // 2. Two-tier scheduling: Tier 1 fast tests run first (`--test-threads=1`),
+        //    then Tier 2 slow tests grouped by binary, split by slow duration bucket,
+        //    with parallel-adjusted timeout budget and bounded `--test-threads=<N>`.
+        let k_fast_1 = tkey("fast_1");
+        let k_fast_2 = tkey("fast_2");
+        let k_slow_a1 = tkey("slow_a1");
+        let k_slow_b1 = tkey("slow_b1");
+        let k_slow_a2 = tkey("slow_a2");
+        let k_slow_b2 = tkey("slow_b2");
+        let k_soak_a3 = tkey("soak_a3");
+
+        let ordered = vec![
+            k_fast_1.clone(),
+            k_fast_2.clone(),
+            k_slow_a1.clone(),
+            k_slow_b1.clone(),
+            k_slow_a2.clone(),
+            k_slow_b2.clone(),
+            k_soak_a3.clone(),
+        ];
+        let timings = BTreeMap::from([
+            (k_fast_1.clone(), make_timing(&k_fast_1, 10, 5_000)),
+            (k_fast_2.clone(), make_timing(&k_fast_2, 20, 5_000)),
+            (k_slow_a1.clone(), make_timing(&k_slow_a1, 300, 5_000)),
+            (k_slow_b1.clone(), make_timing(&k_slow_b1, 350, 5_000)),
+            (k_slow_a2.clone(), make_timing(&k_slow_a2, 400, 7_000)),
+            (k_slow_b2.clone(), make_timing(&k_slow_b2, 500, 6_000)),
+            (k_soak_a3.clone(), make_timing(&k_soak_a3, 4_000, 20_000)),
+        ]);
+        let discovered = BTreeMap::from([
+            (
+                k_fast_1.clone(),
+                make_disc(&k_fast_1, "/bin/a", "demo", "fast_1"),
+            ),
+            (
+                k_fast_2.clone(),
+                make_disc(&k_fast_2, "/bin/a", "demo", "fast_2"),
+            ),
+            (
+                k_slow_a1.clone(),
+                make_disc(&k_slow_a1, "/bin/a", "demo", "slow_a1"),
+            ),
+            (
+                k_slow_b1.clone(),
+                make_disc(&k_slow_b1, "/bin/b", "demo", "slow_b1"),
+            ),
+            (
+                k_slow_a2.clone(),
+                make_disc(&k_slow_a2, "/bin/a", "demo", "slow_a2"),
+            ),
+            (
+                k_slow_b2.clone(),
+                make_disc(&k_slow_b2, "/bin/b", "demo", "slow_b2"),
+            ),
+            (
+                k_soak_a3.clone(),
+                make_disc(&k_soak_a3, "/bin/a", "demo", "soak_a3"),
+            ),
+        ]);
+
+        // With jobs=4, effective_workers=2, available_cpus=8:
+        let batches =
+            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, 4, 2, 8)
+                .unwrap();
+        assert_eq!(batches.len(), 4);
+
+        assert_eq!(batches[0].tests.len(), 2);
+        assert_eq!(batches[0].test_threads, 1);
+        assert_eq!(batches[0].total_timeout_ms, 10_000);
+        assert_eq!(
+            build_batch_args(&batches[0])[1],
+            OsString::from("--test-threads=1")
+        );
+
+        assert_eq!(batches[1].tests.len(), 2);
+        assert_eq!(batches[1].tests[0].key, &k_slow_a1);
+        assert_eq!(batches[1].tests[1].key, &k_slow_a2);
+        assert_eq!(batches[1].test_threads, 2);
+        assert_eq!(batches[1].total_timeout_ms, 7_000);
+        assert_eq!(
+            build_batch_args(&batches[1]),
+            vec![
+                OsString::from("--exact"),
+                OsString::from("--test-threads=2"),
+                OsString::from("--"),
+                OsString::from("slow_a1"),
+                OsString::from("slow_a2"),
+            ]
+        );
+
+        assert_eq!(batches[2].tests.len(), 2);
+        assert_eq!(batches[2].tests[0].key, &k_slow_b1);
+        assert_eq!(batches[2].tests[1].key, &k_slow_b2);
+        assert_eq!(batches[2].test_threads, 2);
+        assert_eq!(batches[2].total_timeout_ms, 6_000);
+
+        assert_eq!(batches[3].tests.len(), 1);
+        assert_eq!(batches[3].tests[0].key, &k_soak_a3);
+        assert_eq!(batches[3].test_threads, 1);
+        assert_eq!(batches[3].total_timeout_ms, 20_000);
+
+        // With jobs=1, Tier 2 strictly forces `--test-threads=1` and sums timeouts.
+        let serial_batches =
+            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, 1, 1, 8)
+                .unwrap();
+        assert_eq!(serial_batches[1].test_threads, 1);
+        assert_eq!(serial_batches[1].total_timeout_ms, 12_000);
+        assert_eq!(
+            build_batch_args(&serial_batches[1])[1],
+            OsString::from("--test-threads=1")
         );
     }
 }

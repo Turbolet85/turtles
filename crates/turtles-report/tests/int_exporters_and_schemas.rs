@@ -231,6 +231,7 @@ fn outcome(
         cached: false,
         status_reason: reason.map(str::to_owned),
         source_snippet: Some(format!("a {op} b")),
+        enclosing_item_path: Some(format!("item_{seed}")),
     }
 }
 
@@ -738,6 +739,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
             enclosing_item_path: "add".to_owned(),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
             fingerprint: fp(2),
         }],
         skips_by_category: SkipsByCategory::default(),
@@ -763,6 +765,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
 
     let json_preview = render_json_preview(&preview).unwrap();
     assert!(json_preview.ends_with('\n'));
+    assert!(json_preview.contains("\"source_snippet\": \"a + b\""));
     let reparsed_preview = DryRunPreview::from_json_reader(json_preview.as_bytes()).unwrap();
     assert_eq!(reparsed_preview, preview);
 

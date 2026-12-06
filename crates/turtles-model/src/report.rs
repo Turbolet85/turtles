@@ -11,8 +11,8 @@ use crate::error::{SchemaError, TurtlesError};
 use crate::hash::FramedHasher;
 use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
 use crate::limits::{
-    MAX_CACHE_SHARD_BYTES, MAX_NDJSON_LINE_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES,
-    read_bounded,
+    MAX_CACHE_SHARD_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_NDJSON_LINE_BYTES,
+    MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES, read_bounded,
 };
 use crate::path::WorkspaceRelPath;
 use crate::patterns::{ExcludeFilePattern, ExcludeRegexPattern, TestFilterPattern};
@@ -491,6 +491,23 @@ fn validate_source_snippet(snippet: &str) -> Result<(), SchemaError> {
     Ok(())
 }
 
+fn validate_enclosing_item_path(path: &str) -> Result<(), SchemaError> {
+    if path.trim().is_empty()
+        || path.len() > MAX_ENCLOSING_ITEM_PATH_BYTES
+        || path.chars().any(|c| {
+            let code = u32::from(c);
+            code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+        })
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!(
+                "enclosing_item_path must be non-empty, single-line, <= {MAX_ENCLOSING_ITEM_PATH_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl RunReport {
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != REPORT_SCHEMA_VERSION {
@@ -606,6 +623,7 @@ pub struct PreviewCandidateMutant {
     pub enclosing_item_path: String,
     pub operator: String,
     pub replacement: String,
+    pub source_snippet: String,
     pub fingerprint: Fingerprint,
 }
 
@@ -682,6 +700,8 @@ impl DryRunPreview {
                     detail: "preview candidate end coordinates must not precede start".to_owned(),
                 });
             }
+            validate_enclosing_item_path(&site.enclosing_item_path)?;
+            validate_source_snippet(&site.source_snippet)?;
         }
         for site in &self.excluded_sites {
             if site.line == 0 || site.column == 0 {
@@ -742,6 +762,8 @@ pub struct OutcomeRecord {
     pub status_reason: Option<String>,
     #[serde(default)]
     pub source_snippet: Option<String>,
+    #[serde(default)]
+    pub enclosing_item_path: Option<String>,
 }
 
 impl OutcomeRecord {
@@ -801,6 +823,9 @@ impl OutcomeRecord {
         }
         if let Some(snippet) = &self.source_snippet {
             validate_source_snippet(snippet)?;
+        }
+        if let Some(path) = &self.enclosing_item_path {
+            validate_enclosing_item_path(path)?;
         }
         Ok(())
     }

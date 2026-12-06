@@ -8,9 +8,9 @@ use turtles_model::{
     BaselineSummary, CacheEntry, CacheKey, CanonicalTestKey, CliConfigOverrides, ConfigError,
     DEFAULT_EQUIVALENTS_REL_PATH, DryRunPreview, EquivalentEntry, EquivalentsLedger,
     ExcludeFilePattern, ExcludeRegexPattern, ExcludedTargetsSummary, ExecutionMode, ExitCode,
-    Fingerprint, FramedHasher, MAX_CONFIG_BYTES, MAX_EQUIVALENT_META_BYTES,
-    MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES, MAX_EXCLUDE_PATTERNS,
-    MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES,
+    Fingerprint, FramedHasher, MAX_CONFIG_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES,
+    MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES,
+    MAX_EXCLUDE_PATTERNS, MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES,
     MAX_SOURCE_SNIPPET_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId, OUTCOME_SCHEMA_VERSION,
     OutcomeRecord, PathContainmentError, PreviewCandidateMutant, PreviewExcludedSite,
     PreviewExclusionReason, ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc,
@@ -355,11 +355,13 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         cached: false,
         status_reason: None,
         source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("add".to_owned()),
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"cache_key\":null"));
     assert!(line.contains("\"status_reason\":null"));
     assert!(line.contains("\"source_snippet\":\"a + b\""));
+    assert!(line.contains("\"enclosing_item_path\":\"add\""));
     assert!(line.contains("\"column\":5"));
     assert!(line.contains("\"end_line\":10"));
     assert!(line.contains("\"end_column\":12"));
@@ -380,6 +382,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert_eq!(minimal_parsed.end_column, None);
     assert!(minimal_parsed.reaching_tests.is_empty());
     assert_eq!(minimal_parsed.source_snippet, None);
+    assert_eq!(minimal_parsed.enclosing_item_path, None);
 
     // Invalid 1-based coordinate invariants must fail closed.
     for bad_coord in [
@@ -1025,6 +1028,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         cached: false,
         status_reason: None,
         source_snippet: None,
+        enclosing_item_path: None,
     };
     assert!(matches!(
         bad_line_outcome.to_json_line(),
@@ -1529,6 +1533,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
     for prop in [
         "status_reason",
         "source_snippet",
+        "enclosing_item_path",
         "column",
         "end_line",
         "end_column",
@@ -1652,6 +1657,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         cached: false,
         status_reason: None,
         source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("add".to_owned()),
     };
     let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
     assert!(outcome_validator.is_valid(&serde_json::to_value(&sample_outcome).unwrap()));
@@ -2004,6 +2010,7 @@ exclude_tests = ["slow_"]
             enclosing_item_path: "add".to_owned(),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
             fingerprint: fp2,
         }],
         skips_by_category: SkipsByCategory::default(),
@@ -2337,6 +2344,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         cached: false,
         status_reason: None,
         source_snippet: Some("let mask = FLAG_A | FLAG_B;".to_owned()),
+        enclosing_item_path: Some("compute_mask".to_owned()),
     };
     let outcome_line = valid_outcome.to_json_line().unwrap();
     assert_eq!(
@@ -2387,6 +2395,178 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         assert!(!outcome_validator.is_valid(&serde_json::json!({
             "schema_version": 2,
             "source_snippet": 123
+        })));
+    }
+}
+
+#[test]
+fn preview_source_snippet_and_outcome_enclosing_item_path_schema_symmetry() {
+    let fp = Fingerprint::try_from("d".repeat(64)).unwrap();
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: vec!["demo".to_owned()],
+            files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
+            diff_scoped: false,
+        },
+        in_scope_files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: vec![PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 4,
+            column: 9,
+            end_line: 4,
+            end_column: 14,
+            enclosing_item_path: "math::Calculator::add".to_owned(),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            fingerprint: fp.clone(),
+        }],
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let preview_json = preview.to_json_pretty().unwrap();
+    assert!(preview_json.contains("\"source_snippet\": \"a + b\""));
+    assert_eq!(
+        DryRunPreview::from_json_reader(preview_json.as_bytes()).unwrap(),
+        preview
+    );
+
+    // Invalid source_snippet or enclosing_item_path on PreviewCandidateMutant fails closed.
+    for bad_snippet in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "a\nb".to_owned(),
+        "bad\x1b[31m".to_owned(),
+        "x".repeat(MAX_SOURCE_SNIPPET_BYTES + 1),
+    ] {
+        let mut bad = preview.clone();
+        bad.candidate_mutants[0].source_snippet = bad_snippet;
+        assert!(matches!(
+            bad.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+    for bad_item_path in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "a::b\nc".to_owned(),
+        "bad\x1b[31m".to_owned(),
+        "p".repeat(MAX_ENCLOSING_ITEM_PATH_BYTES + 1),
+    ] {
+        let mut bad = preview.clone();
+        bad.candidate_mutants[0].enclosing_item_path = bad_item_path;
+        assert!(matches!(
+            bad.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+
+    let outcome = OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp,
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 4,
+        column: Some(9),
+        end_line: Some(4),
+        end_column: Some(14),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 8,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("math::Calculator::add".to_owned()),
+    };
+    let line = outcome.to_json_line().unwrap();
+    assert!(line.contains("\"enclosing_item_path\":\"math::Calculator::add\""));
+    assert_eq!(
+        OutcomeRecord::from_json_line(line.as_bytes()).unwrap(),
+        outcome
+    );
+
+    for bad_item_path in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "mod::fn\nnext".to_owned(),
+        "mod::fn\rnext".to_owned(),
+        "mod::\x1b[31mfn".to_owned(),
+        "mod::\x7ffn".to_owned(),
+        "mod::\u{0085}fn".to_owned(),
+        "q".repeat(MAX_ENCLOSING_ITEM_PATH_BYTES + 1),
+    ] {
+        let bad = OutcomeRecord {
+            enclosing_item_path: Some(bad_item_path),
+            ..outcome.clone()
+        };
+        assert!(matches!(
+            bad.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+
+    // Lock file confinement also enforces 0600 on Unix.
+    let lock_ws = tempfile::tempdir().unwrap();
+    let lock_rel = WorkspaceRelPath::try_from(".turtles/cache/key-basis.lock").unwrap();
+    let lock_handle = open_confined_lock_file(lock_ws.path(), &lock_rel).unwrap();
+    drop(lock_handle);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(lock_ws.path().join(".turtles/cache/key-basis.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(feature = "schema")]
+    {
+        let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+        let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+        assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+        let mut missing_snippet = serde_json::to_value(&preview).unwrap();
+        missing_snippet["candidate_mutants"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_snippet");
+        assert!(
+            !preview_validator.is_valid(&missing_snippet),
+            "PreviewCandidateMutant schema must require source_snippet"
+        );
+
+        let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+        let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+        assert!(outcome_validator.is_valid(&serde_json::to_value(&outcome).unwrap()));
+        let null_item_path = OutcomeRecord {
+            enclosing_item_path: None,
+            ..outcome
+        };
+        assert!(outcome_validator.is_valid(&serde_json::to_value(&null_item_path).unwrap()));
+        assert!(!outcome_validator.is_valid(&serde_json::json!({
+            "schema_version": 2,
+            "enclosing_item_path": 42
         })));
     }
 }

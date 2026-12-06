@@ -1,14 +1,14 @@
 # Coverage — turtles-0.2.0
 
-verified 12/18 · deferred 0 · planned 6 · implemented 0 · unclaimed 6
+verified 12/18 · deferred 0 · planned 0 · implemented 6 · unclaimed 0
 
-## planned, unclaimed (6)
-- v2-13 · Constant-path bitflag equivalence control
-- v2-14 · Parallel multi-test batch scheduling for slow suites
-- v2-15 · Workspace version 0.2.0 parity across CLI and telemetry
-- v2-16 · Preview and outcome schema symmetry
-- v2-17 · Owner-only 0600 permissions on cache key-basis lock
-- v2-18 · Aligned stderr progress denominator with report totals
+## implemented (6)
+- v2-13 · Constant-path bitflag equivalence control · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-14 · Parallel multi-test batch scheduling for slow suites · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-15 · Workspace version 0.2.0 parity across CLI and telemetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-16 · Preview and outcome schema symmetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-17 · Owner-only 0600 permissions on cache key-basis lock · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-18 · Aligned stderr progress denominator with report totals · 2026-12-06-dogfooding-round-2-polish-parallel-batching
 
 ## verified (12)
 - v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re

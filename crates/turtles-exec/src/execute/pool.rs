@@ -158,14 +158,20 @@ fn emit_heartbeat(
 fn emit_progress_snapshot(
     config: &MutantRunConfig,
     progress: &PoolProgress,
-    total_mutants: u64,
+    viable_total: u64,
     elapsed_ms: u64,
     is_final: bool,
 ) {
     if let Some(sink) = &config.progress_sink {
+        let total = viable_total
+            .saturating_add(config.unviable_mutants)
+            .saturating_add(config.equivalent_mutants);
         sink.on_progress(&ProgressSnapshot {
             completed: progress.completed_mutants,
-            total: total_mutants,
+            viable_total,
+            total,
+            unviable: config.unviable_mutants,
+            equivalent: config.equivalent_mutants,
             caught: progress.summary.caught,
             missed: progress.summary.missed,
             no_coverage: progress.summary.no_coverage,
@@ -283,6 +289,28 @@ pub fn execute_mutants_with_cache_and_sink(
     }
 
     if mutants.is_empty() {
+        let duration_ms = clock.now_ms().saturating_sub(started_ms);
+        if (config.unviable_mutants > 0 || config.equivalent_mutants > 0)
+            && let Some(sink) = &config.progress_sink
+        {
+            let total = config
+                .unviable_mutants
+                .saturating_add(config.equivalent_mutants);
+            sink.on_progress(&ProgressSnapshot {
+                completed: 0,
+                viable_total: 0,
+                total,
+                unviable: config.unviable_mutants,
+                equivalent: config.equivalent_mutants,
+                caught: 0,
+                missed: 0,
+                no_coverage: 0,
+                timeout: 0,
+                cached: 0,
+                elapsed_ms: duration_ms,
+                is_final: true,
+            });
+        }
         return Ok(MutantExecutionOutcome {
             execution_mode: config.execution_mode,
             outcomes: Vec::new(),
@@ -292,7 +320,7 @@ pub fn execute_mutants_with_cache_and_sink(
             cache_hits: 0,
             cache_misses: 0,
             heartbeats_emitted: 0,
-            duration_ms: clock.now_ms().saturating_sub(started_ms),
+            duration_ms,
         });
     }
 
@@ -323,6 +351,7 @@ pub fn execute_mutants_with_cache_and_sink(
 
     let active_workers = AtomicU64::new(0);
     if !runnable.is_empty() {
+        let effective_workers = jobs.min(runnable.len()).max(1);
         let backend = SingleBuildExecutionBackend::new(
             reach_graph,
             timings,
@@ -332,6 +361,7 @@ pub fn execute_mutants_with_cache_and_sink(
             clock,
             config,
         )
+        .with_effective_workers(effective_workers)
         .with_metrics(metrics);
         let ctx = PoolCtx {
             runnable_keys: &runnable_keys,

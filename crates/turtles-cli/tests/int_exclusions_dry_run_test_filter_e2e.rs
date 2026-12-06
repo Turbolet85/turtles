@@ -282,6 +282,12 @@ fn dual_cli_negative_exclusions_config_cache_and_merge_e2e() {
     let preview: DryRunPreview =
         DryRunPreview::from_json_reader(preview_out.stdout.as_slice()).unwrap();
     assert!(preview.candidate_mutants.len() >= 2);
+    assert!(preview.candidate_mutants.iter().all(|c| {
+        !c.source_snippet.trim().is_empty()
+            && c.source_snippet.len() <= turtles_model::MAX_SOURCE_SNIPPET_BYTES
+            && !c.source_snippet.contains('\x1b')
+            && !c.source_snippet.contains('\n')
+    }));
     let eq_fp = preview.candidate_mutants[0].fingerprint.as_str().to_owned();
     write_file(
         &root.join(".turtles/equivalents.toml"),
@@ -621,12 +627,12 @@ pub fn broken_add(a: i32, b: i32) -> String {
             .any(|s| s.reason == PreviewExclusionReason::ExcludeRe)
     );
     assert!(!preview.candidate_mutants.is_empty());
-    assert!(
-        preview
-            .candidate_mutants
-            .iter()
-            .all(|c| c.file.as_str() == "src/lib.rs" && c.enclosing_item_path == "broken_add")
-    );
+    assert!(preview.candidate_mutants.iter().all(|c| {
+        c.file.as_str() == "src/lib.rs"
+            && c.enclosing_item_path == "broken_add"
+            && !c.source_snippet.trim().is_empty()
+            && c.source_snippet.len() <= turtles_model::MAX_SOURCE_SNIPPET_BYTES
+    }));
 
     // 3. `cargo turtles run --dry-run --format human`
     let human_explicit = cargo_turtles_bin()

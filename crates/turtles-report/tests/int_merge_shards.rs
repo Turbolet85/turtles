@@ -128,6 +128,7 @@ fn make_outcome(id: u32, seed: u64, verdict: Verdict, duration_ms: u64) -> Outco
         cached: false,
         status_reason: None,
         source_snippet: Some(format!("let v_{id} = a + b;")),
+        enclosing_item_path: Some(format!("demo::fn_{id}")),
     }
 }
 
@@ -151,6 +152,7 @@ fn make_unspliced_outcome(line: u32, seed: u64, verdict: Verdict, reason: &str) 
         cached: false,
         status_reason: Some(reason.to_owned()),
         source_snippet: Some(format!("let eq_{line} = a + b;")),
+        enclosing_item_path: Some(format!("demo::eq_{line}")),
     }
 }
 
@@ -1495,4 +1497,109 @@ fn merged_report_recomputes_total_mutation_score_and_preserves_snippets() {
         merge_shard_inputs(ws.path(), &[s1_dir, s2_bad_dir], &bad_out, &metrics),
         Err(ReportError::MergeAborted { .. })
     ));
+}
+
+#[test]
+fn merged_outcomes_enforce_enclosing_item_path_parity_and_conflict_rejection() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let o1 = make_outcome(1, 301, Verdict::Caught, 10);
+    let o2 = make_outcome(2, 302, Verdict::Missed, 12);
+    let unviable = make_outcome(3, 303, Verdict::Unviable, 0);
+    let eq = make_unspliced_outcome(25, 304, Verdict::Equivalent, "idempotent");
+
+    let digest = compute_viable_set_digest([
+        (o1.mutant_id.unwrap(), &o1.fingerprint),
+        (o2.mutant_id.unwrap(), &o2.fingerprint),
+    ]);
+
+    let s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![o1.clone(), unviable.clone(), eq.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    let s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![o2.clone(), unviable.clone(), eq.clone()],
+        passing_baseline(2, 11),
+        false,
+    );
+
+    let s1_dir = WorkspaceRelPath::try_from("sym_s1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("sym_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("sym_merged").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert_eq!(merged.dedup_count, 2);
+    assert_eq!(merged.outcomes.len(), 4);
+    assert!(
+        merged
+            .outcomes
+            .iter()
+            .all(|o| o.enclosing_item_path.is_some()),
+        "merged outcomes must preserve enclosing_item_path across all records"
+    );
+
+    let persisted =
+        read_outcomes_jsonl(fs::File::open(ws.path().join("sym_merged/outcomes.jsonl")).unwrap())
+            .unwrap();
+    assert_eq!(persisted, merged.outcomes);
+
+    // Mismatched enclosing_item_path on duplicated workspace-wide Equivalent outcome must abort fail-closed.
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let mut s2_bad_eq = s2.clone();
+    s2_bad_eq.outcomes[2].enclosing_item_path = Some("demo::different_fn".to_owned());
+    let s2_bad_eq_dir = WorkspaceRelPath::try_from("sym_s2_bad_eq").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_bad_eq_dir,
+        &s2_bad_eq.report,
+        &s2_bad_eq.outcomes,
+    )
+    .unwrap();
+    let bad_eq_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("sym_bad_eq").unwrap())
+            .unwrap();
+    assert!(matches!(
+        merge_shard_inputs(
+            ws.path(),
+            &[s1_dir.clone(), s2_bad_eq_dir],
+            &bad_eq_out,
+            &metrics
+        ),
+        Err(ReportError::MergeAborted { .. })
+    ));
+    assert!(!ws.path().join("sym_bad_eq").exists());
+
+    // Mismatched enclosing_item_path on duplicated workspace-wide Unviable outcome must also abort fail-closed.
+    let mut s2_bad_unv = s2;
+    s2_bad_unv.outcomes[1].enclosing_item_path = None;
+    let s2_bad_unv_dir = WorkspaceRelPath::try_from("sym_s2_bad_unv").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_bad_unv_dir,
+        &s2_bad_unv.report,
+        &s2_bad_unv.outcomes,
+    )
+    .unwrap();
+    let bad_unv_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("sym_bad_unv").unwrap())
+            .unwrap();
+    assert!(matches!(
+        merge_shard_inputs(ws.path(), &[s1_dir, s2_bad_unv_dir], &bad_unv_out, &metrics),
+        Err(ReportError::MergeAborted { .. })
+    ));
+    assert!(!ws.path().join("sym_bad_unv").exists());
+    assert_eq!(counter_sum(&reader, "merge.abort_total") - aborts_before, 2);
 }

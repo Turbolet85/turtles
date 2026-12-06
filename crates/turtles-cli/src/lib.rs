@@ -613,17 +613,36 @@ struct StderrProgressSink;
 impl ProgressSink for StderrProgressSink {
     fn on_progress(&self, snapshot: &ProgressSnapshot) {
         let elapsed_secs = snapshot.elapsed_ms / 1000;
-        let line = format!(
-            "turtles: progress {}/{} mutants (caught={} missed={} no_coverage={} timeout={} cached={} elapsed={}s)",
-            snapshot.completed,
-            snapshot.total,
-            snapshot.caught,
-            snapshot.missed,
-            snapshot.no_coverage,
-            snapshot.timeout,
-            snapshot.cached,
-            elapsed_secs,
-        );
+        let line = if snapshot.equivalent > 0 {
+            format!(
+                "turtles: progress {}/{} viable (total={} unviable={} equivalent={} caught={} missed={} no_coverage={} timeout={} cached={} elapsed={}s)",
+                snapshot.completed,
+                snapshot.viable_total,
+                snapshot.total,
+                snapshot.unviable,
+                snapshot.equivalent,
+                snapshot.caught,
+                snapshot.missed,
+                snapshot.no_coverage,
+                snapshot.timeout,
+                snapshot.cached,
+                elapsed_secs,
+            )
+        } else {
+            format!(
+                "turtles: progress {}/{} viable (total={} unviable={} caught={} missed={} no_coverage={} timeout={} cached={} elapsed={}s)",
+                snapshot.completed,
+                snapshot.viable_total,
+                snapshot.total,
+                snapshot.unviable,
+                snapshot.caught,
+                snapshot.missed,
+                snapshot.no_coverage,
+                snapshot.timeout,
+                snapshot.cached,
+                elapsed_secs,
+            )
+        };
         let _ = writeln!(io::stderr(), "{line}");
     }
 }
@@ -1122,11 +1141,21 @@ fn execute_run(
                     Err(err) => Err(err),
                     Ok(Some(artifacts)) => {
                         if let Some(ref sink) = progress_sink
-                            && artifacts.selected_viable > 0
+                            && (artifacts.selected_viable > 0
+                                || artifacts.report.verdicts.unviable > 0
+                                || artifacts.report.verdicts.equivalent > 0)
                         {
+                            let viable_total = artifacts.selected_viable as u64;
+                            let unviable = artifacts.report.verdicts.unviable;
+                            let equivalent = artifacts.report.verdicts.equivalent;
                             sink.on_progress(&ProgressSnapshot {
-                                completed: artifacts.selected_viable as u64,
-                                total: artifacts.selected_viable as u64,
+                                completed: viable_total,
+                                viable_total,
+                                total: viable_total
+                                    .saturating_add(unviable)
+                                    .saturating_add(equivalent),
+                                unviable,
+                                equivalent,
                                 caught: artifacts.report.verdicts.caught,
                                 missed: artifacts.report.verdicts.missed,
                                 no_coverage: artifacts.report.verdicts.no_coverage,
@@ -2224,6 +2253,7 @@ mod tests {
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: Some("a + b".to_owned()),
+            enclosing_item_path: Some("add".to_owned()),
             verdict: Verdict::Caught,
             duration_ms: 5,
             killing_test: None,
@@ -2244,6 +2274,7 @@ mod tests {
             operator: "-".to_owned(),
             replacement: "+".to_owned(),
             source_snippet: Some("a - b".to_owned()),
+            enclosing_item_path: Some("sub".to_owned()),
             verdict: Verdict::Missed,
             duration_ms: 6,
             killing_test: None,
@@ -2487,6 +2518,7 @@ mod tests {
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: Some("a + b".to_owned()),
+            enclosing_item_path: Some("add".to_owned()),
             verdict,
             duration_ms: 1,
             killing_test: None,

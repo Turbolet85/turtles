@@ -106,6 +106,8 @@ pub(super) fn build_outcome_record(
         status_reason: None,
         source_snippet: (!descriptor.source_snippet.is_empty())
             .then(|| descriptor.source_snippet.clone()),
+        enclosing_item_path: (!descriptor.enclosing_item_path.is_empty())
+            .then(|| descriptor.enclosing_item_path.clone()),
     }
 }
 

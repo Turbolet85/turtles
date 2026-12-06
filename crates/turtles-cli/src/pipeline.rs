@@ -10,11 +10,11 @@ use turtles_exec::{
     BaselineCheckOutcome, BaselineRunConfig, CACHE_FORMAT_VERSION, CacheMetrics,
     CacheShardDescriptor, CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExecError,
     ExecMetrics, InjectedRuntime, MutantRunConfig, ProcessBaselineCommandRunner,
-    ProcessCargoBuildRunner, ProgressSink, PruneBuildOutcome, PruneConfig, PruneMetrics,
-    ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions, ScratchReuseOptions, ScratchWorkspace,
-    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
-    VerdictCacheStore, WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome, WarmProbeRequest,
-    WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, discover_workspace,
+    ProcessCargoBuildRunner, ProgressSink, ProgressSnapshot, PruneBuildOutcome, PruneConfig,
+    PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions, ScratchReuseOptions,
+    ScratchWorkspace, ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace,
+    VerdictCacheSession, VerdictCacheStore, WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome,
+    WarmProbeRequest, WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, discover_workspace,
     execute_mutants_with_cache_and_sink, hash_effective_rustflags, hash_equivalents_ledger,
     partition_viable_mutants, persist_warm_snapshot, prepare_reusable_scratch, prepare_scratch,
     prune_and_build_workspace, query_rustc_version_verbose, resolve_warm_cache_prebuild,
@@ -23,11 +23,12 @@ use turtles_exec::{
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, DryRunPreview,
-    EquivalentsLedger, ExecutionMode, ExitCode, Fingerprint, FramedHasher, MutantId,
-    OUTCOME_SCHEMA_VERSION, OutcomeRecord, PreviewCandidateMutant, PreviewExcludedSite,
-    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
-    UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath, compute_viable_set_digest,
+    EquivalentsLedger, ExecutionMode, ExitCode, Fingerprint, FramedHasher,
+    MAX_ENCLOSING_ITEM_PATH_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    PreviewCandidateMutant, PreviewExcludedSite, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
+    Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak,
+    ScoreSeriesSnapshot, ShardSpec, SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary,
+    WorkspaceRelPath, compute_viable_set_digest, sanitize_diagnostic_fragment,
 };
 use turtles_report::{
     StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic,
@@ -442,6 +443,15 @@ fn optional_source_snippet(snippet: &str) -> Option<String> {
     (!snippet.is_empty()).then(|| snippet.to_owned())
 }
 
+fn scrubbed_enclosing_item_path(raw: &str) -> String {
+    sanitize_diagnostic_fragment(raw, MAX_ENCLOSING_ITEM_PATH_BYTES)
+}
+
+fn optional_enclosing_item_path(raw: &str) -> Option<String> {
+    let clean = scrubbed_enclosing_item_path(raw);
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
 /// Resolves workspace-wide `Verdict::Unviable` outcome records from single-build pruning so every
 /// shard emits identical workspace-wide unviable metadata before shard slicing.
 pub fn resolve_workspace_unviable_outcomes(
@@ -478,6 +488,7 @@ pub fn resolve_workspace_unviable_outcomes(
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
             source_snippet: optional_source_snippet(&site.source_snippet),
+            enclosing_item_path: optional_enclosing_item_path(&site.enclosing_item_path),
             verdict: Verdict::Unviable,
             duration_ms: 0,
             killing_test: None,
@@ -509,6 +520,7 @@ pub fn resolve_workspace_equivalent_outcomes(build: &PrunedWorkspaceBuild) -> Ve
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
             source_snippet: optional_source_snippet(&matched.site.source_snippet),
+            enclosing_item_path: optional_enclosing_item_path(&matched.site.enclosing_item_path),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
@@ -605,6 +617,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
             source_snippet: optional_source_snippet(&matched.site.source_snippet),
+            enclosing_item_path: optional_enclosing_item_path(&matched.site.enclosing_item_path),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
@@ -630,6 +643,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
             source_snippet: optional_source_snippet(&site.source_snippet),
+            enclosing_item_path: optional_enclosing_item_path(&site.enclosing_item_path),
             verdict: Verdict::Declined,
             duration_ms: 0,
             killing_test: None,
@@ -752,6 +766,7 @@ pub fn partition_build_viable_mutants(
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
             source_snippet: site.source_snippet.clone(),
+            enclosing_item_path: scrubbed_enclosing_item_path(&site.enclosing_item_path),
         });
     }
     Ok(partition_viable_mutants(candidates, shard))
@@ -1242,6 +1257,26 @@ pub fn execute_sharded_workspace_run_with_progress(
                 &current_series_snapshot,
             )?;
         }
+        if let Some(ref sink) = progress_sink
+            && (!unviable_outcomes.is_empty() || !equivalent_outcomes.is_empty())
+        {
+            let unviable = unviable_outcomes.len() as u64;
+            let equivalent = equivalent_outcomes.len() as u64;
+            sink.on_progress(&ProgressSnapshot {
+                completed: 0,
+                viable_total: 0,
+                total: unviable.saturating_add(equivalent),
+                unviable,
+                equivalent,
+                caught: 0,
+                missed: 0,
+                no_coverage: 0,
+                timeout: 0,
+                cached: 0,
+                elapsed_ms: 0,
+                is_final: true,
+            });
+        }
         return Ok(ShardedRunOutcome::Completed(ShardedRunArtifacts {
             report,
             outcomes,
@@ -1361,6 +1396,8 @@ pub fn execute_sharded_workspace_run_with_progress(
 
     let mut run_config = MutantRunConfig::from_run_config(resolved, run_id);
     run_config.progress_sink = progress_sink;
+    run_config.unviable_mutants = unviable_outcomes.len() as u64;
+    run_config.equivalent_mutants = equivalent_outcomes.len() as u64;
     let execution = execute_mutants_with_cache_and_sink(
         &descriptors,
         &baseline_result.outcome.reach_graph,
@@ -1569,17 +1606,29 @@ pub fn run_dry_run_preview(
     let mut candidate_mutants: Vec<PreviewCandidateMutant> = summary
         .candidate_sites
         .into_iter()
-        .map(|site| PreviewCandidateMutant {
-            package: site.package,
-            file: site.file,
-            line: site.location.line,
-            column: site.location.column,
-            end_line: site.end_location.line,
-            end_column: site.end_location.column,
-            enclosing_item_path: site.enclosing_item_path,
-            operator: site.operator.source_token().to_owned(),
-            replacement: site.replacement.label.to_owned(),
-            fingerprint: site.fingerprint,
+        .map(|site| {
+            let source_snippet = if site.source_snippet.trim().is_empty() {
+                format!(
+                    "{} -> {}",
+                    site.operator.source_token(),
+                    site.replacement.label
+                )
+            } else {
+                site.source_snippet
+            };
+            PreviewCandidateMutant {
+                package: site.package,
+                file: site.file,
+                line: site.location.line,
+                column: site.location.column,
+                end_line: site.end_location.line,
+                end_column: site.end_location.column,
+                enclosing_item_path: scrubbed_enclosing_item_path(&site.enclosing_item_path),
+                operator: site.operator.source_token().to_owned(),
+                replacement: site.replacement.label.to_owned(),
+                source_snippet,
+                fingerprint: site.fingerprint,
+            }
         })
         .collect();
     candidate_mutants.sort_by(|a, b| {

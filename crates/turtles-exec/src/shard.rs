@@ -24,6 +24,7 @@ pub struct ShardMutantEntry {
     pub operator: String,
     pub replacement: String,
     pub source_snippet: String,
+    pub enclosing_item_path: String,
 }
 
 impl ShardMutantEntry {
@@ -39,6 +40,7 @@ impl ShardMutantEntry {
             operator: self.operator,
             replacement: self.replacement,
             source_snippet: self.source_snippet,
+            enclosing_item_path: self.enclosing_item_path,
         }
     }
 }
@@ -161,6 +163,7 @@ mod tests {
             operator: operator.to_owned(),
             replacement: replacement.to_owned(),
             source_snippet: format!("x {operator} y"),
+            enclosing_item_path: format!("fn_{id}"),
         }
     }
 
@@ -205,6 +208,7 @@ mod tests {
         assert_eq!(desc.line, first.line);
         assert_eq!(desc.operator, first.operator);
         assert_eq!(desc.replacement, first.replacement);
+        assert_eq!(desc.enclosing_item_path, first.enclosing_item_path);
 
         // N == 1 matches unsharded identically.
         let one_of_one = partition_viable_mutants(entries, Some(ShardSpec::new(1, 1).unwrap()));

@@ -184,6 +184,7 @@ fn conservative_cache_key_invalidates_on_every_soundness_dimension() {
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add".to_owned(),
     };
     let graph_reached = ReachGraph::from_active_and_hits(
         &[mid1],
@@ -554,6 +555,7 @@ fn stray_root_files_and_dirs_preserve_cache_keys_across_single_and_virtual_works
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add".to_owned(),
     };
     let graph = ReachGraph::from_active_and_hits(&[mid1], BTreeMap::new());
     let discovered = BTreeMap::new();
@@ -806,6 +808,7 @@ fn sound_invalidation_covers_all_cargo_inputs_and_records_auditable_reasons() {
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add".to_owned(),
     };
     let graph1 = ReachGraph::from_active_and_hits(
         &[mid1],
@@ -1259,5 +1262,125 @@ fn real_filesystem_oversized_shard_symlink_sidecars_and_non_chaos_compaction_per
         assert!(recovered.compacted);
         assert!(!recovered.persist_error);
         assert_eq!(store.load_shard(&compact_shard).unwrap().entries.len(), 2);
+    }
+}
+
+#[test]
+fn cache_lock_files_enforce_0600_and_reject_symlink_traps() {
+    let ws_dir = tempfile::tempdir().unwrap();
+    let sib_dir = tempfile::tempdir().unwrap();
+    let ws = create_workspace_with_sibling(ws_dir.path(), sib_dir.path());
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let rf = hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+
+    let session = VerdictCacheSession::open_for_workspace(
+        &ws,
+        None,
+        &cache_rel,
+        &out_rel,
+        "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        Vec::new(),
+        rf.clone(),
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    let shard = CacheShardDescriptor::new("demo", "lib", "demo");
+    let entry = make_entry(&hex_key(101), Verdict::Caught, 7);
+    assert!(
+        session
+            .store()
+            .append_and_maybe_compact(&shard, &entry)
+            .unwrap()
+            .written
+    );
+
+    let key_basis_lock = ws_dir.path().join(".turtles/cache/key-basis.lock");
+    let shard_lock = shard
+        .lock_rel_path()
+        .to_confined_path(session.store().cache_root());
+    let shard_ndjson = shard
+        .shard_rel_path()
+        .to_confined_path(session.store().cache_root());
+    assert!(key_basis_lock.is_file());
+    assert!(shard_lock.is_file());
+    assert!(shard_ndjson.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode_of = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of(&key_basis_lock), 0o600);
+        assert_eq!(mode_of(&shard_lock), 0o600);
+        assert_eq!(mode_of(&shard_ndjson), 0o600);
+
+        // Loosen pre-existing lock files to 0644 and prove reopening tightens them via handle-only fchmod.
+        for path in [&key_basis_lock, &shard_lock] {
+            let h = fs::OpenOptions::new().write(true).open(path).unwrap();
+            h.set_permissions(fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        assert_eq!(mode_of(&key_basis_lock), 0o644);
+        assert_eq!(mode_of(&shard_lock), 0o644);
+
+        let reopened = VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            rf.clone(),
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.store().load_shard(&shard).unwrap().entries.len(),
+            1
+        );
+        assert_eq!(mode_of(&key_basis_lock), 0o600);
+        assert_eq!(mode_of(&shard_lock), 0o600);
+    }
+
+    // Symlink trap on key-basis.lock fails closed without touching the external target.
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("external.lock");
+    write_test_file(&secret, "do-not-modify");
+
+    let sym_ws_dir = tempfile::tempdir().unwrap();
+    let sym_sib_dir = tempfile::tempdir().unwrap();
+    let sym_ws = create_workspace_with_sibling(sym_ws_dir.path(), sym_sib_dir.path());
+    fs::create_dir_all(sym_ws_dir.path().join(".turtles/cache/v1")).unwrap();
+    let sym_basis_lock = sym_ws_dir.path().join(".turtles/cache/key-basis.lock");
+    if try_create_file_symlink(&secret, &sym_basis_lock) {
+        let err = VerdictCacheSession::open_for_workspace(
+            &sym_ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            rf,
+            BTreeMap::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "do-not-modify");
     }
 }

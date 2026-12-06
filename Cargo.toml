@@ -11,7 +11,7 @@ members = [
 exclude = ["tests/fixtures/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
@@ -28,10 +28,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage, coverage_nightly
 disallowed_methods = "deny"
 
 [workspace.dependencies]
-turtles-model = { path = "crates/turtles-model", version = "0.1.0" }
-turtles-rewrite = { path = "crates/turtles-rewrite", version = "0.1.0" }
-turtles-exec = { path = "crates/turtles-exec", version = "0.1.0" }
-turtles-report = { path = "crates/turtles-report", version = "0.1.0" }
+turtles-model = { path = "crates/turtles-model", version = "0.2.0" }
+turtles-rewrite = { path = "crates/turtles-rewrite", version = "0.2.0" }
+turtles-exec = { path = "crates/turtles-exec", version = "0.2.0" }
+turtles-report = { path = "crates/turtles-report", version = "0.2.0" }
 
 anstyle-parse = "1.0.0"
 anyhow = "1.0.105"

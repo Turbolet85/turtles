@@ -514,6 +514,7 @@ fn perf_shard_merge_8_shards_1000_mutants_latency_budget() {
                 operator: "+".to_owned(),
                 replacement: "-".to_owned(),
                 source_snippet: Some("a + b".to_owned()),
+                enclosing_item_path: Some(format!("fn_{id}")),
                 verdict: Verdict::Caught,
                 duration_ms: 4,
                 killing_test: None,
@@ -889,6 +890,7 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
                 operator: site.operator.source_token().to_owned(),
                 replacement: site.replacement.label.to_owned(),
                 source_snippet: site.source_snippet.clone(),
+                enclosing_item_path: site.enclosing_item_path.clone(),
             }
         })
         .collect();

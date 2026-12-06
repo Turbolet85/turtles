@@ -212,6 +212,7 @@ mod tests {{
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "untouched".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(3),
@@ -224,6 +225,7 @@ mod tests {{
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "weak_fn".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(2),
@@ -236,6 +238,7 @@ mod tests {{
             operator: "+".to_owned(),
             replacement: "*".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "calc".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(1),
@@ -248,6 +251,7 @@ mod tests {{
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "calc".to_owned(),
         },
     ];
 
@@ -528,6 +532,7 @@ mod tests {
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
         source_snippet: "a + b".to_owned(),
+        enclosing_item_path: format!("site_{id}"),
     };
 
     // 1. Normal panic exit 101 -> Caught (exit 0).
@@ -605,5 +610,218 @@ mod tests {
         timed.heartbeats_emitted >= 2,
         "expected mid-run periodic tick + final completion heartbeat, got {}",
         timed.heartbeats_emitted
+    );
+}
+
+#[test]
+fn parallel_slow_batch_runs_tests_concurrently_and_respects_jobs_1() {
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let parallel_marker = marker_dir.path().join("parallel_barrier_passed.marker");
+    let serial_marker = marker_dir.path().join("serial_jobs1.marker");
+    let parallel_lit = parallel_marker.to_string_lossy().replace('\\', "/");
+    let serial_lit = serial_marker.to_string_lossy().replace('\\', "/");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "parallel_batch_demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        &format!(
+            r#"pub fn add_values(a: i32, b: i32) -> i32 {{
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {{
+        1 => a - b,
+        _ => a + b,
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    use std::sync::{{Barrier, LazyLock}};
+    use super::add_values;
+
+    static CONCURRENCY_BARRIER: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+
+    fn verify_batch_concurrency() {{
+        if std::env::var("TURTLES_MUTANT_ID").as_deref() == Ok("0") {{
+            return;
+        }}
+        let threads_arg = std::env::args()
+            .find(|a| a.starts_with("--test-threads="))
+            .unwrap_or_default();
+        if threads_arg == "--test-threads=1" {{
+            std::fs::write({serial_lit:?}, &threads_arg).unwrap();
+        }} else {{
+            // Only unblocks if both tests genuinely execute concurrently in one process.
+            let wait_res = CONCURRENCY_BARRIER.wait();
+            if wait_res.is_leader() {{
+                std::fs::write({parallel_lit:?}, &threads_arg).unwrap();
+            }}
+        }}
+    }}
+
+    #[test]
+    fn z_slow_first() {{
+        verify_batch_concurrency();
+        assert_eq!(add_values(3, 4), 7);
+    }}
+
+    #[test]
+    fn a_slow_second() {{
+        verify_batch_concurrency();
+        assert_eq!(add_values(5, 6), 11);
+    }}
+}}
+"#
+        ),
+    );
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![AttributionSpan {
+            start_byte: 10,
+            end_byte: 90,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+        }],
+    );
+
+    let (workspace, scratch, prune) = build_fixture_workspace(&ws_root, 1, vec![mid(1)], attr_map);
+
+    let clock = SystemClock::new();
+    let cancel = CancellationToken::new();
+    let mut baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        1,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            jobs: 2,
+            min_timeout_ms: 5_000,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .expect("baseline must pass");
+
+    // Set deterministic slow baseline timings (> MAX_BATCH_BASELINE_MS = 250ms) so both tests
+    // land in Tier 2, with z_slow_first (300ms) faster than alphabetically-earlier a_slow_second (350ms).
+    let z_key = baseline
+        .outcome
+        .active_tests
+        .iter()
+        .find(|k| k.as_str().ends_with("z_slow_first"))
+        .expect("z_slow_first")
+        .clone();
+    let a_key = baseline
+        .outcome
+        .active_tests
+        .iter()
+        .find(|k| k.as_str().ends_with("a_slow_second"))
+        .expect("a_slow_second")
+        .clone();
+    baseline
+        .outcome
+        .timings
+        .get_mut(&z_key)
+        .unwrap()
+        .baseline_duration_ms = 300;
+    baseline
+        .outcome
+        .timings
+        .get_mut(&a_key)
+        .unwrap()
+        .baseline_duration_ms = 350;
+
+    let descriptor = MutantDescriptor {
+        mutant_id: mid(1),
+        fingerprint: fp(1),
+        file: rel("src/lib.rs"),
+        line: 4,
+        column: Some(5),
+        end_line: Some(4),
+        end_column: Some(10),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add_values".to_owned(),
+    };
+
+    // 1. jobs=2 runs both slow tests concurrently inside one Tier 2 parallel batch (Barrier::new(2) succeeds!).
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let par_res = execute_mutants(
+        std::slice::from_ref(&descriptor),
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-parallel-slow-batch".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .expect("parallel slow batch must succeed");
+    assert_eq!(par_res.total_test_invocations, 1);
+    assert_eq!(par_res.outcomes[0].verdict, Verdict::Caught);
+    assert_eq!(
+        par_res.outcomes[0].killing_test,
+        Some(z_key.clone()),
+        "fastest-first attribution must select z_slow_first over a_slow_second"
+    );
+    if available >= 2 {
+        assert!(
+            parallel_marker.is_file(),
+            "Barrier::new(2) rendezvous must complete concurrently under jobs=2"
+        );
+        let par_arg = std::fs::read_to_string(&parallel_marker).unwrap();
+        assert_eq!(par_arg, "--test-threads=2");
+    }
+
+    // 2. jobs=1 strictly enforces `--test-threads=1` and still attributes fastest-first winner in 1 invocation.
+    let _ = std::fs::remove_file(&serial_marker);
+    let serial_res = execute_mutants(
+        std::slice::from_ref(&descriptor),
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 1,
+            run_id: "int-serial-slow-batch".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .expect("jobs=1 slow batch must succeed");
+    assert_eq!(serial_res.total_test_invocations, 1);
+    assert_eq!(serial_res.outcomes[0].verdict, Verdict::Caught);
+    assert_eq!(serial_res.outcomes[0].killing_test, Some(z_key));
+    assert!(
+        serial_marker.is_file(),
+        "-j 1 must strictly pass --test-threads=1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&serial_marker).unwrap(),
+        "--test-threads=1"
     );
 }

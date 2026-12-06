@@ -8,7 +8,10 @@ use common::{
     parse_diagnostics_jsonl, snapshot_tree_blake3, turtles_bin, write_file,
 };
 use serde_json::Value as JsonValue;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_SOURCE_SNIPPET_BYTES, Verdict};
+use turtles_model::{
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, DryRunPreview, ExitCode, MAX_ENCLOSING_ITEM_PATH_BYTES,
+    MAX_SOURCE_SNIPPET_BYTES, Verdict,
+};
 use turtles_report::{read_outcomes_jsonl, read_report_json};
 
 fn collect_span_names(records: &[JsonValue]) -> Vec<String> {
@@ -827,5 +830,346 @@ mod tests {
             .iter()
             .any(|r| r.get("message").and_then(JsonValue::as_str) == Some("turtles.exec.heartbeat")),
         "-q must never silence turtles.exec.heartbeat in diagnostics.jsonl"
+    );
+}
+
+#[test]
+fn e2e_round2_const_bitflags_schema_symmetry_lock_0600_and_aligned_progress() {
+    let ws = tempfile::tempdir().unwrap();
+    seed_pkg(
+        ws.path(),
+        "round2_demo",
+        r#"#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OFlags(pub u32);
+impl OFlags {
+    pub const RDONLY: Self = Self(0x01);
+    pub const CLOEXEC: Self = Self(0x02);
+    pub const NOFOLLOW: Self = Self(0x04);
+    pub const ALL: Self = Self(0x07);
+}
+impl std::ops::BitOr for OFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+impl std::ops::BitAnd for OFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
+}
+impl std::ops::BitXor for OFlags {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) }
+}
+
+pub fn open_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW
+}
+
+pub fn masked_flags() -> OFlags {
+    OFlags::ALL | OFlags::CLOEXEC
+}
+
+pub fn greet() -> String {
+    String::from("hi ") + "there"
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn weak_add(a: i32) -> i32 {
+    a + 1
+}
+
+pub fn untouched_fn(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_flags_greet_and_add() {
+        assert_eq!(open_flags().0, 0x07);
+        assert_eq!(masked_flags().0, 0x07);
+        assert_eq!(greet(), "hi there");
+        assert_eq!(add_pair(3, 4), 7);
+        assert_eq!(add_pair(10, 2), 12);
+        assert!(weak_add(10) > 0);
+    }
+}
+"#,
+    );
+
+    // 1. `--list --format json` preview includes bounded scrubbed `source_snippet` and `enclosing_item_path`.
+    let preview_out = turtles_bin()
+        .current_dir(ws.path())
+        .args(["run", "--list", "--format", "json"])
+        .output()
+        .expect("run --list --format json");
+    assert_eq!(preview_out.status.code(), Some(0));
+    let preview = DryRunPreview::from_json_reader(preview_out.stdout.as_slice())
+        .expect("valid DryRunPreview JSON");
+    assert_eq!(preview.skips_by_category.disjoint_bitflag, 2);
+    assert!(!preview.candidate_mutants.is_empty());
+    for site in &preview.candidate_mutants {
+        assert!(!site.source_snippet.trim().is_empty());
+        assert!(site.source_snippet.len() <= MAX_SOURCE_SNIPPET_BYTES);
+        assert!(!site.enclosing_item_path.trim().is_empty());
+        assert!(site.enclosing_item_path.len() <= MAX_ENCLOSING_ITEM_PATH_BYTES);
+    }
+
+    // Mark one candidate mutant in `masked_flags` (`|` -> `^` or `&`) as equivalent to verify Equivalent verdict too.
+    let eq_candidate = preview
+        .candidate_mutants
+        .iter()
+        .find(|c| c.enclosing_item_path == "masked_flags" && c.replacement == "^")
+        .expect("masked_flags | -> ^ candidate must remain unskipped");
+    let mark_out = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "-q",
+            "equivalent",
+            "mark",
+            "--fingerprint",
+            eq_candidate.fingerprint.as_str(),
+            "--reason",
+            "round2 equivalent fixture",
+        ])
+        .output()
+        .expect("mark equivalent");
+    assert_eq!(mark_out.status.code(), Some(0));
+
+    // 2. Cold run with unviable (`greet`), equivalent (`masked_flags`), caught (`add_pair`), missed (`weak_add`), no_coverage (`untouched_fn`).
+    let cold_out = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "run",
+            "--format",
+            "json",
+            "--output-dir",
+            "target/turtles/round2-cold",
+        ])
+        .output()
+        .expect("cold run");
+    assert_eq!(
+        cold_out.status.code(),
+        Some(ExitCode::MissedMutant.as_i32()),
+        "stderr: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+    let cold_report =
+        read_report_json(cold_out.stdout.as_slice()).expect("pure JSON stdout on cold run");
+    assert_eq!(cold_report.skips_by_category.disjoint_bitflag, 2);
+    assert!(cold_report.verdicts.unviable >= 2);
+    assert_eq!(cold_report.verdicts.equivalent, 1);
+    assert!(cold_report.verdicts.caught >= 1);
+    assert!(cold_report.verdicts.missed >= 1);
+    assert!(cold_report.verdicts.no_coverage >= 1);
+
+    let cold_outcomes = read_outcomes_jsonl(
+        fs::File::open(ws.path().join("target/turtles/round2-cold/outcomes.jsonl")).unwrap(),
+    )
+    .expect("read cold outcomes.jsonl");
+    assert_eq!(cold_outcomes.len() as u64, cold_report.total);
+    for rec in &cold_outcomes {
+        let item_path = rec
+            .enclosing_item_path
+            .as_deref()
+            .expect("every verdict record must carry enclosing_item_path");
+        assert!(!item_path.trim().is_empty());
+        assert!(item_path.len() <= MAX_ENCLOSING_ITEM_PATH_BYTES);
+        assert!(rec.source_snippet.is_some());
+    }
+    assert!(cold_outcomes.iter().any(
+        |o| o.verdict == Verdict::Unviable && o.enclosing_item_path.as_deref() == Some("greet")
+    ));
+    assert!(
+        cold_outcomes
+            .iter()
+            .any(|o| o.verdict == Verdict::Equivalent
+                && o.enclosing_item_path.as_deref() == Some("masked_flags"))
+    );
+    assert!(
+        cold_outcomes
+            .iter()
+            .any(|o| o.verdict == Verdict::NoCoverage
+                && o.enclosing_item_path.as_deref() == Some("untouched_fn"))
+    );
+    assert!(
+        cold_outcomes
+            .iter()
+            .filter(|o| o.enclosing_item_path.as_deref() == Some("open_flags"))
+            .all(|o| o.replacement == "&"),
+        "open_flags typed const bitflag chain must suppress | -> ^ while keeping | -> &"
+    );
+
+    // Cold stderr progress line explicitly reconciles viable / unviable / equivalent / total.
+    let cold_stderr = std::str::from_utf8(&cold_out.stderr).unwrap();
+    let cold_progress = cold_stderr
+        .lines()
+        .rfind(|l| l.starts_with("turtles: progress "))
+        .expect("cold run must emit final stderr progress line");
+    assert!(
+        !cold_progress.contains('\x1b')
+            && !cold_progress.contains('\x07')
+            && !cold_progress.contains('\r')
+    );
+    let viable_count = cold_report.verdicts.scorable_total();
+    let expected_prefix = format!(
+        "turtles: progress {viable_count}/{viable_count} viable (total={} unviable={} equivalent={} ",
+        cold_report.total, cold_report.verdicts.unviable, cold_report.verdicts.equivalent
+    );
+    assert!(
+        cold_progress.starts_with(&expected_prefix),
+        "cold progress line {cold_progress:?} must start with {expected_prefix:?}"
+    );
+
+    // key-basis.lock must have owner-only 0600 permissions on Unix.
+    let key_basis_lock = ws.path().join(".turtles/cache/key-basis.lock");
+    assert!(key_basis_lock.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&key_basis_lock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600, "key-basis.lock must be owner-only 0600");
+    }
+
+    // 3. Immediate warm run preserves cold-vs-warm enclosing_item_path parity and aligned progress.
+    let warm_out = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "run",
+            "--format",
+            "json",
+            "--output-dir",
+            "target/turtles/round2-warm",
+        ])
+        .output()
+        .expect("warm run");
+    assert_eq!(
+        warm_out.status.code(),
+        Some(ExitCode::MissedMutant.as_i32())
+    );
+    let warm_report =
+        read_report_json(warm_out.stdout.as_slice()).expect("pure JSON stdout on warm run");
+    assert_eq!(warm_report.total, cold_report.total);
+    assert_eq!(warm_report.verdicts, cold_report.verdicts);
+
+    let warm_outcomes = read_outcomes_jsonl(
+        fs::File::open(ws.path().join("target/turtles/round2-warm/outcomes.jsonl")).unwrap(),
+    )
+    .expect("read warm outcomes.jsonl");
+    assert_eq!(warm_outcomes.len(), cold_outcomes.len());
+    let cold_paths: Vec<(&str, Option<&str>, Option<&str>)> = cold_outcomes
+        .iter()
+        .map(|o| {
+            (
+                o.fingerprint.as_str(),
+                o.enclosing_item_path.as_deref(),
+                o.source_snippet.as_deref(),
+            )
+        })
+        .collect();
+    let warm_paths: Vec<(&str, Option<&str>, Option<&str>)> = warm_outcomes
+        .iter()
+        .map(|o| {
+            (
+                o.fingerprint.as_str(),
+                o.enclosing_item_path.as_deref(),
+                o.source_snippet.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        cold_paths, warm_paths,
+        "warm run must preserve exact enclosing_item_path and source_snippet parity with cold run"
+    );
+
+    let warm_stderr = std::str::from_utf8(&warm_out.stderr).unwrap();
+    let warm_progress = warm_stderr
+        .lines()
+        .rfind(|l| l.starts_with("turtles: progress "))
+        .expect("warm run must emit final stderr progress line");
+    assert!(
+        warm_progress.starts_with(&expected_prefix)
+            && warm_progress.contains(&format!("cached={viable_count}")),
+        "warm progress line must align totals and cached count: {warm_progress:?}"
+    );
+
+    // 4. Clean workspace WITHOUT unviable or equivalent mutants omits `equivalent=` and keeps `unviable=0`.
+    let clean_ws = tempfile::tempdir().unwrap();
+    seed_pkg(
+        clean_ws.path(),
+        "round2_clean",
+        r#"pub fn add_two(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_two;
+
+    #[test]
+    fn checks_add_two() {
+        assert_eq!(add_two(3, 4), 7);
+        assert_eq!(add_two(10, 5), 15);
+    }
+}
+"#,
+    );
+    let clean_out = turtles_bin()
+        .current_dir(clean_ws.path())
+        .args([
+            "run",
+            "--format",
+            "json",
+            "--output-dir",
+            "target/turtles/round2-clean",
+        ])
+        .output()
+        .expect("clean run");
+    assert_eq!(clean_out.status.code(), Some(0));
+    let clean_report =
+        read_report_json(clean_out.stdout.as_slice()).expect("pure JSON stdout on clean run");
+    assert_eq!(clean_report.verdicts.unviable, 0);
+    assert_eq!(clean_report.verdicts.equivalent, 0);
+    let clean_stderr = std::str::from_utf8(&clean_out.stderr).unwrap();
+    let clean_progress = clean_stderr
+        .lines()
+        .rfind(|l| l.starts_with("turtles: progress "))
+        .expect("clean run must emit final progress line");
+    let clean_expected = format!(
+        "turtles: progress {}/{} viable (total={} unviable=0 caught=",
+        clean_report.total, clean_report.total, clean_report.total
+    );
+    assert!(
+        clean_progress.starts_with(&clean_expected) && !clean_progress.contains("equivalent="),
+        "clean run progress must reconcile total with unviable=0 and omit equivalent=: {clean_progress:?}"
+    );
+
+    // 5. `-q` suppresses stderr progress completely while preserving diagnostics.jsonl heartbeat.
+    let quiet_out = turtles_bin()
+        .current_dir(clean_ws.path())
+        .args(["-q", "run", "--output-dir", "target/turtles/round2-quiet"])
+        .output()
+        .expect("quiet run");
+    assert_eq!(quiet_out.status.code(), Some(0));
+    assert!(quiet_out.stdout.is_empty());
+    assert!(quiet_out.stderr.is_empty());
+    let quiet_diag = parse_diagnostics_jsonl(
+        &clean_ws
+            .path()
+            .join("target/turtles/round2-quiet/diagnostics.jsonl"),
+    );
+    assert!(
+        quiet_diag
+            .iter()
+            .any(|r| r.get("message").and_then(JsonValue::as_str) == Some("turtles.exec.heartbeat")),
+        "-q must retain turtles.exec.heartbeat in diagnostics.jsonl"
     );
 }

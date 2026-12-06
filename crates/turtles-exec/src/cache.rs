@@ -2952,6 +2952,7 @@ dependencies = [
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "add".to_owned(),
         };
 
         // Zero-reach vs reaching-test key must differ (adding a test invalidates no_coverage).
@@ -4147,6 +4148,7 @@ tags = ["x", 1, false]
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "untracked".to_owned(),
         };
         let graph = ReachGraph::from_active_and_hits(&[missing_desc.mutant_id], BTreeMap::new());
         let (shard, key) = session

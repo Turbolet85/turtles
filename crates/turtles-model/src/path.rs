@@ -585,6 +585,15 @@ fn open_confined_non_truncating(
     };
     check_regular_file_meta(rel, &meta)?;
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o7777) != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| map_io_err(rel.as_str(), &err))?;
+        }
+    }
+
     Ok(file)
 }
 
@@ -672,7 +681,7 @@ fn open_nofollow_readonly(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(O_NOFOLLOW).mode(0o600);
     }
 
     #[cfg(windows)]
@@ -740,7 +749,7 @@ fn open_nofollow_non_truncating(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW);
+        opts.custom_flags(O_NOFOLLOW).mode(0o600);
     }
 
     #[cfg(windows)]
@@ -1093,6 +1102,89 @@ mod tests {
                 Err(PathContainmentError::SymlinkDetected { .. })
             ));
             assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched");
+        }
+    }
+
+    #[test]
+    fn open_confined_lock_and_append_enforce_0600_and_tighten_loose_files() {
+        let root = tempfile::tempdir().unwrap();
+
+        let lock_rel = WorkspaceRelPath::try_from("v1/key-basis.lock").unwrap();
+        let lock_file = open_confined_lock_file(root.path(), &lock_rel).unwrap();
+        drop(lock_file);
+
+        let append_rel = WorkspaceRelPath::try_from("v1/shard.ndjson").unwrap();
+        let mut append_file = open_confined_append(root.path(), &append_rel).unwrap();
+        append_file.write_all(b"seed\n").unwrap();
+        drop(append_file);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let lock_path = root.path().join("v1/key-basis.lock");
+            let append_path = root.path().join("v1/shard.ndjson");
+            assert_eq!(
+                fs::symlink_metadata(&lock_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+            assert_eq!(
+                fs::symlink_metadata(&append_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+
+            // Pre-existing loose 0644 regular files must be tightened via handle-based fchmod without truncating.
+            let loose_lock_rel = WorkspaceRelPath::try_from("v1/loose.lock").unwrap();
+            let loose_lock_path = root.path().join("v1/loose.lock");
+            fs::write(&loose_lock_path, "keep-lock").unwrap();
+            let h = fs::OpenOptions::new()
+                .write(true)
+                .open(&loose_lock_path)
+                .unwrap();
+            h.set_permissions(fs::Permissions::from_mode(0o644))
+                .unwrap();
+            drop(h);
+
+            let reopened_lock = open_confined_lock_file(root.path(), &loose_lock_rel).unwrap();
+            drop(reopened_lock);
+            assert_eq!(
+                fs::symlink_metadata(&loose_lock_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+            assert_eq!(fs::read_to_string(&loose_lock_path).unwrap(), "keep-lock");
+
+            let h2 = fs::OpenOptions::new()
+                .write(true)
+                .open(&append_path)
+                .unwrap();
+            h2.set_permissions(fs::Permissions::from_mode(0o644))
+                .unwrap();
+            drop(h2);
+
+            let mut reopened_append = open_confined_append(root.path(), &append_rel).unwrap();
+            reopened_append.write_all(b"more\n").unwrap();
+            drop(reopened_append);
+            assert_eq!(
+                fs::symlink_metadata(&append_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
+            );
+            assert_eq!(fs::read_to_string(&append_path).unwrap(), "seed\nmore\n");
         }
     }
 

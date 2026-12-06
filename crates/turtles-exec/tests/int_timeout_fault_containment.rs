@@ -62,6 +62,7 @@ fn desc(id: u32, line: u32) -> MutantDescriptor {
         operator: "bool".to_owned(),
         replacement: "false".to_owned(),
         source_snippet: "true".to_owned(),
+        enclosing_item_path: format!("fn_{id}"),
     }
 }
 

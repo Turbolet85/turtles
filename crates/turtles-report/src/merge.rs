@@ -761,7 +761,8 @@ fn deduplicate_and_verify_outcomes(
                     && existing.killing_test == outcome.killing_test
                     && existing.reaching_tests == outcome.reaching_tests
                     && existing.status_reason == outcome.status_reason
-                    && existing.source_snippet == outcome.source_snippet;
+                    && existing.source_snippet == outcome.source_snippet
+                    && existing.enclosing_item_path == outcome.enclosing_item_path;
 
                 if compatible_workspace_wide {
                     // Retain the earlier (lower shard index) record deterministically.
@@ -1181,6 +1182,7 @@ mod tests {
             cached: false,
             status_reason: (verdict == Verdict::Equivalent).then(|| "equiv".to_owned()),
             source_snippet: Some("a + b".to_owned()),
+            enclosing_item_path: Some(format!("fn_{line}")),
         }
     }
 

@@ -40,7 +40,10 @@ pub const DEFAULT_PROGRESS_INTERVAL_SECS: u64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProgressSnapshot {
     pub completed: u64,
+    pub viable_total: u64,
     pub total: u64,
+    pub unviable: u64,
+    pub equivalent: u64,
     pub caught: u64,
     pub missed: u64,
     pub no_coverage: u64,
@@ -93,6 +96,7 @@ pub struct MutantDescriptor {
     pub operator: String,
     pub replacement: String,
     pub source_snippet: String,
+    pub enclosing_item_path: String,
 }
 
 /// Execution-local configuration for isolated mutant execution.
@@ -106,6 +110,8 @@ pub struct MutantRunConfig {
     pub max_stdout_bytes: usize,
     pub max_stderr_bytes: usize,
     pub execution_mode: ExecutionMode,
+    pub unviable_mutants: u64,
+    pub equivalent_mutants: u64,
 }
 
 impl fmt::Debug for MutantRunConfig {
@@ -119,6 +125,8 @@ impl fmt::Debug for MutantRunConfig {
             .field("max_stdout_bytes", &self.max_stdout_bytes)
             .field("max_stderr_bytes", &self.max_stderr_bytes)
             .field("execution_mode", &self.execution_mode)
+            .field("unviable_mutants", &self.unviable_mutants)
+            .field("equivalent_mutants", &self.equivalent_mutants)
             .finish()
     }
 }
@@ -134,6 +142,8 @@ impl Default for MutantRunConfig {
             max_stdout_bytes: MAX_BUILD_STDOUT_BYTES,
             max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
             execution_mode: ExecutionMode::SingleBuildSchemata,
+            unviable_mutants: 0,
+            equivalent_mutants: 0,
         }
     }
 }
@@ -154,6 +164,8 @@ impl MutantRunConfig {
             max_stdout_bytes: MAX_BUILD_STDOUT_BYTES,
             max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
             execution_mode: ExecutionMode::SingleBuildSchemata,
+            unviable_mutants: 0,
+            equivalent_mutants: 0,
         }
     }
 }
@@ -385,6 +397,7 @@ pub(super) mod test_support {
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
+            enclosing_item_path: format!("fn_{id}"),
         }
     }
 
@@ -871,6 +884,8 @@ mod tests {
             progress_interval: Duration::from_secs(5),
             progress_sink: Some(progress_sink.clone()),
             run_id: "run-progress-clock".to_owned(),
+            unviable_mutants: 2,
+            equivalent_mutants: 1,
             ..MutantRunConfig::default()
         };
 
@@ -899,17 +914,25 @@ mod tests {
         );
         assert!(!snapshots[0].is_final);
         assert_eq!(snapshots[0].completed, 1);
-        assert_eq!(snapshots[0].total, 3);
+        assert_eq!(snapshots[0].viable_total, 3);
+        assert_eq!(snapshots[0].unviable, 2);
+        assert_eq!(snapshots[0].equivalent, 1);
+        assert_eq!(snapshots[0].total, 6);
         assert_eq!(snapshots[0].caught, 1);
         assert_eq!(snapshots[0].elapsed_ms, 6_000);
 
         assert!(!snapshots[1].is_final);
         assert_eq!(snapshots[1].completed, 3);
+        assert_eq!(snapshots[1].viable_total, 3);
+        assert_eq!(snapshots[1].total, 6);
         assert_eq!(snapshots[1].elapsed_ms, 12_000);
 
         assert!(snapshots[2].is_final);
         assert_eq!(snapshots[2].completed, 3);
-        assert_eq!(snapshots[2].total, 3);
+        assert_eq!(snapshots[2].viable_total, 3);
+        assert_eq!(snapshots[2].unviable, 2);
+        assert_eq!(snapshots[2].equivalent, 1);
+        assert_eq!(snapshots[2].total, 6);
         assert_eq!(snapshots[2].caught, 3);
         assert_eq!(snapshots[2].elapsed_ms, 12_000);
     }

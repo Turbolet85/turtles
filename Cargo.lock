@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-exec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cargo_metadata",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anstyle-parse",
  "blake3",
@@ -1895,7 +1895,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-report"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jsonschema",
  "opentelemetry",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-rewrite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "turtles-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "loom",
 ]

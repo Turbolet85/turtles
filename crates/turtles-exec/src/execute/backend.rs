@@ -1,7 +1,9 @@
 //! Single-build mutant-schemata execution backend and isolated test output classification.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::thread;
 use std::time::Duration;
 
 use tracing::{Span, error, info_span, warn};
@@ -38,6 +40,8 @@ pub struct SingleBuildExecutionBackend<'a> {
     runner: &'a dyn BaselineCommandRunner,
     clock: &'a dyn Clock,
     config: &'a MutantRunConfig,
+    effective_workers: usize,
+    available_cpus: usize,
     metrics: Option<&'a ExecMetrics>,
 }
 
@@ -52,6 +56,10 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         clock: &'a dyn Clock,
         config: &'a MutantRunConfig,
     ) -> Self {
+        let available_cpus = thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1)
+            .max(1);
         Self {
             reach_graph,
             timings,
@@ -60,8 +68,21 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             runner,
             clock,
             config,
+            effective_workers: config.jobs.max(1),
+            available_cpus,
             metrics: None,
         }
+    }
+
+    pub fn with_effective_workers(mut self, effective_workers: usize) -> Self {
+        self.effective_workers = effective_workers.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_available_cpus(mut self, available_cpus: usize) -> Self {
+        self.available_cpus = available_cpus.max(1);
+        self
     }
 
     pub fn with_metrics(mut self, metrics: Option<&'a ExecMetrics>) -> Self {
@@ -124,6 +145,9 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             self.timings,
             self.discovered_tests,
             timeout_override_ms,
+            self.config.jobs.max(1),
+            self.effective_workers,
+            self.available_cpus,
         )?;
 
         let mut tests_processed = 0usize;
@@ -1104,5 +1128,102 @@ mod tests {
                 ("tests::slow_scaled".to_owned(), Duration::from_millis(800)),
             ]
         );
+    }
+
+    #[test]
+    fn parallel_slow_batch_passes_bounded_threads_parallel_timeout_and_preserves_fallback() {
+        let t_slow_z = key("demo::lib::demo::tests::z_slow");
+        let t_slow_a = key("demo::lib::demo::tests::a_slower");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2)],
+            BTreeMap::from([
+                (t_slow_z.clone(), BTreeSet::from([mid(1), mid(2)])),
+                (t_slow_a.clone(), BTreeSet::from([mid(1), mid(2)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t_slow_z.clone(), timing(&t_slow_z, 300, 1_500)),
+            (t_slow_a.clone(), timing(&t_slow_a, 450, 2_500)),
+        ]);
+        let targets = BTreeMap::from([
+            (t_slow_z.clone(), discovered(&t_slow_z, "tests::z_slow")),
+            (t_slow_a.clone(), discovered(&t_slow_a, "tests::a_slower")),
+        ]);
+
+        // 1. jobs=2, available_cpus=4 -> `--test-threads=2`, timeout=max(ceil(4000/2), 2500)=2500ms,
+        //    fastest-first attribution chooses `z_slow` over alphabetically-earlier `a_slower`.
+        let mut runner = MockMutantCommandRunner::new();
+        runner.expect_run_command().times(1).returning(|spec, _| {
+            assert_eq!(spec.args[1], std::ffi::OsString::from("--test-threads=2"));
+            assert_eq!(spec.timeout, Duration::from_millis(2_500));
+            Ok(IsolatedCommandOutput {
+                stdout: b"test tests::a_slower ... FAILED\ntest tests::z_slow ... FAILED\n"
+                    .to_vec(),
+                ..cmd_out(Some(101), b"")
+            })
+        });
+        let cfg = run_cfg(2, "run-parallel-slow");
+        let clock = FakeClock::new(0..20);
+        let backend = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+        )
+        .with_effective_workers(1)
+        .with_available_cpus(4);
+
+        let (rec, invocations) = backend
+            .execute_mutant_detailed(&descriptor(1, 10), 1, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(invocations, 1);
+        assert_eq!(rec.verdict, Verdict::Caught);
+        assert_eq!(rec.killing_test, Some(t_slow_z));
+
+        // 2. Parallel slow batch timeout falls back to per-test single-test timeouts (1500ms, 2500ms).
+        let mut fb_runner = MockMutantCommandRunner::new();
+        fb_runner
+            .expect_run_command()
+            .times(3)
+            .returning(|spec, _| {
+                if spec.args.len() > 2 {
+                    assert_eq!(spec.args[1], std::ffi::OsString::from("--test-threads=2"));
+                    assert_eq!(spec.timeout, Duration::from_millis(2_500));
+                    Ok(IsolatedCommandOutput {
+                        timed_out: true,
+                        ..cmd_out(None, b"")
+                    })
+                } else if spec.args[1] == "tests::z_slow" {
+                    assert_eq!(spec.timeout, Duration::from_millis(1_500));
+                    Ok(cmd_out(Some(0), b""))
+                } else {
+                    assert_eq!(spec.timeout, Duration::from_millis(2_500));
+                    Ok(IsolatedCommandOutput {
+                        timed_out: true,
+                        ..cmd_out(None, b"")
+                    })
+                }
+            });
+        let fb_backend = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &fb_runner,
+            &clock,
+            &cfg,
+        )
+        .with_effective_workers(1)
+        .with_available_cpus(4);
+
+        let (fb_rec, fb_inv) = fb_backend
+            .execute_mutant_detailed(&descriptor(2, 20), 1, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(fb_inv, 3);
+        assert_eq!(fb_rec.verdict, Verdict::Timeout);
+        assert_eq!(fb_rec.killing_test, None);
     }
 }

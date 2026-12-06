@@ -6,9 +6,15 @@
 //! only `| -> ^` while retaining `| -> &` eliminates redundant equivalent mutants without
 //! risking false positives on dynamic or overlapping expressions.
 
+use std::collections::BTreeSet;
+
 use turtles_model::MAX_DELIMITER_NESTING_DEPTH;
 
 const MAX_AST_RECURSION_DEPTH: usize = MAX_DELIMITER_NESTING_DEPTH;
+
+const COMPOSITE_MASK_TOKENS: &[&str] = &[
+    "ALL", "EMPTY", "NONE", "DEFAULT", "MASK", "ACCMODE", "RWMODE", "FULL",
+];
 
 /// Evaluates a pure, constant non-negative integer bitmask AST expression.
 ///
@@ -20,12 +26,126 @@ pub fn eval_const_bitmask(expr: &syn::Expr) -> Option<u128> {
 }
 
 /// Returns `true` iff both `lhs` and `rhs` statically evaluate to disjoint constant
-/// non-negative bitmasks (`(l & r) == 0`).
+/// non-negative bitmasks (`(l & r) == 0`) or form a provably disjoint typed constant-path
+/// bitflag chain (e.g., `OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW`).
 pub fn is_disjoint_constant_bitor(lhs: &syn::Expr, rhs: &syn::Expr) -> bool {
-    matches!(
+    if matches!(
         (eval_const_bitmask(lhs), eval_const_bitmask(rhs)),
         (Some(l), Some(r)) if (l & r) == 0
-    )
+    ) {
+        return true;
+    }
+    is_disjoint_typed_const_path_bitor(lhs, rhs)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConstPathPrefix {
+    leading_colon: bool,
+    segments: Vec<String>,
+}
+
+fn is_disjoint_typed_const_path_bitor(lhs: &syn::Expr, rhs: &syn::Expr) -> bool {
+    let mut expected_prefix: Option<ConstPathPrefix> = None;
+    let mut seen_idents: BTreeSet<String> = BTreeSet::new();
+
+    if !collect_typed_const_path_leaves(lhs, 0, &mut expected_prefix, &mut seen_idents) {
+        return false;
+    }
+    if !collect_typed_const_path_leaves(rhs, 0, &mut expected_prefix, &mut seen_idents) {
+        return false;
+    }
+    seen_idents.len() >= 2
+}
+
+fn collect_typed_const_path_leaves(
+    expr: &syn::Expr,
+    depth: usize,
+    expected_prefix: &mut Option<ConstPathPrefix>,
+    seen_idents: &mut BTreeSet<String>,
+) -> bool {
+    if depth > MAX_AST_RECURSION_DEPTH {
+        return false;
+    }
+
+    match expr {
+        syn::Expr::Paren(paren) => {
+            collect_typed_const_path_leaves(&paren.expr, depth + 1, expected_prefix, seen_idents)
+        }
+        syn::Expr::Group(group) => {
+            collect_typed_const_path_leaves(&group.expr, depth + 1, expected_prefix, seen_idents)
+        }
+        syn::Expr::Binary(bin) if matches!(bin.op, syn::BinOp::BitOr(_)) => {
+            collect_typed_const_path_leaves(&bin.left, depth + 1, expected_prefix, seen_idents)
+                && collect_typed_const_path_leaves(
+                    &bin.right,
+                    depth + 1,
+                    expected_prefix,
+                    seen_idents,
+                )
+        }
+        syn::Expr::Path(expr_path) => {
+            let Some((prefix, ident)) = parse_typed_bitflag_const_path(expr_path) else {
+                return false;
+            };
+            match expected_prefix {
+                Some(existing) if *existing != prefix => return false,
+                None => *expected_prefix = Some(prefix),
+                Some(_) => {}
+            }
+            seen_idents.insert(ident)
+        }
+        _ => false,
+    }
+}
+
+fn parse_typed_bitflag_const_path(expr_path: &syn::ExprPath) -> Option<(ConstPathPrefix, String)> {
+    if expr_path.qself.is_none() && expr_path.path.segments.len() >= 2 {
+        if expr_path
+            .path
+            .segments
+            .iter()
+            .any(|seg| !matches!(seg.arguments, syn::PathArguments::None))
+        {
+            return None;
+        }
+        let seg_count = expr_path.path.segments.len();
+        let last_ident = expr_path.path.segments.last()?.ident.to_string();
+        if !is_strict_screaming_snake_bitflag(&last_ident) {
+            return None;
+        }
+        let prefix_segments: Vec<String> = expr_path
+            .path
+            .segments
+            .iter()
+            .take(seg_count - 1)
+            .map(|seg| seg.ident.to_string())
+            .collect();
+        Some((
+            ConstPathPrefix {
+                leading_colon: expr_path.path.leading_colon.is_some(),
+                segments: prefix_segments,
+            },
+            last_ident,
+        ))
+    } else {
+        None
+    }
+}
+
+fn is_strict_screaming_snake_bitflag(ident: &str) -> bool {
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_uppercase() {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    !ident
+        .split('_')
+        .any(|part| COMPOSITE_MASK_TOKENS.contains(&part))
 }
 
 fn eval_const_bitmask_depth(expr: &syn::Expr, depth: usize) -> Option<u128> {
@@ -193,5 +313,81 @@ mod tests {
             });
         }
         assert_eq!(eval_const_bitmask(&expr), None);
+    }
+
+    #[test]
+    fn recognizes_disjoint_typed_constant_bitflag_paths_and_rejects_masks_duplicates_dynamics() {
+        // Recognized typed constant-path bitflag chains (>= 2 segments, uniform prefix, distinct SCREAMING_SNAKE_CASE).
+        assert!(check_bitor(
+            "OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW"
+        ));
+        assert!(check_bitor(
+            "ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS"
+        ));
+        assert!(check_bitor("PipeFlags::CLOEXEC | PipeFlags::NONBLOCK"));
+        assert!(check_bitor("PollFlags::IN | PollFlags::OUT"));
+        assert!(check_bitor("libc::O_RDONLY | libc::O_CLOEXEC"));
+        assert!(check_bitor(
+            "rustix::fs::OFlags::WRONLY | (rustix::fs::OFlags::CREATE | rustix::fs::OFlags::TRUNC)"
+        ));
+        assert!(check_bitor("::libc::O_RDONLY | ::libc::O_NONBLOCK"));
+
+        // Rejected: duplicates in chain.
+        assert!(!check_bitor("OFlags::CLOEXEC | OFlags::CLOEXEC"));
+        assert!(!check_bitor(
+            "OFlags::RDONLY | OFlags::CLOEXEC | OFlags::RDONLY"
+        ));
+
+        // Rejected: composite / mask constant names (exact or `_`-delimited component).
+        for mask_case in [
+            "OFlags::ALL | OFlags::CLOEXEC",
+            "OFlags::EMPTY | OFlags::CLOEXEC",
+            "OFlags::NONE | OFlags::CLOEXEC",
+            "OFlags::DEFAULT | OFlags::CLOEXEC",
+            "OFlags::DEFAULT_FLAGS | OFlags::CLOEXEC",
+            "OFlags::MASK | OFlags::CLOEXEC",
+            "OFlags::READ_MASK | OFlags::CLOEXEC",
+            "libc::O_ACCMODE | libc::O_CLOEXEC",
+            "OFlags::RWMODE | OFlags::CLOEXEC",
+            "OFlags::FULL | OFlags::CLOEXEC",
+            "OFlags::FULL_ACCESS | OFlags::CLOEXEC",
+        ] {
+            assert!(
+                !check_bitor(mask_case),
+                "must reject mask case: {mask_case}"
+            );
+        }
+
+        // Rejected: unqualified 1-segment paths, dynamic/lowercase operands, mixed prefixes, calls, generics, leading-colon mismatch.
+        for rejected_case in [
+            "FOO | BAR",
+            "flags | OFlags::NONBLOCK",
+            "OFlags::NONBLOCK | flags",
+            "OFlags::CLOEXEC | PipeFlags::NONBLOCK",
+            "::libc::O_RDONLY | libc::O_CLOEXEC",
+            "OFlags::empty() | OFlags::CLOEXEC",
+            "OFlags::cloexec | OFlags::NONBLOCK",
+            "OFlags::_HIDDEN | OFlags::CLOEXEC",
+            "OFlags::<u32>::RDONLY | OFlags::<u32>::CLOEXEC",
+            "<T as Trait>::FLAG_A | <T as Trait>::FLAG_B",
+            "OFlags::RDONLY | 0x02",
+        ] {
+            assert!(
+                !check_bitor(rejected_case),
+                "must reject non-disjoint or non-typed-const case: {rejected_case}"
+            );
+        }
+
+        // Excessive parenthesis nesting depth fails closed conservatively.
+        let mut deep_lhs = parse_expr("OFlags::RDONLY");
+        for _ in 0..=(MAX_AST_RECURSION_DEPTH + 1) {
+            deep_lhs = syn::Expr::Paren(syn::ExprParen {
+                attrs: Vec::new(),
+                paren_token: Default::default(),
+                expr: Box::new(deep_lhs),
+            });
+        }
+        let rhs = parse_expr("OFlags::CLOEXEC");
+        assert!(!is_disjoint_constant_bitor(&deep_lhs, &rhs));
     }
 }

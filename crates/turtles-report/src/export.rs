@@ -925,6 +925,7 @@ mod tests {
             cached: false,
             status_reason: reason.map(str::to_owned),
             source_snippet: Some("a + b".to_owned()),
+            enclosing_item_path: Some(format!("fn_{seed}")),
         }
     }
 

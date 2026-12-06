@@ -557,6 +557,7 @@ mod tests {
                 cached: false,
                 status_reason: None,
                 source_snippet: Some("a + b".to_owned()),
+                enclosing_item_path: Some("add".to_owned()),
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -577,6 +578,7 @@ mod tests {
                 cached: false,
                 status_reason: None,
                 source_snippet: Some("a == b".to_owned()),
+                enclosing_item_path: Some("eq".to_owned()),
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -597,6 +599,7 @@ mod tests {
                 cached: false,
                 status_reason: Some("cap hit".to_owned()),
                 source_snippet: Some("a * b".to_owned()),
+                enclosing_item_path: Some("mul".to_owned()),
             },
         ];
 

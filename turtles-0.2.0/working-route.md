@@ -11,4 +11,4 @@
 ### Epoch 3 — Polish & ship
 
 [2026-12-06-runtime-speedups-operator-diagnostics-and-ar] Runtime speedups, operator diagnostics, and artifact hygiene — curb bitflag and multi-test overhead, fix JSON/stderr errors, add live progress/spans, and tighten report/log/cache hygiene
-Dogfooding round-2 polish, parallel batching, and 0.2.0 bump — fix const-path bitflags, parallelize slow batches, align schemas/progress/lock permissions, and bump 0.2.0
+[2026-12-06-dogfooding-round-2-polish-parallel-batching] Dogfooding round-2 polish, parallel batching, and 0.2.0 bump — fix const-path bitflags, parallelize slow batches, align schemas/progress/lock permissions, and bump 0.2.0

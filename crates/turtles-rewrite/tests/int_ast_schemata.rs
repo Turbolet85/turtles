@@ -1199,3 +1199,138 @@ fn main() {
         "(19, 3, 5, 9, 10, true)|5"
     );
 }
+
+#[test]
+fn typed_constant_path_bitflags_suppress_only_xor() {
+    let tc = TestToolchain::new();
+    let code = r#"#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OFlags(u32);
+impl OFlags {
+    const RDONLY: Self = Self(0x01);
+    const CLOEXEC: Self = Self(0x02);
+    const NOFOLLOW: Self = Self(0x04);
+    const NONBLOCK: Self = Self(0x08);
+    const ALL: Self = Self(0x0F);
+}
+impl std::ops::BitOr for OFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+impl std::ops::BitAnd for OFlags {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) }
+}
+impl std::ops::BitXor for OFlags {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) }
+}
+impl std::ops::BitOrAssign for OFlags {
+    fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; }
+}
+impl std::ops::BitAndAssign for OFlags {
+    fn bitand_assign(&mut self, rhs: Self) { self.0 &= rhs.0; }
+}
+impl std::ops::BitXorAssign for OFlags {
+    fn bitxor_assign(&mut self, rhs: Self) { self.0 ^= rhs.0; }
+}
+
+mod libc {
+    pub const O_RDONLY: u32 = 0x01;
+    pub const O_CLOEXEC: u32 = 0x02;
+    pub const O_ACCMODE: u32 = 0x03;
+}
+
+const FOO: u32 = 0x10;
+const BAR: u32 = 0x20;
+
+fn typed_flags_cases(mut base: OFlags) -> (u32, u32, u32, u32, u32, u32, u32) {
+    let disjoint_oflags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let disjoint_libc = libc::O_RDONLY | libc::O_CLOEXEC;
+    let dup = OFlags::CLOEXEC | OFlags::CLOEXEC;
+    let mask = OFlags::ALL | OFlags::CLOEXEC;
+    let accmode = libc::O_ACCMODE | libc::O_CLOEXEC;
+    let dyn_flags = base | OFlags::NONBLOCK;
+    let unqual = FOO | BAR;
+    base |= OFlags::NONBLOCK;
+    (disjoint_oflags.0, disjoint_libc, dup.0, mask.0, accmode, dyn_flags.0, unqual + base.0)
+}
+
+fn main() {
+    println!("{:?}", typed_flags_cases(OFlags::RDONLY));
+}
+"#;
+
+    let (source, out) = rewrite_code(code);
+    assert_eq!(turtles_rewrite::SKIP_RULE_VERSION, 3);
+
+    // Line 45 (`OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW`) has 2 `|` ops -> 2 skips.
+    // Line 46 (`libc::O_RDONLY | libc::O_CLOEXEC`) has 1 `|` op -> 1 skip.
+    // All other lines (dup, mask, accmode, dyn_flags, unqual, `|=`) must remain fully mutated!
+    assert_eq!(out.skips().disjoint_bitflag, 3);
+    assert_eq!(out.skip_breakdown().disjoint_bitflag, 3);
+
+    let line_of = |needle: &str| -> u32 {
+        source
+            .text()
+            .lines()
+            .position(|l| l.contains(needle))
+            .expect(needle) as u32
+            + 1
+    };
+
+    let reps_on_line = |line: u32, op: OperatorKind| -> Vec<&str> {
+        out.active_sites
+            .iter()
+            .filter(|s| s.location.line == line && s.operator == op)
+            .map(|s| s.replacement.label)
+            .collect()
+    };
+
+    assert_eq!(
+        reps_on_line(line_of("let disjoint_oflags"), OperatorKind::BitOr),
+        vec!["&", "&"]
+    );
+    assert_eq!(
+        reps_on_line(line_of("let disjoint_libc"), OperatorKind::BitOr),
+        vec!["&"]
+    );
+
+    for kept_needle in [
+        "let dup",
+        "let mask",
+        "let accmode",
+        "let dyn_flags",
+        "let unqual",
+    ] {
+        let reps: BTreeSet<&str> = reps_on_line(line_of(kept_needle), OperatorKind::BitOr)
+            .into_iter()
+            .collect();
+        assert_eq!(
+            reps,
+            BTreeSet::from(["&", "^"]),
+            "expected both & and ^ for {kept_needle}"
+        );
+    }
+
+    let assign_reps: BTreeSet<&str> = reps_on_line(
+        line_of("base |= OFlags::NONBLOCK"),
+        OperatorKind::BitOrAssign,
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(assign_reps, BTreeSet::from(["&=", "^="]));
+
+    // Compiled Rust 2024 schemata binary runs cleanly at baseline and with `| -> &` active.
+    assert_eq!(
+        out.rewritten_source.lines().count(),
+        source.text().lines().count()
+    );
+    let bin = tc.compile("typed_const_bitflags", &out.rewritten_source);
+    assert_eq!(
+        tc.run_ok(&bin, 0, "typed_flags_base").trim(),
+        "(7, 3, 2, 15, 3, 9, 57)"
+    );
+}

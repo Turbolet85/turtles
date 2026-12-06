@@ -57,21 +57,21 @@ fn dual_binaries_report_identical_version_and_strip_cargo_subcommand() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.1.0\n"))
+        .stdout(predicate::eq("turtles 0.2.0\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .args(["turtles", "--version"])
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.1.0\n"))
+        .stdout(predicate::eq("turtles 0.2.0\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.1.0\n"))
+        .stdout(predicate::eq("turtles 0.2.0\n"))
         .stderr(predicate::str::is_empty());
 }
 

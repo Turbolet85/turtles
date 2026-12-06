@@ -10,7 +10,7 @@ use turtles_model::{
 use crate::operators::{OperatorRegistry, operator_pairs_digest};
 
 /// Version of the AST exclusion ruleset contributing to the score-series identity.
-pub const SKIP_RULE_VERSION: u32 = 2;
+pub const SKIP_RULE_VERSION: u32 = 3;
 
 /// Fine-grained per-file or aggregated skip counts keyed by the 10 closed OTel metric labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

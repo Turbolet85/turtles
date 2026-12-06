@@ -394,6 +394,7 @@ mod tests {
             cached: false,
             status_reason: None,
             source_snippet: Some("a + b".to_owned()),
+            enclosing_item_path: Some("add".to_owned()),
         };
         let line = format!("{}\n", record.to_json_line().unwrap());
         let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
