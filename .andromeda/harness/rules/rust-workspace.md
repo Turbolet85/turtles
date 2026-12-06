@@ -21,8 +21,8 @@ paths:
 
 ## 3. Execution, Caching & Equivalent Ledger
 - Baseline fails closed (`exclude_flaky=false`, exit 4); `run_baseline_checked` (`<=256B` report/`<=2048B` stderr, strip `RUST_BACKTRACE`/`RUST_LIB_BACKTRACE`, no rediscovery); abort via `CancellationToken::child()`, keep non-`Cancelled` errs, skip if `N>|viable|`.
-- Record zero-reach as `no_coverage` (0 runs, exit 2); shard (`partition_viable_mutants`, `<=MAX_SHARDS`) & run via `SingleBuildExecutionBackend` fastest-first with same-binary batching (`execute/batch.rs`, `<=16`/`<=250ms`) & fail-fast by `MutantId`.
-- Cache via `VerdictCacheSession` (`lookup_with_reason`, `.lock`, no `timeout`/`declined`, confined `.gitignore`), `key-basis.json` (v1), & `warm-*.{json,lock}` (v2 `source_snippet`, quiet peek, 0-build); confine cache/scope (`-p`/`-f`); check `turtles-runtime:` 101.
+- Zero-reach -> `no_coverage` (exit 2); shard (`<=MAX_SHARDS`) & run via `SingleBuildExecutionBackend` (`with_effective_workers`) with 2-tier batching (`execute/batch.rs`: fast `<=250ms` `--test-threads=1`, slow `2..=8`) fastest-first & fail-fast by `MutantId`.
+- Cache via `VerdictCacheSession` (`0600` `.lock`, no `timeout`/`declined`, `.gitignore`), `key-basis.json` (v1), & `warm-*.{json,lock}` (v3 `source_snippet`/`enclosing_item_path`, quiet peek, 0-build); confine `-p`/`-f`; check `turtles-runtime:` 101.
 - Frame BLAKE3 (`build_packages`, canonical `with_scope_filters` exclusions/tests, stray-file-immune `SourceCategoryDigests`/`extra_target_paths`, `is_symlink_or_reparse`<=128); in-memory merges; confine `turtles-report` I/O, `FnValue`, `RunSummaryMetrics`.
 
 ## Session Additions

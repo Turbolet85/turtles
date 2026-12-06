@@ -1,16 +1,8 @@
 # Coverage — turtles-0.2.0
 
-verified 12/18 · deferred 0 · planned 0 · implemented 6 · unclaimed 0
+verified 18/18 · deferred 0 · planned 0 · implemented 0 · unclaimed 0
 
-## implemented (6)
-- v2-13 · Constant-path bitflag equivalence control · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-- v2-14 · Parallel multi-test batch scheduling for slow suites · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-- v2-15 · Workspace version 0.2.0 parity across CLI and telemetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-- v2-16 · Preview and outcome schema symmetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-- v2-17 · Owner-only 0600 permissions on cache key-basis lock · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-- v2-18 · Aligned stderr progress denominator with report totals · 2026-12-06-dogfooding-round-2-polish-parallel-batching
-
-## verified (12)
+## verified (18)
 - v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
 - v2-02 · Zero test-visible reach-collector FD leak · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
 - v2-03 · Safe negative file and regex exclusions · 2026-12-06-negative-exclusions-dry-run-preview-and-test
@@ -23,3 +15,9 @@ verified 12/18 · deferred 0 · planned 0 · implemented 6 · unclaimed 0
 - v2-10 · Exact operator token spans and bounded scrubbed source snippets · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
 - v2-11 · Computed report totals, mutation score, and schema parity · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
 - v2-12 · Restricted compact diagnostics logs and safe automatic cache gitignore · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-13 · Constant-path bitflag equivalence control · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-14 · Parallel multi-test batch scheduling for slow suites · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-15 · Workspace version 0.2.0 parity across CLI and telemetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-16 · Preview and outcome schema symmetry · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-17 · Owner-only 0600 permissions on cache key-basis lock · 2026-12-06-dogfooding-round-2-polish-parallel-batching
+- v2-18 · Aligned stderr progress denominator with report totals · 2026-12-06-dogfooding-round-2-polish-parallel-batching
