@@ -5,11 +5,14 @@
 //! `turtles.exec.heartbeat` telemetry.
 
 mod backend;
+mod batch;
 mod pool;
 mod prepare;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -29,6 +32,28 @@ pub use pool::{execute_mutants, execute_mutants_with_cache, execute_mutants_with
 
 /// Default periodic heartbeat interval for long-running mutant execution (15 seconds).
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u64 = 15;
+
+/// Default periodic progress reporting interval for interactive/CI stderr updates (5 seconds).
+pub const DEFAULT_PROGRESS_INTERVAL_SECS: u64 = 5;
+
+/// Snapshot of mutant execution progress emitted periodically and on completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    pub completed: u64,
+    pub total: u64,
+    pub caught: u64,
+    pub missed: u64,
+    pub no_coverage: u64,
+    pub timeout: u64,
+    pub cached: u64,
+    pub elapsed_ms: u64,
+    pub is_final: bool,
+}
+
+/// Sink receiving periodic and completion [`ProgressSnapshot`] updates from the worker pool.
+pub trait ProgressSink: Send + Sync {
+    fn on_progress(&self, snapshot: &ProgressSnapshot);
+}
 
 fn default_jobs() -> usize {
     thread::available_parallelism()
@@ -67,17 +92,35 @@ pub struct MutantDescriptor {
     pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
+    pub source_snippet: String,
 }
 
 /// Execution-local configuration for isolated mutant execution.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MutantRunConfig {
     pub jobs: usize,
     pub heartbeat_interval: Duration,
+    pub progress_interval: Duration,
+    pub progress_sink: Option<Arc<dyn ProgressSink>>,
     pub run_id: String,
     pub max_stdout_bytes: usize,
     pub max_stderr_bytes: usize,
     pub execution_mode: ExecutionMode,
+}
+
+impl fmt::Debug for MutantRunConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MutantRunConfig")
+            .field("jobs", &self.jobs)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("progress_interval", &self.progress_interval)
+            .field("has_progress_sink", &self.progress_sink.is_some())
+            .field("run_id", &self.run_id)
+            .field("max_stdout_bytes", &self.max_stdout_bytes)
+            .field("max_stderr_bytes", &self.max_stderr_bytes)
+            .field("execution_mode", &self.execution_mode)
+            .finish()
+    }
 }
 
 impl Default for MutantRunConfig {
@@ -85,6 +128,8 @@ impl Default for MutantRunConfig {
         Self {
             jobs: default_jobs(),
             heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS),
+            progress_interval: Duration::from_secs(DEFAULT_PROGRESS_INTERVAL_SECS),
+            progress_sink: None,
             run_id: String::new(),
             max_stdout_bytes: MAX_BUILD_STDOUT_BYTES,
             max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
@@ -103,6 +148,8 @@ impl MutantRunConfig {
         Self {
             jobs,
             heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS),
+            progress_interval: Duration::from_secs(DEFAULT_PROGRESS_INTERVAL_SECS),
+            progress_sink: None,
             run_id: run_id.into(),
             max_stdout_bytes: MAX_BUILD_STDOUT_BYTES,
             max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
@@ -337,6 +384,7 @@ pub(super) mod test_support {
             end_column: Some(6),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         }
     }
 
@@ -746,5 +794,123 @@ mod tests {
         assert_eq!(res.outcomes[1].verdict, Verdict::NoCoverage);
         assert_eq!(res.outcomes[1].duration_ms, 0);
         assert_eq!(res.outcomes[1].killing_test, None);
+    }
+
+    #[test]
+    fn progress_sink_emits_deterministic_periodic_updates_via_fake_clock() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use turtles_model::{OutcomeRecord, OutcomeSink, TurtlesError};
+
+        use super::{ProgressSink, ProgressSnapshot, execute_mutants_with_cache_and_sink};
+        use crate::Clock;
+
+        struct StepClock(Arc<AtomicU64>);
+        impl Clock for StepClock {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+
+        struct RecordingProgress(Mutex<Vec<ProgressSnapshot>>);
+
+        impl ProgressSink for RecordingProgress {
+            fn on_progress(&self, snapshot: &ProgressSnapshot) {
+                self.0.lock().unwrap().push(*snapshot);
+            }
+        }
+
+        // Advances the deterministic clock strictly on the coordinator thread right before
+        // `maybe_emit_periodic_progress` runs, eliminating any worker-thread scheduling race.
+        struct ClockAdvancingSink {
+            now: Arc<AtomicU64>,
+            seen: AtomicUsize,
+        }
+
+        impl OutcomeSink for ClockAdvancingSink {
+            fn record_outcome(&mut self, _record: &OutcomeRecord) -> Result<(), TurtlesError> {
+                let idx = self.seen.fetch_add(1, Ordering::AcqRel);
+                let next_ms = match idx {
+                    0 => 6_000,  // >= 5_000 -> emit periodic #1 (completed = 1)
+                    1 => 7_000,  // < 6_000 + 5_000 -> skip
+                    _ => 12_000, // >= 6_000 + 5_000 -> emit periodic #2 (completed = 3)
+                };
+                self.now.store(next_ms, Ordering::Release);
+                Ok(())
+            }
+
+            fn flush(&mut self) -> Result<(), TurtlesError> {
+                Ok(())
+            }
+        }
+
+        let t1 = key("demo::lib::demo::tests::t1");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3)],
+            BTreeMap::from([(t1.clone(), BTreeSet::from([mid(1), mid(2), mid(3)]))]),
+        );
+        let timings = BTreeMap::from([(t1.clone(), timing(&t1, 5, 5_000))]);
+        let targets = BTreeMap::from([(t1.clone(), discovered(&t1, "tests::t1"))]);
+
+        let now = Arc::new(AtomicU64::new(0));
+        let mut runner = MockMutantCommandRunner::new();
+        runner
+            .expect_run_command()
+            .times(3)
+            .returning(|_, _| Ok(cmd_out(Some(101), b"assertion failed")));
+
+        let progress_sink = Arc::new(RecordingProgress(Mutex::new(Vec::new())));
+        let mut outcome_sink = ClockAdvancingSink {
+            now: Arc::clone(&now),
+            seen: AtomicUsize::new(0),
+        };
+        let clock = StepClock(Arc::clone(&now));
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            progress_interval: Duration::from_secs(5),
+            progress_sink: Some(progress_sink.clone()),
+            run_id: "run-progress-clock".to_owned(),
+            ..MutantRunConfig::default()
+        };
+
+        let res = execute_mutants_with_cache_and_sink(
+            &[descriptor(1, 10), descriptor(2, 20), descriptor(3, 30)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner,
+            &clock,
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            None,
+            Some(&mut outcome_sink),
+        )
+        .unwrap();
+        assert_eq!(res.summary.caught, 3);
+
+        let snapshots = progress_sink.0.lock().unwrap().clone();
+        assert_eq!(
+            snapshots.len(),
+            3,
+            "expected 2 periodic updates + 1 final update, got {snapshots:?}"
+        );
+        assert!(!snapshots[0].is_final);
+        assert_eq!(snapshots[0].completed, 1);
+        assert_eq!(snapshots[0].total, 3);
+        assert_eq!(snapshots[0].caught, 1);
+        assert_eq!(snapshots[0].elapsed_ms, 6_000);
+
+        assert!(!snapshots[1].is_final);
+        assert_eq!(snapshots[1].completed, 3);
+        assert_eq!(snapshots[1].elapsed_ms, 12_000);
+
+        assert!(snapshots[2].is_final);
+        assert_eq!(snapshots[2].completed, 3);
+        assert_eq!(snapshots[2].total, 3);
+        assert_eq!(snapshots[2].caught, 3);
+        assert_eq!(snapshots[2].elapsed_ms, 12_000);
     }
 }

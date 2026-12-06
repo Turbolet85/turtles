@@ -27,6 +27,8 @@ pub const DEFAULT_TIMEOUT_MULTIPLIER: f64 = 5.0;
 pub const MAX_TIMEOUT_MULTIPLIER: f64 = 1_000.0;
 
 pub const DEFAULT_MAX_DIAGNOSTIC_BYTES: usize = 256;
+pub const MAX_BASELINE_STDERR_BYTES: usize = 2048;
+pub const MAX_SOURCE_SNIPPET_BYTES: usize = 160;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadBoundedError {

@@ -61,6 +61,7 @@ fn desc(id: u32, line: u32) -> MutantDescriptor {
         end_column: Some(5),
         operator: "bool".to_owned(),
         replacement: "false".to_owned(),
+        source_snippet: "true".to_owned(),
     }
 }
 

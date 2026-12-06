@@ -356,6 +356,7 @@ fn exercise_all_skips(x: i32, flag: bool, opt: Option<i32>) -> i32 {
         unsafe_add(*raw_ptr, 1)
     };
     let macro_val = make_zero!();
+    let disjoint_flags = (0x01i32 | 0x02i32) & 0x03i32;
 
     CONST_ITEM
         + STATIC_ITEM
@@ -367,6 +368,7 @@ fn exercise_all_skips(x: i32, flag: bool, opt: Option<i32>) -> i32 {
         + (min_i8 as i32)
         + unsafe_val
         + macro_val
+        + disjoint_flags
 }
 
 #[cfg(not(test))]
@@ -544,6 +546,8 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     // Non-switchable ops: 0..3 (Expr::Range) + let-chain `&&` + -128i8 (signed-min)
     //                   + &raw const x (Expr::RawAddr) = 4
     assert_eq!(bd.non_switchable, 4);
+    // Disjoint bitflag: `0x01i32 | 0x02i32` suppresses `| -> ^` = 1
+    assert_eq!(bd.disjoint_bitflag, 1);
 
     for cat in SkipMetricCategory::ALL {
         assert!(
@@ -565,12 +569,13 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     assert_eq!(skips.unsafe_block, 2);
     assert_eq!(skips.macro_invocation, 7);
     assert_eq!(skips.non_switchable_operator, 4);
+    assert_eq!(skips.disjoint_bitflag, 1);
     assert_eq!(bd.total(), skips.total());
-    assert_eq!(skips.total(), 28);
+    assert_eq!(skips.total(), 29);
 
     let bin = tc.compile("unified_exclusions", &out.rewritten_source);
     let baseline = tc.run_ok(&bin, 0, "unified_base");
-    assert_eq!(baseline.trim(), "-77|15");
+    assert_eq!(baseline.trim(), "-74|15");
 
     let non_test_sub = out
         .active_sites
@@ -580,7 +585,7 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     assert_eq!(
         tc.run_ok(&bin, non_test_sub.id.get(), "unified_non_test_sub")
             .trim(),
-        "-77|5"
+        "-74|5"
     );
 
     // Also verify `Pat::Const` syntax (parsed by `syn`) maps to `SkipMetricCategory::Pattern`.

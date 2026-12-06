@@ -10,4 +10,4 @@
 
 ### Epoch 3 — Polish & ship
 
-Runtime speedups, operator diagnostics, and artifact hygiene — curb bitflag and multi-test overhead, fix JSON/stderr errors, add live progress/spans, and tighten report/log/cache hygiene
+[2026-12-06-runtime-speedups-operator-diagnostics-and-ar] Runtime speedups, operator diagnostics, and artifact hygiene — curb bitflag and multi-test overhead, fix JSON/stderr errors, add live progress/spans, and tighten report/log/cache hygiene

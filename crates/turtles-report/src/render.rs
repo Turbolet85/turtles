@@ -157,7 +157,7 @@ pub fn render_human_report_with_summary(
     let _ = writeln!(
         out,
         "verdicts: total={} caught={} missed={} no_coverage={} timeout={} unviable={} equivalent={} declined={}",
-        v.total(),
+        report.total,
         v.caught,
         v.missed,
         v.no_coverage,
@@ -167,20 +167,20 @@ pub fn render_human_report_with_summary(
         v.declined
     );
 
-    let scored = v
-        .caught
-        .saturating_add(v.missed)
-        .saturating_add(v.no_coverage)
-        .saturating_add(v.timeout);
-    if scored > 0 {
-        let pct = (v.caught as f64 / scored as f64) * 100.0;
-        let _ = writeln!(out, "score: {pct:.1}% ({}/{scored})", v.caught);
+    let scored = v.scorable_total();
+    match report.mutation_score {
+        Some(pct) => {
+            let _ = writeln!(out, "score: {pct:.1}% ({}/{scored})", v.caught);
+        }
+        None => {
+            let _ = writeln!(out, "score: n/a (0/0)");
+        }
     }
 
     let s = &report.skips_by_category;
     let _ = writeln!(
         out,
-        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={})",
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={})",
         s.total(),
         s.const_context,
         s.array_length,
@@ -188,7 +188,8 @@ pub fn render_human_report_with_summary(
         s.match_guard,
         s.unsafe_block,
         s.macro_invocation,
-        s.non_switchable_operator
+        s.non_switchable_operator,
+        s.disjoint_bitflag
     );
 
     let e = &report.excluded_targets;
@@ -372,7 +373,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
     let s = &preview.skips_by_category;
     let _ = writeln!(
         out,
-        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={})",
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={})",
         s.total(),
         s.const_context,
         s.array_length,
@@ -380,7 +381,8 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
         s.match_guard,
         s.unsafe_block,
         s.macro_invocation,
-        s.non_switchable_operator
+        s.non_switchable_operator,
+        s.disjoint_bitflag
     );
 
     let e = &preview.excluded_targets;
@@ -514,7 +516,12 @@ mod tests {
                 equivalent: 1,
                 declined: 1,
             },
-            skips_by_category: SkipsByCategory::default(),
+            total: 8,
+            mutation_score: Some(40.0),
+            skips_by_category: SkipsByCategory {
+                disjoint_bitflag: 2,
+                ..SkipsByCategory::default()
+            },
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),
             score_series_break: Some(ScoreSeriesBreak {
@@ -549,6 +556,7 @@ mod tests {
                 reaching_tests: vec![],
                 cached: false,
                 status_reason: None,
+                source_snippet: Some("a + b".to_owned()),
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -568,6 +576,7 @@ mod tests {
                 reaching_tests: vec![],
                 cached: false,
                 status_reason: None,
+                source_snippet: Some("a == b".to_owned()),
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -587,6 +596,7 @@ mod tests {
                 reaching_tests: vec![],
                 cached: false,
                 status_reason: Some("cap hit".to_owned()),
+                source_snippet: Some("a * b".to_owned()),
             },
         ];
 
@@ -595,13 +605,14 @@ mod tests {
         assert!(!human.contains('\x07'));
         assert!(
             human.contains(
-                "turtles mutation report (schema v1, mode: single_build_schemata, exit: 2)"
+                "turtles mutation report (schema v2, mode: single_build_schemata, exit: 2)"
             )
         );
         assert!(human.contains("failed=1 excluded_flaky=1"));
         assert!(human.contains("files=[src/lib.rs]"));
         assert!(human.contains("shard=1/2"));
         assert!(human.contains("score: 40.0% (2/5)"));
+        assert!(human.contains("disjoint_bitflag=2"));
         assert!(human.contains("score_series_break:"));
         assert!(human.contains("declined_reason: budget exceeded"));
         assert!(human.contains("[missed] src/lib.rs:8 == -> != (col 4)"));
@@ -623,19 +634,21 @@ mod tests {
                 ..report.scope.clone()
             },
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             score_series_break: None,
             declined_reason: None,
             ..report.clone()
         };
         let min_human = render_human_report(&minimal, &[]);
         assert!(!min_human.contains("files=["));
-        assert!(!min_human.contains("score:"));
+        assert!(min_human.contains("score: n/a (0/0)"));
         assert!(!min_human.contains("findings:"));
 
         // JSON rendering + invalid schema rejection.
         let json = render_json_report(&minimal).unwrap();
         assert!(json.ends_with('\n'));
-        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"schema_version\": 2"));
 
         let mut invalid = minimal;
         invalid.schema_version = 99;

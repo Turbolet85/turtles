@@ -36,17 +36,18 @@ pub use ids::{
 };
 pub use limits::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MAX_PRUNE_ITERATIONS, DEFAULT_MIN_TIMEOUT_MS,
-    DEFAULT_TIMEOUT_MULTIPLIER, MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES,
-    MAX_CACHE_SHARD_BYTES, MAX_CARGO_MESSAGE_LINE_BYTES, MAX_CONFIG_BYTES,
+    DEFAULT_TIMEOUT_MULTIPLIER, MAX_BASELINE_STDERR_BYTES, MAX_BUILD_STDERR_BYTES,
+    MAX_BUILD_STDOUT_BYTES, MAX_CACHE_SHARD_BYTES, MAX_CARGO_MESSAGE_LINE_BYTES, MAX_CONFIG_BYTES,
     MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH, MAX_DIFF_BYTES, MAX_EQUIVALENTS_BYTES,
     MAX_NDJSON_LINE_BYTES, MAX_OUTCOMES_JSONL_BYTES, MAX_PRUNE_ITERATIONS, MAX_REACH_FILE_BYTES,
-    MAX_REPORT_JSON_BYTES, MAX_SOURCE_FILE_BYTES, MAX_TIMEOUT_MULTIPLIER,
+    MAX_REPORT_JSON_BYTES, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_SNIPPET_BYTES, MAX_TIMEOUT_MULTIPLIER,
     MAX_WORKSPACE_MUTANT_SITES, ReadBoundedError, read_bounded, read_bounded_utf8,
 };
 pub use path::{
-    WorkspaceRelPath, create_confined_dir_all, is_symlink_or_reparse, open_confined_append,
-    open_confined_dir, open_confined_lock_file, open_confined_readonly,
-    open_confined_truncate_writable, open_confined_truncate_writable_with_owner_exec,
+    WorkspaceRelPath, create_confined_dir_all, ensure_confined_cache_gitignore,
+    is_symlink_or_reparse, open_confined_append, open_confined_dir, open_confined_lock_file,
+    open_confined_readonly, open_confined_truncate_writable,
+    open_confined_truncate_writable_owner_only, open_confined_truncate_writable_with_owner_exec,
     validate_confined_dir_root, validate_no_symlink_components,
     validate_parent_no_symlink_components,
 };

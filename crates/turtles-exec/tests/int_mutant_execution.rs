@@ -211,6 +211,7 @@ mod tests {{
             end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(3),
@@ -222,6 +223,7 @@ mod tests {{
             end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(2),
@@ -233,6 +235,7 @@ mod tests {{
             end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "*".to_owned(),
+            source_snippet: "a + b".to_owned(),
         },
         MutantDescriptor {
             mutant_id: mid(1),
@@ -244,6 +247,7 @@ mod tests {{
             end_column: Some(10),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         },
     ];
 
@@ -523,6 +527,7 @@ mod tests {
         end_column: Some(5),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
     };
 
     // 1. Normal panic exit 101 -> Caught (exit 0).

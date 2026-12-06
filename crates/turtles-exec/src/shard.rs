@@ -23,6 +23,7 @@ pub struct ShardMutantEntry {
     pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
+    pub source_snippet: String,
 }
 
 impl ShardMutantEntry {
@@ -37,6 +38,7 @@ impl ShardMutantEntry {
             end_column: self.end_column,
             operator: self.operator,
             replacement: self.replacement,
+            source_snippet: self.source_snippet,
         }
     }
 }
@@ -158,6 +160,7 @@ mod tests {
             end_column: Some(4),
             operator: operator.to_owned(),
             replacement: replacement.to_owned(),
+            source_snippet: format!("x {operator} y"),
         }
     }
 

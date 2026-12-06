@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, ErrorKind as IoErrorKind, Read, Write};
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,9 +20,10 @@ use clap::error::ErrorKind as ClapErrorKind;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use opentelemetry::KeyValue;
+use tracing::level_filters::LevelFilter;
 use turtles_exec::{
-    CacheMetrics, CancellationToken, DiscoverOptions, ExecError, ExecMetrics, PruneMetrics,
-    ScratchMetrics, discover_workspace,
+    CacheMetrics, CancellationToken, DiscoverOptions, ExecError, ExecMetrics, ProgressSink,
+    ProgressSnapshot, PruneMetrics, ScratchMetrics, discover_workspace,
 };
 use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_OUTPUT_DIR,
@@ -523,7 +525,7 @@ pub fn run_from_env() -> ExitCode {
     let workspace_root = current_workspace_root();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    let mut stderr = io::stderr();
     run_from_args_with_mode(
         std::env::args_os(),
         &workspace_root,
@@ -544,7 +546,7 @@ pub fn run_cargo_subcommand_from_env() -> ExitCode {
     let workspace_root = current_workspace_root();
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    let mut stderr = io::stderr();
     run_from_args_with_mode(
         args,
         &workspace_root,
@@ -603,6 +605,26 @@ fn execute_command(
             telemetry_mode,
             enable_stderr_telemetry,
         ),
+    }
+}
+
+struct StderrProgressSink;
+
+impl ProgressSink for StderrProgressSink {
+    fn on_progress(&self, snapshot: &ProgressSnapshot) {
+        let elapsed_secs = snapshot.elapsed_ms / 1000;
+        let line = format!(
+            "turtles: progress {}/{} mutants (caught={} missed={} no_coverage={} timeout={} cached={} elapsed={}s)",
+            snapshot.completed,
+            snapshot.total,
+            snapshot.caught,
+            snapshot.missed,
+            snapshot.no_coverage,
+            snapshot.timeout,
+            snapshot.cached,
+            elapsed_secs,
+        );
+        let _ = writeln!(io::stderr(), "{line}");
     }
 }
 
@@ -1074,6 +1096,13 @@ fn execute_run(
             equivalents,
         };
 
+        let progress_sink: Option<Arc<dyn ProgressSink>> =
+            if enable_stderr_telemetry && verbosity.tracing_level_filter() >= LevelFilter::INFO {
+                Some(Arc::new(StderrProgressSink))
+            } else {
+                None
+            };
+
         let run_result = match cache_validated {
             Err(err) => Err(err.into()),
             Ok(()) => {
@@ -1091,20 +1120,37 @@ fn execute_run(
                     Some(&scratch_metrics),
                 ) {
                     Err(err) => Err(err),
-                    Ok(Some(artifacts)) => finalize_run_artifacts_and_emit(
-                        &artifacts,
-                        workspace_root,
-                        &resolved,
-                        &run_id,
-                        output_format,
-                        export_v2_path.as_ref(),
-                        export_diff_path.as_ref(),
-                        &report_metrics,
-                        &guard,
-                        run_started,
-                        true,
-                        stdout,
-                    ),
+                    Ok(Some(artifacts)) => {
+                        if let Some(ref sink) = progress_sink
+                            && artifacts.selected_viable > 0
+                        {
+                            sink.on_progress(&ProgressSnapshot {
+                                completed: artifacts.selected_viable as u64,
+                                total: artifacts.selected_viable as u64,
+                                caught: artifacts.report.verdicts.caught,
+                                missed: artifacts.report.verdicts.missed,
+                                no_coverage: artifacts.report.verdicts.no_coverage,
+                                timeout: artifacts.report.verdicts.timeout,
+                                cached: artifacts.cache_hits,
+                                elapsed_ms: artifacts.duration_ms,
+                                is_final: true,
+                            });
+                        }
+                        finalize_run_artifacts_and_emit(
+                            &artifacts,
+                            workspace_root,
+                            &resolved,
+                            &run_id,
+                            output_format,
+                            export_v2_path.as_ref(),
+                            export_diff_path.as_ref(),
+                            &report_metrics,
+                            &guard,
+                            run_started,
+                            true,
+                            stdout,
+                        )
+                    }
                     Ok(None) => match pipeline::prepare_and_prune_workspace_filtered(
                         workspace_root,
                         &resolved,
@@ -1218,7 +1264,7 @@ fn execute_run(
                                 pruned.prune.iterations,
                                 pruned.prune.build_duration_ms,
                             );
-                            match pipeline::execute_sharded_workspace_run_with_metrics(
+                            match pipeline::execute_sharded_workspace_run_with_progress(
                                 *pruned,
                                 workspace_root,
                                 &resolved,
@@ -1227,21 +1273,38 @@ fn execute_run(
                                 Some(&exec_metrics),
                                 Some(&cache_metrics),
                                 Some(&rewrite_metrics),
+                                progress_sink,
                             ) {
-                                Ok(artifacts) => finalize_run_artifacts_and_emit(
-                                    &artifacts,
-                                    workspace_root,
-                                    &resolved,
-                                    &run_id,
-                                    output_format,
-                                    export_v2_path.as_ref(),
-                                    export_diff_path.as_ref(),
-                                    &report_metrics,
-                                    &guard,
-                                    run_started,
-                                    false,
-                                    stdout,
-                                ),
+                                Ok(pipeline::ShardedRunOutcome::Completed(artifacts)) => {
+                                    finalize_run_artifacts_and_emit(
+                                        &artifacts,
+                                        workspace_root,
+                                        &resolved,
+                                        &run_id,
+                                        output_format,
+                                        export_v2_path.as_ref(),
+                                        export_diff_path.as_ref(),
+                                        &report_metrics,
+                                        &guard,
+                                        run_started,
+                                        false,
+                                        stdout,
+                                    )
+                                }
+                                Ok(pipeline::ShardedRunOutcome::BaselineFailed {
+                                    report,
+                                    error,
+                                }) => {
+                                    if matches!(output_format, Some(CliOutputFormat::Json)) {
+                                        let rendered = render_json_report(&report)?;
+                                        stdout.write_all(rendered.as_bytes()).map_err(|err| {
+                                            ReportError::Io {
+                                                detail: err.kind().to_string(),
+                                            }
+                                        })?;
+                                    }
+                                    Err(error.into())
+                                }
                                 Err(err) => Err(err),
                             }
                         }
@@ -1727,17 +1790,14 @@ mod tests {
             ExitCode::InternalOrUsageError
         );
 
-        let exec_baseline = anyhow::Error::new(ExecError::from(BaselineFailureError {
-            detail: "failed".to_owned(),
-        }));
+        let exec_baseline =
+            anyhow::Error::new(ExecError::from(BaselineFailureError::new("failed")));
         assert_eq!(
             map_error_to_exit_code(&exec_baseline),
             ExitCode::BaselineFailure
         );
 
-        let exec_flaky = anyhow::Error::new(ExecError::from(FlakyBaselineError {
-            detail: "flaky".to_owned(),
-        }));
+        let exec_flaky = anyhow::Error::new(ExecError::from(FlakyBaselineError::new("flaky")));
         assert_eq!(
             map_error_to_exit_code(&exec_flaky),
             ExitCode::BaselineFailure
@@ -2044,7 +2104,7 @@ mod tests {
         // `merge` with unsharded report (must abort without creating output), valid sharded pair,
         // --output-dir, --output sibling outcomes.jsonl, self-collision, flag conflict, and invalid JSON.
         let unsharded_report = RunReport {
-            schema_version: 1,
+            schema_version: 2,
             generated_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
@@ -2070,6 +2130,8 @@ mod tests {
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),
@@ -2150,7 +2212,7 @@ mod tests {
         let id2 = MutantId::try_from(2).unwrap();
         let digest = compute_viable_set_digest([(id1, &fp1), (id2, &fp2)]);
         let o1 = OutcomeRecord {
-            schema_version: 1,
+            schema_version: 2,
             mutant_id: Some(id1),
             fingerprint: fp1,
             cache_key: None,
@@ -2161,6 +2223,7 @@ mod tests {
             end_column: Some(5),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: Some("a + b".to_owned()),
             verdict: Verdict::Caught,
             duration_ms: 5,
             killing_test: None,
@@ -2169,7 +2232,7 @@ mod tests {
             status_reason: None,
         };
         let o2 = OutcomeRecord {
-            schema_version: 1,
+            schema_version: 2,
             mutant_id: Some(id2),
             fingerprint: fp2,
             cache_key: None,
@@ -2180,6 +2243,7 @@ mod tests {
             end_column: Some(5),
             operator: "-".to_owned(),
             replacement: "+".to_owned(),
+            source_snippet: Some("a - b".to_owned()),
             verdict: Verdict::Missed,
             duration_ms: 6,
             killing_test: None,
@@ -2199,6 +2263,8 @@ mod tests {
                 caught: 1,
                 ..VerdictSummary::default()
             },
+            total: 1,
+            mutation_score: Some(100.0),
             ..unsharded_report.clone()
         };
         let s2 = RunReport {
@@ -2213,6 +2279,8 @@ mod tests {
                 missed: 1,
                 ..VerdictSummary::default()
             },
+            total: 1,
+            mutation_score: Some(0.0),
             ..unsharded_report
         };
         turtles_report::write_run_artifacts_atomic(
@@ -2381,7 +2449,7 @@ mod tests {
         fs::create_dir_all(fallback_ws.path().join("target/turtles")).unwrap();
         fs::write(
             fallback_ws.path().join("target/turtles/report.json"),
-            r#"{"schema_version": 2}"#,
+            r#"{"schema_version": 1}"#,
         )
         .unwrap();
         let resolved_default = turtles_model::ResolvedRunConfig::resolve(
@@ -2418,6 +2486,7 @@ mod tests {
             end_column: Some(2),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: Some("a + b".to_owned()),
             verdict,
             duration_ms: 1,
             killing_test: None,
@@ -2452,6 +2521,8 @@ mod tests {
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),

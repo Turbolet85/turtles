@@ -37,7 +37,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry};
 use turtles_model::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, PathContainmentError, WorkspaceRelPath,
-    open_confined_truncate_writable, sanitize_diagnostic_with_paths,
+    open_confined_truncate_writable_owner_only, sanitize_diagnostic_with_paths,
 };
 
 pub const DIAGNOSTICS_FILENAME: &str = "diagnostics.jsonl";
@@ -879,11 +879,41 @@ fn diagnostics_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
+        .with_target("turtles_exec::heartbeat", LevelFilter::INFO)
         .with_target("turtles_exec", base)
         .with_target("turtles_rewrite", base)
         .with_target("turtles_report", base)
         .with_target("turtles_model", model_level)
         .with_target("tracing_panic", LevelFilter::ERROR)
+}
+
+fn otel_span_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
+    let base = verbosity.tracing_level_filter();
+    if base >= LevelFilter::DEBUG {
+        return diagnostics_targets(verbosity);
+    }
+
+    // Compact default OTLP trace profile: retain coarse critical-path lifecycle spans while
+    // gating high-cardinality per-test, per-mutant, per-cache, per-file-rewrite, and per-IPC
+    // spans behind `-v` / `-vv`.
+    Targets::new()
+        .with_default(LevelFilter::OFF)
+        .with_target("turtles_cli", base)
+        .with_target("turtles_exec::baseline", LevelFilter::OFF)
+        .with_target("turtles_exec::cache", LevelFilter::OFF)
+        .with_target("turtles_exec::warm_cache", LevelFilter::OFF)
+        .with_target("turtles_exec::execute::backend", LevelFilter::OFF)
+        .with_target("turtles_exec::execute::pool", LevelFilter::OFF)
+        .with_target("turtles_exec::ipc", LevelFilter::OFF)
+        .with_target("turtles_exec::process", LevelFilter::OFF)
+        .with_target("turtles_exec::heartbeat", LevelFilter::OFF)
+        .with_target("turtles_exec", base)
+        .with_target("turtles_rewrite::schemata", LevelFilter::OFF)
+        .with_target("turtles_rewrite", base)
+        .with_target("turtles_report::stream", LevelFilter::OFF)
+        .with_target("turtles_report", base)
+        .with_target("turtles_model", LevelFilter::OFF)
+        .with_target("tracing_panic", LevelFilter::OFF)
 }
 
 fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
@@ -896,15 +926,16 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         LevelFilter::ERROR | LevelFilter::OFF => LevelFilter::OFF,
     };
 
-    // tracing_panic, turtles_exec::prune, turtles_exec::baseline, turtles_exec::execute,
-    // and turtles_exec::process fatal/diagnostic events are rendered directly as a single
-    // sanitized stderr line by the CLI boundary while diagnostics.jsonl records full
-    // structured logs and heartbeats.
+    // tracing_panic, turtles_exec::heartbeat, turtles_exec::prune, turtles_exec::baseline,
+    // turtles_exec::execute, and turtles_exec::process fatal/diagnostic events are rendered
+    // directly by the CLI boundary while diagnostics.jsonl records full structured logs and
+    // heartbeats.
     Targets::new()
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
         .with_target("turtles_exec::baseline", LevelFilter::OFF)
         .with_target("turtles_exec::execute", LevelFilter::OFF)
+        .with_target("turtles_exec::heartbeat", LevelFilter::OFF)
         .with_target("turtles_exec::process", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec::scope", LevelFilter::OFF)
@@ -1096,7 +1127,7 @@ fn build_stage1_pipeline(
 ) -> Result<BuiltPipeline<impl Subscriber + Send + Sync + 'static>, PathContainmentError> {
     let diag_rel_str = format!("{}/{}", cfg.output_dir.as_str(), DIAGNOSTICS_FILENAME);
     let diag_rel = WorkspaceRelPath::try_from(diag_rel_str)?;
-    let file = open_confined_truncate_writable(&cfg.workspace_root, &diag_rel)?;
+    let file = open_confined_truncate_writable_owner_only(&cfg.workspace_root, &diag_rel)?;
     let diagnostics_path = diag_rel.to_confined_path(&cfg.workspace_root);
 
     let diagnostics_writer = SharedDiagnosticsWriter::new(file);
@@ -1120,7 +1151,7 @@ fn build_stage1_pipeline(
     let instruments = TelemetryInstruments::new(&meter_provider);
 
     let diag_targets = diagnostics_targets(&cfg.verbosity);
-    let otel_targets = diagnostics_targets(&cfg.verbosity);
+    let otel_targets = otel_span_targets(&cfg.verbosity);
     let err_targets = stderr_targets(&cfg.verbosity);
 
     let otel_layer = tracing_opentelemetry::layer()
@@ -1233,7 +1264,7 @@ mod tests {
         ALLOWED_TELEMETRY_KEYS, DeploymentEnvironment, OtlpJsonFileSpanExporter,
         SharedDiagnosticsWriter, SharedManualReader, TelemetryConfig, build_resource,
         diagnostics_targets, init_stage1_scoped, is_allowed_telemetry_key, os_type_label,
-        scrub_otel_value, stderr_targets,
+        otel_span_targets, scrub_otel_value, stderr_targets,
     };
 
     fn parse_jsonl(path: &Path) -> Vec<JsonValue> {
@@ -1461,6 +1492,17 @@ mod tests {
         let diag_path = scoped.diagnostics_path().to_path_buf();
 
         tracing::info!(command = "run", "suppressed info under -qqq");
+        tracing::info!(
+            target: "turtles_exec::heartbeat",
+            phase = "mutant_execution",
+            completed_mutants = 2_u64,
+            total_mutants = 4_u64,
+            active_workers = 1_u64,
+            cache_hits = 1_u64,
+            timeouts = 0_u64,
+            elapsed_ms = 500_u64,
+            "turtles.exec.heartbeat"
+        );
         tracing::event!(
             target: "tracing_panic",
             tracing::Level::ERROR,
@@ -1472,6 +1514,17 @@ mod tests {
 
         scoped.shutdown();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&diag_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "diagnostics.jsonl must be owner-only 0600");
+        }
+
         let records = parse_jsonl(&diag_path);
         assert!(
             !records
@@ -1479,6 +1532,15 @@ mod tests {
                 .any(|r| r.get("message").and_then(JsonValue::as_str)
                     == Some("suppressed info under -qqq"))
         );
+
+        let hb_rec = records
+            .iter()
+            .find(|r| {
+                r.get("message").and_then(JsonValue::as_str) == Some("turtles.exec.heartbeat")
+            })
+            .expect("turtles.exec.heartbeat must remain active under -qqq");
+        assert_eq!(hb_rec["module"], "turtles_exec::heartbeat");
+        assert_eq!(hb_rec["fields"]["completed_mutants"], 2);
 
         let panic_rec = records
             .iter()
@@ -1499,10 +1561,11 @@ mod tests {
         assert_eq!(DeploymentEnvironment::Ci.as_str(), "ci");
         assert_eq!(DeploymentEnvironment::Release.as_str(), "release");
 
-        // Exercise diagnostics_targets / stderr_targets across verbosity levels
+        // Exercise diagnostics_targets / otel_span_targets / stderr_targets across verbosity levels
         for (v, q) in [(2, 0), (1, 0), (0, 0), (0, 1), (0, 2), (0, 3)] {
             let verbosity = Verbosity::<InfoLevel>::new(v, q);
             let _ = diagnostics_targets(&verbosity);
+            let _ = otel_span_targets(&verbosity);
             let _ = stderr_targets(&verbosity);
         }
 

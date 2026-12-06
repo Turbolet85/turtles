@@ -883,6 +883,8 @@ mod tests {
                 equivalent: 1,
                 declined: 1,
             },
+            total: 7,
+            mutation_score: Some(25.0),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),
@@ -922,6 +924,7 @@ mod tests {
             },
             cached: false,
             status_reason: reason.map(str::to_owned),
+            source_snippet: Some("a + b".to_owned()),
         }
     }
 

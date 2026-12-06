@@ -181,10 +181,11 @@ fn v1_06_cold_to_warm_full_parity_across_dual_clis_exit_codes_formats_and_export
     .unwrap();
     let cold_diff = fs::read_to_string(ws0.path().join("target/exp-cold.diff.json")).unwrap();
 
-    // Warm run on `turtles` with `--format json` and both exports.
+    // Warm run on `turtles` with `-v`, `--format json`, and both exports.
     let warm_turtles = turtles_bin()
         .current_dir(ws0.path())
         .args([
+            "-v",
             "run",
             "--jobs",
             "2",
@@ -212,6 +213,8 @@ fn v1_06_cold_to_warm_full_parity_across_dual_clis_exit_codes_formats_and_export
     .unwrap();
     assert_eq!(warm_report.exit_code, cold_report.exit_code);
     assert_eq!(warm_report.verdicts, cold_report.verdicts);
+    assert_eq!(warm_report.total, cold_report.total);
+    assert_eq!(warm_report.mutation_score, cold_report.mutation_score);
     assert_eq!(warm_report.scope, cold_report.scope);
     assert_eq!(warm_report.skips_by_category, cold_report.skips_by_category);
     assert_eq!(warm_report.excluded_targets, cold_report.excluded_targets);
@@ -219,6 +222,11 @@ fn v1_06_cold_to_warm_full_parity_across_dual_clis_exit_codes_formats_and_export
     for (cold_rec, warm_rec) in cold_outcomes.iter().zip(warm_outcomes.iter()) {
         assert_eq!(warm_rec.mutant_id, cold_rec.mutant_id);
         assert_eq!(warm_rec.fingerprint, cold_rec.fingerprint);
+        assert_eq!(warm_rec.line, cold_rec.line);
+        assert_eq!(warm_rec.column, cold_rec.column);
+        assert_eq!(warm_rec.end_line, cold_rec.end_line);
+        assert_eq!(warm_rec.end_column, cold_rec.end_column);
+        assert_eq!(warm_rec.source_snippet, cold_rec.source_snippet);
         assert_eq!(warm_rec.verdict, cold_rec.verdict);
         assert_eq!(warm_rec.killing_test, cold_rec.killing_test);
         assert_eq!(warm_rec.reaching_tests, cold_rec.reaching_tests);
@@ -289,7 +297,7 @@ fn v1_06_cold_to_warm_full_parity_across_dual_clis_exit_codes_formats_and_export
 
     let warm2 = turtles_bin()
         .current_dir(ws2.path())
-        .args(["run", "--output-dir", "target/out-warm2"])
+        .args(["-v", "run", "--output-dir", "target/out-warm2"])
         .output()
         .unwrap();
     assert_eq!(warm2.status.code(), Some(2));
@@ -348,6 +356,7 @@ fn v1_06_scoped_sharded_diff_equivalents_invalidation_and_stray_file_immunity() 
     let warm_stray = turtles_bin()
         .current_dir(&ws)
         .args([
+            "-v",
             "run",
             "-p",
             "core_ops",
@@ -365,6 +374,7 @@ fn v1_06_scoped_sharded_diff_equivalents_invalidation_and_stray_file_immunity() 
     let warm_shard = turtles_bin()
         .current_dir(&ws)
         .args([
+            "-v",
             "run",
             "-p",
             "core_ops",
@@ -402,6 +412,7 @@ fn v1_06_scoped_sharded_diff_equivalents_invalidation_and_stray_file_immunity() 
     let diff_warm = turtles_bin()
         .current_dir(&ws)
         .args([
+            "-v",
             "run",
             "--in-diff",
             "change.diff",
@@ -450,6 +461,7 @@ fn v1_06_scoped_sharded_diff_equivalents_invalidation_and_stray_file_immunity() 
     let warm_after_eq = turtles_bin()
         .current_dir(&ws)
         .args([
+            "-v",
             "run",
             "-p",
             "core_ops",
@@ -674,7 +686,7 @@ fn v1_06_concurrent_multiprocess_warm_runs_contend_safely_on_persistent_locks() 
                     let out_dir = format!("target/out-conc-{idx}");
                     let out = turtles_bin()
                         .current_dir(ws_path)
-                        .args(["run", "--output-dir", &out_dir])
+                        .args(["-v", "run", "--output-dir", &out_dir])
                         .output()
                         .expect("concurrent warm turtles run");
                     (idx, out_dir, out)

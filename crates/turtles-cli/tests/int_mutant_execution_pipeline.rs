@@ -44,6 +44,7 @@ mod tests {
     let out = turtles_bin()
         .current_dir(target.path())
         .args([
+            "-v",
             "run",
             "--jobs",
             "2",

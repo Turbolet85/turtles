@@ -1,10 +1,11 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::error::PathContainmentError;
 use crate::sanitize::scrub_host_path;
@@ -433,6 +434,13 @@ pub fn open_confined_truncate_writable(
     open_confined_truncate_writable_inner(workspace_root, rel, None)
 }
 
+pub fn open_confined_truncate_writable_owner_only(
+    workspace_root: &Path,
+    rel: &WorkspaceRelPath,
+) -> Result<File, PathContainmentError> {
+    open_confined_truncate_writable_with_owner_exec(workspace_root, rel, false)
+}
+
 pub fn open_confined_truncate_writable_with_owner_exec(
     workspace_root: &Path,
     rel: &WorkspaceRelPath,
@@ -440,6 +448,44 @@ pub fn open_confined_truncate_writable_with_owner_exec(
 ) -> Result<File, PathContainmentError> {
     let mode = if owner_executable { 0o700 } else { 0o600 };
     open_confined_truncate_writable_inner(workspace_root, rel, Some(mode))
+}
+
+pub fn ensure_confined_cache_gitignore(
+    workspace_root: &Path,
+    cache_dir: &WorkspaceRelPath,
+) -> Result<bool, PathContainmentError> {
+    let cache_root = create_confined_dir_all(workspace_root, cache_dir)?;
+    let gitignore_rel = WorkspaceRelPath::try_from(format!("{}/.gitignore", cache_dir.as_str()))?;
+    let target = cache_root.join(".gitignore");
+
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            check_regular_file_meta(&gitignore_rel, &meta)?;
+            return Ok(false);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(map_io_err(gitignore_rel.as_str(), &err)),
+    }
+
+    let mut tmp = NamedTempFile::new_in(&cache_root)
+        .map_err(|err| map_io_err(gitignore_rel.as_str(), &err))?;
+    tmp.write_all(b"*\n")
+        .map_err(|err| map_io_err(gitignore_rel.as_str(), &err))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|err| map_io_err(gitignore_rel.as_str(), &err))?;
+    let temp_path = tmp.into_temp_path();
+
+    match temp_path.persist_noclobber(&target) {
+        Ok(()) => Ok(true),
+        Err(err) if err.error.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&target)
+                .map_err(|meta_err| map_io_err(gitignore_rel.as_str(), &meta_err))?;
+            check_regular_file_meta(&gitignore_rel, &meta)?;
+            Ok(false)
+        }
+        Err(err) => Err(map_io_err(gitignore_rel.as_str(), &err.error)),
+    }
 }
 
 fn open_confined_truncate_writable_inner(
@@ -747,10 +793,12 @@ mod tests {
     use std::str::FromStr;
 
     use super::{
-        WorkspaceRelPath, is_symlink_open_error, is_symlink_or_reparse, map_io_err, map_open_err,
-        open_confined_append, open_confined_dir, open_confined_lock_file, open_confined_readonly,
-        open_confined_truncate_writable, open_confined_truncate_writable_with_owner_exec,
-        open_nofollow_readonly, validate_confined_dir_root, validate_no_symlink_components,
+        WorkspaceRelPath, ensure_confined_cache_gitignore, is_symlink_open_error,
+        is_symlink_or_reparse, map_io_err, map_open_err, open_confined_append, open_confined_dir,
+        open_confined_lock_file, open_confined_readonly, open_confined_truncate_writable,
+        open_confined_truncate_writable_owner_only,
+        open_confined_truncate_writable_with_owner_exec, open_nofollow_readonly,
+        validate_confined_dir_root, validate_no_symlink_components,
         validate_parent_no_symlink_components,
     };
     use crate::error::PathContainmentError;
@@ -1155,5 +1203,89 @@ mod tests {
             open_confined_truncate_writable_with_owner_exec(root.path(), &dir_rel, true),
             Err(PathContainmentError::NotAFile { .. })
         ));
+    }
+
+    #[test]
+    fn open_confined_owner_only_and_cache_gitignore_enforce_confinement_and_noclobber() {
+        let root = tempfile::tempdir().unwrap();
+
+        let diag_rel = WorkspaceRelPath::try_from("out/diagnostics.jsonl").unwrap();
+        let mut diag_file =
+            open_confined_truncate_writable_owner_only(root.path(), &diag_rel).unwrap();
+        diag_file.write_all(b"{}\n").unwrap();
+        drop(diag_file);
+        assert_eq!(
+            fs::read_to_string(root.path().join("out/diagnostics.jsonl")).unwrap(),
+            "{}\n"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(root.path().join("out/diagnostics.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Reject workspace root `.` as cache_dir at the type boundary.
+        assert!(matches!(
+            WorkspaceRelPath::try_from("."),
+            Err(PathContainmentError::InvalidRelativePath { .. })
+        ));
+
+        // Create-if-absent writes `*\n` atomically and preserves subsequent user edits.
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        assert!(ensure_confined_cache_gitignore(root.path(), &cache_rel).unwrap());
+        let gi_path = root.path().join(".turtles/cache/.gitignore");
+        assert_eq!(fs::read_to_string(&gi_path).unwrap(), "*\n");
+        assert!(!root.path().join(".gitignore").exists());
+
+        // Second call returns false and leaves custom user content untouched.
+        fs::write(&gi_path, "# custom\n*.tmp\n").unwrap();
+        assert!(!ensure_confined_cache_gitignore(root.path(), &cache_rel).unwrap());
+        assert_eq!(fs::read_to_string(&gi_path).unwrap(), "# custom\n*.tmp\n");
+
+        // Directory trap at `.gitignore` fails closed with NotAFile.
+        let dir_trap_cache = WorkspaceRelPath::try_from(".turtles/dir-trap").unwrap();
+        fs::create_dir_all(root.path().join(".turtles/dir-trap/.gitignore")).unwrap();
+        assert!(matches!(
+            ensure_confined_cache_gitignore(root.path(), &dir_trap_cache),
+            Err(PathContainmentError::NotAFile { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = tempfile::tempdir().unwrap();
+            let outside_gi = outside.path().join("outside.gitignore");
+            fs::write(&outside_gi, "preserve\n").unwrap();
+
+            // Symlink leaf trap at `<cache_dir>/.gitignore` fails closed without modifying outside file.
+            let sym_leaf_cache = WorkspaceRelPath::try_from(".turtles/sym-leaf").unwrap();
+            fs::create_dir_all(root.path().join(".turtles/sym-leaf")).unwrap();
+            symlink(
+                &outside_gi,
+                root.path().join(".turtles/sym-leaf/.gitignore"),
+            )
+            .unwrap();
+            assert!(matches!(
+                ensure_confined_cache_gitignore(root.path(), &sym_leaf_cache),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+            assert_eq!(fs::read_to_string(&outside_gi).unwrap(), "preserve\n");
+
+            // Symlink parent cache directory trap fails closed.
+            symlink(outside.path(), root.path().join(".turtles/sym-dir")).unwrap();
+            let sym_dir_cache = WorkspaceRelPath::try_from(".turtles/sym-dir").unwrap();
+            assert!(matches!(
+                ensure_confined_cache_gitignore(root.path(), &sym_dir_cache),
+                Err(PathContainmentError::SymlinkDetected { .. })
+            ));
+            assert!(!outside.path().join(".gitignore").exists());
+        }
     }
 }

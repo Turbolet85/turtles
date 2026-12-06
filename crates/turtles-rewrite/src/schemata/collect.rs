@@ -1,7 +1,10 @@
 //! Iterative-worklist AST traversal driver, item/statement visiting, and mutant arm allocation.
 
 use proc_macro2::TokenStream;
-use turtles_model::{MAX_WORKSPACE_MUTANT_SITES, MutantId, SkipMetricCategory, WorkspaceRelPath};
+use turtles_model::{
+    MAX_SOURCE_SNIPPET_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId, SkipMetricCategory,
+    WorkspaceRelPath, sanitize_diagnostic_fragment, scrub_secret_patterns,
+};
 
 use super::attrs::{expr_has_test_attr, extract_path_attr, has_test_attr};
 use super::{
@@ -456,8 +459,10 @@ impl<'a> PlanCollector<'a> {
         &mut self,
         operator: OperatorKind,
         span: SourceSpan,
+        op_span: SourceSpan,
+        suppress_replacement_label: Option<&str>,
         kind: PlannedNodeKind,
-    ) -> Result<usize, RewriteError> {
+    ) -> Result<Option<usize>, RewriteError> {
         let Some(slice) = self.source_text.get(span.start..span.end) else {
             return Err(RewriteError::InvalidSpan {
                 detail: "expression span is out of bounds".to_owned(),
@@ -468,16 +473,23 @@ impl<'a> PlanCollector<'a> {
         })?;
         let normalized_ast_context = normalize_ast_context(stream);
         let enclosing_item_path = self.tracker.current_path();
-        let Some(location) = self.line_index.location_of_byte(span.start) else {
+        let Some(location) = self.line_index.location_of_byte(op_span.start) else {
             return Err(RewriteError::InvalidSpan {
-                detail: "expression start does not map to a valid line/column".to_owned(),
+                detail: "operator start does not map to a valid line/column".to_owned(),
             });
         };
-        let Some(end_location) = self.line_index.location_of_byte(span.end) else {
+        let Some(end_location) = self.line_index.location_of_byte(op_span.end) else {
             return Err(RewriteError::InvalidSpan {
-                detail: "expression end does not map to a valid line/column".to_owned(),
+                detail: "operator end does not map to a valid line/column".to_owned(),
             });
         };
+        let source_snippet = extract_source_snippet(
+            self.source_text,
+            self.line_index,
+            op_span,
+            location,
+            operator.source_token(),
+        );
 
         let arms = self.allocate_mutant_arms(
             operator,
@@ -486,7 +498,12 @@ impl<'a> PlanCollector<'a> {
             end_location,
             &enclosing_item_path,
             &normalized_ast_context,
+            &source_snippet,
+            suppress_replacement_label,
         )?;
+        if arms.is_empty() {
+            return Ok(None);
+        }
 
         let node_idx = self.nodes.len();
         self.nodes.push(PlannedNode {
@@ -502,9 +519,10 @@ impl<'a> PlanCollector<'a> {
             self.root_nodes.push(node_idx);
         }
 
-        Ok(node_idx)
+        Ok(Some(node_idx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allocate_mutant_arms(
         &mut self,
         operator: OperatorKind,
@@ -513,11 +531,18 @@ impl<'a> PlanCollector<'a> {
         end_location: SourceLocation,
         enclosing_item_path: &str,
         normalized_ast_context: &str,
+        source_snippet: &str,
+        suppress_replacement_label: Option<&str>,
     ) -> Result<Vec<PlannedArm>, RewriteError> {
         let replacements = self.config.registry.replacements(operator);
         let mut arms = Vec::with_capacity(replacements.len());
 
         for &replacement in replacements {
+            if suppress_replacement_label == Some(replacement.label) {
+                self.skip_breakdown
+                    .record(SkipMetricCategory::DisjointBitflag);
+                continue;
+            }
             let candidate_raw = if *self.next_id == 0 { 1 } else { *self.next_id };
             if candidate_raw > self.effective_limit {
                 return Err(RewriteError::SiteLimitExceeded {
@@ -560,11 +585,79 @@ impl<'a> PlanCollector<'a> {
                 end_location,
                 site_occurrence_index,
                 normalized_ast_context: normalized_ast_context.to_owned(),
+                source_snippet: source_snippet.to_owned(),
             });
             arms.push(PlannedArm { id, replacement });
         }
 
         Ok(arms)
+    }
+}
+
+fn floor_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn extract_source_snippet(
+    source_text: &str,
+    line_index: &LineIndex,
+    op_span: SourceSpan,
+    op_location: SourceLocation,
+    fallback_token: &str,
+) -> String {
+    let line_start = line_index.line_start_byte(op_location.line).unwrap_or(0);
+    let line_end = source_text[line_start..]
+        .find('\n')
+        .map(|rel| line_start + rel)
+        .unwrap_or(source_text.len());
+    let raw_line = source_text[line_start..line_end].trim_end_matches('\r');
+    let trimmed_start = raw_line.len() - raw_line.trim_start().len();
+    let trimmed = raw_line.trim();
+    let op_offset_in_trimmed = op_span
+        .start
+        .saturating_sub(line_start + trimmed_start)
+        .min(trimmed.len());
+
+    let scrubbed_full = sanitize_diagnostic_fragment(&scrub_secret_patterns(trimmed), usize::MAX);
+    if scrubbed_full.len() <= MAX_SOURCE_SNIPPET_BYTES {
+        return if scrubbed_full.is_empty() {
+            fallback_token.to_owned()
+        } else {
+            scrubbed_full
+        };
+    }
+
+    let prefix_end = floor_char_boundary_compat(trimmed, op_offset_in_trimmed);
+    let prefix_scrubbed =
+        sanitize_diagnostic_fragment(&scrub_secret_patterns(&trimmed[..prefix_end]), usize::MAX);
+    let op_center = prefix_scrubbed.len().min(scrubbed_full.len());
+
+    let half = MAX_SOURCE_SNIPPET_BYTES / 2;
+    let mut start = op_center.saturating_sub(half);
+    let mut end = (start + MAX_SOURCE_SNIPPET_BYTES).min(scrubbed_full.len());
+    if end.saturating_sub(start) < MAX_SOURCE_SNIPPET_BYTES {
+        start = end.saturating_sub(MAX_SOURCE_SNIPPET_BYTES);
+    }
+    start = ceil_char_boundary_compat(&scrubbed_full, start);
+    end = floor_char_boundary_compat(&scrubbed_full, end);
+
+    let window = scrubbed_full.get(start..end).map(str::trim).unwrap_or("");
+    if window.is_empty() {
+        fallback_token.to_owned()
+    } else {
+        window.to_owned()
     }
 }
 

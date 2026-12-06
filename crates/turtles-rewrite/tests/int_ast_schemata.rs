@@ -1064,3 +1064,138 @@ fn main() {
         "expected infinite-loop mutant to be killed on timeout, got {timeout_outcome:?}"
     );
 }
+
+#[test]
+fn disjoint_bitflag_and_operator_span_snippets() {
+    let tc = TestToolchain::new();
+    let code = r#"#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+fn bitflags_and_ops(mut x: u32, a: bool, b: bool, c: bool) -> (u32, u32, u32, u32, u32, bool) {
+    let disjoint = 0x01u32 | 0x02u32 | (1u32 << 4);
+    let overlapping = 0b11u32 | 0b01u32;
+    let dynamic = x | 0x04u32;
+    x |= 0x08u32;
+    let é_sum = (x as u32) + 1u32;
+    let multiline = a
+        || b
+        || c;
+    (disjoint, overlapping, dynamic, x, é_sum, multiline)
+}
+
+fn secret_and_long_line(a: i32, b: i32) -> i32 {
+    let _tok = "ghp_1234567890abcdef"; let _pad = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"; a + b
+}
+
+fn main() {
+    let res = bitflags_and_ops(0x01, false, true, false);
+    println!("{:?}|{}", res, secret_and_long_line(2, 3));
+}
+"#;
+    let (source, out) = rewrite_code(code);
+
+    // Disjoint constant bitflag chain `0x01 | 0x02 | (1 << 4)` has two `|` operators:
+    // both suppress `| -> ^` (disjoint_bitflag == 2) while keeping `| -> &`.
+    assert_eq!(out.skips().disjoint_bitflag, 2);
+    assert_eq!(out.skip_breakdown().disjoint_bitflag, 2);
+
+    let line5_sites: Vec<_> = out
+        .active_sites
+        .iter()
+        .filter(|s| s.location.line == 5 && s.operator == OperatorKind::BitOr)
+        .collect();
+    assert_eq!(
+        line5_sites.len(),
+        2,
+        "expected only `|` -> `&` arms on line 5: {line5_sites:?}"
+    );
+    assert!(line5_sites.iter().all(|s| s.replacement.label == "&"));
+    // The two `|` operators on line 5 must have distinct exact 1-based operator columns.
+    assert_ne!(
+        line5_sites[0].location.column,
+        line5_sites[1].location.column
+    );
+    for site in &line5_sites {
+        assert_eq!(site.end_location.line, site.location.line);
+        assert_eq!(site.end_location.column, site.location.column + 1);
+        assert!(site.span.end > site.span.start + 1);
+    }
+
+    // Overlapping `0b11 | 0b01`, dynamic `x | 0x04`, and `|=` keep ALL replacements (including `^` / `^=`).
+    let line6_reps: BTreeSet<&str> = out
+        .active_sites
+        .iter()
+        .filter(|s| s.location.line == 6 && s.operator == OperatorKind::BitOr)
+        .map(|s| s.replacement.label)
+        .collect();
+    assert_eq!(line6_reps, BTreeSet::from(["&", "^"]));
+
+    let line7_reps: BTreeSet<&str> = out
+        .active_sites
+        .iter()
+        .filter(|s| s.location.line == 7 && s.operator == OperatorKind::BitOr)
+        .map(|s| s.replacement.label)
+        .collect();
+    assert_eq!(line7_reps, BTreeSet::from(["&", "^"]));
+
+    let line8_reps: BTreeSet<&str> = out
+        .active_sites
+        .iter()
+        .filter(|s| s.location.line == 8 && s.operator == OperatorKind::BitOrAssign)
+        .map(|s| s.replacement.label)
+        .collect();
+    assert_eq!(line8_reps, BTreeSet::from(["&=", "^="]));
+
+    // Multi-byte UTF-8 prefix (`é`) yields exact 1-based Unicode scalar column for `+`.
+    let line9_add = out
+        .active_sites
+        .iter()
+        .find(|s| s.location.line == 9 && s.operator == OperatorKind::Add)
+        .expect("expected `+` site on line 9");
+    let line9_text = source.text().lines().nth(8).unwrap();
+    let expected_plus_col = line9_text
+        .chars()
+        .position(|ch| ch == '+')
+        .expect("+ on line 9") as u32
+        + 1;
+    assert_eq!(line9_add.location.column, expected_plus_col);
+    assert_eq!(line9_add.end_location.column, expected_plus_col + 1);
+
+    // Multiline `a || b || c`: each `||` token reports its exact line (11 and 12) and 2-char width.
+    let or_sites: Vec<_> = out
+        .active_sites
+        .iter()
+        .filter(|s| s.operator == OperatorKind::Or)
+        .collect();
+    assert_eq!(or_sites.len(), 2);
+    let or_lines: BTreeSet<u32> = or_sites.iter().map(|s| s.location.line).collect();
+    assert_eq!(or_lines, BTreeSet::from([11, 12]));
+    for site in &or_sites {
+        assert_eq!(site.location.column, 9);
+        assert_eq!(site.end_location.line, site.location.line);
+        assert_eq!(site.end_location.column, 11);
+    }
+
+    // Secret-bearing long line snippet is bounded <= MAX_SOURCE_SNIPPET_BYTES, scrubbed, and keeps `a + b`.
+    let long_site = out
+        .active_sites
+        .iter()
+        .find(|s| s.enclosing_item_path == "secret_and_long_line")
+        .expect("expected site in secret_and_long_line");
+    assert!(long_site.source_snippet.len() <= turtles_model::MAX_SOURCE_SNIPPET_BYTES);
+    assert!(!long_site.source_snippet.contains("ghp_1234567890abcdef"));
+    assert!(long_site.source_snippet.contains("a + b"));
+    assert!(!long_site.source_snippet.contains('\n'));
+    assert!(!long_site.source_snippet.contains('\r'));
+
+    // Line-number preservation & live compilation verification.
+    assert_eq!(
+        out.rewritten_source.lines().count(),
+        source.text().lines().count()
+    );
+    let bin = tc.compile("disjoint_bitflag_spans", &out.rewritten_source);
+    assert_eq!(
+        tc.run_ok(&bin, 0, "disjoint_base").trim(),
+        "(19, 3, 5, 9, 10, true)|5"
+    );
+}

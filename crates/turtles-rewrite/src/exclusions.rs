@@ -10,9 +10,9 @@ use turtles_model::{
 use crate::operators::{OperatorRegistry, operator_pairs_digest};
 
 /// Version of the AST exclusion ruleset contributing to the score-series identity.
-pub const SKIP_RULE_VERSION: u32 = 1;
+pub const SKIP_RULE_VERSION: u32 = 2;
 
-/// Fine-grained per-file or aggregated skip counts keyed by the 9 closed OTel metric labels.
+/// Fine-grained per-file or aggregated skip counts keyed by the 10 closed OTel metric labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SkipBreakdown {
     pub const_items: u64,
@@ -24,6 +24,7 @@ pub struct SkipBreakdown {
     pub unsafe_sites: u64,
     pub macro_sites: u64,
     pub non_switchable: u64,
+    pub disjoint_bitflag: u64,
 }
 
 impl SkipBreakdown {
@@ -42,6 +43,7 @@ impl SkipBreakdown {
             SkipMetricCategory::Unsafe => &mut self.unsafe_sites,
             SkipMetricCategory::Macro => &mut self.macro_sites,
             SkipMetricCategory::NonSwitchable => &mut self.non_switchable,
+            SkipMetricCategory::DisjointBitflag => &mut self.disjoint_bitflag,
         };
         *slot = slot.saturating_add(delta);
     }
@@ -56,6 +58,7 @@ impl SkipBreakdown {
         self.unsafe_sites = self.unsafe_sites.saturating_add(other.unsafe_sites);
         self.macro_sites = self.macro_sites.saturating_add(other.macro_sites);
         self.non_switchable = self.non_switchable.saturating_add(other.non_switchable);
+        self.disjoint_bitflag = self.disjoint_bitflag.saturating_add(other.disjoint_bitflag);
     }
 
     pub const fn get(&self, category: SkipMetricCategory) -> u64 {
@@ -69,6 +72,7 @@ impl SkipBreakdown {
             SkipMetricCategory::Unsafe => self.unsafe_sites,
             SkipMetricCategory::Macro => self.macro_sites,
             SkipMetricCategory::NonSwitchable => self.non_switchable,
+            SkipMetricCategory::DisjointBitflag => self.disjoint_bitflag,
         }
     }
 
@@ -82,13 +86,14 @@ impl SkipBreakdown {
             .saturating_add(self.unsafe_sites)
             .saturating_add(self.macro_sites)
             .saturating_add(self.non_switchable)
+            .saturating_add(self.disjoint_bitflag)
     }
 
     pub const fn is_empty(&self) -> bool {
         self.total() == 0
     }
 
-    pub const fn entries(&self) -> [(SkipMetricCategory, u64); 9] {
+    pub const fn entries(&self) -> [(SkipMetricCategory, u64); 10] {
         [
             (SkipMetricCategory::Const, self.const_items),
             (SkipMetricCategory::Static, self.static_items),
@@ -99,6 +104,7 @@ impl SkipBreakdown {
             (SkipMetricCategory::Unsafe, self.unsafe_sites),
             (SkipMetricCategory::Macro, self.macro_sites),
             (SkipMetricCategory::NonSwitchable, self.non_switchable),
+            (SkipMetricCategory::DisjointBitflag, self.disjoint_bitflag),
         ]
     }
 
@@ -114,6 +120,7 @@ impl SkipBreakdown {
             unsafe_block: self.unsafe_sites,
             macro_invocation: self.macro_sites,
             non_switchable_operator: self.non_switchable,
+            disjoint_bitflag: self.disjoint_bitflag,
         }
     }
 }
@@ -294,6 +301,7 @@ mod tests {
     #[case::unsafe_site(SkipMetricCategory::Unsafe, SkipCategory::UnsafeBlock)]
     #[case::macro_site(SkipMetricCategory::Macro, SkipCategory::MacroInvocation)]
     #[case::non_switchable(SkipMetricCategory::NonSwitchable, SkipCategory::NonSwitchableOperator)]
+    #[case::disjoint_bitflag(SkipMetricCategory::DisjointBitflag, SkipCategory::DisjointBitflag)]
     fn skip_breakdown_maps_every_metric_label_losslessly_to_skip_category(
         #[case] metric_cat: SkipMetricCategory,
         #[case] report_cat: SkipCategory,
@@ -328,6 +336,7 @@ mod tests {
         right.add_count(SkipMetricCategory::MatchGuard, 1);
         right.add_count(SkipMetricCategory::Macro, 6);
         right.add_count(SkipMetricCategory::NonSwitchable, 7);
+        right.add_count(SkipMetricCategory::DisjointBitflag, 3);
 
         let mut expected_skips = left.to_skips_by_category();
         expected_skips.merge(&right.to_skips_by_category());
@@ -336,7 +345,7 @@ mod tests {
         merged.merge(&right);
         assert_eq!(merged.to_skips_by_category(), expected_skips);
         assert_eq!(merged.total(), expected_skips.total());
-        assert_eq!(merged.total(), 31);
+        assert_eq!(merged.total(), 34);
         assert_eq!(
             merged
                 .entries()

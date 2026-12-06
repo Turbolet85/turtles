@@ -154,14 +154,14 @@ impl MergeOutputPaths {
 }
 
 /// Loaded in-memory shard report and its corresponding outcome records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShardInputData {
     pub report: RunReport,
     pub outcomes: Vec<OutcomeRecord>,
 }
 
 /// Validated, deduplicated in-memory merge result ready for dual-staged atomic persistence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MergedInMemory {
     pub report: RunReport,
     pub outcomes: Vec<OutcomeRecord>,
@@ -170,7 +170,7 @@ pub struct MergedInMemory {
 }
 
 /// Result returned after persisting a validated merge to disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MergeOutcome {
     pub report: RunReport,
     pub outcomes: Vec<OutcomeRecord>,
@@ -760,7 +760,8 @@ fn deduplicate_and_verify_outcomes(
                     && existing.replacement == outcome.replacement
                     && existing.killing_test == outcome.killing_test
                     && existing.reaching_tests == outcome.reaching_tests
-                    && existing.status_reason == outcome.status_reason;
+                    && existing.status_reason == outcome.status_reason
+                    && existing.source_snippet == outcome.source_snippet;
 
                 if compatible_workspace_wide {
                     // Retain the earlier (lower shard index) record deterministically.
@@ -961,6 +962,8 @@ fn recompute_merged_report(
             diff_scoped: first.scope.diff_scoped,
         },
         verdicts,
+        total: verdicts.total(),
+        mutation_score: verdicts.mutation_score(),
         skips_by_category: first.skips_by_category,
         excluded_targets: first.excluded_targets,
         user_exclusions: first.user_exclusions,
@@ -1177,6 +1180,7 @@ mod tests {
             reaching_tests: Vec::new(),
             cached: false,
             status_reason: (verdict == Verdict::Equivalent).then(|| "equiv".to_owned()),
+            source_snippet: Some("a + b".to_owned()),
         }
     }
 
@@ -1220,6 +1224,8 @@ mod tests {
                 diff_scoped: false,
             },
             verdicts,
+            total: verdicts.total(),
+            mutation_score: verdicts.mutation_score(),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),

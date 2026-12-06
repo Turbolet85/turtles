@@ -401,15 +401,11 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
             ExitCode::Declined,
         ),
         (
-            anyhow::Error::new(TurtlesError::from(BaselineFailureError {
-                detail: "baseline".to_owned(),
-            })),
+            anyhow::Error::new(TurtlesError::from(BaselineFailureError::new("baseline"))),
             ExitCode::BaselineFailure,
         ),
         (
-            anyhow::Error::new(TurtlesError::from(FlakyBaselineError {
-                detail: "flaky".to_owned(),
-            })),
+            anyhow::Error::new(TurtlesError::from(FlakyBaselineError::new("flaky"))),
             ExitCode::BaselineFailure,
         ),
         (
@@ -440,9 +436,7 @@ fn full_exit_code_precedence_matrix_and_l1_l2_error_mappings() {
             ExitCode::InternalOrUsageError,
         ),
         (
-            anyhow::Error::new(ExecError::from(BaselineFailureError {
-                detail: "exec baseline".to_owned(),
-            })),
+            anyhow::Error::new(ExecError::from(BaselineFailureError::new("exec baseline"))),
             ExitCode::BaselineFailure,
         ),
         (
@@ -563,7 +557,7 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
 
     // 3. `merge` with valid report input + explicit output and invalid report input
     let report = RunReport {
-        schema_version: 1,
+        schema_version: 2,
         generated_at: Rfc3339Utc::try_from("2026-12-02T12:00:00Z").unwrap(),
         execution_mode: ExecutionMode::SingleBuildSchemata,
         exit_code: ExitCode::Success,
@@ -589,6 +583,8 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),
+        total: 0,
+        mutation_score: None,
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         user_exclusions: turtles_model::UserExclusionSummary::default(),

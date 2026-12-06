@@ -7,8 +7,8 @@ use std::path::Path;
 use serde_json::Value as JsonValue;
 use turtles_model::{
     MAX_JSON_NESTING_DEPTH, MAX_REPORT_JSON_BYTES, PathContainmentError, SchemaError,
-    ScoreSeriesBreak, ScoreSeriesSnapshot, WorkspaceRelPath, exceeds_json_depth_limit,
-    open_confined_readonly, read_bounded, validate_confined_dir_root,
+    ScoreSeriesBreak, ScoreSeriesSnapshot, WorkspaceRelPath, ensure_confined_cache_gitignore,
+    exceeds_json_depth_limit, open_confined_readonly, read_bounded, validate_confined_dir_root,
 };
 
 use crate::{ReportError, map_json_parse_err, write_bytes_atomic_confined};
@@ -70,6 +70,7 @@ pub fn write_score_series_snapshot_atomic(
     let rel_path = score_series_rel_path(cache_dir)?;
     let mut json = snapshot.to_json_pretty()?;
     json.push('\n');
+    let _ = ensure_confined_cache_gitignore(workspace_root, cache_dir)?;
     write_bytes_atomic_confined(workspace_root, &rel_path, json.as_bytes())
 }
 
@@ -179,6 +180,10 @@ mod tests {
 
         let snap = sample_snapshot();
         write_score_series_snapshot_atomic(ws.path(), &cache_dir, &snap).unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.path().join(".turtles/cache/.gitignore")).unwrap(),
+            "*\n"
+        );
         let loaded = read_optional_score_series_snapshot(ws.path(), &cache_dir)
             .unwrap()
             .expect("snapshot must exist");

@@ -207,7 +207,11 @@ fn plan_workspace_files(
 }
 
 fn site_line_range(source: &SourceFile, site: &MutantSite) -> (u32, u32) {
-    let start_line = site.location.line;
+    let start_line = source
+        .line_index()
+        .location_of_byte(site.span.start)
+        .map(|loc| loc.line)
+        .unwrap_or(site.location.line);
     let text = source.text();
     let end_offset = site.span.end.min(text.len());
     let last_char_offset = if end_offset > site.span.start {
@@ -709,15 +713,7 @@ fn map_rewrite_error(err: RewriteError) -> TurtlesError {
 }
 
 fn merge_skips(dst: &mut SkipsByCategory, src: &SkipsByCategory) {
-    dst.const_context = dst.const_context.saturating_add(src.const_context);
-    dst.array_length = dst.array_length.saturating_add(src.array_length);
-    dst.pattern = dst.pattern.saturating_add(src.pattern);
-    dst.match_guard = dst.match_guard.saturating_add(src.match_guard);
-    dst.unsafe_block = dst.unsafe_block.saturating_add(src.unsafe_block);
-    dst.macro_invocation = dst.macro_invocation.saturating_add(src.macro_invocation);
-    dst.non_switchable_operator = dst
-        .non_switchable_operator
-        .saturating_add(src.non_switchable_operator);
+    dst.merge(src);
 }
 
 fn resolve_out_of_line_mod(

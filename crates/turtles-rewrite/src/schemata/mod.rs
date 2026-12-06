@@ -146,6 +146,10 @@ pub fn detect_and_record_score_series_breaks(
 }
 
 /// Metadata describing one generated mutant arm inside a Rust source file.
+///
+/// `span` is the full expression splice byte span used for line-preserving schemata
+/// replacement and `--in-diff` overlap checks, while `location` and `end_location`
+/// pinpoint the exact 1-based Unicode scalar coordinates of the mutated operator token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutantSite {
     pub id: MutantId,
@@ -160,6 +164,7 @@ pub struct MutantSite {
     pub end_location: SourceLocation,
     pub site_occurrence_index: u32,
     pub normalized_ast_context: String,
+    pub source_snippet: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -359,7 +364,7 @@ pub fn rewrite_file(
 
 fn format_skips_by_category(skips: &SkipsByCategory) -> String {
     format!(
-        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={}",
+        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={},disjoint_bitflag={}",
         skips.const_context,
         skips.array_length,
         skips.pattern,
@@ -367,6 +372,7 @@ fn format_skips_by_category(skips: &SkipsByCategory) -> String {
         skips.unsafe_block,
         skips.macro_invocation,
         skips.non_switchable_operator,
+        skips.disjoint_bitflag,
     )
 }
 

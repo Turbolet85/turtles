@@ -3,21 +3,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use turtles_exec::{
     BaselineCheckOutcome, BaselineRunConfig, CACHE_FORMAT_VERSION, CacheMetrics,
     CacheShardDescriptor, CancellationToken, DiscoverOptions, DiscoveredBaselineTest, ExecError,
     ExecMetrics, InjectedRuntime, MutantRunConfig, ProcessBaselineCommandRunner,
-    ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig, PruneMetrics, ResolvedWorkspaceScope,
-    ScratchMetrics, ScratchOptions, ScratchReuseOptions, ScratchWorkspace, ShardMutantEntry,
-    ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession, VerdictCacheStore,
-    WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome, WarmProbeRequest, WarmRunSnapshot,
-    WarmScopeDescriptor, WarmViableMutant, discover_workspace, execute_mutants_with_cache_and_sink,
-    hash_effective_rustflags, hash_equivalents_ledger, partition_viable_mutants,
-    persist_warm_snapshot, prepare_reusable_scratch, prepare_scratch, prune_and_build_workspace,
-    query_rustc_version_verbose, resolve_warm_cache_prebuild, resolve_workspace_scope,
-    run_baseline_checked, run_baseline_with_targets, shard_for_workspace_file,
+    ProcessCargoBuildRunner, ProgressSink, PruneBuildOutcome, PruneConfig, PruneMetrics,
+    ResolvedWorkspaceScope, ScratchMetrics, ScratchOptions, ScratchReuseOptions, ScratchWorkspace,
+    ShardMutantEntry, ShardPartition, SystemClock, TargetWorkspace, VerdictCacheSession,
+    VerdictCacheStore, WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome, WarmProbeRequest,
+    WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, discover_workspace,
+    execute_mutants_with_cache_and_sink, hash_effective_rustflags, hash_equivalents_ledger,
+    partition_viable_mutants, persist_warm_snapshot, prepare_reusable_scratch, prepare_scratch,
+    prune_and_build_workspace, query_rustc_version_verbose, resolve_warm_cache_prebuild,
+    resolve_workspace_scope, run_baseline_checked, run_baseline_with_targets,
+    shard_for_workspace_file,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, DryRunPreview,
@@ -428,6 +430,18 @@ pub struct ShardedRunArtifacts {
     pub selected_viable: usize,
 }
 
+/// Result of executing a sharded or unsharded workspace run, preserving the persisted
+/// baseline-failure [`RunReport`] so callers can render `--format json` on exit `4`.
+#[derive(Debug)]
+pub enum ShardedRunOutcome {
+    Completed(ShardedRunArtifacts),
+    BaselineFailed { report: RunReport, error: ExecError },
+}
+
+fn optional_source_snippet(snippet: &str) -> Option<String> {
+    (!snippet.is_empty()).then(|| snippet.to_owned())
+}
+
 /// Resolves workspace-wide `Verdict::Unviable` outcome records from single-build pruning so every
 /// shard emits identical workspace-wide unviable metadata before shard slicing.
 pub fn resolve_workspace_unviable_outcomes(
@@ -463,6 +477,7 @@ pub fn resolve_workspace_unviable_outcomes(
             end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
+            source_snippet: optional_source_snippet(&site.source_snippet),
             verdict: Verdict::Unviable,
             duration_ms: 0,
             killing_test: None,
@@ -493,6 +508,7 @@ pub fn resolve_workspace_equivalent_outcomes(build: &PrunedWorkspaceBuild) -> Ve
             end_column: Some(matched.site.end_location.column),
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
+            source_snippet: optional_source_snippet(&matched.site.source_snippet),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
@@ -588,6 +604,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             end_column: Some(matched.site.end_location.column),
             operator: matched.site.operator.source_token().to_owned(),
             replacement: matched.site.replacement.label.to_owned(),
+            source_snippet: optional_source_snippet(&matched.site.source_snippet),
             verdict: Verdict::Equivalent,
             duration_ms: 0,
             killing_test: None,
@@ -612,6 +629,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
+            source_snippet: optional_source_snippet(&site.source_snippet),
             verdict: Verdict::Declined,
             duration_ms: 0,
             killing_test: None,
@@ -642,6 +660,8 @@ pub fn emit_declined_workspace_run_with_series_break(
 
     let empty_digest = compute_viable_set_digest(std::iter::empty());
     let exit_code = ExitCode::Success.combine(ExitCode::Declined);
+    let total = verdicts.total();
+    let mutation_score = verdicts.mutation_score();
 
     let report = RunReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -670,6 +690,8 @@ pub fn emit_declined_workspace_run_with_series_break(
             diff_scoped: declined.diff_scoped,
         },
         verdicts,
+        total,
+        mutation_score,
         skips_by_category: declined.skips_by_category,
         excluded_targets,
         user_exclusions: declined.user_exclusions,
@@ -729,6 +751,7 @@ pub fn partition_build_viable_mutants(
             end_column: Some(site.end_location.column),
             operator: site.operator.source_token().to_owned(),
             replacement: site.replacement.label.to_owned(),
+            source_snippet: site.source_snippet.clone(),
         });
     }
     Ok(partition_viable_mutants(candidates, shard))
@@ -808,6 +831,9 @@ fn build_run_report_from_parts(
         exit_code = exit_code.combine(ExitCode::Timeout);
     }
 
+    let total = verdicts.total();
+    let mutation_score = verdicts.mutation_score();
+
     RunReport {
         schema_version: REPORT_SCHEMA_VERSION,
         generated_at: Rfc3339Utc::now_utc(),
@@ -828,6 +854,8 @@ fn build_run_report_from_parts(
             diff_scoped,
         },
         verdicts,
+        total,
+        mutation_score,
         skips_by_category,
         excluded_targets,
         user_exclusions,
@@ -1054,7 +1082,7 @@ pub fn try_resolve_warm_run_prebuild(
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         tracing::info!(
-            target: "turtles_exec::execute",
+            target: "turtles_exec::heartbeat",
             phase = "mutant_execution",
             run_id = %run_id,
             completed_mutants = selected_viable as u64,
@@ -1139,6 +1167,36 @@ pub fn execute_sharded_workspace_run_with_metrics(
     cache_metrics: Option<&CacheMetrics>,
     rewrite_metrics: Option<&RewriteMetrics>,
 ) -> anyhow::Result<ShardedRunArtifacts> {
+    match execute_sharded_workspace_run_with_progress(
+        pruned,
+        workspace_root,
+        resolved,
+        run_id,
+        cancel,
+        exec_metrics,
+        cache_metrics,
+        rewrite_metrics,
+        None,
+    )? {
+        ShardedRunOutcome::Completed(artifacts) => Ok(artifacts),
+        ShardedRunOutcome::BaselineFailed { error, .. } => Err(error.into()),
+    }
+}
+
+/// Executes a sharded or unsharded workspace run with an optional [`ProgressSink`] and returns
+/// [`ShardedRunOutcome`] so CLI callers can emit `--format json` on baseline failure (exit `4`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_sharded_workspace_run_with_progress(
+    pruned: PrunedWorkspaceBuild,
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    run_id: impl Into<String>,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
+    rewrite_metrics: Option<&RewriteMetrics>,
+    progress_sink: Option<Arc<dyn ProgressSink>>,
+) -> anyhow::Result<ShardedRunOutcome> {
     check_cancelled(cancel)?;
     let (score_series_break, current_series_snapshot) =
         resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
@@ -1174,12 +1232,17 @@ pub fn execute_sharded_workspace_run_with_metrics(
             score_series_break,
         );
         persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
-        write_score_series_snapshot_atomic(
-            workspace_root,
-            &resolved.cache_dir,
-            &current_series_snapshot,
-        )?;
-        return Ok(ShardedRunArtifacts {
+        // Never materialize `<cache_dir>` or `<cache_dir>/.gitignore` on zero-mutant / empty-diff runs.
+        if VerdictCacheStore::open_existing_readonly(workspace_root, &resolved.cache_dir, None)?
+            .is_some()
+        {
+            write_score_series_snapshot_atomic(
+                workspace_root,
+                &resolved.cache_dir,
+                &current_series_snapshot,
+            )?;
+        }
+        return Ok(ShardedRunOutcome::Completed(ShardedRunArtifacts {
             report,
             outcomes,
             cache_hits: 0,
@@ -1189,7 +1252,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
             duration_ms: 0,
             total_viable: partition.total_viable,
             selected_viable: 0,
-        });
+        }));
     }
 
     let baseline_cfg = BaselineRunConfig::from_run_config(resolved);
@@ -1211,12 +1274,12 @@ pub fn execute_sharded_workspace_run_with_metrics(
                 resolved,
                 &partition,
                 summary,
-                &outcomes,
+                &[],
                 true,
                 score_series_break,
             );
-            let _ = persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes);
-            return Err(error.into());
+            let _ = persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &[]);
+            return Ok(ShardedRunOutcome::BaselineFailed { report, error });
         }
     };
 
@@ -1296,7 +1359,8 @@ pub fn execute_sharded_workspace_run_with_metrics(
         stream_writer.write_record(record)?;
     }
 
-    let run_config = MutantRunConfig::from_run_config(resolved, run_id);
+    let mut run_config = MutantRunConfig::from_run_config(resolved, run_id);
+    run_config.progress_sink = progress_sink;
     let execution = execute_mutants_with_cache_and_sink(
         &descriptors,
         &baseline_result.outcome.reach_graph,
@@ -1408,7 +1472,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
         &current_series_snapshot,
     )?;
 
-    Ok(ShardedRunArtifacts {
+    Ok(ShardedRunOutcome::Completed(ShardedRunArtifacts {
         report,
         outcomes,
         cache_hits: execution.cache_hits,
@@ -1418,7 +1482,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
         duration_ms: execution.duration_ms,
         total_viable: partition.total_viable,
         selected_viable,
-    })
+    }))
 }
 
 /// Runs a strictly read-only, zero-write workspace scope and exclusion preview without

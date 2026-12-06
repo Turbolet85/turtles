@@ -22,6 +22,7 @@ regex = { workspace = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 
@@ -29,7 +30,6 @@ toml = { workspace = true }
 jsonschema = { workspace = true }
 proptest = { workspace = true }
 rstest = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

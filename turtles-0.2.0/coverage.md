@@ -1,15 +1,15 @@
 # Coverage — turtles-0.2.0
 
-verified 5/12 · deferred 0 · planned 7 · implemented 0 · unclaimed 7
+verified 5/12 · deferred 0 · planned 0 · implemented 7 · unclaimed 0
 
-## planned, unclaimed (7)
-- v2-06 · Disjoint bitflag equivalence control
-- v2-07 · Multi-test same-binary batching speedups
-- v2-08 · Contract-clean JSON stdout on non-zero exits and bounded root-cause baseline stderr
-- v2-09 · Pipe-safe live periodic stderr progress updates
-- v2-10 · Exact operator token spans and bounded scrubbed source snippets
-- v2-11 · Computed report totals, mutation score, and schema parity
-- v2-12 · Restricted compact diagnostics logs and safe automatic cache gitignore
+## implemented (7)
+- v2-06 · Disjoint bitflag equivalence control · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-07 · Multi-test same-binary batching speedups · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-08 · Contract-clean JSON stdout on non-zero exits and bounded root-cause baseline stderr · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-09 · Pipe-safe live periodic stderr progress updates · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-10 · Exact operator token spans and bounded scrubbed source snippets · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-11 · Computed report totals, mutation score, and schema parity · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
+- v2-12 · Restricted compact diagnostics logs and safe automatic cache gitignore · 2026-12-06-runtime-speedups-operator-diagnostics-and-ar
 
 ## verified (5)
 - v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re

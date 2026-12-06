@@ -38,10 +38,11 @@ pub enum SkipCategory {
     UnsafeBlock,
     MacroInvocation,
     NonSwitchableOperator,
+    DisjointBitflag,
 }
 
 impl SkipCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ConstContext,
         Self::ArrayLength,
         Self::Pattern,
@@ -49,6 +50,7 @@ impl SkipCategory {
         Self::UnsafeBlock,
         Self::MacroInvocation,
         Self::NonSwitchableOperator,
+        Self::DisjointBitflag,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -60,6 +62,7 @@ impl SkipCategory {
             Self::UnsafeBlock => "unsafe_block",
             Self::MacroInvocation => "macro_invocation",
             Self::NonSwitchableOperator => "non_switchable_operator",
+            Self::DisjointBitflag => "disjoint_bitflag",
         }
     }
 }
@@ -77,10 +80,11 @@ pub enum SkipMetricCategory {
     Unsafe,
     Macro,
     NonSwitchable,
+    DisjointBitflag,
 }
 
 impl SkipMetricCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Const,
         Self::Static,
         Self::ConstFn,
@@ -90,6 +94,7 @@ impl SkipMetricCategory {
         Self::Unsafe,
         Self::Macro,
         Self::NonSwitchable,
+        Self::DisjointBitflag,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -103,6 +108,7 @@ impl SkipMetricCategory {
             Self::Unsafe => "unsafe",
             Self::Macro => "macro",
             Self::NonSwitchable => "non_switchable",
+            Self::DisjointBitflag => "disjoint_bitflag",
         }
     }
 
@@ -115,6 +121,7 @@ impl SkipMetricCategory {
             Self::Unsafe => SkipCategory::UnsafeBlock,
             Self::Macro => SkipCategory::MacroInvocation,
             Self::NonSwitchable => SkipCategory::NonSwitchableOperator,
+            Self::DisjointBitflag => SkipCategory::DisjointBitflag,
         }
     }
 }
@@ -323,6 +330,7 @@ mod tests {
                 SkipCategory::NonSwitchableOperator,
                 "non_switchable_operator",
             ),
+            (SkipCategory::DisjointBitflag, "disjoint_bitflag"),
         ];
         assert_eq!(SkipCategory::ALL.len(), expected_skip_categories.len());
         for (variant, expected) in expected_skip_categories {
@@ -380,6 +388,11 @@ mod tests {
                 SkipMetricCategory::NonSwitchable,
                 "non_switchable",
                 SkipCategory::NonSwitchableOperator,
+            ),
+            (
+                SkipMetricCategory::DisjointBitflag,
+                "disjoint_bitflag",
+                SkipCategory::DisjointBitflag,
             ),
         ];
         assert_eq!(

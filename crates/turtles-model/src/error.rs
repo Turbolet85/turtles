@@ -1,16 +1,15 @@
 use std::io;
+use std::path::Path;
 
 use crate::enums::ExitCode;
-use crate::limits::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ReadBoundedError};
-use crate::sanitize::sanitize_diagnostic_fragment;
+use crate::limits::{DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_BASELINE_STDERR_BYTES, ReadBoundedError};
+use crate::sanitize::{sanitize_diagnostic_fragment, sanitize_multiline_diagnostic_with_paths};
 
 fn clean(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
 }
 
-fn format_baseline_error(prefix: &str, raw_detail: &str) -> String {
-    let cleaned = clean(raw_detail);
-    let mut detail = cleaned.as_str();
+fn strip_baseline_error_prefixes(mut detail: &str) -> &str {
     loop {
         let lower = detail.to_ascii_lowercase();
         let stripped = if lower.starts_with("baseline test suite failed:") {
@@ -27,11 +26,38 @@ fn format_baseline_error(prefix: &str, raw_detail: &str) -> String {
             None => break,
         }
     }
+    detail
+}
+
+fn format_baseline_error(prefix: &str, raw_detail: &str) -> String {
+    let cleaned = clean(raw_detail);
+    let detail = strip_baseline_error_prefixes(&cleaned);
     if detail.is_empty() {
         prefix.to_owned()
     } else {
-        format!("{prefix}: {detail}")
+        sanitize_diagnostic_fragment(&format!("{prefix}: {detail}"), DEFAULT_MAX_DIAGNOSTIC_BYTES)
     }
+}
+
+fn format_baseline_stderr_message(
+    prefix: &str,
+    raw_detail: &str,
+    workspace_root: Option<&Path>,
+) -> String {
+    let cleaned = sanitize_multiline_diagnostic_with_paths(raw_detail, workspace_root);
+    let detail = strip_baseline_error_prefixes(cleaned.trim());
+    if detail.is_empty() {
+        return prefix.to_owned();
+    }
+    let full = format!("{prefix}: {detail}");
+    if full.len() <= MAX_BASELINE_STDERR_BYTES {
+        return full;
+    }
+    let mut end = MAX_BASELINE_STDERR_BYTES;
+    while end > 0 && !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    full[..end].trim_end().to_owned()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -116,12 +142,64 @@ pub struct UnviableBuildError {
 #[error("{}", format_baseline_error("baseline test suite failed", .detail))]
 pub struct BaselineFailureError {
     pub detail: String,
+    pub stderr_detail: Option<String>,
+}
+
+impl BaselineFailureError {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            stderr_detail: None,
+        }
+    }
+
+    pub fn with_stderr_detail(detail: impl Into<String>, stderr_detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            stderr_detail: Some(stderr_detail.into()),
+        }
+    }
+
+    pub fn stderr_message(&self) -> String {
+        self.stderr_message_with_root(None)
+    }
+
+    pub fn stderr_message_with_root(&self, workspace_root: Option<&Path>) -> String {
+        let raw = self.stderr_detail.as_deref().unwrap_or(&self.detail);
+        format_baseline_stderr_message("baseline test suite failed", raw, workspace_root)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{}", format_baseline_error("flaky baseline detected", .detail))]
 pub struct FlakyBaselineError {
     pub detail: String,
+    pub stderr_detail: Option<String>,
+}
+
+impl FlakyBaselineError {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            stderr_detail: None,
+        }
+    }
+
+    pub fn with_stderr_detail(detail: impl Into<String>, stderr_detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            stderr_detail: Some(stderr_detail.into()),
+        }
+    }
+
+    pub fn stderr_message(&self) -> String {
+        self.stderr_message_with_root(None)
+    }
+
+    pub fn stderr_message_with_root(&self, workspace_root: Option<&Path>) -> String {
+        let raw = self.stderr_detail.as_deref().unwrap_or(&self.detail);
+        format_baseline_stderr_message("flaky baseline detected", raw, workspace_root)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -228,17 +306,11 @@ mod tests {
             ExitCode::Declined
         );
         assert_eq!(
-            TurtlesError::from(BaselineFailureError {
-                detail: "failed".to_owned()
-            })
-            .exit_code(),
+            TurtlesError::from(BaselineFailureError::new("failed")).exit_code(),
             ExitCode::BaselineFailure
         );
         assert_eq!(
-            TurtlesError::from(FlakyBaselineError {
-                detail: "flaky".to_owned()
-            })
-            .exit_code(),
+            TurtlesError::from(FlakyBaselineError::new("flaky")).exit_code(),
             ExitCode::BaselineFailure
         );
         assert_eq!(
@@ -304,38 +376,54 @@ mod tests {
 
     #[test]
     fn baseline_error_display_avoids_duplicated_prefixes_and_empty_colons() {
-        let dup_suite = BaselineFailureError {
-            detail: "baseline test suite failed: pkg::lib::boom: assert failed".to_owned(),
-        };
+        let dup_suite =
+            BaselineFailureError::new("baseline test suite failed: pkg::lib::boom: assert failed");
         assert_eq!(
             dup_suite.to_string(),
             "baseline test suite failed: pkg::lib::boom: assert failed"
         );
+        assert_eq!(
+            dup_suite.stderr_message(),
+            "baseline test suite failed: pkg::lib::boom: assert failed"
+        );
 
-        let dup_tests = BaselineFailureError {
-            detail: "baseline tests failed: \x1b[31mpkg::lib::boom\x1b[0m".to_owned(),
-        };
+        let dup_tests =
+            BaselineFailureError::new("baseline tests failed: \x1b[31mpkg::lib::boom\x1b[0m");
         assert_eq!(
             dup_tests.to_string(),
             "baseline test suite failed: pkg::lib::boom"
         );
 
-        let empty = BaselineFailureError {
-            detail: "   ".to_owned(),
-        };
+        let empty = BaselineFailureError::new("   ");
         assert_eq!(empty.to_string(), "baseline test suite failed");
+        assert_eq!(empty.stderr_message(), "baseline test suite failed");
 
-        let dup_flaky = FlakyBaselineError {
-            detail: "flaky baseline detected: pkg::lib::flaky".to_owned(),
-        };
+        let long_detail = "x".repeat(400);
+        let long_stderr = format!("pkg::t: {}", "y".repeat(2500));
+        let bounded = BaselineFailureError::with_stderr_detail(&long_detail, &long_stderr);
+        assert!(bounded.to_string().len() <= crate::limits::DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(bounded.stderr_message().len() <= crate::limits::MAX_BASELINE_STDERR_BYTES);
+        assert!(bounded.stderr_message().len() > crate::limits::DEFAULT_MAX_DIAGNOSTIC_BYTES);
+
+        let dup_flaky = FlakyBaselineError::new("flaky baseline detected: pkg::lib::flaky");
         assert_eq!(
             dup_flaky.to_string(),
             "flaky baseline detected: pkg::lib::flaky"
         );
 
-        let empty_flaky = FlakyBaselineError {
-            detail: "baseline tests failed:   ".to_owned(),
-        };
+        let with_flaky_stderr =
+            FlakyBaselineError::with_stderr_detail("compact", "baseline tests failed: root cause");
+        assert_eq!(
+            with_flaky_stderr.to_string(),
+            "flaky baseline detected: compact"
+        );
+        assert_eq!(
+            with_flaky_stderr.stderr_message(),
+            "flaky baseline detected: root cause"
+        );
+
+        let empty_flaky = FlakyBaselineError::new("baseline tests failed:   ");
         assert_eq!(empty_flaky.to_string(), "flaky baseline detected");
+        assert_eq!(empty_flaky.stderr_message(), "flaky baseline detected");
     }
 }

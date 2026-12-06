@@ -11,13 +11,13 @@ use turtles_model::{
     Fingerprint, FramedHasher, MAX_CONFIG_BYTES, MAX_EQUIVALENT_META_BYTES,
     MAX_EQUIVALENT_REASON_BYTES, MAX_EQUIVALENTS_BYTES, MAX_EXCLUDE_PATTERNS,
     MAX_JSON_NESTING_DEPTH, MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES,
-    MAX_WORKSPACE_MUTANT_SITES, MutantId, OutcomeRecord, PathContainmentError,
-    PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason, ProjectConfig,
-    REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason,
-    ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory, SkipsByCategory,
-    TestFilterPattern, TimeoutMultiplier, TurtlesError, UserExclusionSummary, Verdict,
-    VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
+    MAX_SOURCE_SNIPPET_BYTES, MAX_WORKSPACE_MUTANT_SITES, MutantId, OUTCOME_SCHEMA_VERSION,
+    OutcomeRecord, PathContainmentError, PreviewCandidateMutant, PreviewExcludedSite,
+    PreviewExclusionReason, ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc,
+    RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak,
+    ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory,
+    SkipsByCategory, TestFilterPattern, TimeoutMultiplier, TurtlesError, UserExclusionSummary,
+    Verdict, VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
     create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
     open_confined_lock_file, open_confined_truncate_writable, validate_package_name,
 };
@@ -171,7 +171,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(!excluded.is_empty());
 
     let report = RunReport {
-        schema_version: 1,
+        schema_version: REPORT_SCHEMA_VERSION,
         generated_at: ts.clone(),
         execution_mode: ExecutionMode::SingleBuildSchemata,
         exit_code: ExitCode::Success,
@@ -197,6 +197,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
             diff_scoped: true,
         },
         verdicts: VerdictSummary::default(),
+        total: 0,
+        mutation_score: None,
         skips_by_category: skips,
         excluded_targets: excluded,
         user_exclusions: UserExclusionSummary::default(),
@@ -209,11 +211,14 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(json.contains("\"shard\": null"));
     assert!(json.contains("\"shard_viable_total\": null"));
     assert!(json.contains("\"shard_set_digest\": null"));
+    assert!(json.contains("\"total\": 0"));
+    assert!(json.contains("\"mutation_score\": null"));
     assert!(json.contains("\"score_series_break\": null"));
     assert!(json.contains("\"declined_reason\": null"));
     assert!(json.contains("\"equivalent_ids\": []"));
     assert!(json.contains("\"const_context\": 1"));
     assert!(json.contains("\"non_switchable_operator\": 0"));
+    assert!(json.contains("\"disjoint_bitflag\": 0"));
     assert!(json.contains("\"inline_test_items\": 4"));
     let roundtripped = RunReport::from_json_reader(json.as_bytes()).unwrap();
     assert_eq!(roundtripped, report);
@@ -332,7 +337,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     ));
 
     let outcome = OutcomeRecord {
-        schema_version: 1,
+        schema_version: OUTCOME_SCHEMA_VERSION,
         mutant_id: Some(MutantId::try_from(1).unwrap()),
         fingerprint: fp.clone(),
         cache_key: None,
@@ -349,10 +354,12 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
         cached: false,
         status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"cache_key\":null"));
     assert!(line.contains("\"status_reason\":null"));
+    assert!(line.contains("\"source_snippet\":\"a + b\""));
     assert!(line.contains("\"column\":5"));
     assert!(line.contains("\"end_line\":10"));
     assert!(line.contains("\"end_column\":12"));
@@ -362,16 +369,17 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         outcome
     );
 
-    // Backwards-compatible deserialization when column/end_line/end_column/reaching_tests are omitted.
-    let legacy_outcome_json = format!(
-        r#"{{"schema_version":1,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
+    // Optional fields (`column`, `end_line`, `end_column`, `reaching_tests`, `source_snippet`) default cleanly.
+    let minimal_outcome_json = format!(
+        r#"{{"schema_version":2,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
         fp.as_str()
     );
-    let legacy_parsed = OutcomeRecord::from_json_line(legacy_outcome_json.as_bytes()).unwrap();
-    assert_eq!(legacy_parsed.column, None);
-    assert_eq!(legacy_parsed.end_line, None);
-    assert_eq!(legacy_parsed.end_column, None);
-    assert!(legacy_parsed.reaching_tests.is_empty());
+    let minimal_parsed = OutcomeRecord::from_json_line(minimal_outcome_json.as_bytes()).unwrap();
+    assert_eq!(minimal_parsed.column, None);
+    assert_eq!(minimal_parsed.end_line, None);
+    assert_eq!(minimal_parsed.end_column, None);
+    assert!(minimal_parsed.reaching_tests.is_empty());
+    assert_eq!(minimal_parsed.source_snippet, None);
 
     // Invalid 1-based coordinate invariants must fail closed.
     for bad_coord in [
@@ -841,7 +849,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         skips_b.increment(cat);
     }
     skips_a.merge(&skips_b);
-    assert_eq!(skips_a.total(), 7);
+    assert_eq!(skips_a.total(), SkipCategory::ALL.len() as u64);
     for cat in SkipCategory::ALL {
         assert_eq!(skips_a.get(cat), 1);
     }
@@ -999,7 +1007,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         Err(SchemaError::ParseFailed { .. })
     ));
     let bad_line_outcome = OutcomeRecord {
-        schema_version: 1,
+        schema_version: OUTCOME_SCHEMA_VERSION,
         mutant_id: Some(MutantId::try_from(1).unwrap()),
         fingerprint: fp.clone(),
         cache_key: Some(ck),
@@ -1016,6 +1024,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         reaching_tests: Vec::new(),
         cached: false,
         status_reason: None,
+        source_snippet: None,
     };
     assert!(matches!(
         bad_line_outcome.to_json_line(),
@@ -1027,7 +1036,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         Err(SchemaError::InvariantViolation { .. })
     ));
     let bad_ver_outcome = OutcomeRecord {
-        schema_version: 2,
+        schema_version: 1,
         line: 1,
         ..bad_line_outcome
     };
@@ -1035,8 +1044,8 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         bad_ver_outcome.validate(),
         Err(SchemaError::UnsupportedSchemaVersion {
             artifact: "outcomes.jsonl",
-            found: 2,
-            expected: 1,
+            found: 1,
+            expected: OUTCOME_SCHEMA_VERSION,
         })
     ));
 
@@ -1068,6 +1077,8 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
             diff_scoped: false,
         },
         verdicts,
+        total: verdicts.total(),
+        mutation_score: verdicts.mutation_score(),
         skips_by_category: skips_a,
         excluded_targets: excl_a,
         user_exclusions: UserExclusionSummary::default(),
@@ -1080,7 +1091,7 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         Err(SchemaError::UnsupportedSchemaVersion {
             artifact: "report.json",
             found: 99,
-            expected: 1,
+            expected: REPORT_SCHEMA_VERSION,
         })
     ));
 
@@ -1454,6 +1465,8 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         .and_then(|v| v.as_object())
         .expect("RunReport schema must declare properties");
     for required_prop in [
+        "total",
+        "mutation_score",
         "skips_by_category",
         "excluded_targets",
         "score_series_break",
@@ -1481,6 +1494,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         "unsafe_block",
         "macro_invocation",
         "non_switchable_operator",
+        "disjoint_bitflag",
         "proc_macro",
         "custom_build",
         "inline_test_items",
@@ -1514,6 +1528,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         .expect("OutcomeRecord schema must declare properties");
     for prop in [
         "status_reason",
+        "source_snippet",
         "column",
         "end_line",
         "end_column",
@@ -1606,6 +1621,8 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
             diff_scoped: false,
         },
         verdicts: VerdictSummary::default(),
+        total: 0,
+        mutation_score: None,
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         user_exclusions: UserExclusionSummary::default(),
@@ -1617,7 +1634,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
     assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
 
     let sample_outcome = OutcomeRecord {
-        schema_version: 1,
+        schema_version: OUTCOME_SCHEMA_VERSION,
         mutant_id: Some(MutantId::try_from(1).unwrap()),
         fingerprint: fp.clone(),
         cache_key: None,
@@ -1634,6 +1651,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
         cached: false,
         status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
     };
     let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
     assert!(outcome_validator.is_valid(&serde_json::to_value(&sample_outcome).unwrap()));
@@ -1794,9 +1812,9 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
     assert!(validate_package_name("bad\x1b").is_err());
     assert!(validate_package_name(&"x".repeat(MAX_PACKAGE_NAME_BYTES + 1)).is_err());
 
-    // Backwards-compatible v1 RunReport deserialization when `scope.files` is omitted.
-    let legacy_report_json = r#"{
-        "schema_version": 1,
+    // Minimal v2 RunReport deserializes cleanly when defaulted optional fields are omitted.
+    let minimal_v2_report_json = r#"{
+        "schema_version": 2,
         "generated_at": "2026-12-04T08:00:00Z",
         "execution_mode": "single_build_schemata",
         "exit_code": 0,
@@ -1820,6 +1838,8 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
             "caught": 0, "missed": 0, "no_coverage": 0,
             "timeout": 0, "unviable": 0, "equivalent": 0, "declined": 0
         },
+        "total": 0,
+        "mutation_score": null,
         "skips_by_category": {
             "const_context": 0, "array_length": 0, "pattern": 0, "match_guard": 0,
             "unsafe_block": 0, "macro_invocation": 0, "non_switchable_operator": 0
@@ -1832,13 +1852,16 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
         "declined_reason": null,
         "equivalent_ids": []
     }"#;
-    let parsed_legacy = RunReport::from_json_reader(legacy_report_json.as_bytes()).unwrap();
-    assert!(parsed_legacy.scope.files.is_empty());
-    assert!(parsed_legacy.scope.exclude_files.is_empty());
-    assert!(parsed_legacy.scope.exclude_re.is_empty());
-    assert!(parsed_legacy.scope.test_filters.is_empty());
-    assert!(parsed_legacy.scope.exclude_tests.is_empty());
-    assert!(parsed_legacy.user_exclusions.is_empty());
+    let parsed_minimal = RunReport::from_json_reader(minimal_v2_report_json.as_bytes()).unwrap();
+    assert!(parsed_minimal.scope.files.is_empty());
+    assert!(parsed_minimal.scope.exclude_files.is_empty());
+    assert!(parsed_minimal.scope.exclude_re.is_empty());
+    assert!(parsed_minimal.scope.test_filters.is_empty());
+    assert!(parsed_minimal.scope.exclude_tests.is_empty());
+    assert!(parsed_minimal.user_exclusions.is_empty());
+    assert_eq!(parsed_minimal.skips_by_category.disjoint_bitflag, 0);
+    assert_eq!(parsed_minimal.total, 0);
+    assert_eq!(parsed_minimal.mutation_score, None);
 }
 
 #[test]
@@ -2021,7 +2044,7 @@ exclude_tests = ["slow_"]
         Err(SchemaError::UnsupportedSchemaVersion {
             artifact: "preview.json",
             found: 9,
-            expected: 1,
+            expected: REPORT_SCHEMA_VERSION,
         })
     ));
 
@@ -2131,6 +2154,8 @@ exclude_tests = ["slow_"]
             },
             scope: preview.scope.clone(),
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: ux,
@@ -2140,5 +2165,228 @@ exclude_tests = ["slow_"]
         };
         let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
         assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
+    }
+}
+
+#[test]
+fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
+    let ts = Rfc3339Utc::try_from("2026-12-06T01:00:00Z").unwrap();
+    let fp = Fingerprint::try_from("f".repeat(64)).unwrap();
+
+    // Zero scorable verdicts (only unviable/equivalent/declined) yields mutation_score = None (JSON null).
+    let non_scorable = VerdictSummary {
+        caught: 0,
+        missed: 0,
+        no_coverage: 0,
+        timeout: 0,
+        unviable: 2,
+        equivalent: 1,
+        declined: 3,
+    };
+    assert_eq!(non_scorable.total(), 6);
+    assert_eq!(non_scorable.scorable_total(), 0);
+    assert_eq!(non_scorable.mutation_score(), None);
+
+    let zero_score_report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: ts.clone(),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Declined,
+        baseline: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 2,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 10,
+        },
+        scope: RunScope {
+            mode: ExecutionMode::SingleBuildSchemata,
+            shard: None,
+            shard_viable_total: None,
+            shard_set_digest: None,
+            packages: vec!["demo".to_owned()],
+            files: vec![],
+            exclude_files: vec![],
+            exclude_re: vec![],
+            test_filters: vec![],
+            exclude_tests: vec![],
+            diff_scoped: false,
+        },
+        verdicts: non_scorable,
+        total: non_scorable.total(),
+        mutation_score: non_scorable.mutation_score(),
+        skips_by_category: SkipsByCategory {
+            disjoint_bitflag: 4,
+            ..SkipsByCategory::default()
+        },
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        score_series_break: None,
+        declined_reason: Some("limit exceeded".to_owned()),
+        equivalent_ids: vec![],
+    };
+    let zero_json = zero_score_report.to_json_pretty().unwrap();
+    assert!(zero_json.contains("\"schema_version\": 2"));
+    assert!(zero_json.contains("\"total\": 6"));
+    assert!(zero_json.contains("\"mutation_score\": null"));
+    assert!(zero_json.contains("\"disjoint_bitflag\": 4"));
+    assert_eq!(
+        RunReport::from_json_reader(zero_json.as_bytes()).unwrap(),
+        zero_score_report
+    );
+
+    // Scorable verdicts compute exact finite percentage in 0.0..=100.0.
+    let scored_verdicts = VerdictSummary {
+        caught: 3,
+        missed: 1,
+        no_coverage: 1,
+        timeout: 1,
+        unviable: 2,
+        equivalent: 1,
+        declined: 0,
+    };
+    assert_eq!(scored_verdicts.total(), 9);
+    assert_eq!(scored_verdicts.scorable_total(), 6);
+    assert!((scored_verdicts.mutation_score().unwrap() - 50.0).abs() < 1e-12);
+
+    let scored_report = RunReport {
+        exit_code: ExitCode::MissedMutant,
+        verdicts: scored_verdicts,
+        total: scored_verdicts.total(),
+        mutation_score: scored_verdicts.mutation_score(),
+        declined_reason: None,
+        ..zero_score_report.clone()
+    };
+    let scored_json = scored_report.to_json_pretty().unwrap();
+    assert!(scored_json.contains("\"total\": 9"));
+    assert!(scored_json.contains("\"mutation_score\": 50.0"));
+    assert_eq!(
+        RunReport::from_json_reader(scored_json.as_bytes()).unwrap(),
+        scored_report
+    );
+
+    // Fail closed on v1 schema_version, mismatched total, NaN/Infinity/out-of-range/mismatched score.
+    let v1_report = RunReport {
+        schema_version: 1,
+        ..scored_report.clone()
+    };
+    assert!(matches!(
+        v1_report.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "report.json",
+            found: 1,
+            expected: 2,
+        })
+    ));
+
+    let bad_total = RunReport {
+        total: 99,
+        ..scored_report.clone()
+    };
+    assert!(matches!(
+        bad_total.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    for bad_score in [
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+        Some(-1.0),
+        Some(101.0),
+        Some(75.0),
+        None,
+    ] {
+        let bad = RunReport {
+            mutation_score: bad_score,
+            ..scored_report.clone()
+        };
+        assert!(
+            matches!(bad.validate(), Err(SchemaError::InvariantViolation { .. })),
+            "expected failure for mutation_score={bad_score:?}"
+        );
+    }
+
+    let unexpected_score = RunReport {
+        mutation_score: Some(0.0),
+        ..zero_score_report.clone()
+    };
+    assert!(matches!(
+        unexpected_score.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // OutcomeRecord source_snippet validation: valid single-line UTF-8 passes; empty, multiline,
+    // control chars, and >MAX_SOURCE_SNIPPET_BYTES fail closed.
+    let valid_outcome = OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp,
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 4,
+        column: Some(12),
+        end_line: Some(4),
+        end_column: Some(13),
+        operator: "|".to_owned(),
+        replacement: "&".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 5,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::bitmask").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::bitmask").unwrap()],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("let mask = FLAG_A | FLAG_B;".to_owned()),
+    };
+    let outcome_line = valid_outcome.to_json_line().unwrap();
+    assert_eq!(
+        OutcomeRecord::from_json_line(outcome_line.as_bytes()).unwrap(),
+        valid_outcome
+    );
+
+    for bad_snippet in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "line1\nline2".to_owned(),
+        "line1\rline2".to_owned(),
+        "ansi\x1b[31mred".to_owned(),
+        "del\x7fchar".to_owned(),
+        "c1\u{0085}char".to_owned(),
+        "x".repeat(MAX_SOURCE_SNIPPET_BYTES + 1),
+    ] {
+        let bad = OutcomeRecord {
+            source_snippet: Some(bad_snippet.clone()),
+            ..valid_outcome.clone()
+        };
+        assert!(
+            matches!(bad.validate(), Err(SchemaError::InvariantViolation { .. })),
+            "expected failure for source_snippet={bad_snippet:?}"
+        );
+    }
+
+    #[cfg(feature = "schema")]
+    {
+        let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+        let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+
+        let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+        assert!(report_validator.is_valid(&serde_json::to_value(&zero_score_report).unwrap()));
+        assert!(report_validator.is_valid(&serde_json::to_value(&scored_report).unwrap()));
+        assert!(!report_validator.is_valid(&serde_json::json!({
+            "schema_version": 2,
+            "total": "wrong-type"
+        })));
+
+        let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+        assert!(outcome_validator.is_valid(&serde_json::to_value(&valid_outcome).unwrap()));
+        let null_snippet_outcome = OutcomeRecord {
+            source_snippet: None,
+            ..valid_outcome
+        };
+        assert!(outcome_validator.is_valid(&serde_json::to_value(&null_snippet_outcome).unwrap()));
+        assert!(!outcome_validator.is_valid(&serde_json::json!({
+            "schema_version": 2,
+            "source_snippet": 123
+        })));
     }
 }

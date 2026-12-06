@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command as AssertCommand;
 use serde_json::Value as JsonValue;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, FramedHasher};
+use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, FramedHasher, MAX_BASELINE_STDERR_BYTES};
 
 pub fn turtles_bin() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_turtles"))
@@ -185,6 +185,30 @@ pub fn assert_clean_single_line_stderr(stderr_bytes: &[u8]) {
             .bytes()
             .any(|b| b == 0x1b || b == 0x07 || b < 0x20 || b == 0x7f),
         "stderr contained control/escape bytes: {trimmed:?}"
+    );
+}
+
+pub fn assert_clean_bounded_baseline_stderr(stderr_bytes: &[u8]) {
+    let stderr = std::str::from_utf8(stderr_bytes).expect("baseline stderr must be UTF-8");
+    let trimmed = stderr.trim_end_matches(['\r', '\n']);
+    assert!(!trimmed.is_empty(), "expected non-empty baseline stderr");
+    assert!(
+        trimmed.len() <= MAX_BASELINE_STDERR_BYTES,
+        "baseline stderr length {} exceeded {} bytes: {trimmed:?}",
+        trimmed.len(),
+        MAX_BASELINE_STDERR_BYTES
+    );
+    assert!(
+        !trimmed.bytes().any(|b| b == 0x1b
+            || b == 0x07
+            || b == 0x0d
+            || (b < 0x20 && b != b'\n')
+            || b == 0x7f),
+        "baseline stderr contained control/escape bytes: {trimmed:?}"
+    );
+    assert!(
+        !trimmed.contains("stack backtrace:"),
+        "baseline stderr must not leak backtraces: {trimmed:?}"
     );
 }
 

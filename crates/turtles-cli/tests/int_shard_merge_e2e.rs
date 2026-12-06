@@ -189,6 +189,7 @@ fn unsharded_run_matches_three_shards_plus_merge_across_both_binaries() {
         let out = cmd
             .current_dir(target.path())
             .args([
+                "-v",
                 "run",
                 "--jobs",
                 "2",

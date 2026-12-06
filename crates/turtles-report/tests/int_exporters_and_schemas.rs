@@ -181,6 +181,8 @@ fn sample_report() -> RunReport {
             equivalent: 1,
             declined: 1,
         },
+        total: 8,
+        mutation_score: Some(40.0),
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         user_exclusions: UserExclusionSummary::default(),
@@ -228,6 +230,7 @@ fn outcome(
         },
         cached: false,
         status_reason: reason.map(str::to_owned),
+        source_snippet: Some(format!("a {op} b")),
     }
 }
 
@@ -585,7 +588,9 @@ fn streaming_sink_renderers_and_score_series_metadata_round_trip() {
     assert!(!human.contains('\x07'));
     assert!(human.contains("[missed] src/lib.rs:2 + -> -"));
     let json = render_json_report(&report).unwrap();
-    assert!(json.contains("\"schema_version\": 1"));
+    assert!(json.contains("\"schema_version\": 2"));
+    assert!(json.contains("\"total\": 8"));
+    assert!(json.contains("\"mutation_score\": 40.0"));
 
     // StreamingOutcomesWriter flushes immediately and persists atomically.
     let out_rel = rel("target/turtles/outcomes.jsonl");
@@ -746,7 +751,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
     assert!(!human_preview.contains('\x1b'));
     assert!(!human_preview.contains('\x07'));
     assert!(
-        human_preview.contains("turtles mutation preview (schema v1, mode: single_build_schemata)")
+        human_preview.contains("turtles mutation preview (schema v2, mode: single_build_schemata)")
     );
     assert!(human_preview.contains("files: in_scope=1 excluded=1"));
     assert!(human_preview.contains("mutants: candidates=1 excluded_sites=1"));

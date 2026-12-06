@@ -2,8 +2,10 @@ use std::path::Path;
 
 use clap::builder::StyledStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use turtles_exec::ExecError;
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, sanitize_diagnostic_with_paths,
+    BaselineFailureError, DEFAULT_MAX_DIAGNOSTIC_BYTES, FlakyBaselineError,
+    MAX_BASELINE_STDERR_BYTES, TurtlesError, sanitize_diagnostic_with_paths,
     sanitize_multiline_diagnostic_with_paths,
 };
 
@@ -37,6 +39,19 @@ pub fn format_clap_error(mut err: clap::Error, workspace_root: Option<&Path>) ->
 }
 
 pub fn format_sanitized_error(err: &anyhow::Error, workspace_root: Option<&Path>) -> String {
+    if let Some(baseline_msg) = extract_baseline_stderr_message(err, workspace_root) {
+        let cleaned = sanitize_multiline_diagnostic_with_paths(&baseline_msg, workspace_root);
+        let body = strip_leading_error_prefix(&cleaned);
+        let prefixed = if body.is_empty() {
+            format!("{ERROR_PREFIX}baseline failed")
+        } else {
+            format!("{ERROR_PREFIX}{body}")
+        };
+        return truncate_utf8_bytes(&prefixed, MAX_BASELINE_STDERR_BYTES)
+            .trim_end()
+            .to_owned();
+    }
+
     // Format strictly via `{err:#}` (never `{err:?}`) so default backtraces are never emitted.
     let detail = format!("{err:#}");
     let cleaned =
@@ -48,6 +63,50 @@ pub fn format_sanitized_error(err: &anyhow::Error, workspace_root: Option<&Path>
         format!("{ERROR_PREFIX}{body}")
     };
     sanitize_diagnostic_with_paths(&prefixed, workspace_root, MAX_STDERR_LINE_BYTES)
+}
+
+fn extract_baseline_stderr_message(
+    err: &anyhow::Error,
+    workspace_root: Option<&Path>,
+) -> Option<String> {
+    if let Some(exec_err) = err.downcast_ref::<ExecError>() {
+        return match exec_err {
+            ExecError::BaselineFailed(inner) => {
+                Some(inner.stderr_message_with_root(workspace_root))
+            }
+            ExecError::FlakyBaseline(inner) => Some(inner.stderr_message_with_root(workspace_root)),
+            _ => None,
+        };
+    }
+    if let Some(model_err) = err.downcast_ref::<TurtlesError>() {
+        return match model_err {
+            TurtlesError::BaselineFailure(inner) => {
+                Some(inner.stderr_message_with_root(workspace_root))
+            }
+            TurtlesError::FlakyBaseline(inner) => {
+                Some(inner.stderr_message_with_root(workspace_root))
+            }
+            _ => None,
+        };
+    }
+    if let Some(inner) = err.downcast_ref::<BaselineFailureError>() {
+        return Some(inner.stderr_message_with_root(workspace_root));
+    }
+    if let Some(inner) = err.downcast_ref::<FlakyBaselineError>() {
+        return Some(inner.stderr_message_with_root(workspace_root));
+    }
+    None
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn sanitize_untrusted_clap_context(err: &mut clap::Error, workspace_root: Option<&Path>) {
@@ -311,5 +370,51 @@ mod tests {
             format_sanitized_error(&empty_anyhow, None),
             "turtles: error: command failed"
         );
+    }
+
+    #[test]
+    fn formats_baseline_and_flaky_errors_with_bounded_scrubbed_multiline_stderr() {
+        let root = Path::new("/work/repo");
+        let detail_block = format!(
+            "\x1b[31mthread 'math::fails' panicked at /work/repo/src/lib.rs:9:5:\x1b[0m\nassertion `left == right` failed\n  left: 4\n right: 5\nsecret ghp_1234567890abcdef at /etc/passwd\n{}",
+            "🦀".repeat(700)
+        );
+        let err = anyhow::Error::new(turtles_exec::ExecError::from(
+            turtles_model::BaselineFailureError::with_stderr_detail(
+                "baseline test failed: demo::lib::math::fails",
+                detail_block,
+            ),
+        ));
+        let rendered = format_sanitized_error(&err, Some(root));
+        assert!(
+            rendered.starts_with(
+                "turtles: error: baseline test suite failed: thread 'math::fails' panicked at src/lib.rs:9:5:"
+            ),
+            "unexpected baseline stderr: {rendered:?}"
+        );
+        assert!(
+            rendered.contains('\n'),
+            "expected multiline excerpt: {rendered:?}"
+        );
+        assert!(rendered.contains("assertion `left == right` failed"));
+        assert!(rendered.contains("src/lib.rs:9:5"));
+        assert!(rendered.contains("<external-path>"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("/etc/passwd"));
+        assert!(!rendered.contains("ghp_1234567890abcdef"));
+        assert!(rendered.len() <= turtles_model::MAX_BASELINE_STDERR_BYTES);
+        assert!(rendered.len() > MAX_STDERR_LINE_BYTES);
+        assert_no_control_chars(&rendered);
+
+        let flaky = anyhow::Error::new(turtles_model::TurtlesError::from(
+            turtles_model::FlakyBaselineError::with_stderr_detail(
+                "flaky baseline tests detected: demo::lib::flaky",
+                "panicked at src/lib.rs:12:5: flaky assertion",
+            ),
+        ));
+        let flaky_rendered = format_sanitized_error(&flaky, Some(root));
+        assert!(flaky_rendered.contains("flaky assertion"));
+        assert!(flaky_rendered.len() <= turtles_model::MAX_BASELINE_STDERR_BYTES);
+        assert_no_control_chars(&flaky_rendered);
     }
 }

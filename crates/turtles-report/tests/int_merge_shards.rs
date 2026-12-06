@@ -127,6 +127,7 @@ fn make_outcome(id: u32, seed: u64, verdict: Verdict, duration_ms: u64) -> Outco
         reaching_tests: Vec::new(),
         cached: false,
         status_reason: None,
+        source_snippet: Some(format!("let v_{id} = a + b;")),
     }
 }
 
@@ -149,6 +150,7 @@ fn make_unspliced_outcome(line: u32, seed: u64, verdict: Verdict, reason: &str) 
         reaching_tests: Vec::new(),
         cached: false,
         status_reason: Some(reason.to_owned()),
+        source_snippet: Some(format!("let eq_{line} = a + b;")),
     }
 }
 
@@ -214,6 +216,8 @@ fn make_shard_data(
             diff_scoped: false,
         },
         verdicts,
+        total: verdicts.total(),
+        mutation_score: verdicts.mutation_score(),
         skips_by_category: SkipsByCategory::default(),
         excluded_targets: ExcludedTargetsSummary::default(),
         user_exclusions: UserExclusionSummary::default(),
@@ -1419,4 +1423,76 @@ fn merge_rejects_mismatched_exclusions_and_test_filters() {
         counter_sum(&reader, "merge.abort_total") - aborts_before,
         expected_aborts
     );
+}
+
+#[test]
+fn merged_report_recomputes_total_mutation_score_and_preserves_snippets() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, _reader, metrics) = new_metrics();
+
+    let o1 = make_outcome(1, 101, Verdict::Caught, 12);
+    let o2 = make_outcome(2, 102, Verdict::Caught, 14);
+    let o3 = make_outcome(3, 103, Verdict::Missed, 16);
+    let o4 = make_outcome(4, 104, Verdict::NoCoverage, 0);
+    let eq = make_unspliced_outcome(20, 200, Verdict::Equivalent, "idempotent");
+
+    let digest = compute_viable_set_digest([
+        (o1.mutant_id.unwrap(), &o1.fingerprint),
+        (o2.mutant_id.unwrap(), &o2.fingerprint),
+        (o3.mutant_id.unwrap(), &o3.fingerprint),
+        (o4.mutant_id.unwrap(), &o4.fingerprint),
+    ]);
+
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        4,
+        digest.clone(),
+        vec![o1.clone(), o3.clone(), eq.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    s1.report.skips_by_category.disjoint_bitflag = 3;
+
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        4,
+        digest,
+        vec![o2.clone(), o4.clone(), eq.clone()],
+        passing_baseline(2, 12),
+        false,
+    );
+    s2.report.skips_by_category.disjoint_bitflag = 3;
+
+    let s1_dir = WorkspaceRelPath::try_from("shard1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("shard2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    let out_paths =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("merged").unwrap()).unwrap();
+    let merged = merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &out_paths, &metrics)
+        .expect("merge must succeed");
+
+    assert_eq!(merged.report.schema_version, REPORT_SCHEMA_VERSION);
+    assert_eq!(merged.report.total, 5);
+    assert_eq!(merged.report.verdicts.total(), 5);
+    assert_eq!(merged.report.verdicts.scorable_total(), 4);
+    assert!((merged.report.mutation_score.unwrap() - 50.0).abs() < 1e-12);
+    assert_eq!(merged.report.skips_by_category.disjoint_bitflag, 3);
+    assert!(merged.outcomes.iter().all(|o| o.source_snippet.is_some()));
+
+    // Conflicting `source_snippet` on duplicated workspace-wide Equivalent outcome must abort fail-closed.
+    let mut bad_eq = eq;
+    bad_eq.source_snippet = Some("different snippet".to_owned());
+    let mut s2_bad = s2;
+    s2_bad.outcomes[2] = bad_eq;
+    let s2_bad_dir = WorkspaceRelPath::try_from("shard2_bad_snippet").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_bad_dir, &s2_bad.report, &s2_bad.outcomes).unwrap();
+    let bad_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("merged_bad").unwrap())
+            .unwrap();
+    assert!(matches!(
+        merge_shard_inputs(ws.path(), &[s1_dir, s2_bad_dir], &bad_out, &metrics),
+        Err(ReportError::MergeAborted { .. })
+    ));
 }

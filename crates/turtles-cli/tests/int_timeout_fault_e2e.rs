@@ -188,6 +188,7 @@ mod tests {{
         let out = turtles_bin()
             .current_dir(target.path())
             .args([
+                "-v",
                 "run",
                 "--timeout-multiplier",
                 "2.0",
@@ -502,6 +503,7 @@ mod tests {{
     let code = run_from_args_with_cancel(
         [
             "turtles",
+            "-v",
             "run",
             "--timeout-multiplier",
             "2.0",

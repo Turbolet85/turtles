@@ -3,8 +3,8 @@ mod common;
 use std::fs;
 
 use common::{
-    assert_clean_single_line_stderr, cargo_turtles_bin, parse_diagnostics_jsonl,
-    snapshot_tree_blake3, turtles_bin,
+    assert_clean_bounded_baseline_stderr, assert_clean_single_line_stderr, cargo_turtles_bin,
+    parse_diagnostics_jsonl, snapshot_tree_blake3, turtles_bin,
 };
 use serde_json::Value as JsonValue;
 use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode};
@@ -38,10 +38,10 @@ mod tests {
     .unwrap();
     let green_before = snapshot_tree_blake3(green_dir.path());
 
-    // Default verbosity records full INFO logs and correlated OTLP spans in diagnostics.jsonl.
+    // Verbose `-v` records full granular OTLP spans in diagnostics.jsonl.
     let green_out = turtles_bin()
         .current_dir(green_dir.path())
-        .args(["run", "--output-dir", "target/turtles/green"])
+        .args(["-v", "run", "--output-dir", "target/turtles/green"])
         .output()
         .unwrap();
     assert_eq!(
@@ -200,10 +200,11 @@ mod tests {{
     .unwrap();
     let before = snapshot_tree_blake3(target.path());
 
-    // 1. CLI `--exclude-flaky` overrides `.turtles.toml` `exclude_flaky = false` (default verbosity records OTLP spans).
+    // 1. CLI `--exclude-flaky` overrides `.turtles.toml` `exclude_flaky = false` (`-v` records granular OTLP spans).
     let out_cli = turtles_bin()
         .current_dir(target.path())
         .args([
+            "-v",
             "run",
             "--exclude-flaky",
             "--output-dir",
@@ -278,6 +279,7 @@ mod tests {
     let persist_out = turtles_bin()
         .current_dir(persist.path())
         .args([
+            "-v",
             "run",
             "--exclude-flaky",
             "--output-dir",
@@ -403,7 +405,7 @@ mod tests {{
     .unwrap();
     let before = snapshot_tree_blake3(ws.path());
 
-    // 1. Direct `turtles` with `--format json` (stdout MUST stay 0 bytes on exit 4)
+    // 1. Direct `turtles` with `--format json` (stdout emits valid RunReport JSON on exit 4)
     let direct = turtles_bin()
         .current_dir(ws.path())
         .args([
@@ -455,33 +457,31 @@ mod tests {{
 
     let expected_key = "v103_red::lib::v103_red::tests::failing_case";
 
-    for (label, out, out_dir, expected_prefix) in [
+    for (label, out, out_dir, expected_prefix, expect_json_stdout) in [
         (
             "turtles --format json",
             &direct,
             "target/turtles/v103-direct",
             "turtles: error: baseline test suite failed: ",
+            true,
         ),
         (
             "cargo-turtles",
             &via_cargo,
             "target/turtles/v103-cargo",
             "turtles: error: baseline test suite failed: ",
+            false,
         ),
         (
             "cargo-turtles --exclude-flaky",
             &flaky_persist,
             "target/turtles/v103-flaky",
             "turtles: error: flaky baseline detected: ",
+            false,
         ),
     ] {
         assert_eq!(out.status.code(), Some(4), "{label} must exit 4");
-        assert!(
-            out.stdout.is_empty(),
-            "{label} stdout must stay 0 bytes and uncontaminated on exit 4, got: {:?}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        assert_clean_single_line_stderr(&out.stderr);
+        assert_clean_bounded_baseline_stderr(&out.stderr);
 
         let stderr = std::str::from_utf8(&out.stderr).unwrap();
         assert!(
@@ -501,10 +501,14 @@ mod tests {{
         assert!(!stderr.contains("stack backtrace:"));
         assert!(!stderr.contains("RUST_BACKTRACE"));
 
-        // Verify persisted report.json and uncontaminated outcomes.jsonl.
+        // Verify persisted report.json and empty outcomes.jsonl.
         let report_path = ws.path().join(out_dir).join("report.json");
-        let report = read_report_json(fs::File::open(&report_path).unwrap()).unwrap();
+        let report_raw = fs::read_to_string(&report_path).unwrap();
+        let report = read_report_json(report_raw.as_bytes()).unwrap();
+        assert_eq!(report.schema_version, 2);
         assert_eq!(report.exit_code, ExitCode::BaselineFailure);
+        assert_eq!(report.total, 0);
+        assert_eq!(report.mutation_score, None);
         assert!(report.baseline.ready);
         assert!(!report.baseline.passed);
         assert_eq!(report.baseline.tests_total, 2);
@@ -517,16 +521,28 @@ mod tests {{
                 .collect::<Vec<_>>(),
             vec![expected_key]
         );
+        if expect_json_stdout {
+            assert_eq!(
+                std::str::from_utf8(&out.stdout).expect("UTF-8 json stdout"),
+                report_raw,
+                "{label} stdout must equal persisted report.json on exit 4"
+            );
+        } else {
+            assert!(
+                out.stdout.is_empty(),
+                "{label} stdout must stay 0 bytes when --format is omitted, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
 
         let outcomes_path = ws.path().join(out_dir).join("outcomes.jsonl");
         let outcomes_raw = fs::read_to_string(&outcomes_path).unwrap();
-        assert!(!outcomes_raw.contains("failing_case"));
-        assert!(!outcomes_raw.contains("stack backtrace:"));
-        let outcomes = read_outcomes_jsonl(fs::File::open(&outcomes_path).unwrap()).unwrap();
         assert!(
-            outcomes.iter().all(|o| o.status_reason.is_none()),
-            "outcomes.jsonl must remain uncontaminated by baseline failure excerpts"
+            outcomes_raw.is_empty(),
+            "outcomes.jsonl must stay strictly empty on exit 4, got: {outcomes_raw:?}"
         );
+        let outcomes = read_outcomes_jsonl(fs::File::open(&outcomes_path).unwrap()).unwrap();
+        assert!(outcomes.is_empty());
 
         // Verify diagnostics.jsonl allowlisted single-line UTF-8 records.
         let diag_path = ws.path().join(out_dir).join("diagnostics.jsonl");

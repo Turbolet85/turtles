@@ -3,13 +3,15 @@
 use std::path::Path;
 
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, sanitize_diagnostic_with_roots, strip_backtrace_lines,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_BASELINE_STDERR_BYTES, sanitize_diagnostic_with_roots,
+    strip_backtrace_lines,
 };
 
 use crate::baseline::BaselineTestFailure;
 use crate::process::IsolatedCommandOutput;
 
 const MAX_EXCERPT_LINES: usize = 3;
+const MAX_STDERR_EXCERPT_LINES: usize = 16;
 const FALLBACK_NO_OUTPUT: &str = "test failed without diagnostic output";
 
 /// Extracts a concise, sanitized, single-line UTF-8 failure summary (`<= 256` bytes)
@@ -21,11 +23,44 @@ pub fn extract_baseline_failure_summary(
     out: &IsolatedCommandOutput,
     workspace_roots: &[&Path],
 ) -> String {
+    extract_baseline_summary_bounded(
+        test_name,
+        out,
+        workspace_roots,
+        MAX_EXCERPT_LINES,
+        DEFAULT_MAX_DIAGNOSTIC_BYTES,
+    )
+}
+
+/// Extracts a richer, sanitized root-cause failure excerpt (`<= MAX_BASELINE_STDERR_BYTES`,
+/// 2048 bytes) for operator stderr output, stripping libtest/wrapper boilerplate and stack
+/// backtraces while prioritizing panic and assertion detail lines.
+pub fn extract_baseline_stderr_summary(
+    test_name: &str,
+    out: &IsolatedCommandOutput,
+    workspace_roots: &[&Path],
+) -> String {
+    extract_baseline_summary_bounded(
+        test_name,
+        out,
+        workspace_roots,
+        MAX_STDERR_EXCERPT_LINES,
+        MAX_BASELINE_STDERR_BYTES,
+    )
+}
+
+fn extract_baseline_summary_bounded(
+    test_name: &str,
+    out: &IsolatedCommandOutput,
+    workspace_roots: &[&Path],
+    max_lines: usize,
+    max_bytes: usize,
+) -> String {
     if out.timed_out {
         return sanitize_diagnostic_with_roots(
             &format!("timed out after {}ms", out.duration_ms),
             workspace_roots,
-            DEFAULT_MAX_DIAGNOSTIC_BYTES,
+            max_bytes,
         );
     }
 
@@ -37,31 +72,30 @@ pub fn extract_baseline_failure_summary(
     let captured_section = extract_libtest_captured_section(&stdout_clean, test_name);
     let raw_summary = captured_section
         .as_deref()
-        .and_then(extract_panic_excerpt)
-        .or_else(|| extract_panic_excerpt(&stderr_clean))
-        .or_else(|| extract_panic_excerpt(&stdout_clean))
+        .and_then(|s| extract_panic_excerpt(s, max_lines))
+        .or_else(|| extract_panic_excerpt(&stderr_clean, max_lines))
+        .or_else(|| extract_panic_excerpt(&stdout_clean, max_lines))
         .or_else(|| {
             captured_section
                 .as_deref()
-                .and_then(extract_meaningful_lines)
+                .and_then(|s| extract_meaningful_lines(s, max_lines))
         })
-        .or_else(|| extract_meaningful_lines(&stderr_clean))
-        .or_else(|| extract_meaningful_lines(&stdout_clean));
+        .or_else(|| extract_meaningful_lines(&stderr_clean, max_lines))
+        .or_else(|| extract_meaningful_lines(&stdout_clean, max_lines));
 
     if let Some(summary) = raw_summary {
-        let sanitized =
-            sanitize_diagnostic_with_roots(&summary, workspace_roots, DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        let sanitized = sanitize_diagnostic_with_roots(&summary, workspace_roots, max_bytes);
         if !sanitized.is_empty() {
             return sanitized;
         }
     }
 
     let fallback = fallback_status_summary(out);
-    sanitize_diagnostic_with_roots(&fallback, workspace_roots, DEFAULT_MAX_DIAGNOSTIC_BYTES)
+    sanitize_diagnostic_with_roots(&fallback, workspace_roots, max_bytes)
 }
 
 /// Formats a concise, non-duplicated failure detail string for `BaselineFailureError`
-/// and `FlakyBaselineError`.
+/// and `FlakyBaselineError` (`Display` / `diagnostics.jsonl` compact channel).
 pub fn format_baseline_failure_detail(failures: &[BaselineTestFailure]) -> String {
     match failures {
         [] => String::new(),
@@ -71,6 +105,21 @@ pub fn format_baseline_failure_detail(failures: &[BaselineTestFailure]) -> Strin
             first.test_key,
             rest.len(),
             first.failure_summary
+        ),
+    }
+}
+
+/// Formats a bounded root-cause failure detail string (`<= MAX_BASELINE_STDERR_BYTES`)
+/// for operator `stderr` output.
+pub fn format_baseline_stderr_detail(failures: &[BaselineTestFailure]) -> String {
+    match failures {
+        [] => String::new(),
+        [single] => format!("{}: {}", single.test_key, single.stderr_summary),
+        [first, rest @ ..] => format!(
+            "{} (+{} more): {}",
+            first.test_key,
+            rest.len(),
+            first.stderr_summary
         ),
     }
 }
@@ -127,7 +176,7 @@ fn extract_libtest_captured_section(text: &str, test_name: &str) -> Option<Strin
     }
 }
 
-fn extract_panic_excerpt(text: &str) -> Option<String> {
+fn extract_panic_excerpt(text: &str, max_lines: usize) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let panic_idx = lines
         .iter()
@@ -138,11 +187,11 @@ fn extract_panic_excerpt(text: &str) -> Option<String> {
         .find("panicked at ")
         .map_or(header_line, |pos| &header_line[pos..]);
 
-    let mut segments: Vec<String> = Vec::with_capacity(MAX_EXCERPT_LINES);
+    let mut segments: Vec<String> = Vec::with_capacity(max_lines);
     let mut cursor = panic_idx + 1;
 
     // Combine `panicked at <loc>:` with the immediate panic message line so `left:` / `right:`
-    // assertion lines both fit cleanly within `MAX_EXCERPT_LINES`.
+    // assertion lines both fit cleanly within `max_lines`.
     if normalized_header.ends_with(':') {
         let mut combined = normalized_header.to_owned();
         while cursor < lines.len() {
@@ -162,7 +211,7 @@ fn extract_panic_excerpt(text: &str) -> Option<String> {
         segments.push(normalized_header.to_owned());
     }
 
-    while cursor < lines.len() && segments.len() < MAX_EXCERPT_LINES {
+    while cursor < lines.len() && segments.len() < max_lines {
         let trimmed = lines[cursor].trim();
         cursor += 1;
         if is_libtest_section_boundary(trimmed) {
@@ -177,15 +226,15 @@ fn extract_panic_excerpt(text: &str) -> Option<String> {
     Some(segments.join("; "))
 }
 
-fn extract_meaningful_lines(text: &str) -> Option<String> {
-    let mut kept = Vec::with_capacity(MAX_EXCERPT_LINES);
+fn extract_meaningful_lines(text: &str, max_lines: usize) -> Option<String> {
+    let mut kept = Vec::with_capacity(max_lines);
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || is_libtest_boilerplate(trimmed) {
             continue;
         }
         kept.push(trimmed);
-        if kept.len() >= MAX_EXCERPT_LINES {
+        if kept.len() >= max_lines {
             break;
         }
     }
@@ -217,11 +266,13 @@ fn is_libtest_boilerplate(trimmed: &str) -> bool {
 mod tests {
     use std::path::Path;
 
-    use turtles_model::{CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES};
+    use turtles_model::{
+        CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_BASELINE_STDERR_BYTES,
+    };
 
     use super::{
-        extract_baseline_failure_summary, format_baseline_failure_detail,
-        is_generic_fallback_summary,
+        extract_baseline_failure_summary, extract_baseline_stderr_summary,
+        format_baseline_failure_detail, format_baseline_stderr_detail, is_generic_fallback_summary,
     };
     use crate::baseline::BaselineTestFailure;
     use crate::process::IsolatedCommandOutput;
@@ -417,25 +468,54 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\r
         assert_eq!(empty_summary, "test failed without diagnostic output");
         assert!(is_generic_fallback_summary(&empty_summary));
 
-        // format_baseline_failure_detail for 0, 1, and multiple failures
+        // format_baseline_failure_detail & format_baseline_stderr_detail for 0, 1, and multiple failures
         assert_eq!(format_baseline_failure_detail(&[]), "");
+        assert_eq!(format_baseline_stderr_detail(&[]), "");
         let k1 = CanonicalTestKey::from_parts("pkg", "lib", "pkg", "t1").unwrap();
         let k2 = CanonicalTestKey::from_parts("pkg", "lib", "pkg", "t2").unwrap();
         let f1 = BaselineTestFailure {
             test_key: k1,
             failure_summary: "panicked at src/lib.rs:2:1".to_owned(),
+            stderr_summary: "panicked at src/lib.rs:2:1: detailed assertion context".to_owned(),
         };
         let f2 = BaselineTestFailure {
             test_key: k2,
             failure_summary: "second".to_owned(),
+            stderr_summary: "second detailed".to_owned(),
         };
         assert_eq!(
             format_baseline_failure_detail(std::slice::from_ref(&f1)),
             "pkg::lib::pkg::t1: panicked at src/lib.rs:2:1"
         );
         assert_eq!(
-            format_baseline_failure_detail(&[f1, f2]),
+            format_baseline_failure_detail(&[f1.clone(), f2.clone()]),
             "pkg::lib::pkg::t1 (+1 more): panicked at src/lib.rs:2:1"
         );
+        assert_eq!(
+            format_baseline_stderr_detail(std::slice::from_ref(&f1)),
+            "pkg::lib::pkg::t1: panicked at src/lib.rs:2:1: detailed assertion context"
+        );
+        assert_eq!(
+            format_baseline_stderr_detail(&[f1, f2]),
+            "pkg::lib::pkg::t1 (+1 more): panicked at src/lib.rs:2:1: detailed assertion context"
+        );
+
+        // extract_baseline_stderr_summary retains >256 B of root-cause context up to MAX_BASELINE_STDERR_BYTES.
+        let verbose_panic = format!(
+            "running 1 test\ntest tests::long_assert ... FAILED\n\nfailures:\n\n---- tests::long_assert stdout ----\nthread 'tests::long_assert' panicked at /work/repo/src/lib.rs:99:5:\nassertion failed: {}\nleft: {}\nright: {}\nstack backtrace:\n  0: std::panicking\nnote: run with `RUST_BACKTRACE=1`\n\nfailures:\n    tests::long_assert\ntest result: FAILED. 0 passed; 1 failed;\n",
+            "a".repeat(220),
+            "b".repeat(220),
+            "c".repeat(220),
+        );
+        let verbose_out = make_out(Some(101), None, &verbose_panic, "", false, 15);
+        let compact = extract_baseline_failure_summary("tests::long_assert", &verbose_out, &roots);
+        let rich = extract_baseline_stderr_summary("tests::long_assert", &verbose_out, &roots);
+        assert!(compact.len() <= DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(rich.len() > DEFAULT_MAX_DIAGNOSTIC_BYTES);
+        assert!(rich.len() <= MAX_BASELINE_STDERR_BYTES);
+        assert!(rich.contains("left: bbb"));
+        assert!(rich.contains("right: ccc"));
+        assert!(!rich.contains("stack backtrace:"));
+        assert!(!rich.contains("RUST_BACKTRACE"));
     }
 }

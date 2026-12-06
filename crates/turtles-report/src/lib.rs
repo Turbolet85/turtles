@@ -337,7 +337,7 @@ mod tests {
     fn bounded_readers_parse_valid_json_and_reject_oversized_or_deep_inputs() {
         let ts = Rfc3339Utc::try_from("2026-11-29T13:20:57Z").unwrap();
         let report = RunReport {
-            schema_version: 1,
+            schema_version: turtles_model::REPORT_SCHEMA_VERSION,
             generated_at: ts,
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
@@ -363,6 +363,8 @@ mod tests {
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: UserExclusionSummary::default(),
@@ -374,7 +376,7 @@ mod tests {
         assert_eq!(read_report_json(encoded.as_bytes()).unwrap(), report);
 
         let record = OutcomeRecord {
-            schema_version: 1,
+            schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(MutantId::try_from(1).unwrap()),
             fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
             cache_key: None,
@@ -391,6 +393,7 @@ mod tests {
             reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
+            source_snippet: Some("a + b".to_owned()),
         };
         let line = format!("{}\n", record.to_json_line().unwrap());
         let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
@@ -501,7 +504,7 @@ mod tests {
         };
 
         let base_report = RunReport {
-            schema_version: 1,
+            schema_version: turtles_model::REPORT_SCHEMA_VERSION,
             generated_at: Rfc3339Utc::try_from("2026-12-02T10:00:00Z").unwrap(),
             execution_mode: ExecutionMode::SingleBuildSchemata,
             exit_code: ExitCode::Success,
@@ -527,6 +530,8 @@ mod tests {
                 diff_scoped: false,
             },
             verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
             skips_by_category: skips,
             excluded_targets: excluded,
             user_exclusions: UserExclusionSummary::default(),

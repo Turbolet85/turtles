@@ -331,7 +331,7 @@ fn telemetry_stage1_flushes_rewrite_skip_and_score_series_break_metrics_and_attr
         workspace_root: workspace.path().to_path_buf(),
         output_dir: WorkspaceRelPath::try_from("target/turtles/rewrite-obs").unwrap(),
         deployment_env: DeploymentEnvironment::Ci,
-        verbosity: Verbosity::<InfoLevel>::new(0, 0),
+        verbosity: Verbosity::<InfoLevel>::new(1, 0),
         enable_stderr: false,
     };
 
@@ -571,10 +571,10 @@ fn obs_pyramid_end_to_end_cold_and_warm_runs_verify_traces_metrics_heartbeats_sc
     ];
     let host_root_str = workspace.path().to_string_lossy().into_owned();
 
-    // 1. Cold run on isolated multi-crate workspace with spoofed env vars.
+    // 1. Cold run on isolated multi-crate workspace with `-v` (full granular OTLP spans) and spoofed env vars.
     let cold_out = turtles_bin()
         .current_dir(workspace.path())
-        .args(["--deployment-env", "ci", "run", "--jobs", "2"])
+        .args(["--deployment-env", "ci", "-v", "run", "--jobs", "2"])
         .env("RUST_LOG", "trace")
         .env("OTEL_SERVICE_NAME", "SPOOFED_OBS_SERVICE")
         .env("OTEL_RESOURCE_ATTRIBUTES", "secret.key=SPOOFED_OBS_ATTR")
@@ -680,10 +680,10 @@ fn obs_pyramid_end_to_end_cold_and_warm_runs_verify_traces_metrics_heartbeats_sc
         "cold run must not emit turtles.run.warm.duration_ms"
     );
 
-    // 2. Immediate unchanged-workspace warm-cache run.
+    // 2. Immediate unchanged-workspace warm-cache run with `-v` (full granular cache spans).
     let warm_out = turtles_bin()
         .current_dir(workspace.path())
-        .args(["--deployment-env", "ci", "run", "--jobs", "2"])
+        .args(["--deployment-env", "ci", "-v", "run", "--jobs", "2"])
         .env("RUST_LOG", "trace")
         .env("OTEL_SERVICE_NAME", "SPOOFED_OBS_SERVICE")
         .env("OTEL_RESOURCE_ATTRIBUTES", "secret.key=SPOOFED_OBS_ATTR")

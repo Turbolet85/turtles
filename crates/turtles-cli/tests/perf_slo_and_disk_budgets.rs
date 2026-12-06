@@ -513,6 +513,7 @@ fn perf_shard_merge_8_shards_1000_mutants_latency_budget() {
                 end_column: Some(6),
                 operator: "+".to_owned(),
                 replacement: "-".to_owned(),
+                source_snippet: Some("a + b".to_owned()),
                 verdict: Verdict::Caught,
                 duration_ms: 4,
                 killing_test: None,
@@ -521,6 +522,8 @@ fn perf_shard_merge_8_shards_1000_mutants_latency_budget() {
                 status_reason: None,
             });
         }
+        let total = verdicts.total();
+        let mutation_score = verdicts.mutation_score();
         let report = RunReport {
             schema_version: REPORT_SCHEMA_VERSION,
             generated_at: Rfc3339Utc::now_utc(),
@@ -548,6 +551,8 @@ fn perf_shard_merge_8_shards_1000_mutants_latency_budget() {
                 diff_scoped: false,
             },
             verdicts,
+            total,
+            mutation_score,
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),
@@ -883,6 +888,7 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
                 end_column: Some(site.end_location.column),
                 operator: site.operator.source_token().to_owned(),
                 replacement: site.replacement.label.to_owned(),
+                source_snippet: site.source_snippet.clone(),
             }
         })
         .collect();

@@ -21,7 +21,8 @@ use turtles_model::{
 };
 
 use crate::baseline_excerpt::{
-    extract_baseline_failure_summary, format_baseline_failure_detail, is_generic_fallback_summary,
+    extract_baseline_failure_summary, extract_baseline_stderr_summary,
+    format_baseline_failure_detail, format_baseline_stderr_detail, is_generic_fallback_summary,
 };
 use crate::ipc::{
     ChildIpcEnv, ReachDir, ensure_reach_dir, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure,
@@ -131,6 +132,7 @@ pub struct BaselineExecutionResult {
 pub struct BaselineTestFailure {
     pub test_key: CanonicalTestKey,
     pub failure_summary: String,
+    pub stderr_summary: String,
 }
 
 /// Structured outcome of baseline verification distinguishing passing suites from
@@ -478,6 +480,7 @@ enum SingleTestOutcome {
     Failed {
         test_key: CanonicalTestKey,
         failure_summary: String,
+        stderr_summary: String,
     },
 }
 
@@ -607,9 +610,12 @@ fn run_single_baseline_test(
     if !config.exclude_flaky {
         let failure_summary =
             extract_baseline_failure_summary(&test.test_name, &out, &workspace_roots);
+        let stderr_summary =
+            extract_baseline_stderr_summary(&test.test_name, &out, &workspace_roots);
         return Ok(SingleTestOutcome::Failed {
             test_key: test.key.clone(),
             failure_summary,
+            stderr_summary,
         });
     }
 
@@ -669,20 +675,30 @@ fn run_single_baseline_test(
     } else {
         let retry_summary =
             extract_baseline_failure_summary(&test.test_name, &retry_out, &workspace_roots);
-        let failure_summary = if is_generic_fallback_summary(&retry_summary) {
+        let (failure_summary, stderr_summary) = if is_generic_fallback_summary(&retry_summary) {
             let initial_summary =
                 extract_baseline_failure_summary(&test.test_name, &out, &workspace_roots);
             if is_generic_fallback_summary(&initial_summary) {
-                retry_summary
+                (
+                    retry_summary,
+                    extract_baseline_stderr_summary(&test.test_name, &retry_out, &workspace_roots),
+                )
             } else {
-                initial_summary
+                (
+                    initial_summary,
+                    extract_baseline_stderr_summary(&test.test_name, &out, &workspace_roots),
+                )
             }
         } else {
-            retry_summary
+            (
+                retry_summary,
+                extract_baseline_stderr_summary(&test.test_name, &retry_out, &workspace_roots),
+            )
         };
         Ok(SingleTestOutcome::Failed {
             test_key: test.key.clone(),
             failure_summary,
+            stderr_summary,
         })
     }
 }
@@ -863,10 +879,12 @@ pub fn run_baseline_checked(
             SingleTestOutcome::Failed {
                 test_key,
                 failure_summary,
+                stderr_summary,
             } => {
                 failed_entries.push(BaselineTestFailure {
                     test_key,
                     failure_summary,
+                    stderr_summary,
                 });
             }
         }
@@ -906,10 +924,17 @@ pub fn run_baseline_checked(
         );
 
         let detail = format_baseline_failure_detail(&failed_entries);
+        let stderr_detail = format_baseline_stderr_detail(&failed_entries);
         let error = if config.exclude_flaky {
-            ExecError::FlakyBaseline(FlakyBaselineError { detail })
+            ExecError::FlakyBaseline(FlakyBaselineError::with_stderr_detail(
+                detail,
+                stderr_detail,
+            ))
         } else {
-            ExecError::BaselineFailed(BaselineFailureError { detail })
+            ExecError::BaselineFailed(BaselineFailureError::with_stderr_detail(
+                detail,
+                stderr_detail,
+            ))
         };
         let summary = BaselineSummary {
             ready: true,

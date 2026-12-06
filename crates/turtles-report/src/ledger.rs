@@ -266,6 +266,7 @@ mod tests {
                 reaching_tests: Vec::new(),
                 cached: false,
                 status_reason: Some("equivalent by symmetry".to_owned()),
+                source_snippet: Some("a + b".to_owned()),
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -285,6 +286,7 @@ mod tests {
                 reaching_tests: Vec::new(),
                 cached: false,
                 status_reason: Some(reason.clone()),
+                source_snippet: Some("a * b".to_owned()),
             },
         ];
 
@@ -319,6 +321,8 @@ mod tests {
                 diff_scoped: true,
             },
             verdicts,
+            total: verdicts.total(),
+            mutation_score: verdicts.mutation_score(),
             skips_by_category: SkipsByCategory::default(),
             excluded_targets: ExcludedTargetsSummary::default(),
             user_exclusions: turtles_model::UserExclusionSummary::default(),

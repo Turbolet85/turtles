@@ -6,6 +6,7 @@ use turtles_model::{
     MAX_SOURCE_FILE_BYTES, TurtlesError, sanitize_diagnostic_fragment,
 };
 
+pub mod bitflag;
 pub mod diff;
 pub mod exclusions;
 pub mod fingerprint;
@@ -14,6 +15,7 @@ pub mod prune;
 pub mod schemata;
 pub mod source;
 
+pub use bitflag::{eval_const_bitmask, is_disjoint_constant_bitor};
 pub use diff::DiffScope;
 pub use exclusions::{
     SKIP_RULE_VERSION, ScoreSeriesDescriptor, SkipBreakdown, detect_score_series_breaks,

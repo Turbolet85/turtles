@@ -183,6 +183,7 @@ fn conservative_cache_key_invalidates_on_every_soundness_dimension() {
         end_column: Some(5),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
     };
     let graph_reached = ReachGraph::from_active_and_hits(
         &[mid1],
@@ -552,6 +553,7 @@ fn stray_root_files_and_dirs_preserve_cache_keys_across_single_and_virtual_works
         end_column: Some(5),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
     };
     let graph = ReachGraph::from_active_and_hits(&[mid1], BTreeMap::new());
     let discovered = BTreeMap::new();
@@ -803,6 +805,7 @@ fn sound_invalidation_covers_all_cargo_inputs_and_records_auditable_reasons() {
         end_column: Some(5),
         operator: "+".to_owned(),
         replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
     };
     let graph1 = ReachGraph::from_active_and_hits(
         &[mid1],

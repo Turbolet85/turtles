@@ -98,10 +98,10 @@ mod tests {
     );
     let before = snapshot_tree_blake3(target.path());
 
-    // 1. Cold run populates `.turtles/cache/v1/<pkg>-<hash16>.ndjson` + `.lock`.
+    // 1. Cold run populates `.turtles/cache/v1/<pkg>-<hash16>.ndjson`, `.lock`, and `.gitignore`.
     let cold_out = turtles_bin()
         .current_dir(target.path())
-        .args(["run", "--output-dir", "target/turtles/cold"])
+        .args(["-v", "run", "--output-dir", "target/turtles/cold"])
         .output()
         .unwrap();
     assert_eq!(
@@ -117,6 +117,11 @@ mod tests {
     let shard_path = find_shard_ndjson(&v1_dir);
     let lock_path = shard_path.with_extension("lock");
     assert!(lock_path.is_file(), "persistent .lock sidecar must exist");
+    assert_eq!(
+        fs::read_to_string(target.path().join(".turtles/cache/.gitignore")).unwrap(),
+        "*\n",
+        "cache store must materialize confined .gitignore with `*\\n`"
+    );
 
     let cold_diag =
         parse_diagnostics_jsonl(&target.path().join("target/turtles/cold/diagnostics.jsonl"));
@@ -869,11 +874,11 @@ fn v1_07_stray_root_clutter_preserves_full_cache_hits_with_poisoned_and_absent_g
         write_fixture_file(&ws_root.join("scratch_dir/dump.bin"), "dump v1\n");
         let after_stray_snapshot = snapshot_tree_blake3(ws_root);
 
-        // Warm run via `turtles` under armed poison-git PATH.
+        // Warm run via `turtles` under armed poison-git PATH (`-v` for granular cache.lookup spans).
         let warm_turtles = turtles_bin()
             .current_dir(ws_root)
             .env("PATH", &poisoned_path)
-            .args(["run", "--output-dir", "target/turtles/warm_turtles"])
+            .args(["-v", "run", "--output-dir", "target/turtles/warm_turtles"])
             .output()
             .unwrap();
         assert_eq!(
@@ -922,6 +927,7 @@ fn v1_07_stray_root_clutter_preserves_full_cache_hits_with_poisoned_and_absent_g
             .env("PATH", &absent_git_path)
             .args([
                 "turtles",
+                "-v",
                 "run",
                 "--output-dir",
                 "target/turtles/warm_cargo",

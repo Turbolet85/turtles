@@ -20,7 +20,8 @@ use super::prepare::{
     validate_mutant_descriptors,
 };
 use super::{
-    ExecMetrics, MutantDescriptor, MutantExecutionOutcome, MutantRunConfig, execution_mode_label,
+    ExecMetrics, MutantDescriptor, MutantExecutionOutcome, MutantRunConfig, ProgressSnapshot,
+    execution_mode_label,
 };
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest};
 use crate::cache::{CacheShardDescriptor, VerdictCacheSession};
@@ -33,7 +34,7 @@ struct WorkerJob<'a> {
 
 enum WorkerMessage {
     Completed {
-        outcome: OutcomeRecord,
+        outcome: Box<OutcomeRecord>,
         tests_run: u64,
     },
     Failed(ExecError),
@@ -75,12 +76,14 @@ struct PoolProgress {
     cache_misses: u64,
     timeouts: u64,
     heartbeats_emitted: u64,
+    last_progress_ms: u64,
     first_fatal_err: Option<ExecError>,
 }
 
 impl PoolProgress {
     fn from_prepared(
         prepared: PreparedMutants<'_>,
+        started_ms: u64,
     ) -> (
         Self,
         Vec<&MutantDescriptor>,
@@ -95,6 +98,7 @@ impl PoolProgress {
             cache_misses: prepared.cache_misses,
             timeouts: 0,
             heartbeats_emitted: 0,
+            last_progress_ms: started_ms,
             first_fatal_err: None,
         };
         (progress, prepared.runnable, prepared.runnable_keys)
@@ -138,6 +142,7 @@ fn emit_heartbeat(
     elapsed_ms: u64,
 ) {
     info!(
+        target: "turtles_exec::heartbeat",
         phase = "mutant_execution",
         run_id = %run_id,
         completed_mutants,
@@ -148,6 +153,43 @@ fn emit_heartbeat(
         elapsed_ms,
         "turtles.exec.heartbeat"
     );
+}
+
+fn emit_progress_snapshot(
+    config: &MutantRunConfig,
+    progress: &PoolProgress,
+    total_mutants: u64,
+    elapsed_ms: u64,
+    is_final: bool,
+) {
+    if let Some(sink) = &config.progress_sink {
+        sink.on_progress(&ProgressSnapshot {
+            completed: progress.completed_mutants,
+            total: total_mutants,
+            caught: progress.summary.caught,
+            missed: progress.summary.missed,
+            no_coverage: progress.summary.no_coverage,
+            timeout: progress.summary.timeout,
+            cached: progress.cache_hits,
+            elapsed_ms,
+            is_final,
+        });
+    }
+}
+
+fn maybe_emit_periodic_progress(ctx: &PoolCtx<'_>, progress: &mut PoolProgress) {
+    if ctx.config.progress_sink.is_none() {
+        return;
+    }
+    let now_ms = ctx.clock.now_ms();
+    let interval_ms = u64::try_from(ctx.config.progress_interval.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    if now_ms.saturating_sub(progress.last_progress_ms) >= interval_ms {
+        progress.last_progress_ms = now_ms;
+        let elapsed_ms = now_ms.saturating_sub(ctx.started_ms);
+        emit_progress_snapshot(ctx.config, progress, ctx.total_mutants, elapsed_ms, false);
+    }
 }
 
 /// Validates mutant descriptors and reach targets, immediately records zero-reach
@@ -277,7 +319,7 @@ pub fn execute_mutants_with_cache_and_sink(
         &mut cache,
         &mut sink,
     )?;
-    let (mut progress, runnable, runnable_keys) = PoolProgress::from_prepared(prepared);
+    let (mut progress, runnable, runnable_keys) = PoolProgress::from_prepared(prepared, started_ms);
 
     let active_workers = AtomicU64::new(0);
     if !runnable.is_empty() {
@@ -339,6 +381,11 @@ fn run_worker_pool<'a>(
     let (result_tx, result_rx) = bounded::<WorkerMessage>(queue_cap);
     let heartbeat_interval = ctx.config.heartbeat_interval.max(Duration::from_millis(1));
     let tick_rx = tick(heartbeat_interval);
+    let progress_tick_rx = ctx
+        .config
+        .progress_sink
+        .as_ref()
+        .map(|_| tick(ctx.config.progress_interval.max(Duration::from_millis(1))));
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let mode_label = execution_mode_label(ctx.config.execution_mode);
 
@@ -378,7 +425,15 @@ fn run_worker_pool<'a>(
             feeder_loop(runnable, job_tx, &feeder_cancel, dispatch_span_for_feeder);
         });
 
-        drain_worker_results(&result_rx, &tick_rx, ctx, cache, sink, progress);
+        drain_worker_results(
+            &result_rx,
+            &tick_rx,
+            progress_tick_rx.as_ref(),
+            ctx,
+            cache,
+            sink,
+            progress,
+        );
     });
 }
 
@@ -418,7 +473,10 @@ fn worker_loop(
         match res {
             Ok((outcome, tests_run)) => {
                 if tx
-                    .send(WorkerMessage::Completed { outcome, tests_run })
+                    .send(WorkerMessage::Completed {
+                        outcome: Box::new(outcome),
+                        tests_run,
+                    })
                     .is_err()
                 {
                     break;
@@ -456,16 +514,19 @@ fn feeder_loop<'a>(
 fn drain_worker_results(
     result_rx: &Receiver<WorkerMessage>,
     tick_rx: &Receiver<Instant>,
+    progress_tick_rx: Option<&Receiver<Instant>>,
     ctx: &PoolCtx<'_>,
     cache: &mut Option<&mut VerdictCacheSession>,
     sink: &mut Option<&mut dyn OutcomeSink>,
     progress: &mut PoolProgress,
 ) {
+    let never_progress = crossbeam_channel::never::<Instant>();
+    let prog_rx = progress_tick_rx.unwrap_or(&never_progress);
     loop {
         select! {
             recv(result_rx) -> msg => match msg {
                 Ok(WorkerMessage::Completed { outcome, tests_run }) => {
-                    handle_worker_completed(outcome, tests_run, ctx, cache, sink, progress);
+                    handle_worker_completed(*outcome, tests_run, ctx, cache, sink, progress);
                 }
                 Ok(WorkerMessage::Failed(err)) => {
                     ctx.local_cancel.cancel();
@@ -478,6 +539,7 @@ fn drain_worker_results(
                 Err(_) => break,
             },
             recv(tick_rx) -> _ => handle_heartbeat_tick(ctx, progress),
+            recv(prog_rx) -> _ => maybe_emit_periodic_progress(ctx, progress),
         }
     }
 }
@@ -526,6 +588,8 @@ fn handle_worker_completed(
     progress.outcomes.push(outcome);
     if ctx.cancel.is_cancelled() {
         ctx.local_cancel.cancel();
+    } else if progress.first_fatal_err.is_none() {
+        maybe_emit_periodic_progress(ctx, progress);
     }
 }
 
@@ -572,6 +636,7 @@ fn finalize_execution_outcome(
         duration_ms,
     );
     progress.heartbeats_emitted += 1;
+    emit_progress_snapshot(config, &progress, total_mutants, duration_ms, true);
 
     progress.outcomes.sort_by_key(|record| record.mutant_id);
     let exit_code = progress

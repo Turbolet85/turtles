@@ -104,6 +104,8 @@ pub(super) fn build_outcome_record(
         reaching_tests,
         cached,
         status_reason: None,
+        source_snippet: (!descriptor.source_snippet.is_empty())
+            .then(|| descriptor.source_snippet.clone()),
     }
 }
 

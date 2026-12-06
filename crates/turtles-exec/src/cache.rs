@@ -21,9 +21,9 @@ use turtles_model::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, Fingerprint, FramedHasher, MAX_CACHE_SHARD_BYTES,
     MAX_CONFIG_BYTES, MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId, PathContainmentError,
     ReachGraph, ReadBoundedError, Rfc3339Utc, SchemaError, TurtlesError, Verdict, WorkspaceRelPath,
-    create_confined_dir_all, exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_append,
-    open_confined_lock_file, open_confined_readonly, read_bounded, read_bounded_utf8,
-    sanitize_diagnostic_fragment, validate_no_symlink_components,
+    create_confined_dir_all, ensure_confined_cache_gitignore, exceeds_json_depth_limit,
+    is_symlink_or_reparse, open_confined_append, open_confined_lock_file, open_confined_readonly,
+    read_bounded, read_bounded_utf8, sanitize_diagnostic_fragment, validate_no_symlink_components,
 };
 
 use crate::baseline::DiscoveredBaselineTest;
@@ -931,6 +931,19 @@ impl VerdictCacheStore {
                 return Err(ExecError::Model(TurtlesError::PathContainment(err)));
             }
         };
+
+        if let Err(err) = ensure_confined_cache_gitignore(workspace_root, cache_dir_rel) {
+            if let Some(m) = &metrics {
+                m.record_confinement_rejected("cache_dir");
+            }
+            warn!(
+                path = %clean_diag(cache_dir_rel.as_str()),
+                artifact = "cache_dir",
+                reason = %clean_diag(&err.to_string()),
+                "verdict cache .gitignore failed confinement validation"
+            );
+            return Err(ExecError::Model(TurtlesError::PathContainment(err)));
+        }
 
         let cache_root = cache_dir_rel.to_confined_path(workspace_root);
         Ok(Self {
@@ -2938,6 +2951,7 @@ dependencies = [
             end_column: Some(5),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         };
 
         // Zero-reach vs reaching-test key must differ (adding a test invalidates no_coverage).
@@ -4132,6 +4146,7 @@ tags = ["x", 1, false]
             end_column: Some(2),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         };
         let graph = ReachGraph::from_active_and_hits(&[missing_desc.mutant_id], BTreeMap::new());
         let (shard, key) = session
@@ -4333,5 +4348,67 @@ tags = ["x", 1, false]
             compute_verdict_cache_key(&tf_same, &fp, "+", "-", &dummy, &dummy),
             compute_verdict_cache_key(&et_same, &fp, "+", "-", &dummy, &dummy)
         );
+    }
+
+    #[test]
+    fn cache_store_open_materializes_gitignore_preserves_custom_and_rejects_traps() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+
+        // Opening creates `<cache_dir>/.gitignore` with `*\n` and never touches root `.gitignore`.
+        let store = VerdictCacheStore::open(dir.path(), &cache_rel, None).unwrap();
+        let gi_path = store.cache_root().join(".gitignore");
+        assert_eq!(fs::read_to_string(&gi_path).unwrap(), "*\n");
+        assert!(!dir.path().join(".gitignore").exists());
+
+        // Custom user `.gitignore` is preserved verbatim across subsequent opens.
+        fs::write(&gi_path, "# keep me\n*.log\n").unwrap();
+        let _reopened = VerdictCacheStore::open(dir.path(), &cache_rel, None).unwrap();
+        assert_eq!(fs::read_to_string(&gi_path).unwrap(), "# keep me\n*.log\n");
+
+        // Directory trap at `.gitignore` fails closed both without and with CacheMetrics.
+        let dir_trap_rel = WorkspaceRelPath::try_from(".turtles/dir-trap").unwrap();
+        fs::create_dir_all(dir.path().join(".turtles/dir-trap/.gitignore")).unwrap();
+        assert!(matches!(
+            VerdictCacheStore::open(dir.path(), &dir_trap_rel, None),
+            Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotAFile { .. }
+            )))
+        ));
+
+        let reader = TestManualReader::new();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        assert!(matches!(
+            VerdictCacheStore::open(dir.path(), &dir_trap_rel, Some(metrics.clone())),
+            Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::NotAFile { .. }
+            )))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("outside.gi");
+            fs::write(&outside_file, "untouched\n").unwrap();
+
+            let sym_rel = WorkspaceRelPath::try_from(".turtles/sym-trap").unwrap();
+            fs::create_dir_all(dir.path().join(".turtles/sym-trap")).unwrap();
+            symlink(
+                &outside_file,
+                dir.path().join(".turtles/sym-trap/.gitignore"),
+            )
+            .unwrap();
+            assert!(matches!(
+                VerdictCacheStore::open(dir.path(), &sym_rel, Some(metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "untouched\n");
+        }
     }
 }

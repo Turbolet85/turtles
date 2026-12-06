@@ -31,7 +31,10 @@ pub use baseline::{
     SystemClock, compute_test_timeout_ms, discover_baseline_tests,
     run_baseline_and_build_reach_graph, run_baseline_checked, run_baseline_with_targets,
 };
-pub use baseline_excerpt::{extract_baseline_failure_summary, format_baseline_failure_detail};
+pub use baseline_excerpt::{
+    extract_baseline_failure_summary, extract_baseline_stderr_summary,
+    format_baseline_failure_detail, format_baseline_stderr_detail,
+};
 pub use cache::{
     AppendResult, CACHE_FORMAT_VERSION, CACHE_V1_SUBDIR, CARGO_BUILD_RUSTFLAGS_ENV,
     COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheInvalidationReason, CacheKeyEnvironment,
@@ -44,8 +47,9 @@ pub use cache::{
 };
 pub use cache_inputs::SourceCategoryDigests;
 pub use execute::{
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, MutantExecutionOutcome,
-    MutantRunConfig, SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_PROGRESS_INTERVAL_SECS, ExecMetrics, MutantDescriptor,
+    MutantExecutionOutcome, MutantRunConfig, ProgressSink, ProgressSnapshot,
+    SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
     execute_mutants_with_cache_and_sink, order_reaching_tests,
 };
 pub use ipc::{
@@ -313,17 +317,11 @@ mod tests {
             ExitCode::InternalOrUsageError
         );
         assert_eq!(
-            ExecError::from(BaselineFailureError {
-                detail: "red".to_owned()
-            })
-            .exit_code(),
+            ExecError::from(BaselineFailureError::new("red")).exit_code(),
             ExitCode::BaselineFailure
         );
         assert_eq!(
-            ExecError::from(FlakyBaselineError {
-                detail: "flaky".to_owned()
-            })
-            .exit_code(),
+            ExecError::from(FlakyBaselineError::new("flaky")).exit_code(),
             ExitCode::BaselineFailure
         );
         assert_eq!(

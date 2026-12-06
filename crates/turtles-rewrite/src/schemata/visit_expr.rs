@@ -72,6 +72,7 @@ impl<'a> PlanCollector<'a> {
         };
 
         if let Some(kind) = maybe_kind {
+            let op_span = self.line_index.span_from_proc_macro2(bin.op.span())?;
             let lhs_span = self.line_index.span_from_proc_macro2(bin.left.span())?;
             let rhs_span = self.line_index.span_from_proc_macro2(bin.right.span())?;
             if lhs_span.end > rhs_span.start {
@@ -83,13 +84,23 @@ impl<'a> PlanCollector<'a> {
                 start: lhs_span.start,
                 end: rhs_span.end,
             };
-            let node_idx = self.register_planned_node(
+            let suppress_replacement = if matches!(bin.op, syn::BinOp::BitOr(_))
+                && crate::bitflag::is_disjoint_constant_bitor(&bin.left, &bin.right)
+            {
+                Some("^")
+            } else {
+                None
+            };
+            if let Some(node_idx) = self.register_planned_node(
                 kind,
                 node_span,
+                op_span,
+                suppress_replacement,
                 PlannedNodeKind::Binary { lhs_span, rhs_span },
-            )?;
-            self.parent_stack.push(node_idx);
-            self.worklist.push(WorkItem::PopParentNode);
+            )? {
+                self.parent_stack.push(node_idx);
+                self.worklist.push(WorkItem::PopParentNode);
+            }
         }
 
         self.worklist.push(WorkItem::Expr(&bin.right));
@@ -121,13 +132,16 @@ impl<'a> PlanCollector<'a> {
                 start: op_span.start,
                 end: operand_span.end,
             };
-            let node_idx = self.register_planned_node(
+            if let Some(node_idx) = self.register_planned_node(
                 kind,
                 node_span,
+                op_span,
+                None,
                 PlannedNodeKind::Unary { operand_span },
-            )?;
-            self.parent_stack.push(node_idx);
-            self.worklist.push(WorkItem::PopParentNode);
+            )? {
+                self.parent_stack.push(node_idx);
+                self.worklist.push(WorkItem::PopParentNode);
+            }
         }
 
         self.worklist.push(WorkItem::Expr(&un.expr));
@@ -139,7 +153,13 @@ impl<'a> PlanCollector<'a> {
             let kind = OperatorKind::from_bool_lit(lit_bool.value());
             if !self.config.registry.replacements(kind).is_empty() {
                 let node_span = self.line_index.span_from_proc_macro2(lit_bool.span())?;
-                self.register_planned_node(kind, node_span, PlannedNodeKind::BoolLit)?;
+                self.register_planned_node(
+                    kind,
+                    node_span,
+                    node_span,
+                    None,
+                    PlannedNodeKind::BoolLit,
+                )?;
             }
         }
         Ok(())

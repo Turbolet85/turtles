@@ -564,10 +564,11 @@ fn v1_05_self_hosting_turtles_runtime_isolates_reach_without_collisions_or_sourc
     let spoofed_service = "SPOOFED_SELFHOST_OTEL_SERVICE";
     let spoofed_attrs = "selfhost.secret=SPOOFED_SELFHOST_ATTR";
 
-    // 1. Cold self-hosting run against `-p turtles-runtime` with default verbosity (empty stdout).
+    // 1. Cold self-hosting run against `-p turtles-runtime` with `-v` for baseline span verification (empty stdout).
     let run_out = turtles_bin()
         .current_dir(&ws_copy)
         .args([
+            "-v",
             "run",
             "-p",
             "turtles-runtime",

@@ -33,7 +33,7 @@ use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
 
 /// On-disk schema version for `<cache_dir>/v1/warm-<scope_hash16>.json`.
-pub const WARM_INDEX_SCHEMA_VERSION: u32 = 1;
+pub const WARM_INDEX_SCHEMA_VERSION: u32 = 2;
 
 fn clean_diag(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
@@ -189,6 +189,7 @@ pub struct WarmViableMutant {
     pub end_column: Option<u32>,
     pub operator: String,
     pub replacement: String,
+    pub source_snippet: String,
     pub reaching_tests: Vec<CanonicalTestKey>,
     pub reaching_test_packages: Vec<String>,
 }
@@ -215,6 +216,7 @@ impl WarmViableMutant {
             end_column: entry.end_column,
             operator: entry.operator.clone(),
             replacement: entry.replacement.clone(),
+            source_snippet: entry.source_snippet.clone(),
             reaching_tests,
             reaching_test_packages: pkg_set.into_iter().collect(),
         }
@@ -234,6 +236,7 @@ impl WarmViableMutant {
             end_column: self.end_column,
             operator: self.operator.clone(),
             replacement: self.replacement.clone(),
+            source_snippet: self.source_snippet.clone(),
         }
     }
 
@@ -282,6 +285,10 @@ impl WarmViableMutant {
             JsonValue::String(self.replacement.clone()),
         );
         map.insert(
+            "source_snippet".to_owned(),
+            JsonValue::String(self.source_snippet.clone()),
+        );
+        map.insert(
             "reaching_tests".to_owned(),
             JsonValue::Array(
                 self.reaching_tests
@@ -326,6 +333,15 @@ impl WarmViableMutant {
         let end_column = take_opt_u32(&mut map, "end_column")?;
         let operator = take_non_empty_string(&mut map, "operator")?;
         let replacement = take_string(&mut map, "replacement")?;
+        let source_snippet = take_string(&mut map, "source_snippet")?;
+        if source_snippet.len() > turtles_model::MAX_SOURCE_SNIPPET_BYTES
+            || source_snippet.chars().any(|c| {
+                let code = u32::from(c);
+                code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+            })
+        {
+            return Err("invalid_field");
+        }
         let reaching_tests = take_test_key_vec(&mut map, "reaching_tests")?;
         let reaching_test_packages = take_string_vec(&mut map, "reaching_test_packages")?;
 
@@ -346,6 +362,7 @@ impl WarmViableMutant {
             end_column,
             operator,
             replacement,
+            source_snippet,
             reaching_tests,
             reaching_test_packages,
         })
@@ -920,6 +937,8 @@ pub fn resolve_warm_cache_prebuild(
             reaching_tests: mutant.reaching_tests.clone(),
             cached: true,
             status_reason: None,
+            source_snippet: (!mutant.source_snippet.is_empty())
+                .then(|| mutant.source_snippet.clone()),
         });
     }
 
@@ -1417,6 +1436,7 @@ mod tests {
             end_column: Some(2),
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
         };
         let tests = reaching
             .into_iter()
@@ -1736,6 +1756,7 @@ mod tests {
             reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
+            source_snippet: Some("a + b".to_owned()),
         });
         assert_eq!(
             WarmRunSnapshot::from_json_bytes(&bad_unviable.to_json_bytes().unwrap()),

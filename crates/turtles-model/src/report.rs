@@ -11,13 +11,14 @@ use crate::error::{SchemaError, TurtlesError};
 use crate::hash::FramedHasher;
 use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
 use crate::limits::{
-    MAX_CACHE_SHARD_BYTES, MAX_NDJSON_LINE_BYTES, MAX_REPORT_JSON_BYTES, read_bounded,
+    MAX_CACHE_SHARD_BYTES, MAX_NDJSON_LINE_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES,
+    read_bounded,
 };
 use crate::path::WorkspaceRelPath;
 use crate::patterns::{ExcludeFilePattern, ExcludeRegexPattern, TestFilterPattern};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
-pub const OUTCOME_SCHEMA_VERSION: u32 = 1;
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
+pub const OUTCOME_SCHEMA_VERSION: u32 = 2;
 pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
 pub const SCORE_SERIES_SCHEMA_VERSION: u32 = 1;
 
@@ -172,6 +173,19 @@ impl VerdictSummary {
             + self.equivalent
             + self.declined
     }
+
+    pub const fn scorable_total(&self) -> u64 {
+        self.caught + self.missed + self.no_coverage + self.timeout
+    }
+
+    pub fn mutation_score(&self) -> Option<f64> {
+        let scorable = self.scorable_total();
+        if scorable == 0 {
+            None
+        } else {
+            Some((self.caught as f64 * 100.0) / scorable as f64)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +199,8 @@ pub struct SkipsByCategory {
     pub unsafe_block: u64,
     pub macro_invocation: u64,
     pub non_switchable_operator: u64,
+    #[serde(default)]
+    pub disjoint_bitflag: u64,
 }
 
 impl SkipsByCategory {
@@ -201,6 +217,7 @@ impl SkipsByCategory {
             SkipCategory::UnsafeBlock => &mut self.unsafe_block,
             SkipCategory::MacroInvocation => &mut self.macro_invocation,
             SkipCategory::NonSwitchableOperator => &mut self.non_switchable_operator,
+            SkipCategory::DisjointBitflag => &mut self.disjoint_bitflag,
         };
         *slot = slot.saturating_add(delta);
     }
@@ -215,6 +232,7 @@ impl SkipsByCategory {
         self.non_switchable_operator = self
             .non_switchable_operator
             .saturating_add(other.non_switchable_operator);
+        self.disjoint_bitflag = self.disjoint_bitflag.saturating_add(other.disjoint_bitflag);
     }
 
     pub const fn get(&self, category: SkipCategory) -> u64 {
@@ -226,6 +244,7 @@ impl SkipsByCategory {
             SkipCategory::UnsafeBlock => self.unsafe_block,
             SkipCategory::MacroInvocation => self.macro_invocation,
             SkipCategory::NonSwitchableOperator => self.non_switchable_operator,
+            SkipCategory::DisjointBitflag => self.disjoint_bitflag,
         }
     }
 
@@ -237,6 +256,7 @@ impl SkipsByCategory {
             .saturating_add(self.unsafe_block)
             .saturating_add(self.macro_invocation)
             .saturating_add(self.non_switchable_operator)
+            .saturating_add(self.disjoint_bitflag)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -407,7 +427,7 @@ impl ScoreSeriesSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunReport {
@@ -418,6 +438,8 @@ pub struct RunReport {
     pub baseline: BaselineSummary,
     pub scope: RunScope,
     pub verdicts: VerdictSummary,
+    pub total: u64,
+    pub mutation_score: Option<f64>,
     pub skips_by_category: SkipsByCategory,
     pub excluded_targets: ExcludedTargetsSummary,
     #[serde(default)]
@@ -452,6 +474,23 @@ fn validate_bounded_reason(field: &str, value: &str) -> Result<(), SchemaError> 
     Ok(())
 }
 
+fn validate_source_snippet(snippet: &str) -> Result<(), SchemaError> {
+    if snippet.trim().is_empty()
+        || snippet.len() > MAX_SOURCE_SNIPPET_BYTES
+        || snippet.chars().any(|c| {
+            let code = u32::from(c);
+            code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
+        })
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!(
+                "source_snippet must be non-empty, single-line, <= {MAX_SOURCE_SNIPPET_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
 impl RunReport {
     pub fn validate(&self) -> Result<(), SchemaError> {
         if self.schema_version != REPORT_SCHEMA_VERSION {
@@ -460,6 +499,43 @@ impl RunReport {
                 found: self.schema_version,
                 expected: REPORT_SCHEMA_VERSION,
             });
+        }
+        let expected_total = self.verdicts.total();
+        if self.total != expected_total {
+            return Err(SchemaError::InvariantViolation {
+                detail: format!(
+                    "report total {} does not match verdicts.total() {}",
+                    self.total, expected_total
+                ),
+            });
+        }
+        let expected_score = self.verdicts.mutation_score();
+        match (self.mutation_score, expected_score) {
+            (None, None) => {}
+            (Some(actual), Some(expected)) => {
+                if !actual.is_finite()
+                    || !(0.0..=100.0).contains(&actual)
+                    || (actual - expected).abs() > 1e-9
+                {
+                    return Err(SchemaError::InvariantViolation {
+                        detail: format!(
+                            "report mutation_score {actual} does not match expected {expected}"
+                        ),
+                    });
+                }
+            }
+            (Some(_), None) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "report mutation_score must be null when scorable verdict total is 0"
+                        .to_owned(),
+                });
+            }
+            (None, Some(_)) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "report mutation_score must be present when scorable verdict total > 0"
+                        .to_owned(),
+                });
+            }
         }
         match (
             self.scope.shard,
@@ -664,6 +740,8 @@ pub struct OutcomeRecord {
     pub cached: bool,
     #[serde(default)]
     pub status_reason: Option<String>,
+    #[serde(default)]
+    pub source_snippet: Option<String>,
 }
 
 impl OutcomeRecord {
@@ -720,6 +798,9 @@ impl OutcomeRecord {
         }
         if let Some(reason) = &self.status_reason {
             validate_bounded_reason("status_reason", reason)?;
+        }
+        if let Some(snippet) = &self.source_snippet {
+            validate_source_snippet(snippet)?;
         }
         Ok(())
     }
