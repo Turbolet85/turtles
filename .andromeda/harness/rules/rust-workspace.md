@@ -8,7 +8,7 @@ paths:
 
 ## 1. Crate DAG & Dependencies
 - Keep the 6-crate DAG acyclic (`runtime`->`model`->`rewrite`/`exec`/`report`->`cli`); 5 crates `publish = true` (offline `cargo package`), `turtles-runtime` `publish/release = false`, `[profile.dist]` `lto = "thin"`, canonical `binstall`, `global-min-publish-age = "7 days"`.
-- `turtles-runtime` keeps 0 normal/build deps and 0-dep `runtime_template/Cargo.toml.tmpl` (`std`-only; `loom` 0.7.3 strictly under `cfg(loom)` dev-deps, `check-cfg=['cfg(loom)']`, `#[cfg(not(loom))] pub const fn ReachBitset::new()`).
+- `turtles-runtime` keeps 0 normal/build deps & 0-dep `runtime_template/Cargo.toml.tmpl` (`std`-only; `cfg(loom)` `loom` 0.7.3, `const fn ReachBitset::new()`); `record_reach` uses `OnceLock` path + `Mutex<()>` confined `0o600` open-append-flush-drop (0 FD).
 - Enforce `unsafe_code = "forbid"`; 0 C/C++ `-sys` crates (`deny.toml` `cc` wrappers `["blake3","generator"]` for dev-only `cfg(loom)`, 0 normal/release `cc`/`loom`/`generator`/`faultkit` edges), 0 async runtimes, `ctrlc` (`build=false`) in `turtles-cli`.
 - Separate errors/L1 scrubbing: typed `thiserror` enums in domain crates; `anyhow` + `format_clap_error`/`format_sanitized_error` (`<=256B`, zero writes/backtraces) in `turtles-cli`; `anstyle-parse` strictly in `turtles-model` (zero `std::env::vars()`).
 - Gate optional `faultkit` (`dep:faultkit`) strictly on `turtles-exec` behind opt-in `chaos-failpoints` (`default = []`); never enable it in `turtles-cli`, default features, or release profiles.

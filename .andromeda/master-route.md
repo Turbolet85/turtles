@@ -36,4 +36,4 @@
 
 ## turtles-0.2.0
 
-2026-12-05-scratch-executable-fidelity-and-zero-leak-re · pending · Scratch executable fidelity and zero-leak reach runtime — preserve owner-only POSIX executable bits in confined scratch mirrors and eliminate test-visible reach-collector file desc · → chk:2026-12-05-scratch-executable-fidelity-and-zero-leak-re
+2026-12-05-scratch-executable-fidelity-and-zero-leak-re · complete · Scratch executable fidelity and zero-leak reach runtime — preserve owner-only POSIX executable bits in confined scratch mirrors and eliminate test-visible reach-collector file desc · → chk:2026-12-05-scratch-executable-fidelity-and-zero-leak-re

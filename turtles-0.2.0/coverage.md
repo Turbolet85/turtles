@@ -1,10 +1,6 @@
 # Coverage — turtles-0.2.0
 
-verified 0/12 · deferred 0 · planned 10 · implemented 2 · unclaimed 10
-
-## implemented (2)
-- v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
-- v2-02 · Zero test-visible reach-collector FD leak · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
+verified 2/12 · deferred 0 · planned 10 · implemented 0 · unclaimed 10
 
 ## planned, unclaimed (10)
 - v2-03 · Safe negative file and regex exclusions
@@ -17,3 +13,7 @@ verified 0/12 · deferred 0 · planned 10 · implemented 2 · unclaimed 10
 - v2-10 · Exact operator token spans and bounded scrubbed source snippets
 - v2-11 · Computed report totals, mutation score, and schema parity
 - v2-12 · Restricted compact diagnostics logs and safe automatic cache gitignore
+
+## verified (2)
+- v2-01 · Scratch mirror executable-bit fidelity · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
+- v2-02 · Zero test-visible reach-collector FD leak · 2026-12-05-scratch-executable-fidelity-and-zero-leak-re
