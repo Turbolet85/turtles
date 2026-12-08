@@ -1,0 +1,107 @@
+name: Stand & Mutation Parity
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: stand-parity-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "0"
+
+jobs:
+  stand-and-self-mutation:
+    name: Stand Parity & Self-Mutation (cargo-mutants 27.1.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152 and cargo-mutants 27.1.0
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152,cargo-mutants@27.1.0
+
+      - name: Run live stand fixture parity and optional staged real-workspace stand
+        shell: bash
+        env:
+          TURTLES_REQUIRE_LIVE_CARGO_MUTANTS: "1"
+          TURTLES_REAL_WORKSPACES_DIR: ${{ vars.TURTLES_REAL_WORKSPACES_DIR }}
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+
+          export PATH="${TOOLS_DIR}:${PATH}"
+          bash scripts/ci-gates.sh boot
+          bash scripts/ci-gates.sh run --stand
+          bash scripts/ci-gates.sh cleanup
+
+      - name: Run cargo-mutants 27.1.0 self-mutation across core crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          export PATH="${TOOLS_DIR}:${PATH}"
+
+          SELF_OUT="target/mutants-self"
+          rm -rf "${SELF_OUT}"
+          mkdir -p "${SELF_OUT}"
+
+          set +e
+          cargo mutants \
+            --output "${SELF_OUT}" \
+            --package turtles-model \
+            --package turtles-rewrite \
+            --package turtles-report \
+            --no-shuffle \
+            --jobs 2
+          rc=$?
+          set -e
+
+          if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ]; then
+            echo "cargo mutants self-mutation exited unexpectedly with ${rc}" >&2
+            exit "${rc}"
+          fi
+
+          jq -e '
+            ([.outcomes[] | select(.summary == "CaughtMutant")] | length) as $caught
+            | ([.outcomes[] | select(.summary == "Unviable")] | length) as $unviable
+            | ($caught > 0 and $unviable <= $caught)
+          ' "${SELF_OUT}/mutants.out/outcomes.json"
+
+      - name: Upload stand and self-mutation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stand-parity-artifacts
+          path: |
+            target/ci-gates/
+            target/turtles/
+            target/mutants-self/
+          retention-days: 30
+          if-no-files-found: ignore

@@ -1,0 +1,29 @@
+[package]
+name = "turtles-rewrite"
+description = "Line-preserving AST mutant-schemata rewriter and skip accounting for turtles mutation testing (internal API unstable in 0.3.x)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["development-tools::testing"]
+publish = true
+
+[dependencies]
+opentelemetry = { workspace = true }
+proc-macro2 = { workspace = true }
+syn = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+turtles-model = { workspace = true }
+
+[dev-dependencies]
+opentelemetry_sdk = { workspace = true }
+proptest = { workspace = true }
+rstest = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

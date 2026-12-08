@@ -1,0 +1,362 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "0"
+
+jobs:
+  static-and-security:
+    name: Static & Security
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Cargo static and security tools
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,zizmor@1.33.1
+
+      - name: Install SHA-256-verified gitleaks 8.30.1 and jq 1.8.2 and run static gates
+        shell: bash
+        env:
+          TURTLES_STRICT_TOOLS: "1"
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+
+          GITLEAKS_TGZ="${TOOLS_DIR}/gitleaks_8.30.1_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o "${GITLEAKS_TGZ}"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  ${GITLEAKS_TGZ}" | sha256sum -c -
+          tar -xzf "${GITLEAKS_TGZ}" -C "${TOOLS_DIR}" gitleaks
+          chmod 0755 "${TOOLS_DIR}/gitleaks"
+
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+
+          CARGO_DIST_TXZ="${TOOLS_DIR}/cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+          curl -fsSL "https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" -o "${CARGO_DIST_TXZ}"
+          echo "7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5  ${CARGO_DIST_TXZ}" | sha256sum -c -
+          mkdir -p "${TOOLS_DIR}/cargo-dist-bin"
+          tar -xJf "${CARGO_DIST_TXZ}" -C "${TOOLS_DIR}/cargo-dist-bin" --strip-components=1
+          if [ ! -x "${TOOLS_DIR}/cargo-dist-bin/cargo-dist" ] && [ -x "${TOOLS_DIR}/cargo-dist-bin/dist" ]; then
+            ln -s "${TOOLS_DIR}/cargo-dist-bin/dist" "${TOOLS_DIR}/cargo-dist-bin/cargo-dist"
+          fi
+
+          export PATH="${TOOLS_DIR}:${TOOLS_DIR}/cargo-dist-bin:${PATH}"
+          bash scripts/ci-gates.sh boot
+          bash scripts/ci-gates.sh run --static-gates
+          cargo package --workspace --exclude turtles-runtime --locked --offline
+          cargo dist plan --output-format=json > "${RUNNER_TEMP}/dist-manifest.json"
+          jq -e '.dist_version != null' "${RUNNER_TEMP}/dist-manifest.json" >/dev/null
+          python3 -c '
+          import pathlib, tomllib
+          doc = tomllib.loads(pathlib.Path("crates/turtles-cli/Cargo.toml").read_text(encoding="utf-8"))
+          b = doc["package"]["metadata"]["binstall"]
+          assert b["pkg-url"].startswith("https://github.com/Turbolet85/turtles/releases/download/v{ version }/"), b
+          assert b["pkg-fmt"] == "txz", b
+          assert b["bin-dir"] == "turtles-cli-{ target }/{ bin }{ binary-ext }", b
+          assert b["overrides"]["x86_64-pc-windows-msvc"]["pkg-fmt"] == "zip", b
+          '
+
+      - name: Upload static and security artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-and-security-artifacts
+          path: |
+            target/ci-gates/
+            target/turtles/
+            target/gitleaks.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  test-matrix:
+    name: Test Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15
+          - windows-2025
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Run POSIX CI gates (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = "Linux" ]; then
+            TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+            mkdir -p "${TOOLS_DIR}"
+            JQ_BIN="${TOOLS_DIR}/jq"
+            curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+            echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+            chmod 0755 "${JQ_BIN}"
+            export PATH="${TOOLS_DIR}:${PATH}"
+          fi
+          bash scripts/ci-gates.sh boot
+          bash scripts/ci-gates.sh run --unit --integration --e2e --security --schema --chaos
+          bash scripts/ci-gates.sh cleanup
+
+      - name: Run PowerShell CI gates (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -NonInteractive -File scripts/ci-gates.ps1 boot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts/ci-gates.ps1 run --unit --integration --e2e --security --schema --chaos
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts/ci-gates.ps1 cleanup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test matrix artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-matrix-${{ matrix.os }}-artifacts
+          path: |
+            target/ci-gates/
+            target/turtles/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  msrv:
+    name: MSRV (1.89.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust MSRV 1.89.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.89.0
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Verify MSRV check and test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked
+          cargo check -p turtles-model --features schema --locked
+          cargo nextest run --workspace --locked
+
+  coverage:
+    name: Coverage (Lines >= 85%, Branches >= 80%, Functions >= 95%)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly with llvm-tools-preview for branch coverage
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: nightly
+          components: llvm-tools-preview
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152 and cargo-llvm-cov 0.9.2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.2
+
+      - name: Collect coverage and enforce line, function, and branch floors
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+
+          IGNORE_REGEX='(tests/fixtures/|test_helpers\.rs|crates/turtles-cli/src/main\.rs|crates/turtles-cli/src/bin/cargo-turtles\.rs)'
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov nextest --workspace --locked --no-report --branch
+          cargo llvm-cov nextest -p turtles-model --features schema --test int_stores_and_schemas --locked --no-report --branch
+          cargo llvm-cov report --summary-only --ignore-filename-regex "${IGNORE_REGEX}"
+          cargo llvm-cov report --lcov --output-path target/lcov.info --ignore-filename-regex "${IGNORE_REGEX}"
+          cargo llvm-cov report --json --output-path target/coverage.json --ignore-filename-regex "${IGNORE_REGEX}" --fail-under-lines 85 --fail-under-functions 95
+          "${JQ_BIN}" -e '.data[0].totals.branches | (.count > 0 and .percent >= 80)' target/coverage.json
+          "${JQ_BIN}" -e '([.data[0].files[] | select(.filename | contains("crates/turtles-exec/src/cache/"))] | length >= 5 and ((map(.summary.branches.count) | add) as $tot | (map(.summary.branches.covered) | add) as $cov | ($tot > 0 and ($cov * 100 / $tot) >= 85))) and ([.data[0].files[] | select(.filename | endswith("crates/turtles-exec/src/workspace.rs"))] | length == 1 and (.[0].summary.branches | .count > 0 and .percent >= 85)) and ([.data[0].files[] | select(.filename | endswith("crates/turtles-exec/src/scratch_reuse.rs"))] | length == 1 and (.[0].summary.branches | .count > 0 and .percent >= 85)) and ([.data[0].files[] | select(.filename | endswith("crates/turtles-exec/src/warm_cache.rs"))] | length == 1 and (.[0].summary.branches | .count > 0 and .percent >= 85)) and ([.data[0].files[] | select(.filename | contains("crates/turtles-cli/src/commands/"))] | length >= 5)' target/coverage.json
+
+      - name: Upload coverage artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-artifacts
+          path: |
+            target/lcov.info
+            target/coverage.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+  perf-and-loom:
+    name: Perf SLOs & Loom Model Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest 0.9.152
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Run blocking release performance SLOs and loom ReachBitset checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}"
+          JQ_BIN="${TOOLS_DIR}/jq"
+          curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64" -o "${JQ_BIN}"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  ${JQ_BIN}" | sha256sum -c -
+          chmod 0755 "${JQ_BIN}"
+          export PATH="${TOOLS_DIR}:${PATH}"
+
+          bash scripts/ci-gates.sh run --perf
+          RUSTFLAGS="--cfg loom" cargo nextest run -p turtles-runtime --lib -E 'test(loom_reach_bitset)' --locked
+          bash scripts/ci-gates.sh cleanup
+
+      - name: Upload perf and loom artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-and-loom-artifacts
+          path: |
+            target/ci-gates/
+            target/turtles/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  cross-target-zigbuild:
+    name: Cross-Target Linux Zigbuild (glibc 2.17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1 with Linux cross targets
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-zigbuild 0.24.1
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cross-compile workspace for Linux x86_64 and aarch64 (glibc 2.17)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS_DIR="${RUNNER_TEMP}/verified-tools"
+          mkdir -p "${TOOLS_DIR}/zig-0.17.1"
+          ZIG_TXZ="${TOOLS_DIR}/zig-x86_64-linux-0.17.1.tar.xz"
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o "${ZIG_TXZ}"
+          echo "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  ${ZIG_TXZ}" | sha256sum -c -
+          tar -xJf "${ZIG_TXZ}" -C "${TOOLS_DIR}/zig-0.17.1" --strip-components=1
+          export PATH="${TOOLS_DIR}/zig-0.17.1:${PATH}"
+          cargo zigbuild --workspace --target x86_64-unknown-linux-gnu.2.17 --target aarch64-unknown-linux-gnu.2.17 --locked

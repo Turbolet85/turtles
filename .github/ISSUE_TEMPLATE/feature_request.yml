@@ -1,0 +1,28 @@
+name: Feature Request
+description: Propose a new feature, mutation operator, or workflow improvement for turtles
+title: "[feat]: "
+labels:
+  - enhancement
+  - triage
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the workflow gap or mutation-testing use case you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline the CLI flags, `.turtles.toml` options, report schema additions, or operator behavior you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and trade-offs
+      description: Have you considered workarounds or alternative designs? Note any impact on single-build schemata safety, compile times, or trust boundaries.
+    validations:
+      required: false

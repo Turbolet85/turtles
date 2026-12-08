@@ -1,0 +1,40 @@
+[package]
+name = "turtles-exec"
+description = "Symlink-safe scratch mirroring, runtime injection, and isolated mutant execution for turtles mutation testing (internal API unstable in 0.3.x)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["development-tools::testing"]
+publish = true
+
+[features]
+default = []
+chaos-failpoints = ["dep:faultkit"]
+
+[dependencies]
+cargo_metadata = { workspace = true }
+crossbeam-channel = { workspace = true }
+faultkit = { workspace = true, optional = true }
+opentelemetry = { workspace = true }
+process-wrap = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+turtles-model = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+mockall = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+proptest = { workspace = true }
+rstest = { workspace = true }
+serial_test = { workspace = true }
+
+[lints]
+workspace = true

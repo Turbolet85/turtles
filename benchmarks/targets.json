@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "description": "Pinned public open-source Rust benchmark targets for reproducible head-to-head mutation testing benchmarks.",
+  "targets": [
+    {
+      "id": "semver",
+      "label": "semver",
+      "tier": "Small Library",
+      "repo_url": "https://github.com/dtolnay/semver.git",
+      "commit": "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe",
+      "release_note": "v1.0.28+",
+      "packages": ["semver"],
+      "pr_diff": null
+    },
+    {
+      "id": "csv-core",
+      "label": "csv-core",
+      "tier": "Medium Parser",
+      "repo_url": "https://github.com/BurntSushi/rust-csv.git",
+      "commit": "05612e87e6e92910d40d7214b70952b8434fef9b",
+      "release_note": "v1.4.0 / csv-core 0.1.13",
+      "packages": ["csv-core"],
+      "pr_diff": {
+        "id": "csv-serde-core",
+        "label": "csv (PR: serde_core)",
+        "packages": ["csv"],
+        "base": "f8e6b07~1",
+        "head": "f8e6b07",
+        "title": "deps: switch serde dependency to serde_core"
+      }
+    },
+    {
+      "id": "uuid",
+      "label": "uuid",
+      "tier": "Core Ecosystem Library",
+      "repo_url": "https://github.com/uuid-rs/uuid.git",
+      "commit": "a6f3723917bc8b40fb740b5a6177514682e24b80",
+      "release_note": "v1.29.3+",
+      "packages": ["uuid"],
+      "pr_diff": {
+        "id": "uuid-v129-diff",
+        "label": "uuid (v1.29.2..HEAD)",
+        "packages": ["uuid"],
+        "base": "436171d~5",
+        "head": "a6f3723917bc8b40fb740b5a6177514682e24b80",
+        "title": "serde cleanup & u64 timestamp division"
+      }
+    },
+    {
+      "id": "toml-workspace",
+      "label": "toml_parser",
+      "tier": "Multi-Crate Workspace",
+      "repo_url": "https://github.com/toml-rs/toml.git",
+      "commit": "bb7cf00b39c785431b978ae1179bbbc888a84f00",
+      "release_note": "toml v1.2.3 / toml_parser v1.1.7",
+      "packages": ["toml_parser"],
+      "pr_diff": {
+        "id": "toml-pr1266",
+        "label": "toml_parser (PR #1266)",
+        "packages": ["toml_parser"],
+        "base": "59f68fa~1",
+        "head": "59f68fa",
+        "title": "fix(parser): Apply the recursion limit to keys"
+      }
+    },
+    {
+      "id": "url",
+      "label": "url",
+      "tier": "Large Ecosystem Crate",
+      "repo_url": "https://github.com/servo/rust-url.git",
+      "commit": "e1b0e9c6010108f67277607b36d6902a8cd81732",
+      "release_note": "v2.5.9+",
+      "packages": ["url"],
+      "pr_diff": {
+        "id": "url-pr1161",
+        "label": "url (PR #1161)",
+        "packages": ["url"],
+        "base": "33b9b8924168a34d75cbb5caace5e74706647be4~1",
+        "head": "33b9b8924168a34d75cbb5caace5e74706647be4",
+        "title": "Reject backslashes in port state for non-special URLs",
+        "cm_test_tool": "cargo"
+      }
+    }
+  ]
+}

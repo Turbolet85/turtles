@@ -1,0 +1,10 @@
+target/
+**/*.rs.bk
+*.iml
+.env
+*.p12
+*.pem
+*.cer
+.env*
+
+scripts/__pycache__/

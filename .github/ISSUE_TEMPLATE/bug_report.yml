@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a reproducible bug in turtles or cargo turtles
+title: "[bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug!
+        If you are reporting a security vulnerability, please do **not** open a public issue — use [GitHub Security Advisories](https://github.com/Turbolet85/turtles/security/advisories/new) as described in `SECURITY.md`.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the unexpected behavior and what you expected instead.
+      placeholder: "Running `turtles run -p my-crate` exited with code ..."
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command invocation, `.turtles.toml` snippet, or repository setup that reproduces the issue.
+      placeholder: |
+        1. Run `turtles run ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: turtles version
+      description: Output of `turtles --version` (or `cargo turtles --version`).
+      placeholder: "turtles 0.3.0"
+    validations:
+      required: true
+  - type: input
+    id: rustc
+    attributes:
+      label: Rust toolchain and OS
+      description: Output of `rustc --version` and your operating system / architecture.
+      placeholder: "rustc 1.100.1, Linux x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Relevant diagnostics or stderr output
+      description: Paste sanitized stderr output or relevant lines from `target/turtles/diagnostics.jsonl` (please strip any private paths or tokens).
+      render: text
+    validations:
+      required: false

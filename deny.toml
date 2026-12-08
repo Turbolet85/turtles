@@ -1,0 +1,51 @@
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "CC0-1.0",
+    "Zlib",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "cc", wrappers = ["blake3", "generator"], reason = "pure-Rust workspace forbids C/C++ build-script toolchains outside blake3's unconditional build-dep and dev-only cfg(loom) generator" },
+    { crate = "bindgen", reason = "pure-Rust workspace forbids C/C++ FFI bindings" },
+    { crate = "openssl-sys", reason = "pure-Rust workspace forbids C/C++ -sys TLS crates" },
+    { crate = "libsqlite3-sys", reason = "pure-Rust workspace forbids C/C++ -sys database crates" },
+    { crate = "libgit2-sys", reason = "pure-Rust workspace forbids C/C++ -sys git crates" },
+    { crate = "tokio", reason = "synchronous workspace forbids async runtimes" },
+    { crate = "tonic", reason = "local-only workspace forbids gRPC clients and servers" },
+    { crate = "sentry", reason = "local-only observability forbids hosted crash reporting" },
+    { crate = "sentry-tracing", reason = "local-only observability forbids hosted crash reporting" },
+    { crate = "opentelemetry-otlp", reason = "local-only telemetry forbids OTLP network exporters" },
+    { crate = "opentelemetry-appender-tracing", reason = "single NDJSON writer forbids duplicate log appenders" },
+    { crate = "reqwest", reason = "local-only workspace forbids HTTP client crates" },
+    { crate = "hyper", reason = "local-only workspace forbids HTTP client crates" },
+    { crate = "ureq", reason = "local-only workspace forbids HTTP client crates" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

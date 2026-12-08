@@ -1,0 +1,964 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "captured_at_utc": "2026-12-07T20:02:09.970184+00:00",
+    "os": "Linux-7.3.6-11-omarchy-x86_64-with-glibc2.44",
+    "arch": "x86_64",
+    "cpu_model": "AMD Ryzen 9 5950X 16-Core Processor",
+    "logical_cpus": 32,
+    "ram_gib": 62.7,
+    "jobs": 8,
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "turtles": "turtles 0.3.0",
+    "cargo_mutants": "cargo-mutants 27.1.0",
+    "cargo_nextest": "cargo-nextest 0.9.146 (8af696ddc 2026-09-21)"
+  },
+  "targets": [
+    {
+      "id": "semver",
+      "label": "semver",
+      "tier": "Small Library",
+      "repo_url": "https://github.com/dtolnay/semver.git",
+      "commit": "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe",
+      "release_note": "v1.0.28+",
+      "packages": [
+        "semver"
+      ],
+      "results": {
+        "turtles_cold": {
+          "wall_s": 17.989,
+          "compile_s": 6.539,
+          "baseline_s": 0.412,
+          "exec_s": 11.038,
+          "peak_rss_mib": null,
+          "tests_total": 34,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 251,
+          "counts": {
+            "total": 251,
+            "viable": 251,
+            "caught": 214,
+            "missed": 22,
+            "timeout": 5,
+            "no_coverage": 10,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.8526,
+          "score_parity_caught_over_caught_plus_missed": 0.9068,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0717,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "turtles_warm": {
+          "wall_s": 17.244,
+          "compile_s": 6.494,
+          "baseline_s": 0.412,
+          "exec_s": 10.338,
+          "peak_rss_mib": null,
+          "tests_total": 34,
+          "prune_rounds": 0,
+          "cache_hits": 246,
+          "cache_misses": 5,
+          "counts": {
+            "total": 251,
+            "viable": 251,
+            "caught": 214,
+            "missed": 22,
+            "timeout": 5,
+            "no_coverage": 10,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.8526,
+          "score_parity_caught_over_caught_plus_missed": 0.9068,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0687,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "cargo_mutants_default": {
+          "wall_s": 99.733,
+          "compile_s": 58.382,
+          "baseline_s": 6.26,
+          "exec_s": 35.09,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 432.39,
+            "test_s": 259.89
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 365,
+            "viable": 333,
+            "caught": 267,
+            "missed": 61,
+            "timeout": 5,
+            "no_coverage": 0,
+            "unviable": 32
+          },
+          "score_strict_caught_over_viable": 0.8018,
+          "score_parity_caught_over_caught_plus_missed": 0.814,
+          "sec_per_viable_mutant": 0.2995,
+          "runs_count": 1
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 151.802,
+          "compile_s": 81.947,
+          "baseline_s": 6.561,
+          "exec_s": 63.294,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 637.25,
+            "test_s": 492.2
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 365,
+            "viable": 333,
+            "caught": 264,
+            "missed": 62,
+            "timeout": 7,
+            "no_coverage": 0,
+            "unviable": 32
+          },
+          "score_strict_caught_over_viable": 0.7928,
+          "score_parity_caught_over_caught_plus_missed": 0.8098,
+          "sec_per_viable_mutant": 0.4559,
+          "runs_count": 1
+        }
+      },
+      "speedups": {
+        "turtles_cold_vs_cargo_mutants_default": {
+          "wall_speedup_x": 5.54,
+          "per_viable_mutant_speedup_x": 4.18
+        },
+        "turtles_warm_vs_cargo_mutants_default": {
+          "wall_speedup_x": 5.8
+        },
+        "turtles_cold_vs_cargo_mutants_nextest": {
+          "wall_speedup_x": 8.44,
+          "per_viable_mutant_speedup_x": 6.36
+        },
+        "turtles_warm_vs_cargo_mutants_nextest": {
+          "wall_speedup_x": 8.8
+        }
+      }
+    },
+    {
+      "id": "csv-core",
+      "label": "csv-core",
+      "tier": "Medium Parser",
+      "repo_url": "https://github.com/BurntSushi/rust-csv.git",
+      "commit": "05612e87e6e92910d40d7214b70952b8434fef9b",
+      "release_note": "v1.4.0 / csv-core 0.1.13",
+      "packages": [
+        "csv-core"
+      ],
+      "results": {
+        "turtles_cold": {
+          "wall_s": 15.284,
+          "compile_s": 1.175,
+          "baseline_s": 0.558,
+          "exec_s": 13.551,
+          "peak_rss_mib": null,
+          "tests_total": 100,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 316,
+          "counts": {
+            "total": 316,
+            "viable": 316,
+            "caught": 221,
+            "missed": 80,
+            "timeout": 3,
+            "no_coverage": 12,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.6994,
+          "score_parity_caught_over_caught_plus_missed": 0.7342,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0484,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "turtles_warm": {
+          "wall_s": 11.98,
+          "compile_s": 1.19,
+          "baseline_s": 0.555,
+          "exec_s": 10.235,
+          "peak_rss_mib": null,
+          "tests_total": 100,
+          "prune_rounds": 0,
+          "cache_hits": 313,
+          "cache_misses": 3,
+          "counts": {
+            "total": 316,
+            "viable": 316,
+            "caught": 221,
+            "missed": 80,
+            "timeout": 3,
+            "no_coverage": 12,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.6994,
+          "score_parity_caught_over_caught_plus_missed": 0.7342,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0379,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "cargo_mutants_default": {
+          "wall_s": 57.535,
+          "compile_s": 37.935,
+          "baseline_s": 1.205,
+          "exec_s": 18.395,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 298.69,
+            "test_s": 144.84
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 401,
+            "viable": 305,
+            "caught": 227,
+            "missed": 73,
+            "timeout": 5,
+            "no_coverage": 0,
+            "unviable": 96
+          },
+          "score_strict_caught_over_viable": 0.7443,
+          "score_parity_caught_over_caught_plus_missed": 0.7567,
+          "sec_per_viable_mutant": 0.1886,
+          "runs_count": 1
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 104.911,
+          "compile_s": 60.923,
+          "baseline_s": 1.454,
+          "exec_s": 42.534,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 480.78,
+            "test_s": 335.66
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 401,
+            "viable": 305,
+            "caught": 227,
+            "missed": 73,
+            "timeout": 5,
+            "no_coverage": 0,
+            "unviable": 96
+          },
+          "score_strict_caught_over_viable": 0.7443,
+          "score_parity_caught_over_caught_plus_missed": 0.7567,
+          "sec_per_viable_mutant": 0.344,
+          "runs_count": 1
+        }
+      },
+      "pr_diff_results": {
+        "id": "csv-serde-core",
+        "label": "csv (PR: serde_core)",
+        "title": "deps: switch serde dependency to serde_core",
+        "base": "f8e6b07~1",
+        "head": "f8e6b07",
+        "packages": [
+          "csv"
+        ],
+        "turtles_cold": {
+          "wall_s": 5.241,
+          "compile_s": 4.263,
+          "baseline_s": 0.444,
+          "exec_s": 0.534,
+          "peak_rss_mib": null,
+          "tests_total": 183,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 4,
+          "counts": {
+            "total": 4,
+            "viable": 4,
+            "caught": 1,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 3,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.25,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 1.3102,
+          "jobs": 8
+        },
+        "turtles_warm": {
+          "wall_s": 0.114,
+          "compile_s": 0.0,
+          "baseline_s": 0.444,
+          "exec_s": 0.0,
+          "peak_rss_mib": null,
+          "tests_total": 183,
+          "prune_rounds": 0,
+          "cache_hits": 4,
+          "cache_misses": 0,
+          "counts": {
+            "total": 4,
+            "viable": 4,
+            "caught": 1,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 3,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.25,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0285,
+          "jobs": 8
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 42.268,
+          "compile_s": 30.472,
+          "baseline_s": 4.658,
+          "exec_s": 7.137,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 217.73,
+            "test_s": 51.0
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 24,
+            "viable": 22,
+            "caught": 9,
+            "missed": 13,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 2
+          },
+          "score_strict_caught_over_viable": 0.4091,
+          "score_parity_caught_over_caught_plus_missed": 0.4091,
+          "sec_per_viable_mutant": 1.9213
+        },
+        "wall_speedup_cold_x": 8.06,
+        "wall_speedup_warm_x": 370.8
+      },
+      "speedups": {
+        "turtles_cold_vs_cargo_mutants_default": {
+          "wall_speedup_x": 3.76,
+          "per_viable_mutant_speedup_x": 3.9
+        },
+        "turtles_warm_vs_cargo_mutants_default": {
+          "wall_speedup_x": 4.8
+        },
+        "turtles_cold_vs_cargo_mutants_nextest": {
+          "wall_speedup_x": 6.86,
+          "per_viable_mutant_speedup_x": 7.11
+        },
+        "turtles_warm_vs_cargo_mutants_nextest": {
+          "wall_speedup_x": 8.8
+        }
+      }
+    },
+    {
+      "id": "uuid",
+      "label": "uuid",
+      "tier": "Core Ecosystem Library",
+      "repo_url": "https://github.com/uuid-rs/uuid.git",
+      "commit": "a6f3723917bc8b40fb740b5a6177514682e24b80",
+      "release_note": "v1.29.3+",
+      "packages": [
+        "uuid"
+      ],
+      "results": {
+        "turtles_cold": {
+          "wall_s": 12.159,
+          "compile_s": 5.228,
+          "baseline_s": 6.278,
+          "exec_s": 0.653,
+          "peak_rss_mib": null,
+          "tests_total": 63,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 185,
+          "counts": {
+            "total": 185,
+            "viable": 185,
+            "caught": 79,
+            "missed": 15,
+            "timeout": 0,
+            "no_coverage": 91,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.427,
+          "score_parity_caught_over_caught_plus_missed": 0.8404,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0657,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "turtles_warm": {
+          "wall_s": 0.093,
+          "compile_s": 0.0,
+          "baseline_s": 6.278,
+          "exec_s": 0.0,
+          "peak_rss_mib": null,
+          "tests_total": 63,
+          "prune_rounds": 0,
+          "cache_hits": 185,
+          "cache_misses": 0,
+          "counts": {
+            "total": 185,
+            "viable": 185,
+            "caught": 79,
+            "missed": 15,
+            "timeout": 0,
+            "no_coverage": 91,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.427,
+          "score_parity_caught_over_caught_plus_missed": 0.8404,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0005,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "cargo_mutants_default": {
+          "wall_s": 1020.981,
+          "compile_s": 164.07,
+          "baseline_s": 13.171,
+          "exec_s": 843.741,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 1304.75,
+            "test_s": 6709.77
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 1067,
+            "viable": 870,
+            "caught": 297,
+            "missed": 559,
+            "timeout": 14,
+            "no_coverage": 0,
+            "unviable": 197
+          },
+          "score_strict_caught_over_viable": 0.3414,
+          "score_parity_caught_over_caught_plus_missed": 0.347,
+          "sec_per_viable_mutant": 1.1735,
+          "runs_count": 1
+        }
+      },
+      "pr_diff_results": {
+        "id": "uuid-v129-diff",
+        "label": "uuid (v1.29.2..HEAD)",
+        "title": "serde cleanup & u64 timestamp division",
+        "base": "436171d~5",
+        "head": "a6f3723917bc8b40fb740b5a6177514682e24b80",
+        "packages": [
+          "uuid"
+        ],
+        "turtles_cold": {
+          "wall_s": 11.871,
+          "compile_s": 5.183,
+          "baseline_s": 6.261,
+          "exec_s": 0.427,
+          "peak_rss_mib": null,
+          "tests_total": 63,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 10,
+          "counts": {
+            "total": 10,
+            "viable": 10,
+            "caught": 2,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 8,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.2,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 1.1871,
+          "jobs": 8
+        },
+        "turtles_warm": {
+          "wall_s": 0.086,
+          "compile_s": 0.0,
+          "baseline_s": 6.261,
+          "exec_s": 0.0,
+          "peak_rss_mib": null,
+          "tests_total": 63,
+          "prune_rounds": 0,
+          "cache_hits": 10,
+          "cache_misses": 0,
+          "counts": {
+            "total": 10,
+            "viable": 10,
+            "caught": 2,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 8,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.2,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0086,
+          "jobs": 8
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 68.488,
+          "compile_s": 18.664,
+          "baseline_s": 11.418,
+          "exec_s": 38.406,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 145.47,
+            "test_s": 299.33
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 58,
+            "viable": 56,
+            "caught": 2,
+            "missed": 54,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 2
+          },
+          "score_strict_caught_over_viable": 0.0357,
+          "score_parity_caught_over_caught_plus_missed": 0.0357,
+          "sec_per_viable_mutant": 1.223
+        },
+        "wall_speedup_cold_x": 5.77,
+        "wall_speedup_warm_x": 796.4
+      },
+      "speedups": {
+        "turtles_cold_vs_cargo_mutants_default": {
+          "wall_speedup_x": 83.97,
+          "per_viable_mutant_speedup_x": 17.86
+        },
+        "turtles_warm_vs_cargo_mutants_default": {
+          "wall_speedup_x": 10978.3
+        }
+      }
+    },
+    {
+      "id": "toml-workspace",
+      "label": "toml_parser",
+      "tier": "Multi-Crate Workspace",
+      "repo_url": "https://github.com/toml-rs/toml.git",
+      "commit": "bb7cf00b39c785431b978ae1179bbbc888a84f00",
+      "release_note": "toml v1.2.3 / toml_parser v1.1.7",
+      "packages": [
+        "toml_parser"
+      ],
+      "results": {
+        "turtles_cold": {
+          "wall_s": 15.079,
+          "compile_s": 2.35,
+          "baseline_s": 0.465,
+          "exec_s": 12.264,
+          "peak_rss_mib": null,
+          "tests_total": 198,
+          "prune_rounds": 1,
+          "cache_hits": 0,
+          "cache_misses": 291,
+          "counts": {
+            "total": 295,
+            "viable": 291,
+            "caught": 169,
+            "missed": 27,
+            "timeout": 6,
+            "no_coverage": 89,
+            "unviable": 4,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.5808,
+          "score_parity_caught_over_caught_plus_missed": 0.8622,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0518,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "turtles_warm": {
+          "wall_s": 14.441,
+          "compile_s": 2.35,
+          "baseline_s": 0.471,
+          "exec_s": 11.62,
+          "peak_rss_mib": null,
+          "tests_total": 198,
+          "prune_rounds": 1,
+          "cache_hits": 285,
+          "cache_misses": 6,
+          "counts": {
+            "total": 295,
+            "viable": 291,
+            "caught": 169,
+            "missed": 27,
+            "timeout": 6,
+            "no_coverage": 89,
+            "unviable": 4,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.5808,
+          "score_parity_caught_over_caught_plus_missed": 0.8622,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0496,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "cargo_mutants_default": {
+          "wall_s": 128.852,
+          "compile_s": 84.433,
+          "baseline_s": 2.005,
+          "exec_s": 42.414,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 331.55,
+            "test_s": 166.55
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 603,
+            "viable": 555,
+            "caught": 332,
+            "missed": 222,
+            "timeout": 1,
+            "no_coverage": 0,
+            "unviable": 48
+          },
+          "score_strict_caught_over_viable": 0.5982,
+          "score_parity_caught_over_caught_plus_missed": 0.5993,
+          "score_formula": "caught / (caught + missed)",
+          "sec_per_viable_mutant": 0.2322,
+          "jobs": 4,
+          "timeout_s": 15,
+          "memory_max": "8G",
+          "runs_count": 1
+        }
+      },
+      "speedups": {
+        "turtles_cold_vs_cargo_mutants_default": {
+          "wall_speedup_x": 8.55,
+          "per_viable_mutant_speedup_x": 4.48
+        },
+        "turtles_warm_vs_cargo_mutants_default": {
+          "wall_speedup_x": 8.9
+        }
+      },
+      "pr_diff_results": {
+        "id": "toml-pr1266",
+        "label": "toml_parser (PR #1266)",
+        "title": "fix(parser): Apply the recursion limit to keys",
+        "base": "59f68fa~1",
+        "head": "59f68fa",
+        "packages": [
+          "toml_parser"
+        ],
+        "turtles_cold": {
+          "wall_s": 3.461,
+          "compile_s": 1.868,
+          "baseline_s": 0.46,
+          "exec_s": 1.133,
+          "peak_rss_mib": null,
+          "tests_total": 198,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 9,
+          "counts": {
+            "total": 9,
+            "viable": 9,
+            "caught": 9,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.3846,
+          "jobs": 8
+        },
+        "turtles_warm": {
+          "wall_s": 0.288,
+          "compile_s": 0.0,
+          "baseline_s": 0.46,
+          "exec_s": 0.0,
+          "peak_rss_mib": null,
+          "tests_total": 198,
+          "prune_rounds": 0,
+          "cache_hits": 9,
+          "cache_misses": 0,
+          "counts": {
+            "total": 9,
+            "viable": 9,
+            "caught": 9,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.032,
+          "jobs": 8
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 15.008,
+          "compile_s": 7.337,
+          "baseline_s": 2.606,
+          "exec_s": 5.065,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 25.35,
+            "test_s": 17.5
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 21,
+            "viable": 21,
+            "caught": 21,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 0
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / (caught + missed)",
+          "sec_per_viable_mutant": 0.7147,
+          "jobs": 4,
+          "timeout_s": 15,
+          "memory_max": "8G"
+        },
+        "wall_speedup_cold_x": 4.34,
+        "wall_speedup_warm_x": 52.1
+      }
+    },
+    {
+      "id": "url",
+      "label": "url",
+      "tier": "Large Ecosystem Crate",
+      "repo_url": "https://github.com/servo/rust-url.git",
+      "commit": "e1b0e9c6010108f67277607b36d6902a8cd81732",
+      "release_note": "v2.5.9+",
+      "packages": [
+        "url"
+      ],
+      "results": {
+        "turtles_cold": {
+          "wall_s": 17.903,
+          "compile_s": 5.468,
+          "baseline_s": 0.312,
+          "exec_s": 12.123,
+          "peak_rss_mib": null,
+          "tests_total": 72,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 723,
+          "counts": {
+            "total": 723,
+            "viable": 723,
+            "caught": 431,
+            "missed": 111,
+            "timeout": 4,
+            "no_coverage": 177,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.5961,
+          "score_parity_caught_over_caught_plus_missed": 0.7952,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0248,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "turtles_warm": {
+          "wall_s": 16.105,
+          "compile_s": 5.439,
+          "baseline_s": 0.298,
+          "exec_s": 10.368,
+          "peak_rss_mib": null,
+          "tests_total": 72,
+          "prune_rounds": 0,
+          "cache_hits": 719,
+          "cache_misses": 4,
+          "counts": {
+            "total": 723,
+            "viable": 723,
+            "caught": 431,
+            "missed": 111,
+            "timeout": 4,
+            "no_coverage": 177,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 0.5961,
+          "score_parity_caught_over_caught_plus_missed": 0.7952,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0223,
+          "jobs": 8,
+          "runs_count": 1
+        },
+        "cargo_mutants_default": {
+          "wall_s": 526.794,
+          "compile_s": 290.396,
+          "baseline_s": 7.064,
+          "exec_s": 229.334,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 1151.8,
+            "test_s": 909.61
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 1328,
+            "viable": 1013,
+            "caught": 837,
+            "missed": 168,
+            "timeout": 8,
+            "no_coverage": 0,
+            "unviable": 315
+          },
+          "score_strict_caught_over_viable": 0.8263,
+          "score_parity_caught_over_caught_plus_missed": 0.8328,
+          "score_formula": "caught / (caught + missed)",
+          "sec_per_viable_mutant": 0.52,
+          "jobs": 4,
+          "timeout_s": 15,
+          "memory_max": "8G",
+          "runs_count": 1
+        }
+      },
+      "pr_diff_results": {
+        "id": "url-pr1161",
+        "label": "url (PR #1161)",
+        "title": "Reject backslashes in port state for non-special URLs",
+        "base": "33b9b8924168a34d75cbb5caace5e74706647be4~1",
+        "head": "33b9b8924168a34d75cbb5caace5e74706647be4",
+        "packages": [
+          "url"
+        ],
+        "turtles_cold": {
+          "wall_s": 6.179,
+          "compile_s": 5.619,
+          "baseline_s": 0.207,
+          "exec_s": 0.353,
+          "peak_rss_mib": null,
+          "tests_total": 72,
+          "prune_rounds": 0,
+          "cache_hits": 0,
+          "cache_misses": 7,
+          "counts": {
+            "total": 7,
+            "viable": 7,
+            "caught": 7,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.8827,
+          "jobs": 8
+        },
+        "turtles_warm": {
+          "wall_s": 0.09,
+          "compile_s": 0.0,
+          "baseline_s": 0.207,
+          "exec_s": 0.0,
+          "peak_rss_mib": null,
+          "tests_total": 72,
+          "prune_rounds": 0,
+          "cache_hits": 7,
+          "cache_misses": 0,
+          "counts": {
+            "total": 7,
+            "viable": 7,
+            "caught": 7,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 0,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / viable",
+          "sec_per_viable_mutant": 0.0129,
+          "jobs": 8
+        },
+        "cargo_mutants_nextest": {
+          "wall_s": 14.443,
+          "compile_s": 7.113,
+          "baseline_s": 7.112,
+          "exec_s": 0.219,
+          "raw_phase_cpu_s": {
+            "build_and_check_s": 26.41,
+            "test_s": 0.81
+          },
+          "peak_rss_mib": null,
+          "counts": {
+            "total": 17,
+            "viable": 7,
+            "caught": 7,
+            "missed": 0,
+            "timeout": 0,
+            "no_coverage": 0,
+            "unviable": 10
+          },
+          "score_strict_caught_over_viable": 1.0,
+          "score_parity_caught_over_caught_plus_missed": 1.0,
+          "score_formula": "caught / (caught + missed)",
+          "sec_per_viable_mutant": 2.0633,
+          "jobs": 4,
+          "timeout_s": 15,
+          "memory_max": "8G",
+          "test_tool": "cargo"
+        },
+        "wall_speedup_cold_x": 2.34,
+        "wall_speedup_warm_x": 160.5
+      },
+      "speedups": {
+        "turtles_cold_vs_cargo_mutants_default": {
+          "wall_speedup_x": 29.42,
+          "per_viable_mutant_speedup_x": 20.97
+        },
+        "turtles_warm_vs_cargo_mutants_default": {
+          "wall_speedup_x": 32.7
+        }
+      }
+    }
+  ]
+}
