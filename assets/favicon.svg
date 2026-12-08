@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
+  <rect width="16" height="16" rx="3" fill="#0B0E0C"/>
+  <!-- Outer dark moss frame -->
+  <rect x="1" y="1" width="14" height="14" rx="2" fill="none" stroke="#1D2A20" stroke-width="1"/>
+  <!-- Pixel-art turtle silhouette (phosphor green) -->
+  <!-- Legs -->
+  <rect x="3" y="4" width="2" height="2" fill="#10B981"/>
+  <rect x="11" y="4" width="2" height="2" fill="#10B981"/>
+  <rect x="3" y="11" width="2" height="2" fill="#10B981"/>
+  <rect x="11" y="11" width="2" height="2" fill="#10B981"/>
+  <!-- Head (top) + Tail (bottom) -->
+  <rect x="6" y="2" width="4" height="2" fill="#34D399"/>
+  <rect x="7" y="13" width="2" height="1" fill="#10B981"/>
+  <!-- Shell body -->
+  <rect x="5" y="4" width="6" height="9" fill="#059669"/>
+  <rect x="4" y="5" width="8" height="7" fill="#059669"/>
+  <!-- Shell phosphor highlight hexagons -->
+  <rect x="6" y="5" width="4" height="2" fill="#39FF14"/>
+  <rect x="5" y="7" width="2" height="3" fill="#39FF14"/>
+  <rect x="9" y="7" width="2" height="3" fill="#39FF14"/>
+  <rect x="6" y="10" width="4" height="2" fill="#34D399"/>
+  <!-- Center shell spine dot -->
+  <rect x="7" y="8" width="2" height="1" fill="#0B0E0C"/>
+</svg>
