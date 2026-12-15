@@ -171,10 +171,14 @@ def build_hn_inline_bullets(summary: dict[str, Any]) -> str:
         )
     prs = [t["pr_diff_results"] for t in summary.get("targets", []) if t.get("pr_diff_results")]
     for pr in prs:
+        cm_pr = pr["cargo_mutants_nextest"]
+        pr_tool = "cargo test" if cm_pr.get("test_tool") == "cargo" else "nextest"
+        pr_j = cm_pr.get("jobs")
+        pr_tag = f"{pr_tool}, -j {pr_j}" if pr_j and pr_j != 8 else pr_tool
         lines.append(
             f"- --in-diff {pr['label']} ({pr['head'][:7]}): turtles {fmt_s(pr['turtles_cold']['wall_s'])} cold / "
-            f"{fmt_s(pr['turtles_warm']['wall_s'])} warm cache vs cargo-mutants (nextest) "
-            f"{fmt_s(pr['cargo_mutants_nextest']['wall_s'])} -> "
+            f"{fmt_s(pr['turtles_warm']['wall_s'])} warm cache vs cargo-mutants ({pr_tag}) "
+            f"{fmt_s(cm_pr['wall_s'])} -> "
             f"{pr['wall_speedup_cold_x']:.1f}x cold / {pr['wall_speedup_warm_x']:.0f}x warm"
         )
     return "\n".join(lines)
@@ -239,7 +243,7 @@ Speedup ratios compare `turtles` (cold, empty cache) against the **fastest** `ca
 
 {main_table}
 
-> **Honest Note on Warm Cache, Uncached Timeouts & Memory Isolation:** `turtles` refuses to cache `timeout` verdicts for soundness. On crates with zero timeouts (such as `uuid` and all PR `--in-diff` runs), a warm re-run hits 100% cache and finishes in **<0.3s** with zero compilation. On crates containing genuine infinite-loop mutations (`semver`, `csv-core`, `toml_parser`, `url`), those few uncached timeout sites are deliberately re-evaluated on subsequent runs rather than trusting a cached timeout. On parser crates where mutated infinite loops allocate unbounded memory under `cargo-mutants -j 8`, `cargo-mutants` was capped to `-j 4 --timeout 15` with per-process heap isolation (`8 GiB` budget) and labeled explicitly in every table and chart.
+> **Honest Note on Warm Cache, Uncached Timeouts & Memory Isolation:** `turtles` refuses to cache `timeout` verdicts for soundness. On runs with zero timeouts (such as all four PR `--in-diff` benchmarks), a warm re-run hits 100% cache and finishes in **<0.25s** with zero compilation. On full-crate sweeps containing genuine infinite-loop mutations (`semver`, `csv-core`, `uuid`, `toml_parser`, `url`, `serde_json`), those uncached timeout sites are deliberately re-evaluated on subsequent runs rather than trusting a cached timeout. On `toml_parser` and `url`, where mutated infinite loops allocate unbounded memory under `cargo-mutants -j 8`, `cargo-mutants` was capped to `-j 4 --timeout 15` with per-process heap isolation (`8 GiB` budget) and labeled explicitly in every table and chart. On `serde_json`, both `turtles` and `cargo-mutants` ran at `-j 8` (`cargo-mutants` with `--timeout 15` and a `4 GiB` per-process memory cap to prevent runaway parser OOM).
 
 ---
 

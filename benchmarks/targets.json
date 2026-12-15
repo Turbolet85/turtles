@@ -80,6 +80,16 @@
         "title": "Reject backslashes in port state for non-special URLs",
         "cm_test_tool": "cargo"
       }
+    },
+    {
+      "id": "serde_json",
+      "label": "serde_json",
+      "tier": "Complex Generic Parser",
+      "repo_url": "https://github.com/serde-rs/json.git",
+      "commit": "bbb495a07e53941da7a80032f1e873dc6ea95872",
+      "release_note": "v1.0.156",
+      "packages": ["serde_json"],
+      "pr_diff": null
     }
   ]
 }

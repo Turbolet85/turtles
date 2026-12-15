@@ -1,222 +1,208 @@
+<div align="center">
+
 # turtles
 
+**Fast, single-build mutant-schemata mutation testing for stable Rust workspaces.**
+
+[![Crates.io](https://img.shields.io/crates/v/turtles-cli.svg)](https://crates.io/crates/turtles-cli)
+[![CI](https://github.com/Turbolet85/turtles/actions/workflows/ci.yml/badge.svg)](https://github.com/Turbolet85/turtles/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust MSRV: 1.89.0](https://img.shields.io/badge/MSRV-1.89.0-orange.svg)](#design-principles)
-[![Release: v0.5.2](https://img.shields.io/badge/release-v0.5.2-brightgreen.svg)](CHANGELOG.md)
+[![MSRV: 1.89.0](https://img.shields.io/badge/MSRV-1.89.0-orange.svg)](#design-principles)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg)](#trust-boundaries--security-model)
 
-`turtles` is a fast, single-build **mutant-schemata** mutation-testing CLI runner (`turtles` and `cargo turtles`) for stable Rust workspaces across Linux, macOS, and Windows.
+</div>
 
-Instead of recompiling a workspace once per mutant, `turtles` rewrites a symlink-safe scratch copy of the target workspace once into switch-selectable mutant schemata, records per-test cross-crate reach and weak-mutation local divergence via a zero-dependency `std`-only injected runtime, mutates `const fn` declarations via a two-stage `E0015`/`E0080` pipeline, and evaluates mutants in parallel with fastest-first tail-straggler scheduling, confined short-root per-worker `0700` temp isolation (preserving `AF_UNIX` `SUN_LEN` headroom), reusable scratch builds, sound verdict caching, and explicit skip accounting.
+---
 
-## Quickstart
+Traditional Rust mutation testing recompiles and relinks your workspace **once per mutant**. **`turtles`** (`turtles` and `cargo turtles`) compiles your workspace **once** into switch-selectable AST mutant schemata on **stable Rust**, records exact cross-crate per-test reach via a lock-free `AtomicU64` bitset runtime, and runs only the specific reaching tests directly via `--exact` with a sound BLAKE3 verdict cache.
 
-```bash
-# Preview candidate mutant sites, scope, and exclusions without building or writing files
-turtles run --list --format human
+> **100% Stable Rust** (Edition 2024, MSRV `1.89.0`) · **`#![forbid(unsafe_code)]`** · **13 operator families / 49 operators + two-stage `const fn`** · **Zero nightly compiler plugins** · **Zero `llvm-cov`/`git`/C `-sys` dependencies** · **Zero runtime network I/O**
 
-# Run mutation testing against a package and print a human summary
-turtles run -p my-crate --format human
+<p align="center">
+  <img src="assets/demo.gif" alt="turtles single-build mutation testing terminal demo" width="820" />
+</p>
 
-# Equivalent invocation via the cargo subcommand
-cargo turtles run -p my-crate --format human
+---
 
-# Restrict mutations to changed lines in a unified diff (file or stdin '-')
-git diff origin/main...HEAD | turtles run --in-diff - --format human
+## Quick Start (10 Seconds)
 
-# Split across CI workers and merge shard reports deterministically
-turtles run --shard 1/2 --output-dir target/turtles-shard-1
-turtles run --shard 2/2 --output-dir target/turtles-shard-2
-turtles merge --input target/turtles-shard-1 --input target/turtles-shard-2 --output-dir target/turtles --format human
-```
-
-By default `turtles run` writes `report.json` (`schema_version: 4`) and streaming `outcomes.jsonl` (`schema_version: 3`, backed by offline Draft 2020-12 JSON Schemas) under `target/turtles/` and leaves `stdout` empty unless `--format human|json` is requested. Exit codes follow strict fail-closed precedence (`1` tool/IPC/IO error > `4` baseline/config failure > `5` declined > `2` survived/no-coverage or score below `--min-score` > `3` timeout > `0` all killed/equivalent or `--min-score` met with no timeouts).
-
-## Installation & Release Verification
-
-### Prebuilt Binaries via `cargo-binstall`
-
-`turtles-cli` ships canonical GitHub Releases `binstall` metadata pointing exclusively to `https://github.com/Turbolet85/turtles/releases` (zero third-party mirrors):
+### Install
 
 ```bash
+# Prebuilt attested binary via cargo-binstall (fastest, ~3 seconds)
 cargo binstall turtles-cli
+
+# Or build from crates.io
+cargo install turtles-cli --locked
 ```
 
-### From crates.io
+Prebuilt cross-OS archives (`x86_64`/`aarch64` Linux glibc 2.17, `aarch64` macOS, `x86_64` Windows) with `SHA256SUMS.txt` and SLSA GitHub Artifact Attestations are also published on [GitHub Releases](https://github.com/Turbolet85/turtles/releases).
+
+### Run
 
 ```bash
-cargo install turtles-cli
+# 1. Inspect scope, exclusions, and candidate mutant sites without building
+cargo turtles run --list
+
+# 2. Run single-build mutation testing across your workspace
+cargo turtles run --format human
+
+# 3. Pull-request diff mode (pure-Rust unified-diff parser, no external git binary required)
+git diff origin/main | cargo turtles run --in-diff - --format human
+
+# 4. Filter operator families, target integration tests, or gate CI on a score floor
+cargo turtles run -p my-crate --all-features --min-score 80 -j 8 --cache-dir target/turtles-cache --format human
 ```
 
-### Direct GitHub Releases Archives & Verification
+---
 
-`.github/workflows/release.yml` runs standalone via SemVer tag push (`vX.Y.Z`) or manual `workflow_dispatch` — supporting `dry_run` archive/checksum verification (or empty `tag`), `draft` releases (`draft: true`), and published releases — **without requiring crates.io OIDC bootstrap first**.
+## Benchmarks (Public OSS Rust Crates)
 
-Each cross-OS release archive (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` as `.tar.xz`, and `x86_64-pc-windows-msvc` as `.zip`) ships both `turtles` and `cargo-turtles` alongside `SHA256SUMS.txt`, `release-checksums.json`, and GitHub Artifact Attestations:
+Benchmarked reproducibly on six pinned public open-source Rust crates (`AMD Ryzen 9 5950X`, `-j 8`, Linux x86_64) against **`cargo-mutants 27.1.0`** running both default `cargo test` and `--test-tool=nextest`. Across all six crates (`semver`, `csv-core`, `uuid`, `toml_parser`, `url`, and `serde_json`), `turtles 0.5.2` (benchmarked on the identical `0.5.1` engine) evaluates **5,925 viable mutants** vs **5,498** for `cargo-mutants` (with **4.9%** vs **16.8%** unviable overhead), reporting **exact viable mutant counts**, **total wall time**, and **normalized seconds per viable mutant (`s/mutant`)**.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/hero-cold-warm-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/charts/hero-cold-warm-light.svg" />
+    <img src="assets/charts/hero-cold-warm-dark.svg" alt="turtles vs cargo-mutants wall-clock benchmark chart" width="900" />
+  </picture>
+</p>
+
+<!-- BENCH_TABLE_README:BEGIN -->
+| Crate (Tier) | `turtles` Cold (Wall · Viable · s/m) | `turtles` Warm Cache | `cargo-mutants` Fastest (Wall · Viable · s/m) | Cold Speedup (Wall · Per-Mutant) |
+|---|---|---|---|---|
+| **semver** (Small Library) | **18.2s** · 389m · `0.047s/m` | 17.2s (384 hit, 5 uncached timeout) | 99.7s (cargo test) · 333m · `0.299s/m` | **5.49×** wall · **6.41×** /mutant |
+| **csv-core** (Medium Parser) | **18.6s** · 434m · `0.043s/m` | 12.4s (430 hit, 4 uncached timeout) | 57.5s (cargo test) · 305m · `0.189s/m` | **3.10×** wall · **4.41×** /mutant |
+| **uuid** (Core Ecosystem Library) | **335.4s** · 848m · `0.396s/m` | 103.2s (834 hit, 14 uncached timeout) | 1021.0s (cargo test) · 870m · `1.173s/m` | **3.04×** wall · **2.97×** /mutant |
+| **toml_parser** (Multi-Crate Workspace) | **31.3s** · 680m · `0.046s/m` | 29.0s (655 hit, 25 uncached timeout) | 128.9s (cargo test, -j 4) · 555m · `0.232s/m` | **4.11×** wall · **5.04×** /mutant |
+| **url** (Large Ecosystem Crate) | **22.1s** · 1274m · `0.017s/m` | 16.0s (1267 hit, 7 uncached timeout) | 526.8s (cargo test, -j 4) · 1013m · `0.520s/m` | **23.83×** wall · **29.89×** /mutant |
+| **serde_json** (Complex Generic Parser) | **77.1s** · 2300m · `0.034s/m` | 25.0s (2293 hit, 7 uncached timeout) | 1713.2s (cargo test) · 2422m · `0.707s/m` | **22.22×** wall · **21.11×** /mutant |
+<!-- BENCH_TABLE_README:END -->
+
+### Where the Time Goes: Compile vs. Execution
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/compile-vs-exec-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/charts/compile-vs-exec-light.svg" />
+    <img src="assets/charts/compile-vs-exec-dark.svg" alt="Compile vs test execution stacked breakdown chart" width="900" />
+  </picture>
+</p>
+
+### Pull-Request Diff Mode (`--in-diff`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/charts/in-diff-pr-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/charts/in-diff-pr-light.svg" />
+    <img src="assets/charts/in-diff-pr-dark.svg" alt="PR diff mode benchmark chart" width="900" />
+  </picture>
+</p>
+
+Reproduce every number locally with [`benchmarks/run_bench.py`](benchmarks/run_bench.py); see [`benchmarks/README.md`](benchmarks/README.md) for exact commit SHAs, raw JSON datasets, mutation score parity under both formulas, and methodology notes.
+
+---
+
+## How It Works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg" />
+    <img src="assets/architecture-dark.svg" alt="turtles 4-stage single-build mutant schemata architecture" width="900" />
+  </picture>
+</p>
+
+1. **Symlink-Safe Scratch Isolation:** Mirrors your workspace into a private `0700` scratch directory using component-by-component `O_NOFOLLOW` / Windows reparse-point checks. Your working tree is never touched.
+2. **Line-Preserving `syn` AST Schemata, Batch Pruning & Two-Stage `const fn`:** Rewrites candidate sites across 13 operator families (49 operators, including `fn_value` return replacements, match arms/guards, condition negation, method swaps, and `select!` arms) via byte-span splicing gated by `TURTLES_MUTANT_ID`. Unviable mutations are batch-pruned from `rustc --message-format=json` diagnostics in one build phase; compile-time `const fn` callers hitting `E0015` restore `const` selectively and run Stage-2 isolated CTFE evaluation (`E0080` classified as `caught`).
+3. **Lock-Free Cross-Crate Reach & Weak-Mutation Pre-Filter:** Injects a source-bundled, zero-dependency, `std`-only runtime (`turtles-runtime`) that records per-test reach bitsets (`AtomicU64`) and pure-expression local divergence on baseline (`TURTLES_MUTANT_ID=0`). Uncovered sites immediately receive `no_coverage` in **0 ms**, and non-diverging sites short-circuit as `missed` (`not_infected`) with zero mutant test executions (disable via `--no-weak-mutation`).
+4. **Direct Parallel Execution, Tail Parallelism & Sound BLAKE3 Cache:** Covered mutants invoke compiled test binaries directly with `--exact` in fastest-first order, stopping fail-fast on the first failure while idle workers split straggler mutants across remaining tests. Child process trees run inside OS process groups / Windows Job Objects (`KILL_ON_JOB_CLOSE`) with confined `0700` per-worker temp roots, and deterministic verdicts persist in a length-framed BLAKE3 cache (never caching `timeout` or `declined`).
+
+Read the full engineering deep dive in [docs/architecture.md](docs/architecture.md) and the full operator catalog in [docs/operators.md](docs/operators.md).
+
+---
+
+## Honest Comparison: `turtles` vs. `cargo-mutants`
+
+[`cargo-mutants`](https://mutants.rs) (by Martin Pool) is the battle-tested standard for mutation testing in Rust and heavily inspired `turtles`'s ergonomics. Both tools are complementary and optimize for different trade-offs:
+
+| Dimension | `turtles` | `cargo-mutants` |
+|---|---|---|
+| **Compilation model** | **Single-build mutant schemata** (1 build + batch diagnostic prune; isolated Stage-2 fallback only for compile-time `const fn` callers) | Per-mutant incremental rebuild via `cargo` |
+| **Toolchain requirement** | Stable Rust (no nightly plugins) | Stable Rust (no nightly plugins) |
+| **Coverage / reach filtering** | **Built-in lock-free `AtomicU64` bitsets** (`no_coverage` in 0 ms, runs only reaching tests, optional weak-mutation pre-filter) | Runs full test suite per mutant (fast with `nextest` fail-fast) |
+| **Verdict cache** | **Sound length-framed BLAKE3 cache** (never caches `timeout`/`declined`) | None (relies on Cargo build cache / `--in-diff`) |
+| **Mutation operator catalog** | **13 switch-native families / 49 operators** (`fn_value` return replacements, expressions, match arms/guards, `method_swap`, `select!`, two-stage `const fn`, `disjoint_bitflag` skip) | **Mature broad catalog** including `NonZero<T>`, custom error/body templates, and regex/config overrides |
+| **Test runner & CI integrations** | Direct test binary `--exact` execution, tail-straggler parallelism, `--test-target`, `--min-score`, `--in-diff`, `--shard k/n`, `merge`, Stryker v2.0 export | **First-class `cargo-nextest` support** + **GitHub Actions inline PR annotations**, `--in-diff`, `--shard` |
+| **Ecosystem maturity** | Younger (`v0.5.2`); verified on `semver`, `csv-core`, `uuid`, `toml_parser`, `url`, and `serde_json` | **Years of battle-testing** across crates.io and exotic macro-heavy workspaces |
+
+**Use `cargo-mutants`** if you want first-class `cargo-nextest` integration, GitHub Actions inline PR annotations, `NonZero<T>` / custom body templates, or years of battle-testing on exotic macro-heavy crates.  
+**Use `turtles`** when per-mutant recompilation dominates your wall time, when you want exact `no_coverage` visibility without `llvm-cov`, or when you want fast local/PR mutation checks (`--min-score`, BLAKE3 caching, fail-closed security boundaries).
+
+---
+
+## Features at a Glance
+
+- **Scope & Filtering:** `-p`/`--package`, `--test-package`, `--test-workspace`, `--test-target`, `-f`/`--file`, `--exclude-file`, `--exclude-re`, `--test`, `--exclude-test`, `--operators` / `--exclude-operators`, `--manifest-path`, `--extra-sibling-asset`, `--features` / `--all-features` / `--no-default-features`, `--locked`, opt-in `--allow-unsafe`, pure-Rust `--in-diff` (relative and workspace-internal absolute paths), and `--list` / `--dry-run` pre-flight inspection.
+- **Scale & CI:** Parallel workers (`-j`), intra-mutant tail-straggler parallelism, weak-mutation pre-filtering (`--no-weak-mutation`), `--min-score` CI gate, deterministic sharding (`--shard k/n`) and merging (`turtles merge`), baseline-relative timeouts (`--timeout-multiplier`, `--min-timeout-ms`), `--max-mutants` guardrail, opt-in `--exclude-flaky`, live flake diagnostics, active `cargo vet` supply-chain enforcement, and standalone CI gates via `scripts/ci-gates.sh`.
+- **Auditability:** Atomic `report.json` (`schema_version: 4`, with self-documenting `score_formula`, `operator_set_digest`, `weak_mutation`, `const_fallback`, and `skips_by_category`), streaming `outcomes.jsonl` v3, Draft 2020-12 JSON Schema, Stryker v2.0 export (`--export-v2`), and fingerprinted equivalent ledger (`turtles equivalent`).
+
+---
+
+## Release Verification & Supply-Chain Integrity
+
+Every release archive (`x86_64`/`aarch64` Linux glibc 2.17, `aarch64` macOS, `x86_64` Windows) ships both `turtles` and `cargo-turtles` alongside `SHA256SUMS.txt`, `release-checksums.json`, and GitHub Artifact Attestations. Tag-triggered and `workflow_dispatch` releases run through `.github/workflows/release.yml` (supporting `dry_run` and `draft` modes so binary releases can be validated and published without requiring crates.io OIDC bootstrap first):
 
 ```bash
-# Verify SHA-256 checksum
+# 1. Verify SHA-256 digest
 sha256sum --ignore-missing -c SHA256SUMS.txt
 
-# Verify GitHub Artifact Attestation
+# 2. Verify SLSA / GitHub Artifact Attestation provenance
 gh attestation verify turtles-cli-x86_64-unknown-linux-gnu.tar.xz --repo Turbolet85/turtles
 gh attestation verify SHA256SUMS.txt --repo Turbolet85/turtles
 ```
 
 ### Local Release Build & Install (From Source)
 
-Build and install both `turtles` and `cargo-turtles` in a single command from a local checkout using the locked, offline-by-default release installer (default features only, verifying dual-binary version parity post-install):
+To build and install both `turtles` and `cargo-turtles` from a local checkout offline (`--locked --offline`, verifying dual-binary version parity, with optional `--root <PREFIX>` and `--allow-network` flags):
 
 ```bash
-# Linux / macOS (defaults to ${CARGO_HOME:-$HOME/.cargo})
-./scripts/install-local.sh
-
-# Custom isolated prefix
-./scripts/install-local.sh --root /path/to/prefix
+./scripts/install-local.sh                       # Linux / macOS (default ~/.cargo)
+./scripts/install-local.sh --root /tmp/turtles   # Isolated prefix install
+pwsh -NoProfile -File scripts/install-local.ps1  # Windows
 ```
 
-```powershell
-# Windows / PowerShell 7 (defaults to $env:CARGO_HOME or ~/.cargo)
-pwsh -NoProfile -File scripts/install-local.ps1
-
-# Custom isolated prefix
-pwsh -NoProfile -File scripts/install-local.ps1 --root C:\path\to\prefix
-```
-
-Both scripts build `--locked --offline` with default features only; pass `--allow-network` on a cold workstation if locked crates are not yet cached locally.
-
-## CLI Reference
-
-Both `turtles` and `cargo turtles` accept identical global flags (`-v`/`--verbose`, `-q`/`--quiet`, `--deployment-env <local|ci|release>`) and subcommands (`run`, `equivalent`, `merge`).
-
-### `turtles run` Flags
-
-| Flag | Description |
-|---|---|
-| `-p, --package <PACKAGE>` | Target one or more Cargo workspace packages (repeatable; overrides `.turtles.toml`). |
-| `--test-package <PACKAGE>` | Target one or more packages for test execution (conflicts with `--test-workspace`). |
-| `--test-workspace` | Execute tests across all workspace members (conflicts with `--test-package`). |
-| `--test-target <TARGET>` | Target one or more Cargo integration test binaries by target name (repeatable; overrides `.turtles.toml`). |
-| `-F, --features <FEATURES>` | Activate comma-separated Cargo features (repeatable; overrides `.turtles.toml`). |
-| `--all-features` | Activate all available Cargo features. |
-| `--no-default-features` | Do not activate the `default` Cargo feature. |
-| `--locked` | Assert `Cargo.lock` is present and up to date (overrides `.turtles.toml`). |
-| `--manifest-path <PATH>` | Workspace-relative path (from invocation root) to a nested workspace root `Cargo.toml`. |
-| `--extra-sibling-asset <PATH>` | Extra sibling asset file or directory relative to workspace root, confined to invocation root (repeatable; overrides `.turtles.toml`). |
-| `-f, --file <PATH>` | Target one or more workspace-relative Rust source files (repeatable). |
-| `--exclude-file <GLOB>` | Exclude workspace-relative Rust source paths or globs (repeatable). |
-| `--exclude-re <REGEX>` | Exclude mutant sites whose item/function path matches this linear-time regex (repeatable). |
-| `--operators <FAMILY[,...]>` | Enable only the listed operator families (repeatable, comma-separated; conflicts with `--exclude-operators`; overrides `.turtles.toml`). See [docs/operators.md](docs/operators.md). |
-| `--exclude-operators <FAMILY[,...]>` | Exclude the listed operator families from the 13-family default catalog (repeatable, comma-separated; conflicts with `--operators`; overrides `.turtles.toml`). |
-| `--test <PATTERN>` | Run only discovered tests matching this linear-time pattern (repeatable). |
-| `--exclude-test <PATTERN>` | Exclude discovered tests matching this linear-time pattern (repeatable). |
-| `--list` / `--dry-run` | Preview in-scope files, exclusions, and candidate mutant sites without building or writing to disk. |
-| `--shard <INDEX/TOTAL>` | Deterministic 1-indexed shard specification (e.g. `1/4`). |
-| `--timeout-multiplier <FLOAT>` | Positive finite multiplier applied to baseline test duration. |
-| `--min-timeout-ms <MS>` | Minimum per-mutant timeout in milliseconds. |
-| `--max-prune-iterations <N>` | Maximum single-build compiler-error pruning iterations (`1..=128`). |
-| `--max-mutants <N>` | Maximum in-scope candidate mutants before declining pre-splice (exit `5`). |
-| `--min-score <PERCENT>` | Minimum required mutation score percentage (`0.0..=100.0`; overrides `.turtles.toml`). When met with no timeouts exits `0` (with timeouts exits `3`); below threshold exits `2`. |
-| `--in-diff <PATH\|->` | Unified diff file (workspace-relative or workspace-internal absolute path), or `-` to read from `stdin`. |
-| `--exclude-flaky` | Opt in to retrying failing baseline tests once to exclude flaky tests (default: `false`, baseline failure aborts exit `4`). |
-| `--allow-unsafe` | Opt in to mutating inside `unsafe` blocks and non-const `unsafe` functions. |
-| `--no-weak-mutation` | Disable baseline weak-mutation local-divergence pre-filtering and execute all reaching tests for every mutant (overrides `.turtles.toml`). |
-| `-j, --jobs <N>` | Maximum parallel worker count. |
-| `--cache-dir <PATH>` | Workspace-relative directory for verdict cache shards and warm-run snapshots. |
-| `--output-dir <PATH>` | Workspace-relative directory for `report.json` and `outcomes.jsonl`. |
-| `--config <PATH>` | Workspace-relative path to a `.turtles.toml` configuration file. |
-| `--format <human\|json>` | Optional stdout summary format (omitting keeps `stdout` strictly empty). |
-| `--export-v2 <PATH>` | Export `mutation-testing-report-schema` v2.0 JSON to a workspace-relative path. |
-| `--export-cargo-mutants-diff <PATH>` | Export `cargo-mutants` v27.1.0 diff-adapter JSON to a workspace-relative path. |
-
-### `turtles equivalent` and `turtles merge`
-
-- `turtles equivalent mark --fingerprint <BLAKE3_HEX> --reason <TEXT> [--file <PATH>] [--package <PKG>] [--operator <OP>]` — record a fingerprinted equivalent mutant in `.turtles/equivalents.toml`.
-- `turtles equivalent prune [--max-iterations <N>]` — remove stale entries from `.turtles/equivalents.toml` that no longer match active sites.
-- `turtles merge --input <PATH>... [--output <PATH> | --output-dir <PATH>] [--format <human|json>] [--export-v2 <PATH>] [--export-cargo-mutants-diff <PATH>] [--workspace-root <PATH>]` — validate and merge sharded reports deterministically.
-
-## How `turtles` Compares to `cargo-mutants`
-
-Both tools target stable Rust mutation testing, with different architectural trade-offs:
-
-| Dimension | `turtles` | `cargo-mutants` |
-|---|---|---|
-| **Build strategy** | **Single-build mutant schemata + two-stage `const fn`**: rewrites all candidate sites once into runtime-switched arms and compiles once (with iterative unviable-site pruning); strips `const` from `const fn` declarations in Stage 1, restores `E0015`-required compile-time `const fn`s, and evaluates restored candidates in isolated Stage-2 builds classifying `E0080` CTFE traps as `caught`. | **Per-mutant rebuild**: applies one textual mutation per build tree and relies on incremental `cargo` rebuilds per mutant. |
-| **Test selection & scheduling** | Records per-test cross-crate reach and baseline weak-mutation local divergence (`--no-weak-mutation` to disable) via an injected `std`-only `AtomicU64` bitset runtime; short-circuits locally non-diverging pure sites to `missed` (`not_infected`), reports zero-reach sites natively as `no_coverage`, runs reaching tests fastest-first with tail-straggler intra-mutant parallelism, and isolates parallel workers in `0700` per-worker temp directories with non-mutating flake diagnostics. | Runs test binaries directly against each mutated build (with configurable filters and timeouts). |
-| **Warm re-runs** | Reusable confined scratch pools plus length-framed BLAKE3 verdict shards (format v2) and pre-build warm-run short-circuiting (index v7) skip recompiling unchanged code. | Incremental target directories per worker slot accelerate rebuilds, while unchanged mutants still execute unless filtered externally. |
-| **Operators & trade-offs** | **13 switch-native operator families (49 operators)** covering core expressions/literals, recursive `fn_value` body replacements (including const-safe literals inside `const fn`), `match_arm`, `match_arm_guard`, bare `if`/`while` `condition_negation`, 12 symmetric `method_swap` pairs, bounded `tokio::select!`/`futures::select!` `select_arm` descent, two-stage `const fn` mutation, and multi-operand `disjoint_bitflag` suppression (see [docs/operators.md](docs/operators.md)). Single-build schemata skips `-> impl Trait` in `fn_value`, non-function `const`/`static` contexts, arbitrary macros, `build.rs`, proc-macros, and by default `unsafe` with explicit skip categories. | Per-mutant builds handle arbitrary textual body replacements (including `-> impl Trait` functions) cleanly without schemata-level coupling, at the cost of per-mutant compilation overhead and without built-in weak-mutation pre-filtering, `select!` descent, method swaps, or static `disjoint_bitflag` suppression. |
-
-Use `turtles` when compile-time amortization, reach-pruned execution, deterministic CI sharding, warm-cache re-runs, and explicit `no_coverage`/skip denominators matter most; use `cargo-mutants` when you need per-mutant textual body replacement on `-> impl Trait` signatures without schemata constraints. See [docs/operators.md](docs/operators.md) for the full side-by-side parity matrix against `cargo-mutants` v27.1.0.
+---
 
 ## Trust Boundaries & Security Model
 
-> **Security Warning:** `turtles` compiles and executes the target workspace's `build.rs` build scripts, procedural macros (`proc-macros`), and compiled test binaries **with the invoking user's OS privileges**. Although `turtles` never mutates `build.rs` or proc-macros and confines its own scratch, cache, output, and IPC I/O, **untrusted repositories MUST be run inside an external sandbox** (container, VM, or ephemeral unprivileged runner).
+> **Security Warning:** `turtles` compiles and executes the target workspace's `build.rs` build scripts, procedural macros (`proc-macros`), and compiled test binaries **with the invoking user's OS privileges**. Although `turtles` never mutates `build.rs` or proc-macros and confines its own scratch, cache, output, and IPC I/O, **untrusted repositories MUST be run inside an external sandbox** (container, microVM, or ephemeral unprivileged CI runner).
 
-`turtles` performs zero runtime network I/O, emits zero telemetry egress, and uses zero runtime credentials. See [SECURITY.md](SECURITY.md) for all five local trust boundaries, crates.io OIDC Trusted Publishing details, artifact verification instructions, CVE response SLAs, and incident response procedures.
+`turtles` enforces `#![forbid(unsafe_code)]` workspace-wide, performs **zero runtime network I/O**, emits **zero telemetry egress**, and enforces five fail-closed local trust boundaries. See [SECURITY.md](SECURITY.md) for full trust-boundary specifications, RFC 3691 OIDC Trusted Publishing details, and CVE response SLAs.
 
-## Design Principles
+---
 
-- **Stable Rust only** — Rust Edition 2024, MSRV `1.89.0`, no nightly compiler plugins required to run.
-- **Memory-safe by construction** — `#![forbid(unsafe_code)]` enforced workspace-wide.
-- **Zero native/runtime bloat** — zero C/C++ `-sys` crates, zero external runtime binaries (no `git`, `llvm-cov`, or external test runner required), zero runtime network I/O.
-- **Non-destructive & confined** — never mutates target repositories; all scratch, cache, output, and IPC operations stay confined with symlink-safe checks (`O_NOFOLLOW` / reparse-point checks, never `Path::canonicalize()`).
-- **Honest denominators** — skipped sites and zero-reach sites (`no_coverage`) are explicitly categorized and reported rather than silently dropped; transient failures (`timeout`, `declined`) are never cached.
+## Workspace Layout
 
-## Workspace Layout & Crate Publishability
-
-`turtles` enforces a strict 6-crate acyclic DAG (`turtles-runtime` <- `turtles-model` <- `turtles-rewrite` / `turtles-exec` / `turtles-report` <- `turtles-cli`). The five publishable crates are dual-licensed under `MIT OR Apache-2.0`; internal library crate APIs (`turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`) are **unstable in `0.5.x`**. `turtles-runtime` is source-bundled (`publish = false`) and never published to crates.io.
+`turtles` enforces a strict 6-crate acyclic DAG (`turtles-runtime` <- `turtles-model` <- `turtles-rewrite` / `turtles-exec` / `turtles-report` <- `turtles-cli`):
 
 | Crate | Layer | Publishable | Role |
 |---|---|---|---|
-| `crates/turtles-runtime` | L0 (injected) | No (source-bundled) | Zero-dependency `std`-only runtime switch (`TURTLES_MUTANT_ID`) and lock-free `AtomicU64` reach & weak-mutation divergence bitset writer (`TURTLES_REACH_OUT`, `TURTLES_DIVERGENCE_OUT`). |
-| `crates/turtles-model` | L1 (domain) | Yes (unstable 0.5.x API) | Shared domain contracts, `.turtles.toml` config, verdict/skip/exit/gate enums, BLAKE3 key framing, fail-closed validators, and diagnostic sanitization. |
-| `crates/turtles-rewrite` | L2 (rewrite) | Yes (unstable 0.5.x API) | Line-preserving source loading, span-spliced AST mutant schemata & weak-mutation purity probes, `const fn` stripping, safety exclusions, diff scoping, and skip accounting. |
-| `crates/turtles-exec` | L2 (exec) | Yes (unstable 0.5.x API) | Target workspace discovery, symlink-safe scratch/sibling mirroring & reuse, runtime injection, two-stage `const fn` + single-build pruning, fastest-first tail-straggler execution, `0700` worker temp isolation, verdict cache, and warm-run short-circuiting. |
-| `crates/turtles-report` | L2 (report) | Yes (unstable 0.5.x API) | Audit reports (`report.json` v4), streaming outcomes (`outcomes.jsonl` v3), shard merging, equivalent ledger, and offline Draft 2020-12 schema export. |
-| `crates/turtles-cli` | L3 (binaries) | Yes (CLI binaries) | Dual `turtles` and `cargo-turtles` CLI binaries, local JSONL telemetry, and workspace invariant tests. |
+| `crates/turtles-runtime` | L0 (injected) | No (source-bundled) | Zero-dependency `std`-only runtime switch (`TURTLES_MUTANT_ID`) and lock-free `AtomicU64` reach bitset writer. |
+| `crates/turtles-model` | L1 (domain) | Yes | Shared contracts, `.turtles.toml` config, verdict/skip enums, BLAKE3 key framing, fail-closed validators. |
+| `crates/turtles-rewrite` | L2 (rewrite) | Yes | Line-preserving `syn` span-spliced AST mutant schemata, safety exclusions, diff scoping, skip accounting. |
+| `crates/turtles-exec` | L2 (exec) | Yes | Workspace discovery, `O_NOFOLLOW` scratch mirroring, runtime injection, single-build pruning, parallel execution, verdict cache. |
+| `crates/turtles-report` | L2 (report) | Yes | Atomic `report.json`, streaming `outcomes.jsonl`, shard merging, equivalent ledger, Stryker v2.0 & Draft 2020-12 schemas. |
+| `crates/turtles-cli` | L3 (binaries) | Yes | Dual `turtles` and `cargo-turtles` CLI binaries and static workspace invariant tests. |
 
-## Documentation & Community
+> **Crate Stability Policy:** The `turtles` and `cargo-turtles` CLI contract and schema v4 reports are versioned cleanly; internal Rust library APIs (`turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`) are published to support `turtles-cli` installation and remain **unstable in `0.5.x`**. `turtles-runtime` is never published standalone (`publish = false`).
 
-- [Operator Catalog](docs/operators.md) — complete 13-family / 49-operator catalog, 10 skip categories, two-stage `const fn` & weak-mutation purity rules, CLI/TOML filter controls, default-off `unsafe` policy, and `cargo-mutants` v27.1.0 parity matrix.
-- [Architecture Guide](docs/architecture.md) — 6-crate DAG, schemata rewriting, reach & divergence bitsets, two-stage `const fn`, path confinement, cache key framing, active `cargo vet` ledger, and trust boundaries.
-- [Changelog](CHANGELOG.md) — release history from `0.1.0` through `0.5.2`.
-- [Contributing Guide](CONTRIBUTING.md) — local setup, verification via `scripts/ci-gates.{sh,ps1}`, core invariants, and PR checklist.
-- [Security Policy](SECURITY.md) — trust boundaries, artifact attestation verification, and vulnerability disclosure SLAs.
-- [Code of Conduct](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1.
+---
 
-## Development & Verification
+## Contributing, Changelog & License
 
-Requires stable Rust (`>= 1.89.0`; CI pins `1.100.1`):
+- Release history: [CHANGELOG.md](CHANGELOG.md)
+- Contributions, bug reports, and edge-case reproductions are warmly welcomed: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Community standards: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
-```bash
-# Build, test, and lint with Cargo
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-
-# Verify supply-chain audit ledger and license/advisory policies
-cargo vet --locked
-cargo deny --locked check
-
-# Or run the portable CI gate runner directly (Linux / macOS)
-./scripts/ci-gates.sh boot
-./scripts/ci-gates.sh run --unit --integration --e2e --security --schema --chaos
-./scripts/ci-gates.sh run --static-gates
-```
-
-```powershell
-# Windows (PowerShell 7)
-pwsh -NoProfile -File scripts/ci-gates.ps1 boot
-pwsh -NoProfile -File scripts/ci-gates.ps1 run --unit --integration --e2e --security --schema --chaos
-```
-
-## License
-
-Licensed under either of:
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
