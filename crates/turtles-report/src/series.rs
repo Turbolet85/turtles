@@ -171,10 +171,11 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
 
+    #[cfg(unix)]
+    use turtles_model::PathContainmentError;
     use turtles_model::{
-        Fingerprint, PathContainmentError, REPORT_SCHEMA_VERSION, SCORE_SERIES_SCHEMA_VERSION,
-        SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreSeriesSnapshot,
-        WorkspaceRelPath,
+        Fingerprint, REPORT_SCHEMA_VERSION, SCORE_SERIES_SCHEMA_VERSION, SchemaError,
+        ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreSeriesSnapshot, WorkspaceRelPath,
     };
 
     use super::{

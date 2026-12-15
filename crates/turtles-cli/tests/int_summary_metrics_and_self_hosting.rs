@@ -486,7 +486,7 @@ fn v1_04_human_and_verbose_dual_cli_report_prune_rounds_build_duration_and_mixed
     );
     let parsed_report = read_report_json(json_out.stdout.as_slice())
         .expect("stdout must be strict 12-field Draft 2020-12 RunReport");
-    assert_eq!(parsed_report.verdicts.unviable, 1);
+    assert_eq!(parsed_report.verdicts.unviable, 4);
     assert!(parsed_report.verdicts.caught >= expected_hits + expected_misses);
     let v2_cargo: JsonValue = serde_json::from_str(
         &fs::read_to_string(ws.path().join("target/exports/cargo.v2.json"))

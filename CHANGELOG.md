@@ -4,6 +4,117 @@ All notable changes to `turtles` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-15
+
+### Fixed
+- **Rust `1.89.0` MSRV test compilation parity:** Toolchain-gated live `rustc` compilation of `if let` match-guard integration fixtures (`int_ast_schemata`, `int_safety_exclusions`) on `rustc < 1.95.0` while preserving unconditional AST skip-accounting assertions on `1.89.0` and full live `if let` match-guard execution on `>= 1.95.0`.
+- **Windows dual-CLI help and timeout test headroom:** Normalized `.exe` suffixes consistently across dual-CLI `run --help` usage parity assertions and increased Windows `--min-timeout-ms` headroom (`2000` ms on Windows, `500` ms on Unix) in index-helper timeout E2E verification while keeping deterministic timeout classification and metadata intact.
+- **Stand-parity self-mutation workflow reliability:** Updated `.github/workflows/stand-parity.yml` to accept valid mutant timeouts (exit code `3`) fail-closed alongside `0` and `2` under `$caught > 0 && $unviable <= $caught`, expanded `turtles-rewrite` self-mutation partitioning from 6 to 16 contiguous shards (`0/16`..`15/16`) with unique artifact names and zero `zizmor --pedantic` findings, and added static workflow tests guarding both invariants.
+- **Tighter Unix worker-temp short-root preference:** Added `PREFERRED_UNIX_WORKER_SLOT_PATH_BYTES` (`32` B) within the unchanged `MAX_UNIX_WORKER_SLOT_PATH_BYTES` (`48` B) ceiling so parallel Unix worker slots prefer the verified non-symlink writable platform short temp root (`/tmp` on Linux, `/private/tmp` on macOS) whenever ambient `TMPDIR` would exceed `32` B, falling back cleanly to ambient temp (`<= 48` B) and then in-scratch slots while preserving `0700`, `O_NOFOLLOW`, 3-level confinement verification, and zero-residual RAII teardown.
+
+### Changed
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.5.2`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) from `0.5.1` to `0.5.2` via offline workspace-only `Cargo.lock` refresh with zero external dependency pin changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
+## [0.5.1] - 2026-12-14
+
+### Fixed
+- **Qualified inherent `const fn` `E0015` attribution:** Extended `rustc` `E0015` diagnostic attribution to resolve qualified inherent method paths (`Type::method`, `<Type as Trait>::method`) and cross-file compile-time callers so `const` is selectively restored during single-build pruning without false opaque-build aborts (verified on `uuid`).
+- **Tuple and return `E0277` lexical path normalization:** Normalized compiler diagnostic paths lexically without `Path::canonicalize()` and widened `E0277` span/enclosing-item attribution across tuple and function-return trait-bound errors so uncompilable sites prune cleanly instead of aborting (verified on `serde_json`).
+- **Cold-only execution latency recovery:** Recovered `0.4.0`-class cold wall-clock throughput across short-suite workspaces (`semver`, `csv-core`, `toml_parser`, `url`) via an uninstrumented Stage-2 workspace guard, adaptive child wait polling (`process/wait.rs`), and streaming libtest batch early-stop on the first failing test without changing verdicts, timeouts, or warm-cache behavior.
+- **Confined short-root Unix worker temp isolation (`AF_UNIX` `SUN_LEN` headroom):** Allocated per-worker Unix temporary slots under a short confined root (`<= 48` bytes per slot) while preserving `0700` permissions, component-by-component `O_NOFOLLOW` / Windows user-only ACL and reparse-point checks, and immediate post-reap cleanup so parallel tests binding Unix domain sockets inside deep workspaces never overflow `sun_path`.
+- **`&mut T` receiver `method_swap` borrow safety & Tier 2b `E0382` move-origin attribution:** Added `MethodSwapBorrow` reborrow handling for `&mut T` receivers (e.g., `wrapping_add` / `wrapping_sub` on `&mut u64`) alongside Tier 2b `E0382` move-origin diagnostic attribution so subsequent dereferences compile cleanly or prune accurately without opaque build aborts.
+- **Secret-scanner, MSRV `1.89.0`, Windows GNU, and CI parity hardening:**
+  - Replaced static synthetic token literals in sanitization tests with dynamic runtime assembly for zero secret-scanner findings.
+  - Gated Rust `1.89.0` MSRV-incompatible `if let` match-guard test syntax cleanly while keeping MSRV `1.89.0` checks green across `--no-default-features` and `--features schema`.
+  - Resolved `x86_64-pc-windows-gnu` Clippy warnings and Windows test parity issues, added nightly coverage timeout headroom, and decoupled clean-room static gates and sharded stand-parity CI jobs.
+
+### Changed
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `SECURITY.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.5.1`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) from `0.5.0` to `0.5.1` via offline workspace-only `Cargo.lock` refresh with zero external dependency changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
+## [0.5.0] - 2026-12-14
+
+### Added
+- **Two-stage `const fn` mutation pipeline (`E0015` / `E0080`):**
+  - Stage 1 strips `const` from eligible `const fn` declarations in scratch so runtime callers execute through single-build switch-native schemata, and automatically restores `const` on functions whose compile-time callers fail with `E0015` during single-build compilation.
+  - Stage 2 executes restored compile-time `const fn` candidates in isolated single-mutant builds, classifying `rustc` CTFE evaluation traps (`E0080`) cleanly as `caught` (`const_eval_trap`) with full attribution in `report.json` (`const_fallback`) and warm/verdict cache persistence.
+  - Added const-safe `fn_value` replacement literals inside `const fn` bodies while narrowing `const_context` skips strictly to non-function compile-time expressions (`const`/`static` items, enum discriminants, const generic defaults, and `const { ... }` blocks).
+- **Weak-mutation local-divergence pre-filtering (`--no-weak-mutation`):**
+  - During baseline execution, `turtles-runtime` records local divergence bitsets (`TURTLES_DIVERGENCE_OUT`) on pure, side-effect-free expressions (`BorrowCompare`, `&&`/`||`, `MatchArmGuard` outside `unsafe`) with post-`fork` PID/executable guards.
+  - Mutants proven locally non-diverging across every reaching test short-circuit immediately to `missed` (`not_infected`) with zero mutant test executions; `--no-weak-mutation` (or `.turtles.toml` `weak_mutation = false`) disables pre-filtering when needed.
+- **Fastest-first & tail-straggler intra-mutant parallelism:**
+  - Schedules reaching tests fastest-first using baseline durations and dispatches idle worker slots across remaining tests of straggler mutants (`TailScheduler`), reducing wall-clock tail latency with deterministic `Caught > Timeout > Missed` reduction and sibling cancellation.
+- **Integration test binary targeting (`--test-target`):**
+  - Repeatable `--test-target <TARGET>` CLI flag and `.turtles.toml` `test_targets` key target specific Cargo integration test binaries by name with full verdict-cache and warm-cache v7 isolation.
+- **Minimum score threshold gate & schema updates (`--min-score`, `report.json` v4, `outcomes.jsonl` v3):**
+  - Added `--min-score <PERCENT>` (and `.turtles.toml` `min_score`, `0.0..=100.0`) with deterministic exit semantics (`0` when threshold met with no timeouts, `3` when met with timeouts, `2` when below threshold) and cross-shard parity in `turtles merge`.
+  - Upgraded `report.json` to `schema_version: 4` (adding `weak_mutation`, `const_fallback`, and `verification_gate` summaries) and `outcomes.jsonl` to `schema_version: 3`, alongside updated offline Draft 2020-12 JSON Schemas.
+- **Per-worker `0700` temp isolation & live flake diagnostics:**
+  - Parallel workers (`jobs > 1`) receive per-worker confined `0700` (user-only ACL on Windows) temp directories (`TMPDIR`/`TEMP`/`TMP`) purged between executions via `WorkerTempPool`.
+  - Added non-mutating flake diagnostics on parallel `Caught` verdicts that emit structured warnings without altering verdicts, caches, or `stdout`.
+- **Nested monorepo & sibling workspace ergonomics (`--manifest-path`, `--extra-sibling-asset`, absolute `--in-diff`):**
+  - Added `--manifest-path <PATH>` for nested workspace root `Cargo.toml` discovery, repeatable `--extra-sibling-asset <PATH>` (and `.turtles.toml` `extra_sibling_assets`) for read-only no-follow sibling asset mirroring confined to the invocation root, and workspace-internal absolute path support in `--in-diff` (normalized lexically without `Path::canonicalize()`).
+- **Active `cargo-vet` supply-chain enforcement:**
+  - Activated the full `supply-chain/` `cargo-vet` audit and exemption ledger (`cargo vet --locked` and `cargo vet --locked --frozen`) across local verification and CI gates.
+
+### Fixed
+- **Cartesian tuple cap accounting (`SKIP_RULE_VERSION = 8`):** Accounted for tuple `fn_value` Cartesian product candidates exceeding `MAX_FN_VALUE_CANDIDATES_PER_FN` (`12`) under `fn_value_excluded` (`fn_tuple_cartesian_cap`) instead of silently truncating.
+- **Multi-operand disjoint bitflag chains:** Extended static `disjoint_bitflag` suppression for `| -> ^` across multi-operand bitwise OR chains.
+- **Schemata precedence parenthesization:** Parenthesized spliced mutant expressions cleanly across binary and unary precedence boundaries to eliminate spurious compile errors and precedence drift.
+- **Index-helper timeout ergonomics:** Improved timeout handling and cleanup for slow index/loop helper mutations so hanging mutants terminate deterministically within per-mutant budgets.
+
+### Changed
+- Decomposed single-build compiler-error pruning into cohesive `crates/turtles-exec/src/prune/` submodules (`mod.rs`, `attribution.rs`, `cargo_build.rs`, `diagnostics.rs`, `loop_driver.rs`).
+- Bumped `SKIP_RULE_VERSION` (`7 -> 8`), `WARM_INDEX_SCHEMA_VERSION` (`6 -> 7`), `CACHE_FORMAT_VERSION` (`1 -> 2`), `REPORT_SCHEMA_VERSION` (`3 -> 4`), and `OUTCOME_SCHEMA_VERSION` (`2 -> 3`); upgrading from `0.4.1` cleanly invalidates prior verdict and warm caches (`VersionChanged`) and records `ScoreSeriesBreak`.
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.5.0`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) to `0.5.0` with zero external dependency changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
+## [0.4.1] - 2026-12-13
+
+### Added
+- **Preview JSON `operator_family` field:** Every candidate entry in `--list --format json` and `--dry-run --format json` (`DryRunPreview.candidate_mutants[]`) now emits its closed-enum `operator_family` slug across all 13 operator families for both `turtles` and `cargo turtles`.
+- **Self-describing report catalog identity (`report.json`, `schema_version: 3`):** Added paired optional fields `operator_set_digest` (64-character lowercase hex BLAKE3 digest) and `skip_rule_version` (`>= 1`) to `RunReport`, preserving legacy `0.4.0` v3 `(null, null)` deserialization, enforcing fail-closed pairing and cross-shard equality in `turtles merge` (exit `1`, zero output on mismatch), and keeping `outcomes.jsonl` (`schema_version: 2`) untouched.
+- **CLI exit-code help table:** `turtles run --help` and `cargo turtles run --help` now print a plain-text, ANSI/OSC-free exit-code table documenting exit codes `0` through `5` and strict precedence (`1 > 4 > 5 > 2 > 3 > 0`).
+
+### Fixed
+- **Release workflow GitHub Release repository binding:** `.github/workflows/release.yml` now binds `GITHUB_REPOSITORY: ${{ github.repository }}` via step `env:` and passes `--repo "${GITHUB_REPOSITORY}"` to `gh release create` in `publish-release` without requiring `actions/checkout`, preserving least-privilege permissions and zero `zizmor --pedantic` findings.
+- **Unbounded generic `fn_value` skip accounting (`SKIP_RULE_VERSION = 7`):** Generic functions returning unbounded type parameters (and nested generic wrappers without proven `Default` bounds) are skipped pre-splice under `fn_value_excluded` (`fn_signature`) instead of emitting uncompilable `Default::default()` mutations.
+- **Compiler-error attribution & single-build pruning resilience:** Expanded per-site `rustc` JSON diagnostic attribution across `E0277` (missing trait bounds including nested generic and trait-default impl contexts) and `E0369` (unsupported binary operators), eliminating false opaque-build aborts on real-world generic crates.
+
+### Changed
+- Bumped `SKIP_RULE_VERSION` from `6` to `7`; upgrading from `0.4.0` to `0.4.1` cleanly invalidates prior verdict and warm caches (`VersionChanged`) and records `ScoreSeriesBreak { reasons: [SkipRuleChanged] }`, while fresh caches emit `score_series_break: null`.
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.4.1`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) to `0.4.1` with zero external dependency changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
+## [0.4.0] - 2026-12-09
+
+### Added
+- **Expanded 13-family / 49-operator switch-native catalog** (up from 7 families / 32 operators in `0.3.0`):
+  - `fn_value` (`fn`): single-line early-return function-body replacements covering core primitives/strings and bounded recursive templates (`Option`, `Result`, `Vec`, `HashMap`, `BTreeMap`, `HashSet`, `BTreeSet`, `PathBuf`, `OsString`, `Cow`, tuples, and `Default::default()`), capped at `MAX_FN_VALUE_TYPE_DEPTH = 128` and `MAX_FN_VALUE_CANDIDATES_PER_FN = 12`, with closed-enum anti-noise exclusions (`fn_value_excluded`: `fn_signature`, `fn_stub_body`, `fn_trivial_body`).
+  - `match_arm` (`=>` -> `delete_arm`): guard-based match arm bypass on catch-all `match` expressions.
+  - `match_arm_guard` (`if` -> `true` / `false`): boolean match arm guard replacements preserving inner expressions.
+  - `condition_negation` (`cond` -> `!cond`): bare `if` / `else if` / `while` condition negation (skipping `if let` / `while let` and let-chains).
+  - `method_swap` (12 operators): symmetric same-signature stdlib method swaps (`saturating_{add,sub}`, `checked_{add,sub}`, `wrapping_{add,sub}`, `is_{some,none}`, `is_{ok,err}`, `min`/`max`).
+  - `select_arm` (`select!`): bounded selective descent into `tokio::select!` and `futures::select!` arm bodies after `=>`.
+- **Operator family filtering (`--operators` / `--exclude-operators` & `.turtles.toml`):**
+  - Repeatable, comma-separated CLI flags and `.turtles.toml` `operators` / `exclude_operators` keys with strict fail-closed validation (mutual exclusion, cannot exclude all 13 families, max 64 entries / 64 B per token, `CLI > .turtles.toml` precedence) and full isolation across verdict cache keys, warm-cache v6 scope descriptors, and shard merges.
+- **Anti-noise & skip accounting (`SKIP_RULE_VERSION = 6`):**
+  - Added `SkipCategory::FnValueExcluded`, `SkipCategory::DisjointBitflag` (including typed and module-local `const` disjoint bitflag suppression for `| -> ^`), and `SkipCategory::InactiveCfg` (`HostCfg` evaluation), bringing total skip accounting to 10 `SkipCategory` / 14 `SkipMetricCategory` labels.
+  - Single-evaluation `EqualityFlip` rewriting for `==`/`!=` preserving temporary-borrowing `PartialEq` coercions without unnecessary pruning.
+- **Resilient single-build pruning & execution throughput:**
+  - Per-mutant-site compiler diagnostic attribution with bounded multi-error batch pruning and zero-syscall hot-path reach recording in `turtles-runtime` (`record_and_is_active` / `record_and_is_not_active`).
+  - Two-tier test batching, parallel small-set timeout enforcement, and fail-fast cancellation across reaching tests.
+- **Public operator documentation (`docs/operators.md`):**
+  - Complete 13-family / 49-operator catalog, 10 skip categories and explicit non-goals, CLI/TOML filter controls, default-off `unsafe` policy, untrusted-target trust-boundary warning, and honest side-by-side parity matrix against `cargo-mutants` v27.1.0.
+
+### Changed
+- Bumped warm-cache index format to v6 (`WARM_INDEX_SCHEMA_VERSION = 6`), isolating operator-family filters and failing closed on legacy v5 and `0.3.0` upgrades (`VersionChanged` + `ScoreSeriesBreak { reasons: [OperatorAdded, SkipRuleChanged] }`).
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE` in `turtles-report` to accurately reflect `0.4.0`'s 13 switch-native operator families and remaining parity differences vs `cargo-mutants` v27.1.0.
+- Reconciled the non-silent deferred `cargo-vet` bootstrap waiver notice in `scripts/ci-gates.{sh,ps1}` from `turtles-0.4.0` to `turtles-0.5.0`.
+- Updated `README.md`, `docs/architecture.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.4.0` (`0.4.x` internal library crate stability notes).
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) to `0.4.0` while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added

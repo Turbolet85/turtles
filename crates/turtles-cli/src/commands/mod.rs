@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use turtles_exec::{CacheMetrics, ExecError, ProgressSink, ProgressSnapshot};
 use turtles_model::{
     ExitCode, FramedHasher, OutcomeRecord, PathContainmentError, ProjectConfig, ResolvedRunConfig,
-    RunReport, ShardSpec, TurtlesError, Verdict, WorkspaceRelPath, validate_confined_dir_root,
-    validate_no_symlink_components,
+    RunReport, ScoreThreshold, ShardSpec, TurtlesError, Verdict, WorkspaceRelPath,
+    validate_confined_dir_root, validate_no_symlink_components,
 };
 use turtles_report::{
     ReportError, ReportMetrics, RunSummaryMetrics, build_cargo_mutants_diff, build_v2_report,
@@ -25,7 +25,7 @@ use crate::{ActiveTelemetryGuard, pipeline};
 
 pub use args::{
     Cli, CliOutputFormat, Command, EquivalentArgs, EquivalentCommand, FeatureListArg, InDiffArg,
-    MergeArgs, RunArgs, strip_cargo_subcommand_arg,
+    MergeArgs, OperatorFamilyListArg, RunArgs, strip_cargo_subcommand_arg,
 };
 pub(crate) use equivalent::execute_equivalent;
 pub(crate) use merge::execute_merge;
@@ -253,6 +253,8 @@ pub(super) fn finalize_run_artifacts_and_emit(
         .then(|| artifacts.report.scope.packages.join(","));
     let report_scope_test_pkgs = (!artifacts.report.scope.test_packages.is_empty())
         .then(|| artifacts.report.scope.test_packages.join(","));
+    let report_scope_test_targets = (!artifacts.report.scope.test_targets.is_empty())
+        .then(|| artifacts.report.scope.test_targets.join(","));
     let report_scope_features = (!artifacts.report.scope.features.is_empty())
         .then(|| artifacts.report.scope.features.join(","));
     let report_scope_files = (!artifacts.report.scope.files.is_empty()).then(|| {
@@ -265,19 +267,94 @@ pub(super) fn finalize_run_artifacts_and_emit(
             .collect::<Vec<_>>()
             .join(",")
     });
+    let report_scope_operators = (!artifacts.report.scope.operators.is_empty()).then(|| {
+        artifacts
+            .report
+            .scope
+            .operators
+            .iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let report_scope_exclude_operators = (!artifacts.report.scope.exclude_operators.is_empty())
+        .then(|| {
+            artifacts
+                .report
+                .scope
+                .exclude_operators
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+    let report_scope_active_operators = resolved
+        .active_operator_families()
+        .into_iter()
+        .map(|f| f.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let report_scope_manifest_path = artifacts
+        .report
+        .scope
+        .manifest_path
+        .as_ref()
+        .map(WorkspaceRelPath::as_str);
+    let report_scope_extra_sibling_assets =
+        (!artifacts.report.scope.extra_sibling_assets.is_empty())
+            .then(|| artifacts.report.scope.extra_sibling_assets.join(","));
+    let has_const_fn_activity = artifacts.report.const_fallback.const_fns_stripped > 0
+        || artifacts.report.const_fallback.const_fns_restored_e0015 > 0
+        || artifacts.report.const_fallback.fallback_mutants_executed > 0
+        || artifacts.report.const_fallback.fallback_e0080_caught > 0;
+    let gate = artifacts.report.verification_gate.as_ref();
+    if let Some(gate) = gate {
+        let current_span = tracing::Span::current();
+        current_span.record("gate.min_score", gate.min_score.get());
+        if let Some(actual) = gate.actual_score {
+            current_span.record("gate.actual_score", actual);
+        }
+        current_span.record("gate.status", gate.status.as_str());
+    }
     tracing::info!(
         command = "run",
         stage = "mutant_execution_completed",
         run_id = %run_id,
-        execution_mode = "single_build_schemata",
+        execution_mode = artifacts.report.execution_mode.as_str(),
+        const_fn_stripped_count = has_const_fn_activity
+            .then_some(artifacts.report.const_fallback.const_fns_stripped),
+        const_fn_restored_count = has_const_fn_activity
+            .then_some(artifacts.report.const_fallback.const_fns_restored_e0015),
+        const_fn_fallback_count = has_const_fn_activity
+            .then_some(artifacts.report.const_fallback.fallback_mutants_executed),
+        const_fn_trap_caught_count = has_const_fn_activity
+            .then_some(artifacts.report.const_fallback.fallback_e0080_caught),
         "scope.packages" = report_scope_pkgs.as_deref(),
         "scope.test_packages" = report_scope_test_pkgs.as_deref(),
         "scope.test_workspace" = artifacts.report.scope.test_workspace,
+        "scope.test_targets" = report_scope_test_targets.as_deref(),
         "scope.features" = report_scope_features.as_deref(),
         "scope.all_features" = artifacts.report.scope.all_features,
         "scope.no_default_features" = artifacts.report.scope.no_default_features,
         "scope.files" = report_scope_files.as_deref(),
+        "scope.operators" = report_scope_operators.as_deref(),
+        "scope.exclude_operators" = report_scope_exclude_operators.as_deref(),
+        "scope.active_operators" = report_scope_active_operators.as_str(),
+        "scope.weak_mutation_enabled" = artifacts.report.scope.weak_mutation_enabled,
+        "scope.min_score" = artifacts.report.scope.min_score.map(ScoreThreshold::get),
+        "scope.manifest_path" = report_scope_manifest_path,
+        "scope.extra_sibling_assets" = report_scope_extra_sibling_assets.as_deref(),
         "scope.shard" = scope_shard.as_deref(),
+        "gate.min_score" = gate.map(|g| g.min_score.get()),
+        "gate.actual_score" = gate.and_then(|g| g.actual_score),
+        "gate.status" = gate.map(|g| g.status.as_str()),
+        "weak_mutation.enabled" = artifacts.report.weak_mutation.enabled,
+        "weak_mutation.probed_count" = artifacts.report.weak_mutation.probed_sites,
+        "weak_mutation.infected_count" = artifacts.report.weak_mutation.infected_sites,
+        "weak_mutation.short_circuited_count" =
+            artifacts.report.weak_mutation.uninfected_short_circuited,
+        "weak_mutation.ipc_fallback_count" =
+            artifacts.report.weak_mutation.ipc_fallback_full_exec,
         shard_index = resolved.shard.map(ShardSpec::index),
         shard_total = resolved.shard.map(ShardSpec::total),
         exit_code = i64::from(artifacts.report.exit_code.as_i32()),
@@ -290,6 +367,11 @@ pub(super) fn finalize_run_artifacts_and_emit(
         cache_misses = artifacts.cache_misses,
         cache_dir = %resolved.cache_dir,
         duration_ms = artifacts.duration_ms,
+        tail_parallel_slots =
+            (artifacts.tail_parallel_slots_peak > 1).then_some(artifacts.tail_parallel_slots_peak),
+        worker_tmp_confined = artifacts.worker_tmp_confined,
+        mirrored_sibling_assets_count = (artifacts.mirrored_sibling_assets_count > 0)
+            .then_some(artifacts.mirrored_sibling_assets_count),
         warm_fast_path,
         "mutant execution completed"
     );
@@ -465,6 +547,8 @@ mod tests {
             reaching_tests: Vec::new(),
             cached,
             status_reason: None,
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         };
         let empty_report = RunReport {
             schema_version: turtles_model::REPORT_SCHEMA_VERSION,
@@ -495,7 +579,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                manifest_path: None,
+                weak_mutation_enabled: true,
+                min_score: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary::default(),
             total: 0,
@@ -509,6 +600,11 @@ mod tests {
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: Vec::new(),
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: turtles_model::ConstFallbackSummary::default(),
+            weak_mutation: turtles_model::WeakMutationSummary::default(),
+            verification_gate: None,
         };
 
         // Cold run (cache_hits == 0) is not a warm run.
@@ -520,6 +616,9 @@ mod tests {
             prune_rounds: 0,
             build_duration_ms: 10,
             duration_ms: 10,
+            tail_parallel_slots_peak: 0,
+            worker_tmp_confined: false,
+            mirrored_sibling_assets_count: 0,
             total_viable: 1,
             selected_viable: 1,
         };
@@ -537,6 +636,9 @@ mod tests {
             prune_rounds: 1,
             build_duration_ms: 25,
             duration_ms: 10,
+            tail_parallel_slots_peak: 0,
+            worker_tmp_confined: false,
+            mirrored_sibling_assets_count: 0,
             total_viable: 2,
             selected_viable: 2,
         };
@@ -557,6 +659,9 @@ mod tests {
             prune_rounds: 0,
             build_duration_ms: 5,
             duration_ms: 5,
+            tail_parallel_slots_peak: 0,
+            worker_tmp_confined: false,
+            mirrored_sibling_assets_count: 0,
             total_viable: 3,
             selected_viable: 3,
         };
@@ -618,5 +723,447 @@ mod tests {
             rejected_schema_artifact(&anyhow::Error::new(ExecError::Cancelled)),
             None
         );
+    }
+
+    #[test]
+    fn v5_gate_finalize_run_emits_scope_and_gate_telemetry() {
+        use std::time::Instant;
+
+        use clap_verbosity_flag::{InfoLevel, Verbosity};
+        use serde_json::Value as JsonValue;
+        use turtles_model::{
+            CliConfigOverrides, GateStatus, ResolvedRunConfig, ScoreThreshold, VerificationGate,
+        };
+        use turtles_report::ReportMetrics;
+
+        use super::finalize_run_artifacts_and_emit;
+        use crate::telemetry::{DeploymentEnvironment, TelemetryConfig};
+        use crate::{ActiveTelemetryGuard, TelemetryInitMode};
+
+        let ws = tempfile::tempdir().unwrap();
+        let threshold = ScoreThreshold::try_from(75.0).unwrap();
+
+        let make_report = |min_score: Option<ScoreThreshold>,
+                           gate: Option<VerificationGate>,
+                           exit_code: ExitCode| RunReport {
+            schema_version: turtles_model::REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::now_utc(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 2,
+                failed_tests: Vec::new(),
+                excluded_flaky_tests: Vec::new(),
+                duration_ms: 5,
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
+                packages: vec!["demo".to_owned()],
+                test_packages: vec![],
+                test_workspace: false,
+                features: vec![],
+                all_features: false,
+                no_default_features: false,
+                files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
+                diff_scoped: false,
+                test_targets: vec![],
+                manifest_path: None,
+                weak_mutation_enabled: true,
+                min_score,
+                extra_sibling_assets: vec![],
+            },
+            verdicts: VerdictSummary {
+                caught: 4,
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            total: 5,
+            mutation_score: Some(80.0),
+            score_formula: turtles_model::DEFAULT_SCORE_FORMULA.to_owned(),
+            killed_including_timeout: Some(80.0),
+            caught_over_tested: Some(80.0),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: Vec::new(),
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: turtles_model::ConstFallbackSummary::default(),
+            weak_mutation: turtles_model::WeakMutationSummary::default(),
+            verification_gate: gate,
+        };
+
+        // 1. With min_score set: emits scope.min_score and gate.* on both cli.run span and completion log.
+        let out_with = WorkspaceRelPath::try_from("out_with_gate").unwrap();
+        let resolved_with = ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                min_score: Some(threshold),
+                output_dir: Some(out_with.clone()),
+                ..CliConfigOverrides::default()
+            },
+        )
+        .unwrap();
+        let cfg_with = TelemetryConfig {
+            workspace_root: ws.path().to_path_buf(),
+            output_dir: out_with.clone(),
+            deployment_env: DeploymentEnvironment::Local,
+            verbosity: Verbosity::<InfoLevel>::new(1, 0),
+            enable_stderr: false,
+        };
+        let guard_with = ActiveTelemetryGuard::init(&cfg_with, TelemetryInitMode::Scoped).unwrap();
+        let report_metrics_with = ReportMetrics::new(&guard_with.meter("turtles-report"));
+        let artifacts_with = pipeline::ShardedRunArtifacts {
+            report: make_report(
+                Some(threshold),
+                Some(VerificationGate {
+                    min_score: threshold,
+                    actual_score: Some(80.0),
+                    status: GateStatus::Passed,
+                }),
+                ExitCode::Success,
+            ),
+            outcomes: Vec::new(),
+            cache_hits: 5,
+            cache_misses: 0,
+            prune_rounds: 0,
+            build_duration_ms: 0,
+            duration_ms: 10,
+            tail_parallel_slots_peak: 0,
+            worker_tmp_confined: false,
+            mirrored_sibling_assets_count: 0,
+            total_viable: 5,
+            selected_viable: 5,
+        };
+        let mut stdout_with = Vec::new();
+        {
+            let root_span = tracing::info_span!(
+                "cli.run",
+                "otel.kind" = "server",
+                "scope.min_score" = threshold.get(),
+                "gate.min_score" = tracing::field::Empty,
+                "gate.actual_score" = tracing::field::Empty,
+                "gate.status" = tracing::field::Empty,
+            );
+            let _entered = root_span.enter();
+            let code = finalize_run_artifacts_and_emit(
+                &artifacts_with,
+                ws.path(),
+                &resolved_with,
+                "run-with-gate",
+                None,
+                None,
+                None,
+                &report_metrics_with,
+                &guard_with,
+                Instant::now(),
+                true,
+                &mut stdout_with,
+            )
+            .unwrap();
+            assert_eq!(code, ExitCode::Success);
+        }
+        guard_with.shutdown();
+
+        let raw_with =
+            fs::read_to_string(ws.path().join("out_with_gate/diagnostics.jsonl")).unwrap();
+        let records_with: Vec<JsonValue> = serde_json::Deserializer::from_str(&raw_with)
+            .into_iter::<JsonValue>()
+            .map(|r| r.unwrap())
+            .collect();
+        let log_with = records_with
+            .iter()
+            .find(|r| r["fields"]["stage"] == "mutant_execution_completed")
+            .expect("mutant_execution_completed log");
+        assert_eq!(log_with["fields"]["scope.min_score"], 75.0);
+        assert_eq!(log_with["fields"]["gate.min_score"], 75.0);
+        assert_eq!(log_with["fields"]["gate.actual_score"], 80.0);
+        assert_eq!(log_with["fields"]["gate.status"], "passed");
+
+        let span_with = records_with
+            .iter()
+            .flat_map(|r| {
+                r.get("resourceSpans")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|rs| {
+                rs.get("scopeSpans")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|ss| {
+                ss.get("spans")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .find(|sp| sp.get("name").and_then(JsonValue::as_str) == Some("cli.run"))
+            .expect("cli.run OTLP span");
+        let span_attrs = span_with["attributes"].as_array().unwrap();
+        let attr_val = |key: &str| {
+            span_attrs
+                .iter()
+                .find(|a| a.get("key").and_then(JsonValue::as_str) == Some(key))
+                .and_then(|a| a.get("value"))
+        };
+        assert_eq!(
+            attr_val("scope.min_score").and_then(|v| v["doubleValue"].as_f64()),
+            Some(75.0)
+        );
+        assert_eq!(
+            attr_val("gate.min_score").and_then(|v| v["doubleValue"].as_f64()),
+            Some(75.0)
+        );
+        assert_eq!(
+            attr_val("gate.actual_score").and_then(|v| v["doubleValue"].as_f64()),
+            Some(80.0)
+        );
+        assert_eq!(
+            attr_val("gate.status").and_then(|v| v["stringValue"].as_str()),
+            Some("passed")
+        );
+
+        // 2. Without min_score: omits scope.min_score and gate.* fields cleanly.
+        let out_without = WorkspaceRelPath::try_from("out_without_gate").unwrap();
+        let resolved_without = ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                output_dir: Some(out_without.clone()),
+                ..CliConfigOverrides::default()
+            },
+        )
+        .unwrap();
+        let cfg_without = TelemetryConfig {
+            workspace_root: ws.path().to_path_buf(),
+            output_dir: out_without.clone(),
+            deployment_env: DeploymentEnvironment::Local,
+            verbosity: Verbosity::<InfoLevel>::new(1, 0),
+            enable_stderr: false,
+        };
+        let guard_without =
+            ActiveTelemetryGuard::init(&cfg_without, TelemetryInitMode::Scoped).unwrap();
+        let report_metrics_without = ReportMetrics::new(&guard_without.meter("turtles-report"));
+        let artifacts_without = pipeline::ShardedRunArtifacts {
+            report: make_report(None, None, ExitCode::MissedMutant),
+            outcomes: Vec::new(),
+            cache_hits: 0,
+            cache_misses: 5,
+            prune_rounds: 0,
+            build_duration_ms: 10,
+            duration_ms: 10,
+            tail_parallel_slots_peak: 0,
+            worker_tmp_confined: false,
+            mirrored_sibling_assets_count: 0,
+            total_viable: 5,
+            selected_viable: 5,
+        };
+        let mut stdout_without = Vec::new();
+        {
+            let root_span = tracing::info_span!(
+                "cli.run",
+                "otel.kind" = "server",
+                "scope.min_score" = tracing::field::Empty,
+                "gate.min_score" = tracing::field::Empty,
+                "gate.actual_score" = tracing::field::Empty,
+                "gate.status" = tracing::field::Empty,
+            );
+            let _entered = root_span.enter();
+            let code = finalize_run_artifacts_and_emit(
+                &artifacts_without,
+                ws.path(),
+                &resolved_without,
+                "run-without-gate",
+                None,
+                None,
+                None,
+                &report_metrics_without,
+                &guard_without,
+                Instant::now(),
+                false,
+                &mut stdout_without,
+            )
+            .unwrap();
+            assert_eq!(code, ExitCode::MissedMutant);
+        }
+        guard_without.shutdown();
+
+        let raw_without =
+            fs::read_to_string(ws.path().join("out_without_gate/diagnostics.jsonl")).unwrap();
+        let records_without: Vec<JsonValue> = serde_json::Deserializer::from_str(&raw_without)
+            .into_iter::<JsonValue>()
+            .map(|r| r.unwrap())
+            .collect();
+        let log_without = records_without
+            .iter()
+            .find(|r| r["fields"]["stage"] == "mutant_execution_completed")
+            .expect("mutant_execution_completed log without gate");
+        let fields_without = log_without["fields"].as_object().unwrap();
+        for key in [
+            "scope.min_score",
+            "gate.min_score",
+            "gate.actual_score",
+            "gate.status",
+        ] {
+            assert!(
+                !fields_without.contains_key(key),
+                "unexpected telemetry key {key} when min_score is None"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_16_finalize_run_emits_worker_tmp_confined_telemetry() {
+        use std::time::Instant;
+
+        use clap_verbosity_flag::{InfoLevel, Verbosity};
+        use serde_json::Value as JsonValue;
+        use turtles_model::{CliConfigOverrides, ResolvedRunConfig};
+        use turtles_report::ReportMetrics;
+
+        use super::finalize_run_artifacts_and_emit;
+        use crate::telemetry::{DeploymentEnvironment, TelemetryConfig};
+        use crate::{ActiveTelemetryGuard, TelemetryInitMode};
+
+        let ws = tempfile::tempdir().unwrap();
+        let make_report = || RunReport {
+            schema_version: turtles_model::REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::now_utc(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            exit_code: ExitCode::Success,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: true,
+                tests_total: 2,
+                failed_tests: Vec::new(),
+                excluded_flaky_tests: Vec::new(),
+                duration_ms: 5,
+            },
+            scope: RunScope {
+                mode: ExecutionMode::SingleBuildSchemata,
+                shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
+                packages: vec!["demo".to_owned()],
+                test_packages: vec![],
+                test_workspace: false,
+                features: vec![],
+                all_features: false,
+                no_default_features: false,
+                files: vec![],
+                exclude_files: vec![],
+                exclude_re: vec![],
+                test_filters: vec![],
+                exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
+                diff_scoped: false,
+                test_targets: vec![],
+                manifest_path: None,
+                weak_mutation_enabled: true,
+                min_score: None,
+                extra_sibling_assets: vec![],
+            },
+            verdicts: VerdictSummary::default(),
+            total: 0,
+            mutation_score: None,
+            score_formula: turtles_model::DEFAULT_SCORE_FORMULA.to_owned(),
+            killed_including_timeout: None,
+            caught_over_tested: None,
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: turtles_model::UserExclusionSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: Vec::new(),
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: turtles_model::ConstFallbackSummary::default(),
+            weak_mutation: turtles_model::WeakMutationSummary::default(),
+            verification_gate: None,
+        };
+
+        for (out_name, expected_confined) in [("out_confined", true), ("out_serial", false)] {
+            let out_rel = WorkspaceRelPath::try_from(out_name).unwrap();
+            let resolved = ResolvedRunConfig::resolve(
+                None,
+                &CliConfigOverrides {
+                    output_dir: Some(out_rel.clone()),
+                    ..CliConfigOverrides::default()
+                },
+            )
+            .unwrap();
+            let cfg = TelemetryConfig {
+                workspace_root: ws.path().to_path_buf(),
+                output_dir: out_rel,
+                deployment_env: DeploymentEnvironment::Local,
+                verbosity: Verbosity::<InfoLevel>::new(0, 0),
+                enable_stderr: false,
+            };
+            let guard = ActiveTelemetryGuard::init(&cfg, TelemetryInitMode::Scoped).unwrap();
+            let report_metrics = ReportMetrics::new(&guard.meter("turtles-report"));
+            let artifacts = pipeline::ShardedRunArtifacts {
+                report: make_report(),
+                outcomes: Vec::new(),
+                cache_hits: 0,
+                cache_misses: 0,
+                prune_rounds: 0,
+                build_duration_ms: 10,
+                duration_ms: 10,
+                tail_parallel_slots_peak: 0,
+                worker_tmp_confined: expected_confined,
+                mirrored_sibling_assets_count: 0,
+                total_viable: 0,
+                selected_viable: 0,
+            };
+            let mut stdout = Vec::new();
+            let code = finalize_run_artifacts_and_emit(
+                &artifacts,
+                ws.path(),
+                &resolved,
+                "run-v5-16-wt",
+                None,
+                None,
+                None,
+                &report_metrics,
+                &guard,
+                Instant::now(),
+                false,
+                &mut stdout,
+            )
+            .unwrap();
+            assert_eq!(code, ExitCode::Success);
+            guard.shutdown();
+
+            let raw = fs::read_to_string(ws.path().join(format!("{out_name}/diagnostics.jsonl")))
+                .unwrap();
+            let records: Vec<JsonValue> = serde_json::Deserializer::from_str(&raw)
+                .into_iter::<JsonValue>()
+                .map(|r| r.unwrap())
+                .collect();
+            let completed = records
+                .iter()
+                .find(|r| r["fields"]["stage"] == "mutant_execution_completed")
+                .expect("mutant_execution_completed log");
+            assert_eq!(
+                completed["fields"]["worker_tmp_confined"],
+                JsonValue::Bool(expected_confined)
+            );
+        }
     }
 }

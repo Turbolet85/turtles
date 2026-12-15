@@ -211,8 +211,8 @@ fn dual_cli_version_and_multi_crate_single_build_carry_overs_exports_and_merge()
     );
 
     // 2. Dual CLI `cargo-turtles turtles run --allow-unsafe --format human`:
-    //    CLI `--allow-unsafe` overrides `.turtles.toml` `allow_unsafe = false`, mutates `unsafe_add`,
-    //    keeps `const unsafe fn const_unsafe_add` skipped, triggers cross-run `score_series_break`!
+    //    CLI `--allow-unsafe` overrides `.turtles.toml` `allow_unsafe = false`, mutates `unsafe_add`
+    //    and `const_unsafe_add`, keeps non-function `const` items skipped, and triggers cross-run `score_series_break`!
     let run2 = AssertCommand::new(cargo_turtles_bin())
         .current_dir(&ws_root)
         .args([
@@ -250,7 +250,7 @@ fn dual_cli_version_and_multi_crate_single_build_carry_overs_exports_and_merge()
     );
     assert!(
         rep2.skips_by_category.const_context >= 1,
-        "const unsafe fn must stay unconditionally skipped even with --allow-unsafe"
+        "non-function const items (FIXED) must stay skipped under const_context even with --allow-unsafe"
     );
     assert_eq!(
         rep2.skips_by_category.unsafe_block, 0,
@@ -583,6 +583,8 @@ fn synthetic_cargo_mutants_parity_zero_false_caught_and_healthy_ratio() {
             file: "src/lib.rs".to_owned(),
             line: 2,
             column: 7,
+            end_line: None,
+            function_start_line: None,
             replacement: "-".to_owned(),
             genre: Some("BinaryOperator".to_owned()),
             summary: CargoMutantsOutcomeSummary::CaughtMutant,
@@ -592,6 +594,8 @@ fn synthetic_cargo_mutants_parity_zero_false_caught_and_healthy_ratio() {
             file: "src/lib.rs".to_owned(),
             line: 6,
             column: 7,
+            end_line: None,
+            function_start_line: None,
             replacement: "==".to_owned(),
             genre: Some("BinaryOperator".to_owned()),
             summary: CargoMutantsOutcomeSummary::CaughtMutant,
@@ -601,6 +605,8 @@ fn synthetic_cargo_mutants_parity_zero_false_caught_and_healthy_ratio() {
             file: "src/lib.rs".to_owned(),
             line: 10,
             column: 7,
+            end_line: None,
+            function_start_line: None,
             replacement: "-".to_owned(),
             genre: Some("BinaryOperator".to_owned()),
             summary: CargoMutantsOutcomeSummary::MissedMutant,

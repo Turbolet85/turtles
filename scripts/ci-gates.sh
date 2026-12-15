@@ -428,7 +428,9 @@ run_static_gates() {
     emit_event "${log_file}" "warn" "gate_check" "${run_id}" "cargo_shear" "static-gates" 0 0 "Host tool 'cargo-shear' not installed locally; skipped outside CI/TURTLES_STRICT_TOOLS"
   fi
 
-  if [ -f "${REPO_ROOT}/supply-chain/audits.toml" ]; then
+  if [ -f "${REPO_ROOT}/supply-chain/config.toml" ] \
+    && [ -f "${REPO_ROOT}/supply-chain/audits.toml" ] \
+    && [ -f "${REPO_ROOT}/supply-chain/imports.lock" ]; then
     if command -v cargo-vet >/dev/null 2>&1; then
       run_gate_cmd "${log_file}" "${run_id}" "static-gates" "cargo_vet" cargo vet --locked || failed=1
     elif is_strict_tools; then
@@ -438,9 +440,10 @@ run_static_gates() {
       emit_event "${log_file}" "warn" "gate_check" "${run_id}" "cargo_vet" "static-gates" 0 0 "Host tool 'cargo-vet' not installed locally; skipped outside CI/TURTLES_STRICT_TOOLS"
     fi
   else
-    local vet_msg="supply-chain/audits.toml absent; cargo-vet bootstrap deferred to turtles-0.4.0"
-    echo "warning: ${vet_msg}" >&2
-    emit_event "${log_file}" "warn" "gate_check" "${run_id}" "cargo_vet" "static-gates" 0 0 "${vet_msg}"
+    local vet_msg="Required cargo-vet ledger file(s) missing under supply-chain/ (expected config.toml, audits.toml, imports.lock)"
+    echo "error: ${vet_msg}" >&2
+    emit_event "${log_file}" "error" "gate_check" "${run_id}" "cargo_vet" "static-gates" 1 0 "${vet_msg}"
+    failed=1
   fi
 
   return "${failed}"

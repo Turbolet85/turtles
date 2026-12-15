@@ -1,22 +1,26 @@
 //! Cross-OS process-tree isolated child-process runner using `process-wrap`
 //! (`ProcessGroup::leader()` on Unix, `JobObject` with `KILL_ON_JOB_CLOSE` on Windows).
 
+mod wait;
+
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use process_wrap::std::CommandWrap;
 use tracing::info_span;
-use turtles_model::{ReadBoundedError, read_bounded};
+use turtles_model::ReadBoundedError;
 
+pub use self::wait::LibtestEarlyStopPolicy;
+use self::wait::{
+    AdaptiveBackoff, ChildWaitController, EarlyStopAction, LibtestEarlyStopTracker,
+    read_bounded_streaming,
+};
 use crate::{CancellationToken, ExecError, os_type_label};
 
-const POLL_SLICE: Duration = Duration::from_millis(15);
 const UNIX_SIGKILL: i32 = 9;
 const WINDOWS_STATUS_NO_MEMORY: i32 = 0xC000_0017_u32 as i32;
 const WINDOWS_STATUS_STACK_BUFFER_OVERRUN: i32 = 0xC000_0409_u32 as i32;
@@ -52,6 +56,14 @@ pub struct IsolatedCommandOutput {
     pub cancelled: bool,
     pub output_limit_exceeded: Option<&'static str>,
     pub duration_ms: u64,
+}
+
+/// Result of an isolated child process execution monitored with a streaming
+/// [`LibtestEarlyStopPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyStopCommandOutput {
+    pub output: IsolatedCommandOutput,
+    pub early_stopped: bool,
 }
 
 /// Closed-enum classification of isolated child process faults for telemetry.
@@ -138,21 +150,61 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     name: &'static str,
     pipe: Option<R>,
     limit: usize,
-    overflow_flag: Arc<AtomicBool>,
+    is_stdout: bool,
+    controller: ChildWaitController,
+    mut early_stop: Option<LibtestEarlyStopTracker>,
 ) -> thread::JoinHandle<Result<Vec<u8>, ReadBoundedError>> {
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
             let Some(reader) = pipe else {
+                if is_stdout {
+                    controller.signal_stdout_eof();
+                } else {
+                    controller.signal_stderr_eof();
+                }
                 return Ok(Vec::new());
             };
-            match read_bounded(reader, limit) {
-                Ok(bytes) => Ok(bytes),
+            let res = read_bounded_streaming(reader, limit, |chunk| {
+                if let Some(tracker) = early_stop.as_mut() {
+                    match tracker.push_chunk(chunk) {
+                        EarlyStopAction::Continue => {}
+                        EarlyStopAction::StartGrace(grace) => {
+                            if let Some(deadline) = Instant::now().checked_add(grace) {
+                                controller.signal_early_stop_deadline(deadline);
+                            }
+                        }
+                        EarlyStopAction::StopNow => {
+                            controller.signal_early_stop_immediate();
+                        }
+                    }
+                }
+            });
+            match res {
+                Ok(bytes) => {
+                    if is_stdout {
+                        controller.signal_stdout_eof();
+                    } else {
+                        controller.signal_stderr_eof();
+                    }
+                    Ok(bytes)
+                }
                 Err(ReadBoundedError::LimitExceeded { limit_bytes }) => {
-                    overflow_flag.store(true, Ordering::Release);
+                    if is_stdout {
+                        controller.signal_stdout_overflow();
+                    } else {
+                        controller.signal_stderr_overflow();
+                    }
                     Err(ReadBoundedError::LimitExceeded { limit_bytes })
                 }
-                Err(other) => Err(other),
+                Err(other) => {
+                    if is_stdout {
+                        controller.signal_stdout_eof();
+                    } else {
+                        controller.signal_stderr_eof();
+                    }
+                    Err(other)
+                }
             }
         })
         .expect("spawn bounded pipe reader thread")
@@ -165,16 +217,38 @@ pub fn run_isolated_command(
     spec: &IsolatedCommandSpec,
     cancel: &CancellationToken,
 ) -> Result<IsolatedCommandOutput, ExecError> {
+    run_isolated_command_inner(spec, cancel, None).map(|res| res.output)
+}
+
+/// Spawns and monitors an isolated child process with streaming `libtest` early-stop
+/// detection over bounded `stdout` chunks, terminating the full process tree promptly
+/// once `policy` triggers while preserving all byte-cap and kill-before-reap guarantees.
+pub fn run_isolated_command_with_early_stop(
+    spec: &IsolatedCommandSpec,
+    cancel: &CancellationToken,
+    policy: &LibtestEarlyStopPolicy,
+) -> Result<EarlyStopCommandOutput, ExecError> {
+    run_isolated_command_inner(spec, cancel, Some(policy))
+}
+
+fn run_isolated_command_inner(
+    spec: &IsolatedCommandSpec,
+    cancel: &CancellationToken,
+    early_stop_policy: Option<&LibtestEarlyStopPolicy>,
+) -> Result<EarlyStopCommandOutput, ExecError> {
     if cancel.is_cancelled() {
-        return Ok(IsolatedCommandOutput {
-            exit_code: None,
-            exit_signal: None,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            timed_out: false,
-            cancelled: true,
-            output_limit_exceeded: None,
-            duration_ms: 0,
+        return Ok(EarlyStopCommandOutput {
+            output: IsolatedCommandOutput {
+                exit_code: None,
+                exit_signal: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: true,
+                output_limit_exceeded: None,
+                duration_ms: 0,
+            },
+            early_stopped: false,
         });
     }
 
@@ -205,37 +279,50 @@ pub fn run_isolated_command(
         ),
     })?;
 
-    let stdout_overflow = Arc::new(AtomicBool::new(false));
-    let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let controller = ChildWaitController::new();
+    let tracker = early_stop_policy.map(LibtestEarlyStopTracker::new);
 
     let stdout_handle = spawn_bounded_reader(
         "turtles-child-stdout",
         child.stdout().take(),
         spec.max_stdout_bytes,
-        Arc::clone(&stdout_overflow),
+        true,
+        controller.clone(),
+        tracker,
     );
     let stderr_handle = spawn_bounded_reader(
         "turtles-child-stderr",
         child.stderr().take(),
         spec.max_stderr_bytes,
-        Arc::clone(&stderr_overflow),
+        false,
+        controller.clone(),
+        None,
     );
 
     let started = Instant::now();
     let deadline = started.checked_add(spec.timeout);
     let mut exit_code: Option<i32> = None;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut exit_signal: Option<i32> = None;
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut early_stopped = false;
     let mut output_limit_exceeded: Option<&'static str> = None;
     let mut wait_error: Option<std::io::ErrorKind> = None;
+    let mut backoff = AdaptiveBackoff::new();
+    let mut last_epoch = 0u64;
 
     loop {
-        if stdout_overflow.load(Ordering::Acquire) {
+        let snap = controller.snapshot();
+        if snap.wake_epoch != last_epoch {
+            last_epoch = snap.wake_epoch;
+            backoff.reset();
+        }
+        if snap.stdout_overflow {
             output_limit_exceeded = Some("stdout");
             break;
         }
-        if stderr_overflow.load(Ordering::Acquire) {
+        if snap.stderr_overflow {
             output_limit_exceeded = Some("stderr");
             break;
         }
@@ -261,18 +348,33 @@ pub fn run_isolated_command(
             }
         }
 
-        let sleep_dur = match deadline {
-            Some(limit) => {
-                let now = Instant::now();
-                if now >= limit {
-                    timed_out = true;
-                    break;
-                }
-                POLL_SLICE.min(limit.saturating_duration_since(now))
-            }
-            None => POLL_SLICE,
-        };
-        thread::sleep(sleep_dur);
+        if snap.early_stop_triggered {
+            early_stopped = true;
+            break;
+        }
+
+        let now = Instant::now();
+        if let Some(es_deadline) = snap.early_stop_deadline
+            && now >= es_deadline
+        {
+            early_stopped = true;
+            break;
+        }
+        if let Some(limit) = deadline
+            && now >= limit
+        {
+            timed_out = true;
+            break;
+        }
+
+        let mut wait_dur = backoff.next_duration();
+        if let Some(limit) = deadline {
+            wait_dur = wait_dur.min(limit.saturating_duration_since(now));
+        }
+        if let Some(es_deadline) = snap.early_stop_deadline {
+            wait_dur = wait_dur.min(es_deadline.saturating_duration_since(now));
+        }
+        let _ = controller.wait_for_event_or_timeout(last_epoch, wait_dur);
     }
 
     let teardown_reason: Option<&'static str> = if let Some(stream) = output_limit_exceeded {
@@ -285,13 +387,15 @@ pub fn run_isolated_command(
         Some("cancelled")
     } else if timed_out {
         Some("timeout")
+    } else if early_stopped {
+        Some("early_stop")
     } else {
         None
     };
 
     // Unconditionally kill the entire process group / JobObject before final reaping so
-    // timed-out, cancelled, overflowed, or orphaned grandchildren are always terminated
-    // and never hold inherited stdout/stderr pipe descriptors open.
+    // timed-out, cancelled, early-stopped, overflowed, or orphaned grandchildren are always
+    // terminated and never hold inherited stdout/stderr pipe descriptors open.
     if let Some(reason) = teardown_reason {
         let _teardown_span = info_span!(
             "ipc.teardown_process_tree",
@@ -331,7 +435,8 @@ pub fn run_isolated_command(
         });
     }
 
-    let forced_termination = timed_out || cancelled || output_limit_exceeded.is_some();
+    let forced_termination =
+        timed_out || cancelled || early_stopped || output_limit_exceeded.is_some();
 
     let stdout = match stdout_res {
         Ok(bytes) => bytes,
@@ -367,15 +472,18 @@ pub fn run_isolated_command(
 
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-    Ok(IsolatedCommandOutput {
-        exit_code,
-        exit_signal,
-        stdout,
-        stderr,
-        timed_out,
-        cancelled,
-        output_limit_exceeded,
-        duration_ms,
+    Ok(EarlyStopCommandOutput {
+        output: IsolatedCommandOutput {
+            exit_code,
+            exit_signal,
+            stdout,
+            stderr,
+            timed_out,
+            cancelled,
+            output_limit_exceeded,
+            duration_ms,
+        },
+        early_stopped,
     })
 }
 
@@ -393,11 +501,12 @@ mod tests {
     use process_wrap::std::CommandWrap;
 
     use super::{
-        ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, WINDOWS_CRT_ABORT_EXIT_CODE,
-        WINDOWS_STATUS_ACCESS_VIOLATION, WINDOWS_STATUS_FATAL_APP_EXIT,
-        WINDOWS_STATUS_ILLEGAL_INSTRUCTION, WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO,
-        WINDOWS_STATUS_NO_MEMORY, WINDOWS_STATUS_STACK_BUFFER_OVERRUN,
-        WINDOWS_STATUS_STACK_OVERFLOW, classify_child_fault, run_isolated_command,
+        ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, LibtestEarlyStopPolicy,
+        WINDOWS_CRT_ABORT_EXIT_CODE, WINDOWS_STATUS_ACCESS_VIOLATION,
+        WINDOWS_STATUS_FATAL_APP_EXIT, WINDOWS_STATUS_ILLEGAL_INSTRUCTION,
+        WINDOWS_STATUS_INTEGER_DIVIDE_BY_ZERO, WINDOWS_STATUS_NO_MEMORY,
+        WINDOWS_STATUS_STACK_BUFFER_OVERRUN, WINDOWS_STATUS_STACK_OVERFLOW, classify_child_fault,
+        run_isolated_command, run_isolated_command_with_early_stop,
     };
     use crate::CancellationToken;
 
@@ -504,6 +613,13 @@ mod tests {
                 thread::sleep(Duration::from_secs(30));
                 drop(file);
                 std::process::exit(0);
+            }
+            "early_stop_loop" => {
+                let _ = writeln!(std::io::stdout(), "running 2 tests");
+                let _ = writeln!(std::io::stdout(), "test tests::fast_fail ... FAILED");
+                let _ = std::io::stdout().flush();
+                thread::sleep(Duration::from_secs(30));
+                std::process::exit(101);
             }
             _ => false,
         }
@@ -852,5 +968,32 @@ mod tests {
                 Some(ChildFaultKind::Abort)
             );
         }
+    }
+
+    #[test]
+    fn early_stop_terminates_looping_child_promptly_and_preserves_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let spec = helper_spec(dir.path(), "early_stop_loop", Duration::from_secs(10));
+        let policy = LibtestEarlyStopPolicy {
+            ordered_test_names: vec!["tests::fast_fail".to_owned(), "tests::slow_loop".to_owned()],
+            grace_after_non_first_failure: Duration::from_millis(50),
+        };
+
+        let started = Instant::now();
+        let res = run_isolated_command_with_early_stop(&spec, &cancel, &policy).unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(res.early_stopped);
+        assert!(!res.output.timed_out);
+        assert!(!res.output.cancelled);
+        assert!(
+            String::from_utf8_lossy(&res.output.stdout)
+                .contains("test tests::fast_fail ... FAILED")
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "early stop must reap looping child well before 10s timeout, took {elapsed:?}"
+        );
     }
 }

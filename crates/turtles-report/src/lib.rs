@@ -326,11 +326,12 @@ mod tests {
         read_report_json, write_atomic_in_confined_dir, write_run_artifacts_atomic,
     };
     use turtles_model::{
-        BaselineSummary, CacheEntry, CacheKey, DEFAULT_SCORE_FORMULA, ExcludedTargetsSummary,
-        ExecutionMode, ExitCode, Fingerprint, MAX_NDJSON_LINE_BYTES, MutantId, OutcomeRecord,
-        PathContainmentError, ReadBoundedError, Rfc3339Utc, RunReport, RunScope, SchemaError,
-        ScoreSeriesBreak, ScoreSeriesBreakReason, SkipCategory, SkipsByCategory,
-        UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath,
+        BaselineSummary, CacheEntry, CacheKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA,
+        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, MAX_NDJSON_LINE_BYTES,
+        MutantId, OutcomeRecord, PathContainmentError, ReadBoundedError, Rfc3339Utc, RunReport,
+        RunScope, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipCategory,
+        SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary, WeakMutationSummary,
+        WorkspaceRelPath,
     };
 
     #[test]
@@ -365,7 +366,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary::default(),
             total: 0,
@@ -379,6 +387,11 @@ mod tests {
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         };
         let encoded = report.to_json_pretty().unwrap();
         assert_eq!(read_report_json(encoded.as_bytes()).unwrap(), report);
@@ -403,6 +416,8 @@ mod tests {
             status_reason: None,
             source_snippet: Some("a + b".to_owned()),
             enclosing_item_path: Some("add".to_owned()),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         };
         let line = format!("{}\n", record.to_json_line().unwrap());
         let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
@@ -541,7 +556,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary::default(),
             total: 0,
@@ -555,6 +577,11 @@ mod tests {
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         };
 
         // 1. Atomic persist + bounded read with explicit `"score_series_break": null`.

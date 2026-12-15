@@ -399,7 +399,9 @@ function Invoke-StaticGates {
         Emit-Event -LogFile $LogFile -Level 'warn' -EventType 'gate_check' -RunId $RunId -CommandName 'cargo_shear' -Suite 'static-gates' -ExitCode 0 -DurationMs 0 -Message "Host tool 'cargo-shear' not installed locally; skipped outside CI/TURTLES_STRICT_TOOLS"
     }
 
-    if (Test-Path -LiteralPath (Join-Path $RepoRoot 'supply-chain/audits.toml')) {
+    if ((Test-Path -LiteralPath (Join-Path $RepoRoot 'supply-chain/config.toml')) -and
+        (Test-Path -LiteralPath (Join-Path $RepoRoot 'supply-chain/audits.toml')) -and
+        (Test-Path -LiteralPath (Join-Path $RepoRoot 'supply-chain/imports.lock'))) {
         if (Get-Command cargo-vet -ErrorAction SilentlyContinue) {
             if (-not (Invoke-GateCmd -LogFile $LogFile -RunId $RunId -Suite 'static-gates' -Label 'cargo_vet' -Exe 'cargo' -CmdArgs @('vet', '--locked'))) { $failed = $true }
         } elseif (Test-StrictTools) {
@@ -409,9 +411,10 @@ function Invoke-StaticGates {
             Emit-Event -LogFile $LogFile -Level 'warn' -EventType 'gate_check' -RunId $RunId -CommandName 'cargo_vet' -Suite 'static-gates' -ExitCode 0 -DurationMs 0 -Message "Host tool 'cargo-vet' not installed locally; skipped outside CI/TURTLES_STRICT_TOOLS"
         }
     } else {
-        $vetMsg = 'supply-chain/audits.toml absent; cargo-vet bootstrap deferred to turtles-0.4.0'
-        [Console]::Error.WriteLine("warning: $vetMsg")
-        Emit-Event -LogFile $LogFile -Level 'warn' -EventType 'gate_check' -RunId $RunId -CommandName 'cargo_vet' -Suite 'static-gates' -ExitCode 0 -DurationMs 0 -Message $vetMsg
+        $vetMsg = 'Required cargo-vet ledger file(s) missing under supply-chain/ (expected config.toml, audits.toml, imports.lock)'
+        [Console]::Error.WriteLine("error: $vetMsg")
+        Emit-Event -LogFile $LogFile -Level 'error' -EventType 'gate_check' -RunId $RunId -CommandName 'cargo_vet' -Suite 'static-gates' -ExitCode 1 -DurationMs 0 -Message $vetMsg
+        $failed = $true
     }
 
     return (-not $failed)

@@ -16,10 +16,12 @@ use turtles_model::{
     sanitize_diagnostic_with_paths,
 };
 
+use crate::worker_tmp::{TEMP_ENV, TMP_ENV, TMPDIR_ENV};
 use crate::{ExecError, ScratchWorkspace, os_type_label};
 
 pub const MUTANT_ID_ENV: &str = "TURTLES_MUTANT_ID";
 pub const REACH_OUT_ENV: &str = "TURTLES_REACH_OUT";
+pub const DIVERGENCE_OUT_ENV: &str = "TURTLES_DIVERGENCE_OUT";
 pub const REACH_RUNNER_PID_ENV: &str = "TURTLES_REACH_RUNNER_PID";
 pub const REACH_TEST_EXE_ENV: &str = "TURTLES_REACH_TEST_EXE";
 pub const REACH_DIR_REL: &str = "reach";
@@ -78,20 +80,57 @@ impl ReachDir {
     /// platforms (including Windows) can open it for append without sharing errors.
     pub fn create_reach_file(&self, file_name: &str) -> Result<ReachFileHandle, ExecError> {
         let _span = info_span!("exec.ipc.create_reach_file", "os.type" = os_type_label()).entered();
+        let (rel_path, path) = self.create_confined_file(file_name, "reach")?;
+        Ok(ReachFileHandle {
+            scratch_root: self.scratch_root.clone(),
+            rel_path,
+            path,
+        })
+    }
 
+    /// Atomically pre-creates a `0600` baseline divergence file inside `<scratch_root>/reach`
+    /// and closes the file handle before returning so child processes can append cleanly.
+    pub fn create_divergence_file(
+        &self,
+        file_name: &str,
+    ) -> Result<DivergenceFileHandle, ExecError> {
+        let _span = info_span!(
+            "exec.ipc.create_divergence_file",
+            "os.type" = os_type_label()
+        )
+        .entered();
+        let (rel_path, path) = self.create_confined_file(file_name, "divergence")?;
+        Ok(DivergenceFileHandle {
+            scratch_root: self.scratch_root.clone(),
+            rel_path,
+            path,
+        })
+    }
+
+    fn create_confined_file(
+        &self,
+        file_name: &str,
+        kind_label: &'static str,
+    ) -> Result<(WorkspaceRelPath, PathBuf), ExecError> {
         let single_seg = match WorkspaceRelPath::try_from(file_name) {
             Ok(seg) => seg,
-            Err(err) => return Err(ipc_err(format!("invalid reach file name: {err}"))),
+            Err(err) => return Err(ipc_err(format!("invalid {kind_label} file name: {err}"))),
         };
         if single_seg.parent().is_some() {
-            return Err(ipc_err("reach file name must be a single path segment"));
+            return Err(ipc_err(format!(
+                "{kind_label} file name must be a single path segment"
+            )));
         }
 
         verify_reach_dir_confined(&self.path)?;
 
         let rel_path = match WorkspaceRelPath::try_from(format!("{REACH_DIR_REL}/{single_seg}")) {
             Ok(rel) => rel,
-            Err(err) => return Err(ipc_err(format!("invalid confined reach file path: {err}"))),
+            Err(err) => {
+                return Err(ipc_err(format!(
+                    "invalid confined {kind_label} file path: {err}"
+                )));
+            }
         };
         let target = rel_path.to_confined_path(&self.scratch_root);
 
@@ -120,9 +159,9 @@ impl ReachDir {
             Err(err) => return Err(scratch_io_err(rel_path.as_str(), &err)),
         };
         if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-            return Err(ipc_err(
-                "created reach file failed regular-file confinement check",
-            ));
+            return Err(ipc_err(format!(
+                "created {kind_label} file failed regular-file confinement check"
+            )));
         }
 
         #[cfg(unix)]
@@ -131,18 +170,13 @@ impl ReachDir {
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o600 {
                 return Err(ipc_err(format!(
-                    "created reach file permissions were {mode:#o}, expected 0600"
+                    "created {kind_label} file permissions were {mode:#o}, expected 0600"
                 )));
             }
         }
 
         drop(file);
-
-        Ok(ReachFileHandle {
-            scratch_root: self.scratch_root.clone(),
-            rel_path,
-            path: target,
-        })
+        Ok((rel_path, target))
     }
 }
 
@@ -166,6 +200,44 @@ impl ReachFileHandle {
     pub fn read_reached(&self, max_mutant_id: u32) -> Result<BTreeSet<MutantId>, ExecError> {
         read_reach_file(&self.scratch_root, &self.rel_path, max_mutant_id)
     }
+}
+
+/// Handle to a pre-created `0600` baseline divergence file inside `<scratch_root>/reach`.
+#[derive(Debug, Clone)]
+pub struct DivergenceFileHandle {
+    scratch_root: PathBuf,
+    rel_path: WorkspaceRelPath,
+    path: PathBuf,
+}
+
+impl DivergenceFileHandle {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn rel_path(&self) -> &WorkspaceRelPath {
+        &self.rel_path
+    }
+
+    pub fn read_diverged(&self, max_mutant_id: u32) -> Result<DivergenceReadOutcome, ExecError> {
+        read_divergence_file(&self.scratch_root, &self.rel_path, max_mutant_id)
+    }
+}
+
+/// Result of reading a confined baseline divergence IPC file.
+///
+/// Confinement/symlink/mode violations fail closed as fatal `Err(ExecError::IpcContract)` (exit 1),
+/// while malformed, truncated, out-of-range, non-UTF-8, or oversized payloads return
+/// [`DivergenceReadOutcome::FallbackFullExec`] so the runner never fails open to `not_infected`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DivergenceReadOutcome {
+    Parsed {
+        sink_initialized: bool,
+        diverged: BTreeSet<MutantId>,
+    },
+    FallbackFullExec {
+        reason: &'static str,
+    },
 }
 
 /// Creates (or validates) the confined `0700` `<scratch_root>/reach` directory.
@@ -238,6 +310,129 @@ pub fn read_reach_file(
     };
 
     parse_reach_contents(&text, max_mutant_id)
+}
+
+/// Reads and validates a confined baseline divergence file under `scratch_root`
+/// with a `16 MiB` (`MAX_REACH_FILE_BYTES`) cap. Confinement/symlink/mode errors
+/// fail closed with `Err(ExecError::IpcContract)` (exit 1), whereas malformed,
+/// truncated, out-of-range, non-UTF-8, or oversized payloads fail closed to
+/// [`DivergenceReadOutcome::FallbackFullExec`].
+pub fn read_divergence_file(
+    scratch_root: &Path,
+    rel_path: &WorkspaceRelPath,
+    max_mutant_id: u32,
+) -> Result<DivergenceReadOutcome, ExecError> {
+    let _span = info_span!("exec.ipc.read_divergence_file", "os.type" = os_type_label()).entered();
+
+    if max_mutant_id > MAX_WORKSPACE_MUTANT_SITES {
+        return Err(ExecError::IpcContract {
+            detail: format!(
+                "max_mutant_id {max_mutant_id} exceeds MAX_WORKSPACE_MUTANT_SITES ({MAX_WORKSPACE_MUTANT_SITES})"
+            ),
+        });
+    }
+
+    let Some(parent_rel) = rel_path.parent() else {
+        return Err(ipc_err(
+            "divergence file must reside in a confined subdirectory",
+        ));
+    };
+    let parent_path = parent_rel.to_confined_path(scratch_root);
+    verify_reach_dir_confined(&parent_path)?;
+
+    let mut file = open_confined_readonly(scratch_root, rel_path).map_err(ipc_containment)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => return Err(scratch_io_err(rel_path.as_str(), &err)),
+        };
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(ipc_err(format!(
+                "divergence file permissions were {mode:#o}, expected 0600"
+            )));
+        }
+    }
+
+    let text = match read_bounded_utf8(&mut file, MAX_REACH_FILE_BYTES) {
+        Ok(text) => text,
+        Err(ReadBoundedError::LimitExceeded { .. }) => {
+            return Ok(DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_size_cap_exceeded",
+            });
+        }
+        Err(ReadBoundedError::InvalidUtf8) => {
+            return Ok(DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_invalid_utf8",
+            });
+        }
+        Err(ReadBoundedError::Io { kind }) => {
+            return Err(ExecError::ScratchIo {
+                path: rel_path.as_str().to_owned(),
+                kind,
+            });
+        }
+    };
+
+    Ok(parse_divergence_contents(&text, max_mutant_id))
+}
+
+fn parse_divergence_contents(text: &str, max_mutant_id: u32) -> DivergenceReadOutcome {
+    if text.is_empty() {
+        return DivergenceReadOutcome::Parsed {
+            sink_initialized: false,
+            diverged: BTreeSet::new(),
+        };
+    }
+
+    let Some(body) = text.strip_suffix('\n') else {
+        return DivergenceReadOutcome::FallbackFullExec {
+            reason: "divergence_file_truncated_line",
+        };
+    };
+
+    let mut sink_initialized = false;
+    let mut diverged = BTreeSet::new();
+    for line in body.split('\n') {
+        if line.is_empty() {
+            return DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_empty_line",
+            };
+        }
+        if line == "0" {
+            sink_initialized = true;
+            continue;
+        }
+        if line.starts_with('0') || !line.bytes().all(|b| b.is_ascii_digit()) {
+            return DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_non_canonical_id",
+            };
+        }
+        let Ok(parsed) = line.parse::<u32>() else {
+            return DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_u32_overflow",
+            };
+        };
+        if parsed == 0 || parsed > max_mutant_id {
+            return DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_id_out_of_range",
+            };
+        }
+        let Ok(mutant_id) = MutantId::try_from(parsed) else {
+            return DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_id_out_of_range",
+            };
+        };
+        diverged.insert(mutant_id);
+    }
+
+    DivergenceReadOutcome::Parsed {
+        sink_initialized,
+        diverged,
+    }
 }
 
 fn parse_reach_contents(text: &str, max_mutant_id: u32) -> Result<BTreeSet<MutantId>, ExecError> {
@@ -362,7 +557,9 @@ fn ipc_containment(err: PathContainmentError) -> ExecError {
 pub struct ChildIpcEnv {
     mutant_id: u32,
     reach_out: Option<PathBuf>,
+    divergence_out: Option<PathBuf>,
     test_executable: Option<PathBuf>,
+    worker_temp_dir: Option<PathBuf>,
 }
 
 impl ChildIpcEnv {
@@ -370,7 +567,9 @@ impl ChildIpcEnv {
         Self {
             mutant_id: 0,
             reach_out: reach_out.map(|handle| handle.path().to_path_buf()),
+            divergence_out: None,
             test_executable: None,
+            worker_temp_dir: None,
         }
     }
 
@@ -378,12 +577,26 @@ impl ChildIpcEnv {
         Self {
             mutant_id: mutant_id.get(),
             reach_out: None,
+            divergence_out: None,
             test_executable: None,
+            worker_temp_dir: None,
         }
+    }
+
+    pub fn with_divergence_out(mut self, handle: &DivergenceFileHandle) -> Self {
+        if self.mutant_id == 0 {
+            self.divergence_out = Some(handle.path().to_path_buf());
+        }
+        self
     }
 
     pub fn with_test_executable(mut self, executable: &Path) -> Self {
         self.test_executable = Some(executable.to_path_buf());
+        self
+    }
+
+    pub fn with_worker_temp_dir(mut self, dir: &Path) -> Self {
+        self.worker_temp_dir = Some(dir.to_path_buf());
         self
     }
 
@@ -395,28 +608,56 @@ impl ChildIpcEnv {
         self.reach_out.as_deref()
     }
 
+    pub fn divergence_out(&self) -> Option<&Path> {
+        if self.mutant_id == 0 {
+            self.divergence_out.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn worker_temp_dir(&self) -> Option<&Path> {
+        self.worker_temp_dir.as_deref()
+    }
+
     pub fn env_pairs(&self) -> Vec<(&'static str, OsString)> {
         let mut pairs = vec![(MUTANT_ID_ENV, OsString::from(self.mutant_id.to_string()))];
-        if self.mutant_id == 0
-            && let Some(path) = &self.reach_out
-        {
-            pairs.push((REACH_OUT_ENV, path.as_os_str().to_os_string()));
-            pairs.push((
-                REACH_RUNNER_PID_ENV,
-                OsString::from(std::process::id().to_string()),
-            ));
-            if let Some(executable) = &self.test_executable {
-                pairs.push((REACH_TEST_EXE_ENV, executable.as_os_str().to_os_string()));
+        if self.mutant_id == 0 {
+            if let Some(path) = &self.reach_out {
+                pairs.push((REACH_OUT_ENV, path.as_os_str().to_os_string()));
             }
+            if let Some(path) = &self.divergence_out {
+                pairs.push((DIVERGENCE_OUT_ENV, path.as_os_str().to_os_string()));
+            }
+            if self.reach_out.is_some() || self.divergence_out.is_some() {
+                pairs.push((
+                    REACH_RUNNER_PID_ENV,
+                    OsString::from(std::process::id().to_string()),
+                ));
+                if let Some(executable) = &self.test_executable {
+                    pairs.push((REACH_TEST_EXE_ENV, executable.as_os_str().to_os_string()));
+                }
+            }
+        }
+        if let Some(dir) = &self.worker_temp_dir {
+            let val = dir.as_os_str().to_os_string();
+            pairs.push((TMPDIR_ENV, val.clone()));
+            pairs.push((TEMP_ENV, val.clone()));
+            pairs.push((TMP_ENV, val));
         }
         pairs
     }
 
     pub fn removed_vars(&self) -> Vec<&'static str> {
-        let mut removed = Vec::with_capacity(STRIPPED_OTEL_ENV_VARS.len() + 3);
+        let mut removed = Vec::with_capacity(STRIPPED_OTEL_ENV_VARS.len() + 4);
         removed.extend(STRIPPED_OTEL_ENV_VARS);
         if self.mutant_id != 0 || self.reach_out.is_none() {
             removed.push(REACH_OUT_ENV);
+        }
+        if self.mutant_id != 0 || self.divergence_out.is_none() {
+            removed.push(DIVERGENCE_OUT_ENV);
+        }
+        if self.mutant_id != 0 || (self.reach_out.is_none() && self.divergence_out.is_none()) {
             removed.push(REACH_RUNNER_PID_ENV);
             removed.push(REACH_TEST_EXE_ENV);
         } else if self.test_executable.is_none() {
@@ -443,7 +684,8 @@ impl ChildIpcEnv {
         let _span = info_span!(
             "exec.ipc.apply_child_env",
             "os.type" = os_type_label(),
-            mutant_id = self.mutant_id
+            mutant_id = self.mutant_id,
+            worker_tmp_confined = self.worker_temp_dir.is_some(),
         )
         .entered();
 
@@ -511,18 +753,22 @@ pub fn hash_ambient_rustflags() -> Result<CacheKey, ExecError> {
     Ok(hash_rustflags_pair(None, raw.as_deref()))
 }
 
-/// Classifies child exit `101` paired with a stderr line starting with
-/// [`RUNTIME_STDERR_PREFIX`] (`"turtles-runtime: "`) as an injected-runtime
-/// IPC contract error (exit `1`), never a baseline test failure or mutant kill.
-pub fn is_runtime_ipc_failure(exit_code: Option<i32>, stderr: &[u8]) -> bool {
-    if exit_code != Some(RUNTIME_IPC_EXIT_CODE) {
-        return false;
-    }
+/// Returns `true` when `stderr` contains a line starting with
+/// [`RUNTIME_STDERR_PREFIX`] (`"turtles-runtime: "`), signaling an injected-runtime
+/// fail-closed IPC contract violation regardless of child exit status.
+pub fn has_runtime_ipc_stderr(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
     text.lines().any(|line| {
         line.trim_end_matches('\r')
             .starts_with(RUNTIME_STDERR_PREFIX)
     })
+}
+
+/// Classifies child exit `101` paired with a stderr line starting with
+/// [`RUNTIME_STDERR_PREFIX`] (`"turtles-runtime: "`) as an injected-runtime
+/// IPC contract error (exit `1`), never a baseline test failure or mutant kill.
+pub fn is_runtime_ipc_failure(exit_code: Option<i32>, stderr: &[u8]) -> bool {
+    exit_code == Some(RUNTIME_IPC_EXIT_CODE) && has_runtime_ipc_stderr(stderr)
 }
 
 /// Extracts and scrubs the runtime IPC diagnostic line emitted by
@@ -556,9 +802,10 @@ mod tests {
     };
 
     use super::{
-        ChildIpcEnv, MUTANT_ID_ENV, REACH_OUT_ENV, REACH_RUNNER_PID_ENV, REACH_TEST_EXE_ENV,
-        ReachDir, STRIPPED_OTEL_ENV_VARS, hash_rustflags_pair, ipc_containment,
-        map_reach_bounded_err, parse_reach_contents, read_reach_file, verify_reach_dir_confined,
+        ChildIpcEnv, DIVERGENCE_OUT_ENV, DivergenceReadOutcome, MUTANT_ID_ENV, REACH_OUT_ENV,
+        REACH_RUNNER_PID_ENV, REACH_TEST_EXE_ENV, ReachDir, STRIPPED_OTEL_ENV_VARS,
+        hash_rustflags_pair, ipc_containment, map_reach_bounded_err, parse_divergence_contents,
+        parse_reach_contents, read_divergence_file, read_reach_file, verify_reach_dir_confined,
     };
     use crate::ExecError;
 
@@ -885,5 +1132,200 @@ mod tests {
             }),
             ExecError::IpcContract { .. }
         ));
+    }
+
+    #[test]
+    fn divergence_file_parsing_confinement_and_child_ipc_env_scoping() {
+        // Empty file => sink_initialized = false, diverged = empty (not fallback; caller handles missing sentinel).
+        assert_eq!(
+            parse_divergence_contents("", 100),
+            DivergenceReadOutcome::Parsed {
+                sink_initialized: false,
+                diverged: BTreeSet::new(),
+            }
+        );
+
+        // Sentinel-only "0\n" => sink_initialized = true, diverged = empty.
+        assert_eq!(
+            parse_divergence_contents("0\n", 100),
+            DivergenceReadOutcome::Parsed {
+                sink_initialized: true,
+                diverged: BTreeSet::new(),
+            }
+        );
+
+        // Sentinel + deduplicated canonical IDs.
+        assert_eq!(
+            parse_divergence_contents("0\n7\n2\n7\n100\n", 100),
+            DivergenceReadOutcome::Parsed {
+                sink_initialized: true,
+                diverged: [2, 7, 100]
+                    .into_iter()
+                    .map(|id| MutantId::try_from(id).unwrap())
+                    .collect(),
+            }
+        );
+
+        // Malformed / truncated / empty-line / out-of-range / overflow payloads fail closed to FallbackFullExec.
+        for (payload, expected_reason) in [
+            ("0", "divergence_file_truncated_line"),
+            ("0\n1", "divergence_file_truncated_line"),
+            ("\n", "divergence_file_empty_line"),
+            ("0\n\n1\n", "divergence_file_empty_line"),
+            ("00\n", "divergence_file_non_canonical_id"),
+            ("01\n", "divergence_file_non_canonical_id"),
+            ("+1\n", "divergence_file_non_canonical_id"),
+            ("-1\n", "divergence_file_non_canonical_id"),
+            ("1 \n", "divergence_file_non_canonical_id"),
+            ("1\r\n", "divergence_file_non_canonical_id"),
+            ("abc\n", "divergence_file_non_canonical_id"),
+            ("4294967296\n", "divergence_file_u32_overflow"),
+            ("101\n", "divergence_file_id_out_of_range"),
+        ] {
+            assert_eq!(
+                parse_divergence_contents(payload, 100),
+                DivergenceReadOutcome::FallbackFullExec {
+                    reason: expected_reason,
+                },
+                "unexpected outcome for divergence payload {payload:?}"
+            );
+        }
+
+        // Confinement & ChildIpcEnv scoping.
+        let scratch = tempfile::tempdir().unwrap();
+        let reach_path = scratch.path().join("reach");
+        fs::create_dir(&reach_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reach_path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let reach_dir = ReachDir {
+            scratch_root: scratch.path().to_path_buf(),
+            path: reach_path,
+        };
+        let reach_handle = reach_dir.create_reach_file("base.reach").unwrap();
+        let div_handle = reach_dir.create_divergence_file("base.divergence").unwrap();
+        assert_eq!(div_handle.rel_path().as_str(), "reach/base.divergence");
+
+        let baseline_env =
+            ChildIpcEnv::baseline(Some(&reach_handle)).with_divergence_out(&div_handle);
+        assert_eq!(baseline_env.divergence_out(), Some(div_handle.path()));
+        assert!(baseline_env.env_pairs().contains(&(
+            DIVERGENCE_OUT_ENV,
+            div_handle.path().as_os_str().to_os_string()
+        )));
+        assert!(!baseline_env.removed_vars().contains(&DIVERGENCE_OUT_ENV));
+
+        let baseline_disabled = ChildIpcEnv::baseline(Some(&reach_handle));
+        assert!(baseline_disabled.divergence_out().is_none());
+        assert!(
+            baseline_disabled
+                .removed_vars()
+                .contains(&DIVERGENCE_OUT_ENV)
+        );
+
+        let mutant_env =
+            ChildIpcEnv::mutant(MutantId::try_from(7).unwrap()).with_divergence_out(&div_handle);
+        assert!(mutant_env.divergence_out().is_none());
+        assert!(mutant_env.removed_vars().contains(&DIVERGENCE_OUT_ENV));
+        assert!(
+            !mutant_env
+                .env_pairs()
+                .iter()
+                .any(|(k, _)| *k == DIVERGENCE_OUT_ENV)
+        );
+
+        // Invalid UTF-8 yields FallbackFullExec (not fatal exit 1).
+        fs::write(div_handle.path(), [0xff_u8, 0xfe, b'\n']).unwrap();
+        assert_eq!(
+            div_handle.read_diverged(10).unwrap(),
+            DivergenceReadOutcome::FallbackFullExec {
+                reason: "divergence_file_invalid_utf8",
+            }
+        );
+
+        // Confinement violations (over MAX_WORKSPACE_MUTANT_SITES, missing parent, bad mode) return fatal Err(IpcContract).
+        assert!(matches!(
+            read_divergence_file(
+                scratch.path(),
+                div_handle.rel_path(),
+                MAX_WORKSPACE_MUTANT_SITES + 1
+            ),
+            Err(ExecError::IpcContract { .. })
+        ));
+        let top_rel = WorkspaceRelPath::try_from("top.divergence").unwrap();
+        assert!(matches!(
+            read_divergence_file(scratch.path(), &top_rel, 10),
+            Err(ExecError::IpcContract { .. })
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(div_handle.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                div_handle.read_diverged(10),
+                Err(ExecError::IpcContract { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn v5_16_child_ipc_env_injects_cross_os_worker_temp_vars_only_when_configured() {
+        use std::path::Path;
+        use std::process::Command;
+
+        use crate::worker_tmp::{TEMP_ENV, TMP_ENV, TMPDIR_ENV};
+
+        let slot = Path::new("/scratch/worker-tmp/worker-2");
+
+        // Unconfigured baseline and mutant environments leave ambient TMPDIR/TEMP/TMP untouched.
+        let baseline_default = ChildIpcEnv::baseline(None);
+        assert!(baseline_default.worker_temp_dir().is_none());
+        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+            assert!(!baseline_default.env_pairs().iter().any(|(k, _)| *k == var));
+            assert!(!baseline_default.removed_vars().contains(&var));
+        }
+
+        let mutant_default = ChildIpcEnv::mutant(MutantId::try_from(3).unwrap());
+        assert!(mutant_default.worker_temp_dir().is_none());
+        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+            assert!(!mutant_default.env_pairs().iter().any(|(k, _)| *k == var));
+            assert!(!mutant_default.removed_vars().contains(&var));
+        }
+
+        // Configured baseline and mutant environments inject TMPDIR, TEMP, and TMP identically.
+        let baseline_confined = baseline_default.with_worker_temp_dir(slot);
+        assert_eq!(baseline_confined.worker_temp_dir(), Some(slot));
+        let expected_val = slot.as_os_str().to_os_string();
+        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+            assert!(
+                baseline_confined
+                    .env_pairs()
+                    .contains(&(var, expected_val.clone()))
+            );
+            assert!(!baseline_confined.removed_vars().contains(&var));
+        }
+
+        let mutant_confined = mutant_default.with_worker_temp_dir(slot);
+        assert_eq!(mutant_confined.worker_temp_dir(), Some(slot));
+        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+            assert!(
+                mutant_confined
+                    .env_pairs()
+                    .contains(&(var, expected_val.clone()))
+            );
+            assert!(!mutant_confined.removed_vars().contains(&var));
+        }
+
+        let mut cmd = Command::new("echo");
+        mutant_confined.apply(&mut cmd);
+        let applied: Vec<_> = cmd.get_envs().collect();
+        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+            assert!(
+                applied.contains(&(std::ffi::OsStr::new(var), Some(slot.as_os_str()))),
+                "apply() must configure {var} on child Command"
+            );
+        }
     }
 }

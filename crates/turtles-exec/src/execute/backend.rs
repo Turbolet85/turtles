@@ -13,22 +13,44 @@ use turtles_model::{
 
 use super::batch::{
     PlannedBatchTest, PlannedTestBatch, build_batch_args, parse_libtest_failed_tests,
-    plan_same_binary_batches, select_fastest_failing_test,
+    parse_libtest_passed_tests, plan_same_binary_batches, select_fastest_failing_test,
 };
 use super::prepare::build_outcome_record;
+use super::scheduler::{BatchDecision, BatchOutcome};
+use super::timeout_control::{
+    TimeoutAttribution, TimeoutCause, format_timeout_status_reason,
+    is_index_advancing_helper_zero_fn_value,
+};
 use super::{
     ExecMetrics, MutantDescriptor, MutantRunConfig, execution_mode_label, order_reaching_tests,
 };
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest, build_child_test_env};
-use crate::ipc::{ChildIpcEnv, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure};
-use crate::process::{
-    ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, classify_child_fault,
-    termination_mechanism_label,
+use crate::ipc::{
+    ChildIpcEnv, extract_runtime_ipc_diagnostic, has_runtime_ipc_stderr, is_runtime_ipc_failure,
 };
+use crate::process::{
+    ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec,
+    LibtestEarlyStopPolicy, classify_child_fault, termination_mechanism_label,
+};
+use crate::worker_tmp::WorkerTempSlot;
 use crate::{
     CancellationToken, ExecError, ExecutionBackend, ExecutionOutcome, ExecutionRequest,
     os_type_label,
 };
+
+/// Result of executing one [`PlannedTestBatch`] on a worker slot.
+pub(super) struct BatchExecutionResult {
+    pub(super) outcome: BatchOutcome,
+    pub(super) tests_run: u64,
+}
+
+struct MutantCoreResult {
+    verdict: Verdict,
+    killing_test: Option<CanonicalTestKey>,
+    timeout_attribution: Option<TimeoutAttribution>,
+    duration_ms: u64,
+    tests_run: u64,
+}
 
 /// Single-build mutant-schemata execution backend running compiled test binaries
 /// in isolated OS process groups / Job Objects.
@@ -98,25 +120,32 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         worker_id: u64,
         cancel: &CancellationToken,
     ) -> Result<(OutcomeRecord, u64), ExecError> {
-        let (verdict, killing_test, duration_ms, tests_run) = self.execute_mutant_core(
+        let index_helper_zero_fn_value = is_index_advancing_helper_zero_fn_value(descriptor);
+        let core = self.execute_mutant_core(
             descriptor.mutant_id,
             descriptor.fingerprint.as_str(),
             worker_id,
             None,
+            index_helper_zero_fn_value,
             cancel,
         )?;
+        let status_reason = core
+            .timeout_attribution
+            .as_ref()
+            .map(format_timeout_status_reason);
         let record = build_outcome_record(
             descriptor,
             None,
-            verdict,
-            duration_ms,
-            killing_test,
+            core.verdict,
+            core.duration_ms,
+            core.killing_test,
             self.reach_graph
                 .tests_for_mutant(descriptor.mutant_id)
                 .to_vec(),
             false,
+            status_reason,
         );
-        Ok((record, tests_run))
+        Ok((record, core.tests_run))
     }
 
     fn execute_mutant_core(
@@ -125,20 +154,26 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         fingerprint_label: &str,
         worker_id: u64,
         timeout_override_ms: Option<u64>,
+        index_helper_zero_fn_value: bool,
         cancel: &CancellationToken,
-    ) -> Result<(Verdict, Option<CanonicalTestKey>, u64, u64), ExecError> {
+    ) -> Result<MutantCoreResult, ExecError> {
         if cancel.is_cancelled() {
             return Err(ExecError::Cancelled);
         }
 
         let ordered_tests = order_reaching_tests(mutant_id, self.reach_graph, self.timings)?;
         if ordered_tests.is_empty() {
-            return Ok((Verdict::NoCoverage, None, 0, 0));
+            return Ok(MutantCoreResult {
+                verdict: Verdict::NoCoverage,
+                killing_test: None,
+                timeout_attribution: None,
+                duration_ms: 0,
+                tests_run: 0,
+            });
         }
 
         let mutant_started_ms = self.clock.now_ms();
         let mut tests_run = 0u64;
-        let ipc_env = ChildIpcEnv::mutant(mutant_id);
         let batches = plan_same_binary_batches(
             mutant_id,
             &ordered_tests,
@@ -149,53 +184,136 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             self.config.jobs.max(1),
             self.effective_workers,
             self.available_cpus,
+            index_helper_zero_fn_value,
         )?;
 
-        let mut tests_processed = 0usize;
         for batch in &batches {
-            if cancel.is_cancelled() {
-                return Err(ExecError::Cancelled);
-            }
-
-            if batch.tests.len() == 1 {
-                let item = &batch.tests[0];
-                let remaining = ordered_tests.len().saturating_sub(tests_processed + 1);
-                if let Some((verdict, killing_test)) = self.run_single_test_item(
-                    mutant_id,
-                    fingerprint_label,
-                    worker_id,
-                    item,
-                    &ipc_env,
-                    remaining,
-                    cancel,
-                    &mut tests_run,
-                )? {
+            let batch_res = self.execute_planned_batch(
+                mutant_id,
+                fingerprint_label,
+                worker_id,
+                batch,
+                ordered_tests.len(),
+                index_helper_zero_fn_value,
+                None,
+                cancel,
+                cancel,
+            )?;
+            tests_run = tests_run.saturating_add(batch_res.tests_run);
+            match batch_res.outcome {
+                BatchOutcome::Passed => {}
+                BatchOutcome::SiblingCancelled => return Err(ExecError::Cancelled),
+                BatchOutcome::Decided(BatchDecision::Caught { killing_test, .. }) => {
                     let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
-                    return Ok((verdict, killing_test, total_ms, tests_run));
+                    return Ok(MutantCoreResult {
+                        verdict: Verdict::Caught,
+                        killing_test: Some(killing_test),
+                        timeout_attribution: None,
+                        duration_ms: total_ms,
+                        tests_run,
+                    });
                 }
-                tests_processed += 1;
-                continue;
+                BatchOutcome::Decided(BatchDecision::Timeout { attribution, .. }) => {
+                    let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
+                    return Ok(MutantCoreResult {
+                        verdict: Verdict::Timeout,
+                        killing_test: None,
+                        timeout_attribution: Some(attribution),
+                        duration_ms: total_ms,
+                        tests_run,
+                    });
+                }
             }
+        }
 
-            if let Some((verdict, killing_test)) = self.run_multi_test_batch(
+        let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
+        Ok(MutantCoreResult {
+            verdict: Verdict::Missed,
+            killing_test: None,
+            timeout_attribution: None,
+            duration_ms: total_ms,
+            tests_run,
+        })
+    }
+
+    /// Executes a single [`PlannedTestBatch`] under two-level cancellation tokens:
+    /// `pool_cancel` triggers fatal [`ExecError::Cancelled`], whereas `batch_cancel`
+    /// without `pool_cancel` returns benign [`BatchOutcome::SiblingCancelled`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_planned_batch(
+        &self,
+        mutant_id: MutantId,
+        fingerprint_label: &str,
+        worker_id: u64,
+        batch: &PlannedTestBatch<'_>,
+        total_ordered_tests: usize,
+        index_helper_zero_fn_value: bool,
+        worker_tmp: Option<&WorkerTempSlot>,
+        pool_cancel: &CancellationToken,
+        batch_cancel: &CancellationToken,
+    ) -> Result<BatchExecutionResult, ExecError> {
+        if pool_cancel.is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+        if batch_cancel.is_cancelled() {
+            return Ok(BatchExecutionResult {
+                outcome: BatchOutcome::SiblingCancelled,
+                tests_run: 0,
+            });
+        }
+
+        let mut ipc_env = ChildIpcEnv::mutant(mutant_id);
+        if let Some(slot) = worker_tmp {
+            ipc_env = ipc_env.with_worker_temp_dir(slot.path());
+        }
+        let mut tests_run = 0u64;
+        let outcome = if batch.tests.len() == 1 {
+            let item = &batch.tests[0];
+            let remaining = total_ordered_tests.saturating_sub(item.ordered_index + 1);
+            self.run_single_test_item(
+                mutant_id,
+                fingerprint_label,
+                worker_id,
+                item,
+                &ipc_env,
+                remaining,
+                index_helper_zero_fn_value,
+                worker_tmp,
+                pool_cancel,
+                batch_cancel,
+                &mut tests_run,
+            )?
+        } else {
+            self.run_multi_test_batch(
                 mutant_id,
                 fingerprint_label,
                 worker_id,
                 batch,
                 &ipc_env,
-                tests_processed,
-                ordered_tests.len(),
-                cancel,
+                total_ordered_tests,
+                index_helper_zero_fn_value,
+                worker_tmp,
+                pool_cancel,
+                batch_cancel,
                 &mut tests_run,
-            )? {
-                let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
-                return Ok((verdict, killing_test, total_ms, tests_run));
-            }
-            tests_processed += batch.tests.len();
-        }
+            )?
+        };
 
-        let total_ms = self.clock.now_ms().saturating_sub(mutant_started_ms);
-        Ok((Verdict::Missed, None, total_ms, tests_run))
+        Ok(BatchExecutionResult { outcome, tests_run })
+    }
+
+    fn verify_worker_tmp_slot(&self, worker_tmp: Option<&WorkerTempSlot>) -> Result<(), ExecError> {
+        if let Some(slot) = worker_tmp
+            && let Err(err) = slot.verify_confined()
+        {
+            if matches!(err, ExecError::ScratchMirror { .. })
+                && let Some(m) = self.metrics
+            {
+                m.record_confinement_rejected();
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -207,9 +325,12 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         item: &PlannedBatchTest<'_>,
         ipc_env: &ChildIpcEnv,
         remaining: usize,
-        cancel: &CancellationToken,
+        index_helper_zero_fn_value: bool,
+        worker_tmp: Option<&WorkerTempSlot>,
+        pool_cancel: &CancellationToken,
+        batch_cancel: &CancellationToken,
         tests_run: &mut u64,
-    ) -> Result<Option<(Verdict, Option<CanonicalTestKey>)>, ExecError> {
+    ) -> Result<BatchOutcome, ExecError> {
         let single_batch = PlannedTestBatch::single(*item);
         let spec = self.build_batch_spec(&single_batch, ipc_env);
 
@@ -225,6 +346,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             baseline_duration_ms = item.timing.baseline_duration_ms,
             timeout_limit_ms = item.effective_timeout_ms,
             termination_mechanism = termination_mechanism_label(),
+            worker_tmp_confined = worker_tmp.is_some(),
             fault = tracing::field::Empty,
             child_exit_signal = tracing::field::Empty,
             duration_ms = tracing::field::Empty,
@@ -233,8 +355,23 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         );
         let _entered = exec_span.enter();
 
+        self.verify_worker_tmp_slot(worker_tmp)?;
+
         let test_started_ms = self.clock.now_ms();
-        let out = self.runner.run_command(&spec, cancel)?;
+        let run_res = self.runner.run_command(&spec, batch_cancel);
+        if let Some(slot) = worker_tmp {
+            slot.clean_contents();
+        }
+        let out = match run_res {
+            Ok(out) => out,
+            Err(ExecError::Cancelled)
+                if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() =>
+            {
+                exec_span.record("status", "cancelled");
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
+            Err(err) => return Err(err),
+        };
         let test_duration_ms = self.clock.now_ms().saturating_sub(test_started_ms);
         *tests_run += 1;
 
@@ -243,7 +380,17 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             exec_span.record("child_exit_signal", i64::from(sig));
         }
 
-        self.evaluate_test_output(&exec_span, &out, mutant_id, worker_id, item.key, remaining)
+        self.evaluate_test_output(
+            &exec_span,
+            &out,
+            mutant_id,
+            worker_id,
+            item,
+            remaining,
+            index_helper_zero_fn_value,
+            pool_cancel,
+            batch_cancel,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,11 +401,13 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         worker_id: u64,
         batch: &PlannedTestBatch<'_>,
         ipc_env: &ChildIpcEnv,
-        tests_processed: usize,
         total_ordered_tests: usize,
-        cancel: &CancellationToken,
+        index_helper_zero_fn_value: bool,
+        worker_tmp: Option<&WorkerTempSlot>,
+        pool_cancel: &CancellationToken,
+        batch_cancel: &CancellationToken,
         tests_run: &mut u64,
-    ) -> Result<Option<(Verdict, Option<CanonicalTestKey>)>, ExecError> {
+    ) -> Result<BatchOutcome, ExecError> {
         let first_key = batch.tests[0].key;
         let spec = self.build_batch_spec(batch, ipc_env);
 
@@ -274,6 +423,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             baseline_duration_ms = batch.total_baseline_ms,
             timeout_limit_ms = batch.total_timeout_ms,
             termination_mechanism = termination_mechanism_label(),
+            worker_tmp_confined = worker_tmp.is_some(),
             fault = tracing::field::Empty,
             child_exit_signal = tracing::field::Empty,
             duration_ms = tracing::field::Empty,
@@ -282,22 +432,58 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         );
         let _entered = exec_span.enter();
 
+        self.verify_worker_tmp_slot(worker_tmp)?;
+
+        let policy = LibtestEarlyStopPolicy {
+            ordered_test_names: batch
+                .tests
+                .iter()
+                .map(|t| t.discovered.test_name.clone())
+                .collect(),
+            grace_after_non_first_failure: Duration::from_millis(
+                batch.total_baseline_ms.saturating_mul(2).max(50),
+            ),
+        };
+
         let batch_started_ms = self.clock.now_ms();
-        let out = self.runner.run_command(&spec, cancel)?;
+        let run_res = self
+            .runner
+            .run_command_with_early_stop(&spec, batch_cancel, &policy);
+        if let Some(slot) = worker_tmp {
+            slot.clean_contents();
+        }
+        let EarlyStopCommandOutput {
+            output: out,
+            early_stopped,
+        } = match run_res {
+            Ok(out) => out,
+            Err(ExecError::Cancelled)
+                if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() =>
+            {
+                exec_span.record("status", "cancelled");
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
+            Err(err) => return Err(err),
+        };
         let batch_duration_ms = self.clock.now_ms().saturating_sub(batch_started_ms);
         *tests_run += 1;
 
         exec_span.record("duration_ms", batch_duration_ms);
-        if let Some(sig) = out.exit_signal {
+        if !early_stopped && let Some(sig) = out.exit_signal {
             exec_span.record("child_exit_signal", i64::from(sig));
         }
 
         if out.cancelled {
             exec_span.record("status", "cancelled");
+            if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() {
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
             return Err(ExecError::Cancelled);
         }
 
-        if is_runtime_ipc_failure(out.exit_code, &out.stderr) {
+        if (early_stopped && has_runtime_ipc_stderr(&out.stderr))
+            || (!early_stopped && is_runtime_ipc_failure(out.exit_code, &out.stderr))
+        {
             return Err(self.record_ipc_failure(
                 &exec_span,
                 &out.stderr,
@@ -307,22 +493,110 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             ));
         }
 
-        if out.exit_code == Some(0) && !out.timed_out && out.output_limit_exceeded.is_none() {
-            exec_span.record("status", "passed");
-            return Ok(None);
-        }
-
-        if out.exit_code == Some(101) && !out.timed_out && out.output_limit_exceeded.is_none() {
+        if early_stopped {
             let failed = parse_libtest_failed_tests(&out.stdout);
             if let Some((winner_idx, winner_key)) =
                 select_fastest_failing_test(&batch.tests, &failed)
             {
-                let remaining =
-                    total_ordered_tests.saturating_sub(tests_processed + winner_idx + 1);
-                self.record_child_fault_and_cancel_siblings(
-                    &exec_span, &out, mutant_id, worker_id, winner_key, remaining,
+                let passed = parse_libtest_passed_tests(&out.stdout);
+                let unconfirmed_faster: Vec<&PlannedBatchTest<'_>> = batch.tests[..winner_idx]
+                    .iter()
+                    .filter(|item| !passed.contains(&item.discovered.test_name))
+                    .collect();
+                let winner_ordered_index = batch.tests[winner_idx].ordered_index;
+                if unconfirmed_faster.is_empty() {
+                    let remaining = total_ordered_tests.saturating_sub(winner_ordered_index + 1);
+                    self.record_caught_without_fault(
+                        &exec_span, mutant_id, worker_id, winner_key, remaining,
+                    );
+                    return Ok(BatchOutcome::Decided(BatchDecision::Caught {
+                        killing_test: winner_key.clone(),
+                        ordered_test_index: winner_ordered_index,
+                    }));
+                }
+
+                exec_span.record("status", "fallback");
+                drop(_entered);
+                return self.confirm_unconfirmed_faster_tests(
+                    mutant_id,
+                    fingerprint_label,
+                    worker_id,
+                    &unconfirmed_faster,
+                    winner_key,
+                    winner_ordered_index,
+                    ipc_env,
+                    total_ordered_tests,
+                    index_helper_zero_fn_value,
+                    worker_tmp,
+                    pool_cancel,
+                    batch_cancel,
+                    tests_run,
                 );
-                return Ok(Some((Verdict::Caught, Some(winner_key.clone()))));
+            }
+        } else {
+            if out.exit_code == Some(0) && !out.timed_out && out.output_limit_exceeded.is_none() {
+                exec_span.record("status", "passed");
+                return Ok(BatchOutcome::Passed);
+            }
+
+            if out.exit_code == Some(101) && !out.timed_out && out.output_limit_exceeded.is_none() {
+                let failed = parse_libtest_failed_tests(&out.stdout);
+                if let Some((winner_idx, winner_key)) =
+                    select_fastest_failing_test(&batch.tests, &failed)
+                {
+                    let winner_ordered_index = batch.tests[winner_idx].ordered_index;
+                    let remaining = total_ordered_tests.saturating_sub(winner_ordered_index + 1);
+                    self.record_child_fault_and_cancel_siblings(
+                        &exec_span, &out, mutant_id, worker_id, winner_key, remaining,
+                    );
+                    return Ok(BatchOutcome::Decided(BatchDecision::Caught {
+                        killing_test: winner_key.clone(),
+                        ordered_test_index: winner_ordered_index,
+                    }));
+                }
+            }
+
+            if out.timed_out && out.output_limit_exceeded.is_none() {
+                let failed = parse_libtest_failed_tests(&out.stdout);
+                if let Some((winner_idx, winner_key)) =
+                    select_fastest_failing_test(&batch.tests, &failed)
+                {
+                    let passed = parse_libtest_passed_tests(&out.stdout);
+                    let unconfirmed_faster: Vec<&PlannedBatchTest<'_>> = batch.tests[..winner_idx]
+                        .iter()
+                        .filter(|item| !passed.contains(&item.discovered.test_name))
+                        .collect();
+                    let winner_ordered_index = batch.tests[winner_idx].ordered_index;
+                    if unconfirmed_faster.is_empty() {
+                        let remaining =
+                            total_ordered_tests.saturating_sub(winner_ordered_index + 1);
+                        self.record_caught_without_fault(
+                            &exec_span, mutant_id, worker_id, winner_key, remaining,
+                        );
+                        return Ok(BatchOutcome::Decided(BatchDecision::Caught {
+                            killing_test: winner_key.clone(),
+                            ordered_test_index: winner_ordered_index,
+                        }));
+                    }
+
+                    exec_span.record("status", "fallback");
+                    drop(_entered);
+                    return self.confirm_unconfirmed_faster_tests(
+                        mutant_id,
+                        fingerprint_label,
+                        worker_id,
+                        &unconfirmed_faster,
+                        winner_key,
+                        winner_ordered_index,
+                        ipc_env,
+                        total_ordered_tests,
+                        index_helper_zero_fn_value,
+                        worker_tmp,
+                        pool_cancel,
+                        batch_cancel,
+                        tests_run,
+                    );
+                }
             }
         }
 
@@ -332,26 +606,90 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         exec_span.record("status", "fallback");
         drop(_entered);
 
-        for (offset, item) in batch.tests.iter().enumerate() {
-            if cancel.is_cancelled() {
+        for item in &batch.tests {
+            if pool_cancel.is_cancelled() {
                 return Err(ExecError::Cancelled);
             }
-            let remaining = total_ordered_tests.saturating_sub(tests_processed + offset + 1);
-            if let Some(result) = self.run_single_test_item(
+            if batch_cancel.is_cancelled() {
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
+            let remaining = total_ordered_tests.saturating_sub(item.ordered_index + 1);
+            match self.run_single_test_item(
                 mutant_id,
                 fingerprint_label,
                 worker_id,
                 item,
                 ipc_env,
                 remaining,
-                cancel,
+                index_helper_zero_fn_value,
+                worker_tmp,
+                pool_cancel,
+                batch_cancel,
                 tests_run,
             )? {
-                return Ok(Some(result));
+                BatchOutcome::Passed => {}
+                other => return Ok(other),
             }
         }
 
-        Ok(None)
+        Ok(BatchOutcome::Passed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_unconfirmed_faster_tests(
+        &self,
+        mutant_id: MutantId,
+        fingerprint_label: &str,
+        worker_id: u64,
+        unconfirmed_faster: &[&PlannedBatchTest<'_>],
+        winner_key: &CanonicalTestKey,
+        winner_ordered_index: usize,
+        ipc_env: &ChildIpcEnv,
+        total_ordered_tests: usize,
+        index_helper_zero_fn_value: bool,
+        worker_tmp: Option<&WorkerTempSlot>,
+        pool_cancel: &CancellationToken,
+        batch_cancel: &CancellationToken,
+        tests_run: &mut u64,
+    ) -> Result<BatchOutcome, ExecError> {
+        for item in unconfirmed_faster {
+            if pool_cancel.is_cancelled() {
+                return Err(ExecError::Cancelled);
+            }
+            if batch_cancel.is_cancelled() {
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
+            let remaining = total_ordered_tests.saturating_sub(item.ordered_index + 1);
+            match self.run_single_test_item(
+                mutant_id,
+                fingerprint_label,
+                worker_id,
+                item,
+                ipc_env,
+                remaining,
+                index_helper_zero_fn_value,
+                worker_tmp,
+                pool_cancel,
+                batch_cancel,
+                tests_run,
+            )? {
+                BatchOutcome::SiblingCancelled => return Ok(BatchOutcome::SiblingCancelled),
+                BatchOutcome::Decided(BatchDecision::Caught {
+                    killing_test,
+                    ordered_test_index,
+                }) => {
+                    return Ok(BatchOutcome::Decided(BatchDecision::Caught {
+                        killing_test,
+                        ordered_test_index,
+                    }));
+                }
+                BatchOutcome::Passed | BatchOutcome::Decided(BatchDecision::Timeout { .. }) => {}
+            }
+        }
+        Ok(BatchOutcome::Decided(BatchDecision::Caught {
+            killing_test: winner_key.clone(),
+            ordered_test_index: winner_ordered_index,
+        }))
     }
 
     fn build_batch_spec(
@@ -373,17 +711,26 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_test_output(
         &self,
         exec_span: &Span,
         out: &IsolatedCommandOutput,
         mutant_id: MutantId,
         worker_id: u64,
-        test_key: &CanonicalTestKey,
+        item: &PlannedBatchTest<'_>,
         remaining: usize,
-    ) -> Result<Option<(Verdict, Option<CanonicalTestKey>)>, ExecError> {
+        index_helper_zero_fn_value: bool,
+        pool_cancel: &CancellationToken,
+        batch_cancel: &CancellationToken,
+    ) -> Result<BatchOutcome, ExecError> {
+        let test_key = item.key;
+
         if out.cancelled {
             exec_span.record("status", "cancelled");
+            if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() {
+                return Ok(BatchOutcome::SiblingCancelled);
+            }
             return Err(ExecError::Cancelled);
         }
 
@@ -398,38 +745,69 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         }
 
         if let Some(stream) = out.output_limit_exceeded {
+            let attribution = TimeoutAttribution {
+                test_key: test_key.clone(),
+                baseline_duration_ms: item.timing.baseline_duration_ms,
+                timeout_limit_ms: item.effective_timeout_ms,
+                termination_mechanism: termination_mechanism_label(),
+                cause: TimeoutCause::OutputLimitExceeded(stream),
+                index_helper_zero_fn_value,
+            };
+            let reason = format_timeout_status_reason(&attribution);
             self.record_timeout_fault(
                 exec_span,
                 mutant_id,
                 worker_id,
                 test_key,
-                &format!("mutant test exceeded {stream} capture cap"),
+                item.timing.baseline_duration_ms,
+                item.effective_timeout_ms,
+                &reason,
                 "mutant test output limit exceeded; classified as timeout",
             );
-            return Ok(Some((Verdict::Timeout, None)));
+            return Ok(BatchOutcome::Decided(BatchDecision::Timeout {
+                attribution,
+                ordered_test_index: item.ordered_index,
+            }));
         }
 
         if out.timed_out {
+            let attribution = TimeoutAttribution {
+                test_key: test_key.clone(),
+                baseline_duration_ms: item.timing.baseline_duration_ms,
+                timeout_limit_ms: item.effective_timeout_ms,
+                termination_mechanism: termination_mechanism_label(),
+                cause: TimeoutCause::BudgetExceeded,
+                index_helper_zero_fn_value,
+            };
+            let reason = format_timeout_status_reason(&attribution);
             self.record_timeout_fault(
                 exec_span,
                 mutant_id,
                 worker_id,
                 test_key,
-                "mutant test exceeded baseline-relative timeout budget",
+                item.timing.baseline_duration_ms,
+                item.effective_timeout_ms,
+                &reason,
                 "mutant test timed out; process tree terminated",
             );
-            return Ok(Some((Verdict::Timeout, None)));
+            return Ok(BatchOutcome::Decided(BatchDecision::Timeout {
+                attribution,
+                ordered_test_index: item.ordered_index,
+            }));
         }
 
         if out.exit_code == Some(0) {
             exec_span.record("status", "passed");
-            return Ok(None);
+            return Ok(BatchOutcome::Passed);
         }
 
         self.record_child_fault_and_cancel_siblings(
             exec_span, out, mutant_id, worker_id, test_key, remaining,
         );
-        Ok(Some((Verdict::Caught, Some(test_key.clone()))))
+        Ok(BatchOutcome::Decided(BatchDecision::Caught {
+            killing_test: test_key.clone(),
+            ordered_test_index: item.ordered_index,
+        }))
     }
 
     fn record_ipc_failure(
@@ -456,12 +834,15 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         ExecError::IpcContract { detail }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_timeout_fault(
         &self,
         exec_span: &Span,
         mutant_id: MutantId,
         worker_id: u64,
         test_key: &CanonicalTestKey,
+        baseline_duration_ms: u64,
+        timeout_limit_ms: u64,
         reason: &str,
         message: &str,
     ) {
@@ -475,9 +856,12 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             worker_id = worker_id,
             mutant_id = u64::from(mutant_id.get()),
             test_key = %test_key,
+            baseline_duration_ms = baseline_duration_ms,
+            timeout_limit_ms = timeout_limit_ms,
             termination_mechanism = termination_mechanism_label(),
             fault = ChildFaultKind::Timeout.as_str(),
             status = "timeout",
+            cache_written = false,
             reason = %reason,
             "{message}"
         );
@@ -510,6 +894,17 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             );
         }
 
+        self.record_caught_without_fault(exec_span, mutant_id, worker_id, test_key, remaining);
+    }
+
+    fn record_caught_without_fault(
+        &self,
+        exec_span: &Span,
+        mutant_id: MutantId,
+        worker_id: u64,
+        test_key: &CanonicalTestKey,
+        remaining: usize,
+    ) {
         exec_span.record("status", "caught");
         if remaining > 0 {
             let _cancel_span = info_span!(
@@ -538,12 +933,12 @@ impl ExecutionBackend for SingleBuildExecutionBackend<'_> {
         cancel: &CancellationToken,
     ) -> Result<ExecutionOutcome, ExecError> {
         let timeout_override = (request.timeout_ms > 0).then_some(request.timeout_ms);
-        let (verdict, _, duration_ms, _) =
-            self.execute_mutant_core(request.mutant_id, "", 0, timeout_override, cancel)?;
+        let core =
+            self.execute_mutant_core(request.mutant_id, "", 0, timeout_override, false, cancel)?;
         Ok(ExecutionOutcome {
             mutant_id: request.mutant_id,
-            verdict,
-            duration_ms,
+            verdict: core.verdict,
+            duration_ms: core.duration_ms,
         })
     }
 }
@@ -1226,5 +1621,847 @@ mod tests {
         assert_eq!(fb_inv, 3);
         assert_eq!(fb_rec.verdict, Verdict::Timeout);
         assert_eq!(fb_rec.killing_test, None);
+        let fb_reason = fb_rec
+            .status_reason
+            .as_deref()
+            .expect("timeout outcome carries status_reason");
+        assert!(fb_reason.starts_with("timeout_budget_exceeded:"));
+        assert!(fb_reason.contains("baseline_ms=450"));
+        assert!(fb_reason.contains("timeout_limit_ms=2500"));
+        assert!(fb_reason.contains("cached=false"));
+    }
+
+    #[test]
+    fn index_helper_zero_fn_value_bypasses_batching_for_fail_fast_and_single_timeout() {
+        let t_fast_unit = key("demo::lib::demo::tests::fast_unit_catch");
+        let t_loop_caller = key("demo::lib::demo::tests::loop_caller");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3)],
+            BTreeMap::from([
+                (
+                    t_fast_unit.clone(),
+                    BTreeSet::from([mid(1), mid(2), mid(3)]),
+                ),
+                (
+                    t_loop_caller.clone(),
+                    BTreeSet::from([mid(1), mid(2), mid(3)]),
+                ),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t_fast_unit.clone(), timing(&t_fast_unit, 4, 500)),
+            (t_loop_caller.clone(), timing(&t_loop_caller, 12, 800)),
+        ]);
+        let targets = BTreeMap::from([
+            (
+                t_fast_unit.clone(),
+                discovered(&t_fast_unit, "tests::fast_unit_catch"),
+            ),
+            (
+                t_loop_caller.clone(),
+                discovered(&t_loop_caller, "tests::loop_caller"),
+            ),
+        ]);
+
+        let mut index_catch_desc = descriptor(1, 10);
+        index_catch_desc.operator = "fn".to_owned();
+        index_catch_desc.replacement = "0".to_owned();
+        index_catch_desc.enclosing_item_path = "lexer::advance_cursor".to_owned();
+
+        let mut index_loop_desc = descriptor(2, 20);
+        index_loop_desc.operator = "fn".to_owned();
+        index_loop_desc.replacement = "::core::option::Option::Some(0)".to_owned();
+        index_loop_desc.enclosing_item_path = "lexer::skip_token".to_owned();
+
+        let mut general_fn_desc = descriptor(3, 30);
+        general_fn_desc.operator = "fn".to_owned();
+        general_fn_desc.replacement = "0".to_owned();
+        general_fn_desc.enclosing_item_path = "math::compute_total".to_owned();
+
+        // 1. Index helper mutant 1: single-test dispatch catches immediately on fast_unit_catch (1 spawn, never batches).
+        let mut runner_catch = MockMutantCommandRunner::new();
+        runner_catch
+            .expect_run_command()
+            .times(1)
+            .returning(|spec, _| {
+                assert_eq!(spec.args.len(), 2, "must dispatch single-test only");
+                assert_eq!(
+                    spec.args[1],
+                    std::ffi::OsString::from("tests::fast_unit_catch")
+                );
+                assert_eq!(spec.timeout, Duration::from_millis(500));
+                Ok(cmd_out(Some(101), b"caught immediately"))
+            });
+        let catch_res = execute_mutants(
+            &[index_catch_desc],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner_catch,
+            &FakeClock::new(0..20),
+            &run_cfg(1, "run-index-catch"),
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(catch_res.total_test_invocations, 1);
+        assert_eq!(catch_res.outcomes[0].verdict, Verdict::Caught);
+        assert_eq!(
+            catch_res.outcomes[0].killing_test,
+            Some(t_fast_unit.clone())
+        );
+        assert_eq!(catch_res.outcomes[0].status_reason, None);
+
+        // 2. Index helper mutant 2: fast_unit passes, loop_caller times out once (2 spawns total, NOT 3 batch+fallback).
+        let mut runner_loop = MockMutantCommandRunner::new();
+        runner_loop
+            .expect_run_command()
+            .times(2)
+            .returning(|spec, _| {
+                assert_eq!(spec.args.len(), 2, "must not run multi-test batch");
+                if spec.args[1] == "tests::fast_unit_catch" {
+                    Ok(cmd_out(Some(0), b""))
+                } else {
+                    assert_eq!(spec.args[1], std::ffi::OsString::from("tests::loop_caller"));
+                    assert_eq!(spec.timeout, Duration::from_millis(800));
+                    Ok(IsolatedCommandOutput {
+                        timed_out: true,
+                        ..cmd_out(None, b"")
+                    })
+                }
+            });
+        let loop_res = execute_mutants(
+            &[index_loop_desc],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner_loop,
+            &FakeClock::new(0..20),
+            &run_cfg(1, "run-index-loop"),
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(loop_res.total_test_invocations, 2);
+        assert_eq!(loop_res.outcomes[0].verdict, Verdict::Timeout);
+        let reason = loop_res.outcomes[0]
+            .status_reason
+            .as_deref()
+            .expect("index helper timeout status_reason");
+        assert!(reason.starts_with("index_helper_fn_value_zero:"));
+        assert!(reason.contains("baseline_ms=12"));
+        assert!(reason.contains("timeout_limit_ms=800"));
+        assert!(reason.contains("cached=false"));
+        assert!(reason.contains("tests::loop_caller"));
+
+        // 3. General `fn` `0` mutant (`math::compute_total`) retains standard multi-test batching.
+        let mut runner_general = MockMutantCommandRunner::new();
+        runner_general
+            .expect_run_command()
+            .times(1)
+            .returning(|spec, _| {
+                assert_eq!(
+                    spec.args.len(),
+                    5,
+                    "general fn 0 must retain multi-test batching"
+                );
+                Ok(IsolatedCommandOutput {
+                    stdout: b"test tests::fast_unit_catch ... FAILED\n".to_vec(),
+                    ..cmd_out(Some(101), b"")
+                })
+            });
+        let general_res = execute_mutants(
+            &[general_fn_desc],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &runner_general,
+            &FakeClock::new(0..20),
+            &run_cfg(1, "run-general-fn"),
+            &CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(general_res.total_test_invocations, 1);
+        assert_eq!(general_res.outcomes[0].verdict, Verdict::Caught);
+    }
+
+    #[test]
+    fn sibling_cancel_vs_pool_cancel_classification_and_fallback_abort() {
+        use super::super::batch::plan_same_binary_batches;
+        use super::super::scheduler::BatchOutcome;
+
+        let t1 = key("demo::lib::demo::tests::t1");
+        let t2 = key("demo::lib::demo::tests::t2");
+        let ordered = vec![t1.clone(), t2.clone()];
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1)],
+            BTreeMap::from([
+                (t1.clone(), BTreeSet::from([mid(1)])),
+                (t2.clone(), BTreeSet::from([mid(1)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t1.clone(), timing(&t1, 10, 500)),
+            (t2.clone(), timing(&t2, 20, 500)),
+        ]);
+        let targets = BTreeMap::from([
+            (t1.clone(), discovered(&t1, "tests::t1")),
+            (t2.clone(), discovered(&t2, "tests::t2")),
+        ]);
+        let cfg = run_cfg(2, "run-sibling-cancel");
+        let clock = FakeClock::new(0..50);
+        let ws = Path::new("/scratch/workspace");
+
+        let single_batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &targets,
+            None,
+            cfg.timeout_multiplier,
+            2,
+            1,
+            4,
+            true,
+        )
+        .unwrap();
+        let multi_batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &targets,
+            None,
+            cfg.timeout_multiplier,
+            2,
+            1,
+            4,
+            false,
+        )
+        .unwrap();
+
+        // 1. Pre-cancelled sibling batch token (pool still live) returns SiblingCancelled with 0 spawns.
+        let mut zero_runner = MockMutantCommandRunner::new();
+        zero_runner.expect_run_command().times(0);
+        let backend_zero = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &zero_runner,
+            &clock,
+            &cfg,
+        );
+        let pool_live = CancellationToken::new();
+        let batch_cancelled = pool_live.child();
+        batch_cancelled.cancel();
+        let pre = backend_zero
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &single_batches[0],
+                2,
+                false,
+                None,
+                &pool_live,
+                &batch_cancelled,
+            )
+            .unwrap();
+        assert_eq!(pre.outcome, BatchOutcome::SiblingCancelled);
+        assert_eq!(pre.tests_run, 0);
+
+        // 2. Pool-cancelled token returns fatal ExecError::Cancelled.
+        let pool_dead = CancellationToken::new();
+        let child_of_dead = pool_dead.child();
+        pool_dead.cancel();
+        assert!(matches!(
+            backend_zero.execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &single_batches[0],
+                2,
+                false,
+                None,
+                &pool_dead,
+                &child_of_dead,
+            ),
+            Err(ExecError::Cancelled)
+        ));
+
+        // 3. Mid-command sibling cancellation on single-test and multi-test returns SiblingCancelled,
+        //    whereas pool cancellation mid-command returns Err(ExecError::Cancelled).
+        let pool_mid = CancellationToken::new();
+        let batch_mid = pool_mid.child();
+        let batch_mid_trigger = batch_mid.clone();
+        let mut mid_runner = MockMutantCommandRunner::new();
+        mid_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                batch_mid_trigger.cancel();
+                Ok(IsolatedCommandOutput {
+                    cancelled: true,
+                    ..cmd_out(None, b"")
+                })
+            });
+        let backend_mid = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &mid_runner,
+            &clock,
+            &cfg,
+        );
+        let mid_single = backend_mid
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &single_batches[0],
+                2,
+                false,
+                None,
+                &pool_mid,
+                &batch_mid,
+            )
+            .unwrap();
+        assert_eq!(mid_single.outcome, BatchOutcome::SiblingCancelled);
+        assert_eq!(mid_single.tests_run, 1);
+
+        let batch_mid_multi = pool_mid.child();
+        let batch_mid_multi_trigger = batch_mid_multi.clone();
+        let mut mid_multi_runner = MockMutantCommandRunner::new();
+        mid_multi_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                batch_mid_multi_trigger.cancel();
+                Ok(IsolatedCommandOutput {
+                    cancelled: true,
+                    ..cmd_out(None, b"")
+                })
+            });
+        let backend_mid_multi = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &mid_multi_runner,
+            &clock,
+            &cfg,
+        );
+        let mid_multi = backend_mid_multi
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &multi_batches[0],
+                2,
+                false,
+                None,
+                &pool_mid,
+                &batch_mid_multi,
+            )
+            .unwrap();
+        assert_eq!(mid_multi.outcome, BatchOutcome::SiblingCancelled);
+        assert_eq!(mid_multi.tests_run, 1);
+
+        // Also test runner returning Err(ExecError::Cancelled) when sibling cancelled.
+        let pool_err_live = CancellationToken::new();
+        let batch_err_sib = pool_err_live.child();
+        let trigger_err_sib = batch_err_sib.clone();
+        let mut err_sib_runner = MockMutantCommandRunner::new();
+        err_sib_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                trigger_err_sib.cancel();
+                Err(ExecError::Cancelled)
+            });
+        let backend_err_sib = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &err_sib_runner,
+            &clock,
+            &cfg,
+        );
+        let err_sib_res = backend_err_sib
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &single_batches[0],
+                2,
+                false,
+                None,
+                &pool_err_live,
+                &batch_err_sib,
+            )
+            .unwrap();
+        assert_eq!(err_sib_res.outcome, BatchOutcome::SiblingCancelled);
+
+        // Pool cancel mid-command returns Err(ExecError::Cancelled).
+        let pool_mid_dead = CancellationToken::new();
+        let batch_mid_dead = pool_mid_dead.child();
+        let pool_trigger = pool_mid_dead.clone();
+        let mut pool_mid_runner = MockMutantCommandRunner::new();
+        pool_mid_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                pool_trigger.cancel();
+                Ok(IsolatedCommandOutput {
+                    cancelled: true,
+                    ..cmd_out(None, b"")
+                })
+            });
+        let backend_pool_mid = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &pool_mid_runner,
+            &clock,
+            &cfg,
+        );
+        assert!(matches!(
+            backend_pool_mid.execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &multi_batches[0],
+                2,
+                false,
+                None,
+                &pool_mid_dead,
+                &batch_mid_dead,
+            ),
+            Err(ExecError::Cancelled)
+        ));
+
+        // 4. Multi-test batch fallback aborts cleanly as SiblingCancelled before spawning test 2.
+        let pool_fb = CancellationToken::new();
+        let batch_fb = pool_fb.child();
+        let fb_trigger = batch_fb.clone();
+        let mut fb_runner = MockMutantCommandRunner::new();
+        fb_runner
+            .expect_run_command()
+            .times(2)
+            .returning(move |spec, _| {
+                if spec.args.len() > 2 {
+                    // Batch times out -> enters fallback loop.
+                    Ok(IsolatedCommandOutput {
+                        timed_out: true,
+                        ..cmd_out(None, b"")
+                    })
+                } else {
+                    // Fallback test 1 passes, then sibling cancel fires before test 2 can spawn.
+                    assert_eq!(spec.args[1], std::ffi::OsString::from("tests::t1"));
+                    fb_trigger.cancel();
+                    Ok(cmd_out(Some(0), b""))
+                }
+            });
+        let backend_fb = SingleBuildExecutionBackend::new(
+            &graph, &timings, &targets, ws, &fb_runner, &clock, &cfg,
+        );
+        let fb_res = backend_fb
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &multi_batches[0],
+                2,
+                false,
+                None,
+                &pool_fb,
+                &batch_fb,
+            )
+            .unwrap();
+        assert_eq!(fb_res.outcome, BatchOutcome::SiblingCancelled);
+        assert_eq!(fb_res.tests_run, 2);
+
+        // 5. Runtime IPC failure stays fatal (never swallowed by sibling cancel or fallback).
+        let pool_ipc = CancellationToken::new();
+        let batch_ipc = pool_ipc.child();
+        let ipc_trigger = batch_ipc.clone();
+        let mut ipc_runner = MockMutantCommandRunner::new();
+        ipc_runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |_, _| {
+                ipc_trigger.cancel();
+                Ok(cmd_out(Some(101), b"turtles-runtime: bad id\n"))
+            });
+        let backend_ipc = SingleBuildExecutionBackend::new(
+            &graph,
+            &timings,
+            &targets,
+            ws,
+            &ipc_runner,
+            &clock,
+            &cfg,
+        );
+        assert!(matches!(
+            backend_ipc.execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &multi_batches[0],
+                2,
+                false,
+                None,
+                &pool_ipc,
+                &batch_ipc,
+            ),
+            Err(ExecError::IpcContract { .. })
+        ));
+    }
+
+    #[test]
+    fn v5_16_backend_injects_verifies_and_purges_worker_temp_slot() {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::path::PathBuf;
+
+        #[cfg(unix)]
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+        #[cfg(unix)]
+        use opentelemetry_sdk::metrics::reader::MetricReader as _;
+
+        use super::super::batch::plan_same_binary_batches;
+        use super::super::scheduler::BatchOutcome;
+        use crate::worker_tmp::{
+            TEMP_ENV, TMP_ENV, TMPDIR_ENV, WORKER_TMP_DIR_REL, WorkerTempPool,
+        };
+
+        let mut scratch_builder = tempfile::Builder::new();
+        scratch_builder.prefix("turtles-scratch-backend-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            scratch_builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let scratch = scratch_builder.tempdir().unwrap();
+        let pool = WorkerTempPool::create(&scratch.path().join(WORKER_TMP_DIR_REL), 1).unwrap();
+        let slot = pool.slot(1).unwrap();
+
+        let t1 = key("demo::lib::demo::tests::t1");
+        let t2 = key("demo::lib::demo::tests::t2");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1)],
+            BTreeMap::from([
+                (t1.clone(), BTreeSet::from([mid(1)])),
+                (t2.clone(), BTreeSet::from([mid(1)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t1.clone(), timing(&t1, 10, 5_000)),
+            (t2.clone(), timing(&t2, 20, 5_000)),
+        ]);
+        let targets = BTreeMap::from([
+            (t1.clone(), discovered(&t1, "tests::t1")),
+            (t2.clone(), discovered(&t2, "tests::t2")),
+        ]);
+        let cfg = run_cfg(2, "run-v5-16-backend");
+        let clock = FakeClock::new(0..50);
+        let ws = Path::new("/scratch/workspace");
+        let ordered = [t1, t2];
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &targets,
+            None,
+            cfg.timeout_multiplier,
+            2,
+            1,
+            4,
+            false,
+        )
+        .unwrap();
+
+        let expected_slot = slot.path().to_path_buf();
+        let expected_slot_for_mock = expected_slot.clone();
+        let mut runner = MockMutantCommandRunner::new();
+        runner
+            .expect_run_command()
+            .times(1)
+            .returning(move |spec, _| {
+                for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+                    let val = spec
+                        .env_set
+                        .iter()
+                        .find(|(k, _)| k == &OsString::from(var))
+                        .map(|(_, v)| PathBuf::from(v))
+                        .expect("worker temp var must be set");
+                    assert_eq!(val, expected_slot_for_mock);
+                }
+                fs::write(expected_slot_for_mock.join("leftover.dat"), "temp").unwrap();
+                Ok(cmd_out(Some(0), b""))
+            });
+
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = provider.meter("turtles-exec");
+        let metrics = ExecMetrics::new(&meter);
+
+        let backend =
+            SingleBuildExecutionBackend::new(&graph, &timings, &targets, ws, &runner, &clock, &cfg)
+                .with_metrics(Some(&metrics));
+        let cancel = CancellationToken::new();
+        let res = backend
+            .execute_planned_batch(
+                mid(1),
+                "fp",
+                1,
+                &batches[0],
+                2,
+                false,
+                Some(slot),
+                &cancel,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(res.outcome, BatchOutcome::Passed);
+        assert_eq!(
+            fs::read_dir(slot.path()).unwrap().count(),
+            0,
+            "backend must purge slot contents immediately after reaped child command"
+        );
+
+        // Pre-spawn tampering fails closed and increments exec.scratch.confinement_rejected_total.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(slot.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            let mut zero_runner = MockMutantCommandRunner::new();
+            zero_runner.expect_run_command().times(0);
+            let backend_tampered = SingleBuildExecutionBackend::new(
+                &graph,
+                &timings,
+                &targets,
+                ws,
+                &zero_runner,
+                &clock,
+                &cfg,
+            )
+            .with_metrics(Some(&metrics));
+            assert!(matches!(
+                backend_tampered.execute_planned_batch(
+                    mid(1),
+                    "fp",
+                    1,
+                    &batches[0],
+                    2,
+                    false,
+                    Some(slot),
+                    &cancel,
+                    &cancel,
+                ),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::set_permissions(slot.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+            let mut rm = ResourceMetrics::default();
+            reader.collect(&mut rm).unwrap();
+            let mut rejected = 0u64;
+            for metric in rm.scope_metrics().flat_map(|s| s.metrics()) {
+                if metric.name() == "exec.scratch.confinement_rejected_total"
+                    && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
+                {
+                    for dp in sum.data_points() {
+                        rejected += dp.value();
+                    }
+                }
+            }
+            assert_eq!(rejected, 1);
+        }
+    }
+
+    #[test]
+    fn early_stop_multi_test_batch_preserves_determinism_ipc_precedence_and_zero_false_faults() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::baseline::BaselineCommandRunner;
+        use crate::process::{EarlyStopCommandOutput, IsolatedCommandSpec, LibtestEarlyStopPolicy};
+
+        struct EarlyStopStubRunner {
+            early_stop_out: EarlyStopCommandOutput,
+            single_responses: Mutex<std::collections::VecDeque<IsolatedCommandOutput>>,
+            single_calls: AtomicUsize,
+        }
+
+        impl BaselineCommandRunner for EarlyStopStubRunner {
+            fn run_command(
+                &self,
+                _spec: &IsolatedCommandSpec,
+                _cancel: &CancellationToken,
+            ) -> Result<IsolatedCommandOutput, ExecError> {
+                self.single_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(self
+                    .single_responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| cmd_out(Some(0), b"")))
+            }
+
+            fn run_command_with_early_stop(
+                &self,
+                _spec: &IsolatedCommandSpec,
+                _cancel: &CancellationToken,
+                _policy: &LibtestEarlyStopPolicy,
+            ) -> Result<EarlyStopCommandOutput, ExecError> {
+                Ok(self.early_stop_out.clone())
+            }
+        }
+
+        let t0 = key("demo::lib::demo::tests::t0_fast");
+        let t1 = key("demo::lib::demo::tests::t1_mid");
+        let t2 = key("demo::lib::demo::tests::t2_slow");
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1)],
+            BTreeMap::from([
+                (t0.clone(), BTreeSet::from([mid(1)])),
+                (t1.clone(), BTreeSet::from([mid(1)])),
+                (t2.clone(), BTreeSet::from([mid(1)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t0.clone(), timing(&t0, 2, 5_000)),
+            (t1.clone(), timing(&t1, 4, 5_000)),
+            (t2.clone(), timing(&t2, 6, 5_000)),
+        ]);
+        let targets = BTreeMap::from([
+            (t0.clone(), discovered(&t0, "tests::t0_fast")),
+            (t1.clone(), discovered(&t1, "tests::t1_mid")),
+            (t2.clone(), discovered(&t2, "tests::t2_slow")),
+        ]);
+        let ws = Path::new("/scratch/workspace");
+        let cfg = run_cfg(1, "run-early-stop");
+        let cancel = CancellationToken::new();
+
+        // 1. All-faster-passed early-stop (t0 ok, t1 FAILED) with synthetic SIGKILL:
+        //    immediate Caught on t1, 0 single-test confirmation runs, 0 false OOM/Abort faults.
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = ExecMetrics::new(&provider.meter("turtles-exec"));
+        let runner1 = EarlyStopStubRunner {
+            early_stop_out: EarlyStopCommandOutput {
+                output: IsolatedCommandOutput {
+                    exit_code: None,
+                    exit_signal: Some(9),
+                    stdout: b"test tests::t0_fast ... ok\ntest tests::t1_mid ... FAILED\n".to_vec(),
+                    ..cmd_out(None, b"")
+                },
+                early_stopped: true,
+            },
+            single_responses: Mutex::new(std::collections::VecDeque::new()),
+            single_calls: AtomicUsize::new(0),
+        };
+        let clock1 = FakeClock::new([10, 20, 30, 40]);
+        let backend1 = SingleBuildExecutionBackend::new(
+            &graph, &timings, &targets, ws, &runner1, &clock1, &cfg,
+        )
+        .with_metrics(Some(&metrics));
+        let (rec1, runs1) = backend1
+            .execute_mutant_detailed(&descriptor(1, 10), 1, &cancel)
+            .unwrap();
+        assert_eq!(rec1.verdict, Verdict::Caught);
+        assert_eq!(rec1.killing_test, Some(t1.clone()));
+        assert_eq!(runs1, 1);
+        assert_eq!(runner1.single_calls.load(Ordering::Acquire), 0);
+        assert!(collect_fault_metrics(&reader).is_empty());
+
+        // 2. Non-first early-stop where t2 failed and t0 passed, leaving only t1 unconfirmed:
+        //    confirms ONLY t1 (1 single call, not t0); if t1 fails, t1 wins fastest-first.
+        let runner2 = EarlyStopStubRunner {
+            early_stop_out: EarlyStopCommandOutput {
+                output: IsolatedCommandOutput {
+                    stdout: b"test tests::t0_fast ... ok\ntest tests::t2_slow ... FAILED\n"
+                        .to_vec(),
+                    ..cmd_out(None, b"")
+                },
+                early_stopped: true,
+            },
+            single_responses: Mutex::new(std::collections::VecDeque::from([cmd_out(
+                Some(101),
+                b"t1 failed",
+            )])),
+            single_calls: AtomicUsize::new(0),
+        };
+        let clock2 = FakeClock::new([10, 20, 30, 40, 50]);
+        let backend2 = SingleBuildExecutionBackend::new(
+            &graph, &timings, &targets, ws, &runner2, &clock2, &cfg,
+        );
+        let (rec2, runs2) = backend2
+            .execute_mutant_detailed(&descriptor(1, 10), 1, &cancel)
+            .unwrap();
+        assert_eq!(rec2.verdict, Verdict::Caught);
+        assert_eq!(rec2.killing_test, Some(t1.clone()));
+        assert_eq!(runs2, 2);
+        assert_eq!(runner2.single_calls.load(Ordering::Acquire), 1);
+
+        // 3. Runtime IPC stderr marker on early-stopped exit fails closed to IpcContract (exit 1).
+        let runner3 = EarlyStopStubRunner {
+            early_stop_out: EarlyStopCommandOutput {
+                output: IsolatedCommandOutput {
+                    exit_code: None,
+                    exit_signal: Some(9),
+                    stdout: b"test tests::t0_fast ... FAILED\n".to_vec(),
+                    stderr: b"turtles-runtime: invalid TURTLES_MUTANT_ID\n".to_vec(),
+                    ..cmd_out(None, b"")
+                },
+                early_stopped: true,
+            },
+            single_responses: Mutex::new(std::collections::VecDeque::new()),
+            single_calls: AtomicUsize::new(0),
+        };
+        let clock3 = FakeClock::new([10, 20, 30]);
+        let backend3 = SingleBuildExecutionBackend::new(
+            &graph, &timings, &targets, ws, &runner3, &clock3, &cfg,
+        );
+        let err3 = backend3
+            .execute_mutant_detailed(&descriptor(1, 10), 1, &cancel)
+            .unwrap_err();
+        assert!(matches!(err3, ExecError::IpcContract { .. }));
+        assert_eq!(err3.exit_code(), ExitCode::InternalOrUsageError);
+
+        // 4. Timed-out batch that already flushed index-0 FAILED short-circuits to Caught immediately.
+        let runner4 = EarlyStopStubRunner {
+            early_stop_out: EarlyStopCommandOutput {
+                output: IsolatedCommandOutput {
+                    timed_out: true,
+                    stdout: b"test tests::t0_fast ... FAILED\n".to_vec(),
+                    ..cmd_out(None, b"")
+                },
+                early_stopped: false,
+            },
+            single_responses: Mutex::new(std::collections::VecDeque::new()),
+            single_calls: AtomicUsize::new(0),
+        };
+        let clock4 = FakeClock::new([10, 20, 30]);
+        let backend4 = SingleBuildExecutionBackend::new(
+            &graph, &timings, &targets, ws, &runner4, &clock4, &cfg,
+        );
+        let (rec4, runs4) = backend4
+            .execute_mutant_detailed(&descriptor(1, 10), 1, &cancel)
+            .unwrap();
+        assert_eq!(rec4.verdict, Verdict::Caught);
+        assert_eq!(rec4.killing_test, Some(t0));
+        assert_eq!(runs4, 1);
+        assert_eq!(runner4.single_calls.load(Ordering::Acquire), 0);
     }
 }

@@ -10,8 +10,11 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::reader::MetricReader;
 use turtles_exec::{
-    DiscoverOptions, ExecError, ScratchMetrics, ScratchOptions, discover_workspace, prepare_scratch,
+    DiscoverOptions, ExecError, ScratchMetrics, ScratchOptions, SiblingAssetCaps,
+    discover_workspace, prepare_scratch, validate_and_collect_sibling_assets,
 };
+#[cfg(unix)]
+use turtles_model::WorkspaceRelPath;
 
 fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
     write_file(
@@ -514,4 +517,127 @@ fn vector3_allows_confined_relative_file_symlink_as_regular_file_and_rejects_all
             "unsafe case {kind} must increment confinement_rejected_total"
         );
     }
+}
+
+#[test]
+fn vector3_sibling_assets_reject_traversal_out_of_ceiling_caps_and_runtime_symlinks() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let ceiling = base.path().join("enclosing");
+    let nested = ceiling.join("nested");
+    let schemas = ceiling.join("schemas");
+    let outside = base.path().join("outside");
+    let scratch_parent = base.path().join("scratch_parent");
+    fs::create_dir_all(&scratch_parent).unwrap();
+    fs::create_dir_all(&schemas).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    write_minimal_crate(&nested, "nested_v3", "");
+    write_file(&schemas.join("schema.json"), "{\"v\":1}\n");
+    write_file(&outside.join("secret.txt"), "top-secret\n");
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let metrics = ScratchMetrics::new(&provider.meter("turtles-exec-v3-sibling-assets"));
+
+    let before_ceiling = hash_regular_files_blake3(&ceiling);
+    let before_outside = hash_regular_files_blake3(&outside);
+
+    // 1. Out-of-ceiling escape fails closed and increments confinement_rejected_total.
+    let err = validate_and_collect_sibling_assets(
+        &ceiling,
+        &nested,
+        &["../../outside/secret.txt".to_owned()],
+        SiblingAssetCaps::default(),
+        Some(&metrics),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    let c1 = read_confinement_rejected_total(&reader);
+    assert!(c1 >= 1);
+
+    // 2. Without --manifest-path (effective_workspace_root == ceiling) fails closed cleanly.
+    let err = validate_and_collect_sibling_assets(
+        &ceiling,
+        &ceiling,
+        &["../outside/secret.txt".to_owned()],
+        SiblingAssetCaps::default(),
+        Some(&metrics),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    assert!(err.to_string().contains("--manifest-path"));
+    let c2 = read_confinement_rejected_total(&reader);
+    assert!(c2 > c1);
+
+    // 3. Pre-copy byte cap overflow fails closed without creating any scratch directories.
+    let err = validate_and_collect_sibling_assets(
+        &ceiling,
+        &nested,
+        &["../schemas/schema.json".to_owned()],
+        SiblingAssetCaps {
+            max_total_bytes: 2,
+            ..SiblingAssetCaps::default()
+        },
+        Some(&metrics),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+
+    // 4. Runtime-generated symlink swap after validation fails closed during prepare_scratch,
+    //    cleans up the ephemeral scratch tempdir, increments confinement_rejected_total, and
+    //    never touches target or outside files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let manifest_rel = WorkspaceRelPath::try_from("nested/Cargo.toml").unwrap();
+        let discovered = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(manifest_rel),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let plan = validate_and_collect_sibling_assets(
+            &ceiling,
+            &discovered.root,
+            &["../schemas/schema.json".to_owned()],
+            SiblingAssetCaps::default(),
+            Some(&metrics),
+        )
+        .unwrap()
+        .expect("validated sibling plan");
+
+        fs::remove_file(schemas.join("schema.json")).unwrap();
+        symlink(outside.join("secret.txt"), schemas.join("schema.json")).unwrap();
+
+        let before_swap = read_confinement_rejected_total(&reader);
+        let err = prepare_scratch(
+            &discovered,
+            &ScratchOptions {
+                parent_dir: Some(scratch_parent.clone()),
+                sibling_assets: Some(plan),
+                ..ScratchOptions::default()
+            },
+            Some(&metrics),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::ScratchMirror { .. }));
+        assert_eq!(
+            fs::read_dir(&scratch_parent).unwrap().count(),
+            0,
+            "failed prepare_scratch after runtime symlink swap must leak zero scratch tempdirs"
+        );
+        assert!(read_confinement_rejected_total(&reader) > before_swap);
+
+        // Restore schema file so target-repo hash check verifies zero mutation of regular files.
+        fs::remove_file(schemas.join("schema.json")).unwrap();
+        write_file(&schemas.join("schema.json"), "{\"v\":1}\n");
+    }
+
+    assert_eq!(before_ceiling, hash_regular_files_blake3(&ceiling));
+    assert_eq!(before_outside, hash_regular_files_blake3(&outside));
 }

@@ -825,3 +825,746 @@ mod tests {{
         "--test-threads=1"
     );
 }
+
+#[test]
+fn tail_straggler_parallelism_speedup_and_sibling_reap() {
+    use std::fs::OpenOptions;
+    use std::time::Instant;
+
+    // Part 1: Multi-binary surviving tail-straggler speedup (jobs=4 vs jobs=1) + gauge reset.
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws_speedup");
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "tail_speedup_demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn shared_helper(x: i32) -> i32 {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => x + 2,
+        _ => x + 1,
+    }
+}
+"#,
+    );
+    for suffix in ["a", "b", "c", "d"] {
+        write_file(
+            &ws_root.join(format!("tests/slow_{suffix}.rs")),
+            &format!(
+                r#"#[test]
+fn slow_test_{suffix}() {{
+    let v = tail_speedup_demo::shared_helper(10);
+    if std::env::var("TURTLES_MUTANT_ID").as_deref() != Ok("0") {{
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }}
+    assert!(v > 0);
+}}
+"#
+            ),
+        );
+    }
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![AttributionSpan {
+            start_byte: 10,
+            end_byte: 80,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+        }],
+    );
+
+    let (workspace, scratch, prune) = build_fixture_workspace(&ws_root, 1, vec![mid(1)], attr_map);
+    let clock = SystemClock::new();
+    let cancel = CancellationToken::new();
+    let mut baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        1,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            jobs: 4,
+            min_timeout_ms: 5_000,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .expect("baseline must pass");
+
+    assert_eq!(baseline.outcome.active_tests.len(), 4);
+    for timing in baseline.outcome.timings.values_mut() {
+        timing.baseline_duration_ms = 500;
+        timing.timeout_limit_ms = 5_000;
+    }
+
+    let desc = MutantDescriptor {
+        mutant_id: mid(1),
+        fingerprint: fp(1),
+        file: rel("src/lib.rs"),
+        line: 3,
+        column: Some(5),
+        end_line: Some(3),
+        end_column: Some(12),
+        operator: "+".to_owned(),
+        replacement: "+ 2".to_owned(),
+        source_snippet: "x + 1".to_owned(),
+        enclosing_item_path: "shared_helper".to_owned(),
+    };
+
+    let serial_out = execute_mutants(
+        std::slice::from_ref(&desc),
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 1,
+            run_id: "int-tail-serial".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .expect("serial execution must succeed");
+    assert_eq!(serial_out.outcomes[0].verdict, Verdict::Missed);
+    assert_eq!(serial_out.total_test_invocations, 4);
+    assert_eq!(serial_out.tail_parallel_slots_peak, 1);
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-exec");
+    let metrics = ExecMetrics::new(&meter);
+
+    let par_out = execute_mutants(
+        std::slice::from_ref(&desc),
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 4,
+            run_id: "int-tail-parallel".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel,
+        Some(&metrics),
+    )
+    .expect("parallel execution must succeed");
+    assert_eq!(par_out.outcomes[0].verdict, Verdict::Missed);
+    assert_eq!(par_out.total_test_invocations, 4);
+    assert!(
+        par_out.tail_parallel_slots_peak >= 2,
+        "expected tail_parallel_slots_peak >= 2, got {}",
+        par_out.tail_parallel_slots_peak
+    );
+    assert!(
+        par_out.duration_ms < serial_out.duration_ms * 3 / 4,
+        "expected jobs=4 mutant execution ({}ms) < 3/4 of jobs=1 ({}ms)",
+        par_out.duration_ms,
+        serial_out.duration_ms
+    );
+
+    let mut rm = ResourceMetrics::default();
+    reader.collect(&mut rm).unwrap();
+    let mut active_workers = None;
+    for metric in rm.scope_metrics().flat_map(|s| s.metrics()) {
+        if metric.name() == "turtles.exec.active_workers"
+            && let AggregatedMetrics::U64(MetricData::Gauge(gauge)) = metric.data()
+        {
+            active_workers = gauge.data_points().last().map(|dp| dp.value());
+        }
+    }
+    assert_eq!(active_workers, Some(0));
+
+    // Part 2: Fail-fast sibling process-group / JobObject grandchild reaping via File::try_lock().
+    let reap_root = base.path().join("ws_reap");
+    let lock_dir = tempfile::tempdir().unwrap();
+    let lock_path = lock_dir.path().join("sibling_gc.lock");
+    let ready_path = lock_dir.path().join("sibling_gc.ready");
+    let lock_lit = lock_path.to_string_lossy().replace('\\', "/");
+    let ready_lit = ready_path.to_string_lossy().replace('\\', "/");
+
+    write_file(
+        &reap_root.join("Cargo.toml"),
+        r#"[package]
+name = "tail_reap_demo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &reap_root.join("src/lib.rs"),
+        r#"pub fn check_ok() -> bool {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => false,
+        _ => true,
+    }
+}
+"#,
+    );
+    write_file(
+        &reap_root.join("tests/blocker_sibling.rs"),
+        &format!(
+            r#"use std::fs::{{self, OpenOptions}};
+use std::process::{{Command, Stdio}};
+use std::sync::mpsc;
+
+#[test]
+fn sibling_spawns_locking_grandchild() {{
+    if std::env::var_os("TURTLES_TAIL_GC_HOLD").is_some() {{
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open({lock_lit:?})
+            .expect("open lock file");
+        file.lock().expect("lock grandchild file");
+        fs::write({ready_lit:?}, "ready").expect("write ready marker");
+        let (_tx, rx) = mpsc::channel::<()>();
+        let _ = rx.recv();
+        drop(file);
+        return;
+    }}
+
+    if !tail_reap_demo::check_ok() {{
+        let exe = std::env::current_exe().expect("current exe");
+        let _gc = Command::new(exe)
+            .args(["--exact", "sibling_spawns_locking_grandchild", "--nocapture"])
+            .env("TURTLES_TAIL_GC_HOLD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn grandchild");
+        let (_tx, rx) = mpsc::channel::<()>();
+        let _ = rx.recv();
+    }}
+}}
+"#
+        ),
+    );
+    write_file(
+        &reap_root.join("tests/killer_sibling.rs"),
+        &format!(
+            r#"use std::path::Path;
+use std::time::{{Duration, Instant}};
+
+#[test]
+fn sibling_kills_after_grandchild_locks() {{
+    if !tail_reap_demo::check_ok() {{
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new({ready_lit:?}).exists() && Instant::now() < deadline {{
+            std::thread::sleep(Duration::from_millis(10));
+        }}
+        assert!(Path::new({ready_lit:?}).exists(), "grandchild ready marker must appear");
+        panic!("caught mutant while sibling grandchild holds lock");
+    }}
+}}
+"#
+        ),
+    );
+
+    let mut reap_attr = WorkspaceAttributionMap::new();
+    reap_attr.insert(
+        rel("src/lib.rs"),
+        vec![AttributionSpan {
+            start_byte: 10,
+            end_byte: 80,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+        }],
+    );
+    let (reap_ws, reap_scratch, reap_prune) =
+        build_fixture_workspace(&reap_root, 1, vec![mid(1)], reap_attr);
+    let mut reap_base = run_baseline_with_targets(
+        &reap_ws,
+        &reap_scratch,
+        &reap_prune,
+        1,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            jobs: 2,
+            min_timeout_ms: 15_000,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .expect("reap baseline must pass");
+    for timing in reap_base.outcome.timings.values_mut() {
+        timing.baseline_duration_ms = 400;
+        timing.timeout_limit_ms = 15_000;
+    }
+
+    let reap_res = execute_mutants(
+        std::slice::from_ref(&desc),
+        &reap_base.outcome.reach_graph,
+        &reap_base.outcome.timings,
+        &reap_base.discovered_tests,
+        &reap_scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-tail-reap".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel,
+        None,
+    )
+    .expect("fail-fast sibling reap must settle cleanly as Caught");
+
+    assert_eq!(reap_res.outcomes[0].verdict, Verdict::Caught);
+    assert!(
+        ready_path.is_file(),
+        "grandchild must have started and acquired lock before killer caught mutant"
+    );
+    assert_eq!(reap_res.tail_parallel_slots_peak, 2);
+
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open grandchild lock file after fail-fast reap");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match probe.try_lock() {
+            Ok(()) => break,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("sibling grandchild must be reaped on fail-fast catch: {err:?}"),
+        }
+    }
+}
+
+#[test]
+fn v5_16_parallel_workers_isolate_temp_dirs_and_purge_between_mutants() {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws_worker_tmp");
+    let log_dir = tempfile::tempdir().unwrap();
+    let log_dir_lit = log_dir.path().to_string_lossy().replace('\\', "/");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "worker_tmp_int"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        &format!(
+            r#"pub fn op_a(a: i32, b: i32) -> i32 {{
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {{
+        1 => a - b,
+        2 => a * b,
+        _ => a + b,
+    }}
+}}
+
+pub fn op_b(a: i32, b: i32) -> i32 {{
+    __turtles_runtime::record_reach(3);
+    match __turtles_runtime::active_mutant() {{
+        3 => a - b,
+        4 => a * b,
+        _ => a + b,
+    }}
+}}
+
+#[cfg(test)]
+mod tests {{
+    use std::fs;
+    use std::path::Path;
+    use std::time::{{Duration, Instant}};
+
+    use super::{{op_a, op_b}};
+
+    fn verify_isolated_temp_dir(tag: &str) {{
+        let tmpdir = std::env::var("TMPDIR").expect("TMPDIR must be set");
+        let temp = std::env::var("TEMP").expect("TEMP must be set");
+        let tmp = std::env::var("TMP").expect("TMP must be set");
+        assert_eq!(tmpdir, temp, "TMPDIR and TEMP must match");
+        assert_eq!(tmpdir, tmp, "TMPDIR and TMP must match");
+        let td = std::env::temp_dir();
+        assert_eq!(td, Path::new(&tmpdir), "std::env::temp_dir() must honor worker temp slot");
+
+        let fixed = td.join("shared_collision.tmp");
+        assert!(
+            !fixed.exists(),
+            "worker temp slot must be isolated and purged before each task (found leftover at {{fixed:?}})"
+        );
+        fs::write(&fixed, tag).expect("write colliding temp file");
+
+        let mid = std::env::var("TURTLES_MUTANT_ID").unwrap_or_default();
+        if mid != "0" {{
+            let log_root = Path::new({log_dir_lit:?});
+            fs::write(log_root.join(format!("m-{{mid}}.log")), &tmpdir).expect("record tmpdir");
+            // Brief rendezvous between first two active mutants to confirm concurrent slot distinctness.
+            if mid == "1" || mid == "2" {{
+                let peer = if mid == "1" {{ "m-2.log" }} else {{ "m-1.log" }};
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while !log_root.join(peer).exists() && Instant::now() < deadline {{
+                    std::thread::sleep(Duration::from_millis(5));
+                }}
+            }}
+        }}
+        assert_eq!(fs::read_to_string(&fixed).unwrap(), tag);
+    }}
+
+    #[test]
+    fn t_op_a() {{
+        verify_isolated_temp_dir("op_a");
+        assert_eq!(op_a(3, 4), 7);
+    }}
+
+    #[test]
+    fn t_op_b() {{
+        verify_isolated_temp_dir("op_b");
+        assert_eq!(op_b(5, 6), 11);
+    }}
+}}
+"#
+        ),
+    );
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![
+            AttributionSpan {
+                start_byte: 10,
+                end_byte: 90,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2)]),
+            },
+            AttributionSpan {
+                start_byte: 100,
+                end_byte: 180,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(3), mid(4)]),
+            },
+        ],
+    );
+
+    let (workspace, scratch, prune) =
+        build_fixture_workspace(&ws_root, 4, vec![mid(1), mid(2), mid(3), mid(4)], attr_map);
+    let clock = SystemClock::new();
+    let cancel = CancellationToken::new();
+
+    let baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        4,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            jobs: 2,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .expect("parallel baseline must pass with isolated worker temp dirs");
+    assert!(
+        !scratch.worker_tmp_root().exists(),
+        "baseline must leave zero residual worker-tmp directories"
+    );
+
+    let descriptors: Vec<MutantDescriptor> = (1..=4u32)
+        .map(|id| MutantDescriptor {
+            mutant_id: mid(id),
+            fingerprint: fp(id as u8),
+            file: rel("src/lib.rs"),
+            line: id * 4,
+            column: Some(1),
+            end_line: Some(id * 4),
+            end_column: Some(6),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            enclosing_item_path: format!("op_{id}"),
+        })
+        .collect();
+
+    let exec_out = execute_mutants(
+        &descriptors,
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-v5-16-worker-tmp".to_owned(),
+            ..MutantRunConfig::default()
+        }
+        .with_worker_tmp_root(scratch.worker_tmp_root()),
+        &cancel,
+        None,
+    )
+    .expect("parallel mutant execution must pass with isolated worker temp dirs");
+
+    assert!(exec_out.worker_tmp_confined);
+    assert_eq!(exec_out.summary.caught, 4);
+    assert_eq!(exec_out.exit_code, ExitCode::Success);
+    assert!(
+        !scratch.worker_tmp_root().exists(),
+        "mutant execution must remove worker-tmp on completion"
+    );
+
+    let mut observed = BTreeSet::new();
+    for id in 1..=4u32 {
+        let recorded = fs::read_to_string(log_dir.path().join(format!("m-{id}.log")))
+            .expect("read recorded worker tmpdir");
+        #[cfg(unix)]
+        {
+            use std::path::Path;
+            use turtles_exec::{MAX_UNIX_WORKER_SLOT_PATH_BYTES, WORKER_TMP_SHORT_PREFIX};
+
+            let rec_path = Path::new(recorded.trim());
+            let is_short = rec_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(WORKER_TMP_SHORT_PREFIX));
+            if is_short {
+                assert!(
+                    rec_path.as_os_str().len() <= MAX_UNIX_WORKER_SLOT_PATH_BYTES,
+                    "expected short Unix slot path <= {MAX_UNIX_WORKER_SLOT_PATH_BYTES} B, got {recorded}"
+                );
+                assert!(
+                    !rec_path.exists() && !rec_path.parent().unwrap().exists(),
+                    "short Unix worker pool must be removed on completion: {recorded}"
+                );
+            } else {
+                assert!(
+                    recorded.contains("worker-tmp"),
+                    "expected confined worker-tmp slot path, got {recorded}"
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        assert!(
+            recorded.contains("worker-tmp"),
+            "expected confined worker-tmp slot path, got {recorded}"
+        );
+        observed.insert(recorded);
+    }
+    assert_eq!(
+        observed.len(),
+        2,
+        "expected 2 distinct worker temp slots under jobs=2, got {observed:?}"
+    );
+}
+
+#[test]
+fn v5_16_worker_temp_dirs_leave_zero_residuals_on_timeout_and_cancel() {
+    use std::time::Instant;
+
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws_worker_tmp_faults");
+    let marker_dir = tempfile::tempdir().unwrap();
+    let cancel_ready = marker_dir.path().join("cancel_ready.marker");
+    let cancel_ready_lit = cancel_ready.to_string_lossy().replace('\\', "/");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "worker_tmp_faults"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        &r#"pub fn hang_target() -> bool {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => false,
+        _ => true,
+    }
+}
+
+pub fn cancel_target() -> bool {
+    __turtles_runtime::record_reach(2);
+    match __turtles_runtime::active_mutant() {
+        2 => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cancel_target, hang_target};
+
+    #[test]
+    fn t_hang() {
+        std::fs::write(std::env::temp_dir().join("timeout_residue.tmp"), "hang").unwrap();
+        while !hang_target() {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn t_cancel() {
+        std::fs::write(std::env::temp_dir().join("cancel_residue.tmp"), "cancel").unwrap();
+        if !cancel_target() {
+            std::fs::write(CANCEL_READY_PATH, "ready").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}
+"#
+        .replace("CANCEL_READY_PATH", &format!("{cancel_ready_lit:?}")),
+    );
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![
+            AttributionSpan {
+                start_byte: 10,
+                end_byte: 80,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+            },
+            AttributionSpan {
+                start_byte: 90,
+                end_byte: 160,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(2)]),
+            },
+        ],
+    );
+
+    let (workspace, scratch, prune) =
+        build_fixture_workspace(&ws_root, 2, vec![mid(1), mid(2)], attr_map);
+    let clock = SystemClock::new();
+    let cancel = CancellationToken::new();
+
+    let mut baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        2,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            jobs: 2,
+            min_timeout_ms: 250,
+            ..BaselineRunConfig::default()
+        },
+        &cancel,
+    )
+    .expect("baseline must pass");
+    assert!(!scratch.worker_tmp_root().exists());
+
+    for timing in baseline.outcome.timings.values_mut() {
+        timing.timeout_limit_ms = 250;
+    }
+
+    let make_desc = |id: u32, line: u32| MutantDescriptor {
+        mutant_id: mid(id),
+        fingerprint: fp(id as u8),
+        file: rel("src/lib.rs"),
+        line,
+        column: Some(1),
+        end_line: Some(line),
+        end_column: Some(5),
+        operator: "true".to_owned(),
+        replacement: "false".to_owned(),
+        source_snippet: "true".to_owned(),
+        enclosing_item_path: format!("target_{id}"),
+    };
+
+    // 1. Timeout leaves zero worker-tmp residuals.
+    let timed = execute_mutants(
+        &[make_desc(1, 3)],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-v5-16-timeout".to_owned(),
+            ..MutantRunConfig::default()
+        }
+        .with_worker_tmp_root(scratch.worker_tmp_root()),
+        &cancel,
+        None,
+    )
+    .expect("timeout must classify cleanly");
+    assert!(timed.worker_tmp_confined);
+    assert_eq!(timed.outcomes[0].verdict, Verdict::Timeout);
+    assert_eq!(timed.exit_code, ExitCode::Timeout);
+    assert!(
+        !scratch.worker_tmp_root().exists(),
+        "timeout must leave zero worker-tmp residuals"
+    );
+
+    // 2. External cancellation leaves zero worker-tmp residuals.
+    for timing in baseline.outcome.timings.values_mut() {
+        timing.timeout_limit_ms = 30_000;
+    }
+    let cancel_run = CancellationToken::new();
+    let cancel_trigger = cancel_run.clone();
+    let cancel_ready_clone = cancel_ready.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cancel_ready_clone.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel_trigger.cancel();
+    });
+
+    let err = execute_mutants(
+        &[make_desc(2, 11)],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-v5-16-cancel".to_owned(),
+            ..MutantRunConfig::default()
+        }
+        .with_worker_tmp_root(scratch.worker_tmp_root()),
+        &cancel_run,
+        None,
+    )
+    .unwrap_err();
+    canceller.join().unwrap();
+    assert!(matches!(err, ExecError::Cancelled));
+    assert!(
+        !scratch.worker_tmp_root().exists(),
+        "cancellation must leave zero worker-tmp residuals"
+    );
+}

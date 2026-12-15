@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::error::PathContainmentError;
-use crate::sanitize::scrub_host_path;
+use crate::sanitize::{REDACTED_EXTERNAL_PATH, scrub_host_path};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0x20000;
@@ -203,6 +203,167 @@ fn validate_and_normalize_rel_path(raw: &str) -> Result<String, PathContainmentE
     }
 
     Ok(normalized.join("/"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsoluteRootPrefix {
+    UnixRoot,
+    WindowsDrive(u8),
+}
+
+fn decompose_lexical_absolute_path(
+    raw: &str,
+) -> Result<(AbsoluteRootPrefix, Vec<&str>), PathContainmentError> {
+    if raw.is_empty() {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: "path must not be empty".to_owned(),
+        });
+    }
+
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+        || raw.chars().any(|c| (0x80..=0x9f).contains(&u32::from(c)))
+    {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: "path contains NUL or control characters".to_owned(),
+        });
+    }
+
+    let (prefix, remainder) = if let Some(after_ext) = raw.strip_prefix(r"\\?\") {
+        let ext_bytes = after_ext.as_bytes();
+        if ext_bytes.len() >= 3
+            && ext_bytes[0].is_ascii_alphabetic()
+            && ext_bytes[1] == b':'
+            && matches!(ext_bytes[2], b'\\' | b'/')
+        {
+            (
+                AbsoluteRootPrefix::WindowsDrive(ext_bytes[0].to_ascii_lowercase()),
+                &after_ext[3..],
+            )
+        } else {
+            return Err(PathContainmentError::InvalidRelativePath {
+                reason: "UNC or device-prefixed paths are forbidden".to_owned(),
+            });
+        }
+    } else if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: "UNC or double-slash paths are forbidden".to_owned(),
+        });
+    } else if raw.starts_with('\\') {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: "drive-relative backslash paths are forbidden".to_owned(),
+        });
+    } else {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            if bytes.len() >= 3 && matches!(bytes[2], b'/' | b'\\') {
+                (
+                    AbsoluteRootPrefix::WindowsDrive(bytes[0].to_ascii_lowercase()),
+                    &raw[3..],
+                )
+            } else {
+                return Err(PathContainmentError::InvalidRelativePath {
+                    reason: "drive-relative paths are forbidden".to_owned(),
+                });
+            }
+        } else if let Some(rest) = raw.strip_prefix('/') {
+            (AbsoluteRootPrefix::UnixRoot, rest)
+        } else {
+            return Err(PathContainmentError::InvalidRelativePath {
+                reason: "path must be absolute".to_owned(),
+            });
+        }
+    };
+
+    let mut segments = Vec::new();
+    for segment in remainder.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(PathContainmentError::InvalidRelativePath {
+                reason: "parent directory traversal ('..') is forbidden".to_owned(),
+            });
+        }
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        segments.push(segment);
+    }
+
+    Ok((prefix, segments))
+}
+
+fn strip_macos_private_firmlink_prefix<'a>(
+    prefix: AbsoluteRootPrefix,
+    segments: &'a [&'a str],
+) -> &'a [&'a str] {
+    if prefix == AbsoluteRootPrefix::UnixRoot
+        && segments.len() >= 2
+        && segments[0] == "private"
+        && matches!(segments[1], "var" | "tmp" | "etc")
+    {
+        &segments[1..]
+    } else {
+        segments
+    }
+}
+
+/// Lexically normalizes a workspace-internal absolute path into a [`WorkspaceRelPath`]
+/// without invoking `Path::canonicalize()` or performing filesystem I/O.
+///
+/// On Unix, macOS `/private/{var,tmp,etc}` firmlinks are treated as lexically equivalent
+/// to `/{var,tmp,etc}` while any other `/private/...` path remains distinct.
+pub fn normalize_workspace_internal_absolute_path(
+    workspace_root: &Path,
+    raw_abs: &str,
+) -> Result<WorkspaceRelPath, PathContainmentError> {
+    let (raw_prefix, raw_segments) = decompose_lexical_absolute_path(raw_abs)?;
+
+    let Some(root_str) = workspace_root.to_str() else {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: format!("workspace root is not valid UTF-8 ({REDACTED_EXTERNAL_PATH})"),
+        });
+    };
+    let (root_prefix, root_segments) = decompose_lexical_absolute_path(root_str).map_err(|_| {
+        PathContainmentError::InvalidRelativePath {
+            reason: format!("path is outside workspace root ({REDACTED_EXTERNAL_PATH})"),
+        }
+    })?;
+
+    if raw_prefix != root_prefix {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: format!("path is outside workspace root ({REDACTED_EXTERNAL_PATH})"),
+        });
+    }
+
+    let norm_root = strip_macos_private_firmlink_prefix(root_prefix, &root_segments);
+    let norm_raw = strip_macos_private_firmlink_prefix(raw_prefix, &raw_segments);
+
+    if norm_raw.len() <= norm_root.len() {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: format!("path is outside workspace root ({REDACTED_EXTERNAL_PATH})"),
+        });
+    }
+
+    let prefix_matches = match raw_prefix {
+        AbsoluteRootPrefix::UnixRoot => norm_root.iter().zip(norm_raw.iter()).all(|(a, b)| a == b),
+        AbsoluteRootPrefix::WindowsDrive(_) => norm_root
+            .iter()
+            .zip(norm_raw.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b)),
+    };
+
+    if !prefix_matches {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: format!("path is outside workspace root ({REDACTED_EXTERNAL_PATH})"),
+        });
+    }
+
+    if raw_abs.ends_with('/') || raw_abs.ends_with('\\') {
+        return Err(PathContainmentError::InvalidRelativePath {
+            reason: "path must name a file, not a trailing directory separator".to_owned(),
+        });
+    }
+
+    let rel = norm_raw[norm_root.len()..].join("/");
+    WorkspaceRelPath::try_from(rel)
 }
 
 pub fn validate_no_symlink_components(
@@ -822,13 +983,15 @@ mod tests {
     use super::{
         SAFE_SCRATCH_FILE_MODE_MASK, WorkspaceRelPath, ensure_confined_cache_gitignore,
         is_symlink_open_error, is_symlink_or_reparse, map_io_err, map_open_err,
-        open_confined_append, open_confined_dir, open_confined_lock_file, open_confined_readonly,
-        open_confined_truncate_writable, open_confined_truncate_writable_owner_only,
-        open_confined_truncate_writable_with_mode, open_confined_truncate_writable_with_owner_exec,
-        open_nofollow_readonly, sanitize_scratch_file_mode, validate_confined_dir_root,
-        validate_no_symlink_components, validate_parent_no_symlink_components,
+        normalize_workspace_internal_absolute_path, open_confined_append, open_confined_dir,
+        open_confined_lock_file, open_confined_readonly, open_confined_truncate_writable,
+        open_confined_truncate_writable_owner_only, open_confined_truncate_writable_with_mode,
+        open_confined_truncate_writable_with_owner_exec, open_nofollow_readonly,
+        sanitize_scratch_file_mode, validate_confined_dir_root, validate_no_symlink_components,
+        validate_parent_no_symlink_components,
     };
     use crate::error::PathContainmentError;
+    use crate::sanitize::REDACTED_EXTERNAL_PATH;
 
     #[test]
     fn normalizes_valid_relative_paths_and_rejects_traversal() {
@@ -1465,6 +1628,160 @@ mod tests {
                 Err(PathContainmentError::SymlinkDetected { .. })
             ));
             assert!(!outside.path().join(".gitignore").exists());
+        }
+    }
+
+    #[test]
+    fn normalize_workspace_internal_absolute_path_accepts_internal_unix_windows_and_macos_firmlinks()
+     {
+        let unix_root = Path::new("/work/repo/nested");
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(unix_root, "/work/repo/nested/changes.diff")
+                .unwrap()
+                .as_str(),
+            "changes.diff"
+        );
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                unix_root,
+                "/work/repo/nested//sub/./changes.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "sub/changes.diff"
+        );
+
+        let win_root = Path::new(r"C:\Work\Repo");
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(win_root, r"c:\work\repo\patches\pr.diff")
+                .unwrap()
+                .as_str(),
+            "patches/pr.diff"
+        );
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                win_root,
+                r"\\?\C:\Work\Repo\patches\pr.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "patches/pr.diff"
+        );
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                Path::new(r"\\?\C:\Work\Repo"),
+                r"C:/Work/Repo/patches/pr.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "patches/pr.diff"
+        );
+
+        // macOS fixed firmlinks: /private/{var,tmp,etc} <=> /{var,tmp,etc}
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                Path::new("/var/folders/ab/ws"),
+                "/private/var/folders/ab/ws/pr.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "pr.diff"
+        );
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                Path::new("/private/tmp/ws"),
+                "/tmp/ws/sub/pr.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "sub/pr.diff"
+        );
+        assert_eq!(
+            normalize_workspace_internal_absolute_path(
+                Path::new("/etc/ws"),
+                "/private/etc/ws/pr.diff"
+            )
+            .unwrap()
+            .as_str(),
+            "pr.diff"
+        );
+    }
+
+    #[test]
+    fn normalize_workspace_internal_absolute_path_rejects_external_traversal_unc_and_non_firmlink_private()
+     {
+        let unix_root = Path::new("/Users/dev/ws");
+
+        // Outside path differing only by non-firmlink `/private` MUST fail closed.
+        let non_firmlink_err = normalize_workspace_internal_absolute_path(
+            unix_root,
+            "/private/Users/dev/ws/changes.diff",
+        )
+        .unwrap_err();
+        let non_firmlink_msg = non_firmlink_err.to_string();
+        assert!(
+            non_firmlink_msg.contains(REDACTED_EXTERNAL_PATH),
+            "expected redacted marker in {non_firmlink_msg}"
+        );
+        assert!(!non_firmlink_msg.contains("/private"));
+        assert!(!non_firmlink_msg.contains("/Users"));
+
+        // Reverse non-firmlink direction also fails closed.
+        let rev_non_firmlink_err = normalize_workspace_internal_absolute_path(
+            Path::new("/private/Users/dev/ws"),
+            "/Users/dev/ws/changes.diff",
+        )
+        .unwrap_err();
+        assert!(
+            rev_non_firmlink_err
+                .to_string()
+                .contains(REDACTED_EXTERNAL_PATH)
+        );
+
+        // External paths, root equality, sibling prefix collision, and cross-drive fail closed with REDACTED_EXTERNAL_PATH and zero raw host bytes.
+        for (root, raw) in [
+            ("/work/ws", "/etc/passwd"),
+            ("/work/ws", "/work/ws"),
+            ("/work/ws", "/work/ws/"),
+            ("/work/ws", "/work/ws-other/a.diff"),
+            (r"C:\Work\ws", r"D:\Work\ws\a.diff"),
+            ("/work/ws", r"C:\work\ws\a.diff"),
+            ("relative/root", "/work/ws/a.diff"),
+        ] {
+            let err = normalize_workspace_internal_absolute_path(Path::new(root), raw).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(REDACTED_EXTERNAL_PATH),
+                "expected {REDACTED_EXTERNAL_PATH} for root={root:?} raw={raw:?}, got {msg:?}"
+            );
+            assert!(
+                !msg.contains(raw),
+                "error leaked raw host path {raw:?}: {msg:?}"
+            );
+        }
+
+        // Syntax/traversal/UNC/drive-relative/trailing-slash/control rejections fail closed.
+        for bad in [
+            "",
+            "relative/changes.diff",
+            "/work/ws/../secret.diff",
+            "/work/ws/sub/../changes.diff",
+            r"\\server\share\changes.diff",
+            "//server/share/changes.diff",
+            r"\\?\UNC\server\share\changes.diff",
+            r"\\.\PhysicalDrive0",
+            r"\root-backslash.diff",
+            "C:drive-relative.diff",
+            "/work/ws/changes\0.diff",
+            "/work/ws/changes\x1b.diff",
+            "/work/ws/sub/",
+        ] {
+            let err =
+                normalize_workspace_internal_absolute_path(Path::new("/work/ws"), bad).unwrap_err();
+            assert!(
+                matches!(err, PathContainmentError::InvalidRelativePath { .. }),
+                "expected InvalidRelativePath for {bad:?}, got {err:?}"
+            );
         }
     }
 }

@@ -3,12 +3,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use tracing::{info, warn};
 use turtles_model::{
-    CacheKey, CanonicalTestKey, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
-    ReachGraph, TestBaselineTiming, Verdict, VerdictSummary,
+    CacheKey, CanonicalTestKey, ExecutionMode, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    OutcomeSink, ReachGraph, TestBaselineTiming, Verdict, VerdictSummary, WeakMutationSummary,
 };
 
-use super::{ExecMetrics, MutantDescriptor, order_reaching_tests};
+use super::{
+    ExecMetrics, MutantDescriptor, WeakMutationPlan, order_reaching_tests, verdict_status_label,
+};
 use crate::baseline::DiscoveredBaselineTest;
 use crate::cache::{CacheShardDescriptor, VerdictCacheSession};
 use crate::{CancellationToken, ExecError};
@@ -16,11 +19,41 @@ use crate::{CancellationToken, ExecError};
 pub(super) struct PreparedMutants<'a> {
     pub(super) outcomes: Vec<OutcomeRecord>,
     pub(super) summary: VerdictSummary,
+    pub(super) weak_mutation: WeakMutationSummary,
     pub(super) completed_mutants: u64,
     pub(super) cache_hits: u64,
     pub(super) cache_misses: u64,
     pub(super) runnable: Vec<&'a MutantDescriptor>,
     pub(super) runnable_keys: BTreeMap<MutantId, (CacheShardDescriptor, CacheKey)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeakMutationDecision {
+    NotProbed,
+    IpcFallback,
+    Infected,
+    Uninfected,
+}
+
+fn classify_weak_mutation_mutant(
+    mutant_id: MutantId,
+    reach_graph: &ReachGraph,
+    plan: &WeakMutationPlan,
+) -> WeakMutationDecision {
+    if !plan.enabled || !plan.probed_mutants.contains(&mutant_id) {
+        return WeakMutationDecision::NotProbed;
+    }
+    let reaching = reach_graph.tests_for_mutant(mutant_id);
+    if reaching
+        .iter()
+        .any(|t| plan.ipc_fallback_tests.contains(t) || !plan.sink_initialized_tests.contains(t))
+    {
+        return WeakMutationDecision::IpcFallback;
+    }
+    if plan.diverged_mutants.contains(&mutant_id) {
+        return WeakMutationDecision::Infected;
+    }
+    WeakMutationDecision::Uninfected
 }
 
 pub(super) fn validate_mutant_descriptors<'a>(
@@ -77,6 +110,7 @@ fn validate_discovered_targets(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_outcome_record(
     descriptor: &MutantDescriptor,
     cache_key: Option<CacheKey>,
@@ -85,6 +119,7 @@ pub(super) fn build_outcome_record(
     killing_test: Option<CanonicalTestKey>,
     reaching_tests: Vec<CanonicalTestKey>,
     cached: bool,
+    status_reason: Option<String>,
 ) -> OutcomeRecord {
     OutcomeRecord {
         schema_version: OUTCOME_SCHEMA_VERSION,
@@ -103,11 +138,13 @@ pub(super) fn build_outcome_record(
         killing_test,
         reaching_tests,
         cached,
-        status_reason: None,
+        status_reason,
         source_snippet: (!descriptor.source_snippet.is_empty())
             .then(|| descriptor.source_snippet.clone()),
         enclosing_item_path: (!descriptor.enclosing_item_path.is_empty())
             .then(|| descriptor.enclosing_item_path.clone()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     }
 }
 
@@ -127,6 +164,7 @@ pub(super) fn partition_mutants_with_cache<'a>(
     validated: Vec<(&'a MutantDescriptor, bool)>,
     reach_graph: &ReachGraph,
     discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    weak_mutation: &WeakMutationPlan,
     cancel: &CancellationToken,
     metrics: Option<&ExecMetrics>,
     cache: &mut Option<&mut VerdictCacheSession>,
@@ -135,6 +173,17 @@ pub(super) fn partition_mutants_with_cache<'a>(
     let mut prepared = PreparedMutants {
         outcomes: Vec::with_capacity(validated.len()),
         summary: VerdictSummary::default(),
+        weak_mutation: WeakMutationSummary {
+            enabled: weak_mutation.enabled,
+            probed_sites: if weak_mutation.enabled {
+                weak_mutation.workspace_probed_sites
+            } else {
+                0
+            },
+            infected_sites: 0,
+            uninfected_short_circuited: 0,
+            ipc_fallback_full_exec: 0,
+        },
         completed_mutants: 0,
         cache_hits: 0,
         cache_misses: 0,
@@ -145,42 +194,105 @@ pub(super) fn partition_mutants_with_cache<'a>(
         &'a MutantDescriptor,
         Option<(CacheShardDescriptor, CacheKey)>,
     )> = Vec::new();
+    let mut uninfected: Vec<(
+        &'a MutantDescriptor,
+        Option<(CacheShardDescriptor, CacheKey)>,
+    )> = Vec::new();
 
     for (descriptor, is_zero_reach) in validated {
         if cancel.is_cancelled() {
             return Err(ExecError::Cancelled);
         }
 
-        let key_info = match lookup_cached_mutant(
+        if is_zero_reach {
+            match lookup_cached_mutant(
+                descriptor,
+                reach_graph,
+                discovered_tests,
+                false,
+                cache,
+                metrics,
+                sink,
+                &mut prepared,
+            )? {
+                CacheLookupState::Hit => continue,
+                CacheLookupState::Miss(key_info)
+                | CacheLookupState::ContradictionBypass(key_info) => {
+                    zero_reach.push((descriptor, key_info));
+                }
+            }
+            continue;
+        }
+
+        let decision =
+            classify_weak_mutation_mutant(descriptor.mutant_id, reach_graph, weak_mutation);
+        match decision {
+            WeakMutationDecision::NotProbed => {}
+            WeakMutationDecision::IpcFallback => {
+                prepared.weak_mutation.ipc_fallback_full_exec = prepared
+                    .weak_mutation
+                    .ipc_fallback_full_exec
+                    .saturating_add(1);
+            }
+            WeakMutationDecision::Infected => {
+                prepared.weak_mutation.infected_sites =
+                    prepared.weak_mutation.infected_sites.saturating_add(1);
+            }
+            WeakMutationDecision::Uninfected => {}
+        }
+
+        let is_uninfected = decision == WeakMutationDecision::Uninfected;
+        match lookup_cached_mutant(
             descriptor,
             reach_graph,
             discovered_tests,
+            is_uninfected,
             cache,
             metrics,
             sink,
             &mut prepared,
         )? {
             CacheLookupState::Hit => continue,
-            CacheLookupState::Miss(info) => info,
-        };
-
-        if is_zero_reach {
-            zero_reach.push((descriptor, key_info));
-        } else {
-            if let Some(info) = key_info {
-                prepared.runnable_keys.insert(descriptor.mutant_id, info);
+            CacheLookupState::ContradictionBypass(key_info) => {
+                prepared.weak_mutation.ipc_fallback_full_exec = prepared
+                    .weak_mutation
+                    .ipc_fallback_full_exec
+                    .saturating_add(1);
+                if let Some(info) = key_info {
+                    prepared.runnable_keys.insert(descriptor.mutant_id, info);
+                }
+                prepared.runnable.push(descriptor);
             }
-            prepared.runnable.push(descriptor);
+            CacheLookupState::Miss(key_info) => {
+                if is_uninfected {
+                    uninfected.push((descriptor, key_info));
+                } else {
+                    if let Some(info) = key_info {
+                        prepared.runnable_keys.insert(descriptor.mutant_id, info);
+                    }
+                    prepared.runnable.push(descriptor);
+                }
+            }
         }
     }
 
     settle_zero_reach_mutants(zero_reach, cancel, metrics, cache, sink, &mut prepared)?;
+    settle_uninfected_mutants(
+        uninfected,
+        reach_graph,
+        cancel,
+        metrics,
+        cache,
+        sink,
+        &mut prepared,
+    )?;
     Ok(prepared)
 }
 
 enum CacheLookupState {
     Hit,
     Miss(Option<(CacheShardDescriptor, CacheKey)>),
+    ContradictionBypass(Option<(CacheShardDescriptor, CacheKey)>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +300,7 @@ fn lookup_cached_mutant(
     descriptor: &MutantDescriptor,
     reach_graph: &ReachGraph,
     discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    expect_uninfected_missed: bool,
     cache: &mut Option<&mut VerdictCacheSession>,
     metrics: Option<&ExecMetrics>,
     sink: &mut Option<&mut dyn OutcomeSink>,
@@ -206,11 +319,22 @@ fn lookup_cached_mutant(
         return Ok(CacheLookupState::Miss(Some((shard, key))));
     };
 
+    if expect_uninfected_missed && cached_entry.verdict != Verdict::Missed {
+        warn!(
+            mutant_id = u64::from(descriptor.mutant_id.get()),
+            status = verdict_status_label(cached_entry.verdict),
+            reason = "weak_mutation_cache_verdict_contradiction",
+            "weak-mutation uninfected mutant contradicted cached non-missed verdict; bypassing cache for live execution"
+        );
+        prepared.cache_misses += 1;
+        return Ok(CacheLookupState::ContradictionBypass(Some((shard, key))));
+    }
+
     prepared.summary.record(cached_entry.verdict);
     if let Some(m) = metrics {
         m.record_verdict(cached_entry.verdict);
     }
-    let record = build_outcome_record(
+    let mut record = build_outcome_record(
         descriptor,
         Some(key),
         cached_entry.verdict,
@@ -218,12 +342,86 @@ fn lookup_cached_mutant(
         cached_entry.killing_test,
         reach_graph.tests_for_mutant(descriptor.mutant_id).to_vec(),
         true,
+        None,
     );
+    if expect_uninfected_missed {
+        record.not_infected = true;
+        prepared.weak_mutation.uninfected_short_circuited = prepared
+            .weak_mutation
+            .uninfected_short_circuited
+            .saturating_add(1);
+        info!(
+            mutant_id = u64::from(descriptor.mutant_id.get()),
+            status = "missed",
+            not_infected = true,
+            cache_hit = true,
+            "weak-mutation short-circuited uninfected mutant from cache"
+        );
+    }
     emit_to_sink(sink, &record)?;
     prepared.outcomes.push(record);
     prepared.cache_hits += 1;
     prepared.completed_mutants += 1;
     Ok(CacheLookupState::Hit)
+}
+
+fn settle_uninfected_mutants(
+    uninfected: Vec<(&MutantDescriptor, Option<(CacheShardDescriptor, CacheKey)>)>,
+    reach_graph: &ReachGraph,
+    cancel: &CancellationToken,
+    metrics: Option<&ExecMetrics>,
+    cache: &mut Option<&mut VerdictCacheSession>,
+    sink: &mut Option<&mut dyn OutcomeSink>,
+    prepared: &mut PreparedMutants<'_>,
+) -> Result<(), ExecError> {
+    for (descriptor, key_info) in uninfected {
+        prepared.summary.record(Verdict::Missed);
+        if let Some(m) = metrics {
+            m.record_verdict(Verdict::Missed);
+        }
+        let cache_key =
+            if let (Some(session), Some((shard, key))) = (cache.as_deref_mut(), &key_info) {
+                if !cancel.is_cancelled() {
+                    session.record_verdict(
+                        shard,
+                        key,
+                        &descriptor.fingerprint,
+                        Verdict::Missed,
+                        0,
+                        None,
+                    )?;
+                }
+                Some(key.clone())
+            } else {
+                key_info.map(|(_, key)| key)
+            };
+        let mut record = build_outcome_record(
+            descriptor,
+            cache_key,
+            Verdict::Missed,
+            0,
+            None,
+            reach_graph.tests_for_mutant(descriptor.mutant_id).to_vec(),
+            false,
+            None,
+        );
+        record.not_infected = true;
+        info!(
+            mutant_id = u64::from(descriptor.mutant_id.get()),
+            status = "missed",
+            not_infected = true,
+            cache_hit = false,
+            "weak-mutation short-circuited uninfected mutant"
+        );
+        emit_to_sink(sink, &record)?;
+        prepared.outcomes.push(record);
+        prepared.completed_mutants += 1;
+        prepared.weak_mutation.uninfected_short_circuited = prepared
+            .weak_mutation
+            .uninfected_short_circuited
+            .saturating_add(1);
+    }
+    Ok(())
 }
 
 fn settle_zero_reach_mutants(
@@ -263,6 +461,7 @@ fn settle_zero_reach_mutants(
             None,
             Vec::new(),
             false,
+            None,
         );
         emit_to_sink(sink, &record)?;
         prepared.outcomes.push(record);
@@ -649,5 +848,251 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ExecError::Model(_)));
+    }
+
+    #[test]
+    fn weak_mutation_short_circuits_uninfected_handles_fallbacks_and_warns_on_cache_contradiction()
+    {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::{Field, Visit};
+        use tracing::{Event, Level, Metadata, Subscriber, span};
+
+        #[derive(Default)]
+        struct FieldCapture {
+            fields: BTreeMap<String, String>,
+        }
+
+        impl Visit for FieldCapture {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.fields
+                    .insert(field.name().to_owned(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.fields
+                    .insert(field.name().to_owned(), value.to_owned());
+            }
+
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.fields
+                    .insert(field.name().to_owned(), value.to_string());
+            }
+        }
+
+        type CapturedEvent = (Level, BTreeMap<String, String>);
+
+        struct WarnCollector {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+
+        impl Subscriber for WarnCollector {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut capture = FieldCapture::default();
+                event.record(&mut capture);
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), capture.fields));
+            }
+            fn enter(&self, _span: &span::Id) {}
+            fn exit(&self, _span: &span::Id) {}
+        }
+
+        let t_ok = key("demo::lib::demo::tests::t_ok");
+        let t_missing_sentinel = key("demo::lib::demo::tests::t_missing");
+        let t_ipc_fallback = key("demo::lib::demo::tests::t_fallback");
+
+        // Mutants:
+        // 1: probed, reached by t_ok, NOT diverged => Uninfected (short-circuited!)
+        // 2: probed, reached by t_ok, diverged => Infected (runs live)
+        // 3: probed, reached by t_missing_sentinel => Missing sentinel => IPC fallback (runs live)
+        // 4: probed, reached by t_ipc_fallback => IPC fallback test => IPC fallback (runs live)
+        // 5: NOT probed, reached by t_ok => NotProbed (runs live)
+        // 6: probed, zero reach => NoCoverage (never counted as weak-mutation outcome)
+        let graph = ReachGraph::from_active_and_hits(
+            &[mid(1), mid(2), mid(3), mid(4), mid(5), mid(6)],
+            BTreeMap::from([
+                (t_ok.clone(), BTreeSet::from([mid(1), mid(2), mid(5)])),
+                (t_missing_sentinel.clone(), BTreeSet::from([mid(3)])),
+                (t_ipc_fallback.clone(), BTreeSet::from([mid(4)])),
+            ]),
+        );
+        let timings = BTreeMap::from([
+            (t_ok.clone(), timing(&t_ok, 5, 500)),
+            (
+                t_missing_sentinel.clone(),
+                timing(&t_missing_sentinel, 5, 500),
+            ),
+            (t_ipc_fallback.clone(), timing(&t_ipc_fallback, 5, 500)),
+        ]);
+        let targets = BTreeMap::from([
+            (t_ok.clone(), discovered(&t_ok, "tests::t_ok")),
+            (
+                t_missing_sentinel.clone(),
+                discovered(&t_missing_sentinel, "tests::t_missing"),
+            ),
+            (
+                t_ipc_fallback.clone(),
+                discovered(&t_ipc_fallback, "tests::t_fallback"),
+            ),
+        ]);
+
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = MutantRunConfig {
+            jobs: 1,
+            run_id: "wm-unit".to_owned(),
+            weak_mutation: super::super::WeakMutationPlan {
+                enabled: true,
+                workspace_probed_sites: 5,
+                probed_mutants: BTreeSet::from([mid(1), mid(2), mid(3), mid(4), mid(6)]),
+                diverged_mutants: BTreeSet::from([mid(2)]),
+                sink_initialized_tests: BTreeSet::from([t_ok.clone()]),
+                ipc_fallback_tests: BTreeSet::from([t_ipc_fallback.clone()]),
+            },
+            ..MutantRunConfig::default()
+        };
+
+        let mut cold_runner = MockMutantCommandRunner::new();
+        cold_runner
+            .expect_run_command()
+            .times(4)
+            .returning(|spec, _| match mutant_id_from_spec(spec).as_str() {
+                "2" | "3" | "4" | "5" => Ok(cmd_out(Some(101), b"caught")),
+                other => panic!("unexpected live execution for mutant {other}"),
+            });
+
+        let mut cold_session = make_test_cache_session(ws.path(), &[1, 2, 3, 4, 5, 6], None);
+        let cold = execute_mutants_with_cache(
+            &[
+                descriptor(1, 10),
+                descriptor(2, 20),
+                descriptor(3, 30),
+                descriptor(4, 40),
+                descriptor(5, 50),
+                descriptor(6, 60),
+            ],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &cold_runner,
+            &FakeClock::new([0, 10, 20, 30, 40, 50, 60]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut cold_session),
+        )
+        .unwrap();
+
+        assert_eq!(cold.total_test_invocations, 4);
+        assert!(cold.weak_mutation.enabled);
+        assert_eq!(cold.weak_mutation.probed_sites, 5);
+        assert_eq!(cold.weak_mutation.infected_sites, 1);
+        assert_eq!(cold.weak_mutation.uninfected_short_circuited, 1);
+        assert_eq!(cold.weak_mutation.ipc_fallback_full_exec, 2);
+
+        let m1 = cold
+            .outcomes
+            .iter()
+            .find(|o| o.mutant_id == Some(mid(1)))
+            .unwrap();
+        assert_eq!(m1.verdict, Verdict::Missed);
+        assert!(m1.not_infected);
+        assert_eq!(m1.duration_ms, 0);
+        assert_eq!(m1.reaching_tests, vec![t_ok.clone()]);
+
+        let m6 = cold
+            .outcomes
+            .iter()
+            .find(|o| o.mutant_id == Some(mid(6)))
+            .unwrap();
+        assert_eq!(m6.verdict, Verdict::NoCoverage);
+        assert!(!m6.not_infected);
+
+        // Warm cache hit on uninfected mutant 1 preserves not_infected = true and 0 invocations.
+        let mut warm_runner = MockMutantCommandRunner::new();
+        warm_runner.expect_run_command().times(0);
+        let mut warm_session = make_test_cache_session(ws.path(), &[1, 2, 3, 4, 5, 6], None);
+        let warm = execute_mutants_with_cache(
+            &[descriptor(1, 10)],
+            &graph,
+            &timings,
+            &targets,
+            Path::new("/scratch/workspace"),
+            &warm_runner,
+            &FakeClock::new([0, 5]),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut warm_session),
+        )
+        .unwrap();
+        assert_eq!(warm.cache_hits, 1);
+        assert_eq!(warm.total_test_invocations, 0);
+        assert!(warm.outcomes[0].cached);
+        assert!(warm.outcomes[0].not_infected);
+        assert_eq!(warm.weak_mutation.uninfected_short_circuited, 1);
+
+        // Contradictory cached verdict (Caught in cache for mutant 2, now claimed Uninfected):
+        // must emit tracing::warn! with reason = "weak_mutation_cache_verdict_contradiction",
+        // bypass cache to execute live, keep not_infected = false, and increment ipc_fallback_full_exec.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCollector {
+            events: Arc::clone(&events),
+        };
+        let mut contradiction_cfg = cfg.clone();
+        contradiction_cfg.weak_mutation.diverged_mutants.clear();
+        let mut contradiction_runner = MockMutantCommandRunner::new();
+        contradiction_runner
+            .expect_run_command()
+            .times(1)
+            .returning(|spec, _| {
+                assert_eq!(mutant_id_from_spec(spec), "2");
+                Ok(cmd_out(Some(101), b"caught live"))
+            });
+        let mut contradiction_session =
+            make_test_cache_session(ws.path(), &[1, 2, 3, 4, 5, 6], None);
+        let contradiction = tracing::subscriber::with_default(subscriber, || {
+            execute_mutants_with_cache(
+                &[descriptor(2, 20)],
+                &graph,
+                &timings,
+                &targets,
+                Path::new("/scratch/workspace"),
+                &contradiction_runner,
+                &FakeClock::new([0, 5, 10]),
+                &contradiction_cfg,
+                &CancellationToken::new(),
+                None,
+                Some(&mut contradiction_session),
+            )
+            .unwrap()
+        });
+        assert_eq!(contradiction.total_test_invocations, 1);
+        assert_eq!(contradiction.outcomes[0].verdict, Verdict::Caught);
+        assert!(!contradiction.outcomes[0].not_infected);
+        assert!(!contradiction.outcomes[0].cached);
+        assert_eq!(contradiction.weak_mutation.ipc_fallback_full_exec, 1);
+        assert_eq!(contradiction.weak_mutation.uninfected_short_circuited, 0);
+
+        let captured = events.lock().unwrap();
+        assert!(
+            captured.iter().any(|(level, fields)| {
+                *level == Level::WARN
+                    && fields.get("reason").map(String::as_str)
+                        == Some("weak_mutation_cache_verdict_contradiction")
+                    && fields.get("mutant_id").map(String::as_str) == Some("2")
+                    && fields.get("status").map(String::as_str) == Some("caught")
+            }),
+            "expected WARN event with reason=weak_mutation_cache_verdict_contradiction, got {captured:?}"
+        );
     }
 }

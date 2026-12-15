@@ -791,7 +791,7 @@ fn operator_docs_document_trust_boundaries_and_contain_zero_host_paths() {
         "SECURITY.md",
         "cargo install turtles-cli",
         "cargo binstall turtles-cli",
-        "unstable in `0.3.x`",
+        "unstable in `0.5.x`",
         "turtles-runtime",
     ] {
         assert!(
@@ -806,6 +806,9 @@ fn operator_docs_document_trust_boundaries_and_contain_zero_host_paths() {
         "Local IPC Boundary",
         "Deserialization & Persistent Cache Boundary",
         "Target Workspace & Child Process Isolation Boundary",
+        "AF_UNIX",
+        "SUN_LEN",
+        "O_NOFOLLOW",
         "zero runtime network I/O",
         "OIDC Trusted Publishing",
         "RFC 3691",
@@ -1728,6 +1731,7 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     let public_docs = [
         "README.md",
         "docs/architecture.md",
+        "docs/operators.md",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
         "CODE_OF_CONDUCT.md",
@@ -1762,9 +1766,10 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
 
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
     for required in [
-        "v0.3.0",
+        "v0.5.2",
         "cargo-mutants",
         "docs/architecture.md",
+        "docs/operators.md",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
         "CODE_OF_CONDUCT.md",
@@ -1775,22 +1780,39 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
         "--dry-run",
         "--exclude-file",
         "--exclude-re",
+        "--operators",
+        "--exclude-operators",
         "--test-package",
         "--test-workspace",
+        "--test-target",
+        "--manifest-path",
+        "--extra-sibling-asset",
+        "--min-score",
+        "--no-weak-mutation",
         "--locked",
         "--allow-unsafe",
         "--export-v2",
+        "E0015",
+        "E0080",
+        "cargo vet",
+        "schema_version: 4",
         "scripts/ci-gates.sh",
     ] {
         assert!(
             readme.contains(required),
-            "README.md missing expected 0.3.0 launch section/token: {required}"
+            "README.md missing expected 0.5.2 launch section/token: {required}"
         );
     }
 
     let arch = fs::read_to_string(root.join("docs/architecture.md")).expect("read architecture.md");
     for required in [
-        "0.3.0",
+        "0.5.2",
+        "operator_set_digest",
+        "skip_rule_version",
+        "docs/operators.md",
+        "fn_value_excluded",
+        "disjoint_bitflag",
+        "inactive_cfg",
         "turtles-runtime",
         "turtles-model",
         "turtles-rewrite",
@@ -1801,6 +1823,16 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
         "O_NOFOLLOW",
         "BLAKE3",
         "process-wrap",
+        "E0015",
+        "E0080",
+        "TURTLES_DIVERGENCE_OUT",
+        "--test-target",
+        "--manifest-path",
+        "--extra-sibling-asset",
+        "--min-score",
+        "--no-weak-mutation",
+        "schema_version: 4",
+        "cargo vet",
         "SECURITY.md",
     ] {
         assert!(
@@ -1810,19 +1842,29 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     }
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
-    for ver in ["[0.3.0]", "[0.2.0]", "[0.1.5]", "[0.1.0]"] {
+    for ver in [
+        "[0.5.2]", "[0.5.1]", "[0.5.0]", "[0.4.1]", "[0.4.0]", "[0.3.0]", "[0.2.0]", "[0.1.5]",
+        "[0.1.0]",
+    ] {
         assert!(
             changelog.contains(ver),
             "CHANGELOG.md missing release heading {ver}"
         );
     }
 
+    let bug_template = fs::read_to_string(root.join(".github/ISSUE_TEMPLATE/bug_report.yml"))
+        .expect("read bug_report.yml");
+    assert!(
+        bug_template.contains("turtles 0.5.2"),
+        ".github/ISSUE_TEMPLATE/bug_report.yml placeholder must reference turtles 0.5.2"
+    );
+
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let root_doc: toml::Value = toml::from_str(&root_manifest).expect("parse Cargo.toml");
     assert_eq!(
         root_doc["workspace"]["package"]["version"].as_str(),
-        Some("0.3.0"),
-        "workspace version must be 0.3.0"
+        Some("0.5.2"),
+        "workspace version must be 0.5.2"
     );
     for dep in [
         "turtles-model",
@@ -1832,8 +1874,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     ] {
         assert_eq!(
             root_doc["workspace"]["dependencies"][dep]["version"].as_str(),
-            Some("0.3.0"),
-            "workspace dependency {dep} version must be 0.3.0"
+            Some("0.5.2"),
+            "workspace dependency {dep} version must be 0.5.2"
         );
     }
 
@@ -1851,4 +1893,141 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
         Some(false),
         "runtime_template/Cargo.toml.tmpl must remain publish = false"
     );
+}
+
+#[test]
+fn operator_catalog_doc_covers_all_13_families_policy_trust_boundary_and_parity() {
+    use turtles_model::{OperatorFamily, SkipCategory, SkipMetricCategory};
+
+    let root = workspace_root();
+    let doc_path = root.join("docs/operators.md");
+    let bytes = fs::read(&doc_path).expect("read docs/operators.md");
+    assert!(
+        !bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "docs/operators.md must not have a UTF-8 BOM"
+    );
+    let content = String::from_utf8(bytes).expect("docs/operators.md must be valid UTF-8");
+    assert!(
+        !content.contains('\r'),
+        "docs/operators.md must use LF-only line endings"
+    );
+    assert_no_host_paths("docs/operators.md", &content);
+    assert_only_public_scripts_referenced("docs/operators.md", &content);
+
+    // Every OperatorFamily::ALL slug (all 13 families).
+    for family in OperatorFamily::ALL {
+        assert!(
+            content.contains(family.as_str()),
+            "docs/operators.md missing operator family slug: {}",
+            family.as_str()
+        );
+    }
+
+    // Every SkipCategory::ALL (all 10) and SkipMetricCategory::ALL (all 15) slug.
+    for cat in SkipCategory::ALL {
+        assert!(
+            content.contains(cat.as_str()),
+            "docs/operators.md missing SkipCategory slug: {}",
+            cat.as_str()
+        );
+    }
+    for metric_cat in SkipMetricCategory::ALL {
+        assert!(
+            content.contains(metric_cat.as_str()),
+            "docs/operators.md missing SkipMetricCategory slug: {}",
+            metric_cat.as_str()
+        );
+    }
+
+    // Bounds, default-off unsafe policy, CLI/TOML filters, trust boundary, and honest cargo-mutants parity matrix.
+    for required in [
+        "0.5.2",
+        "SKIP_RULE_VERSION = 8",
+        "49 Operators",
+        "MAX_FN_VALUE_TYPE_DEPTH",
+        "MAX_FN_VALUE_CANDIDATES_PER_FN",
+        "E0015",
+        "E0080",
+        "--no-weak-mutation",
+        "--operators",
+        "--exclude-operators",
+        "--allow-unsafe",
+        "allow_unsafe = true",
+        "disabled by default",
+        "build.rs",
+        "proc-macros",
+        "OS privileges",
+        "sandbox",
+        "SECURITY.md",
+        "cargo-mutants",
+        "27.1.0",
+        "-> impl Trait",
+        "disjoint_bitflag",
+        "select!",
+        "Single-build",
+        "zero false-caught",
+    ] {
+        assert!(
+            content.contains(required),
+            "docs/operators.md missing required section/token: {required}"
+        );
+    }
+}
+
+#[test]
+fn publish_release_uses_env_bound_repo_flag() {
+    let root = workspace_root();
+    let raw = fs::read_to_string(root.join(".github/workflows/release.yml"))
+        .expect("read .github/workflows/release.yml");
+    let jobs = extract_jobs(&raw);
+    let publish = jobs
+        .get("publish-release")
+        .expect("release.yml missing publish-release job");
+
+    // 1. publish-release must remain checkout-free and preserve least-privilege permissions.
+    assert!(
+        !publish.contains("actions/checkout"),
+        "publish-release must not invoke actions/checkout"
+    );
+    assert!(publish.contains("contents: write #"));
+    assert!(publish.contains("id-token: write #"));
+    assert!(publish.contains("attestations: write #"));
+
+    // 2. Payload-only download filters, 30-day diagnostic upload, and sanitized failure summary.
+    for required in [
+        "pattern: archive-*",
+        "name: dist-manifest",
+        "name: release-checksums",
+        "name: release-diagnostics-publish-release",
+        "retention-days: 30",
+        "if: failure()",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(
+            publish.contains(required),
+            "publish-release missing required hardening contract: {required}"
+        );
+    }
+
+    // 3. Publish GitHub Release step binds GITHUB_REPOSITORY via env: and passes --repo "${GITHUB_REPOSITORY}".
+    assert!(
+        publish.contains("GITHUB_REPOSITORY: ${{ github.repository }}"),
+        "publish-release must bind GITHUB_REPOSITORY via step env:"
+    );
+    assert!(
+        publish.contains("--repo \"${GITHUB_REPOSITORY}\""),
+        "gh release create must pass --repo \"${{GITHUB_REPOSITORY}}\""
+    );
+
+    // 4. Zero direct ${{ github.repository }} interpolation or env dumps in any run: block of release.yml.
+    for (start_line, run_body) in extract_run_blocks(&raw) {
+        assert!(
+            !run_body.contains("${{ github.repository"),
+            "release.yml run block at line {start_line} must not directly interpolate github.repository"
+        );
+        assert!(
+            !run_body.contains("printenv"),
+            "release.yml run block at line {start_line} must not dump ambient environment"
+        );
+    }
 }

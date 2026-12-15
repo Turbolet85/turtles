@@ -16,6 +16,20 @@ pub enum MutantSpanKind {
     NodeWrapper(Vec<MutantId>),
 }
 
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    if a_end < a_start || b_end < b_start {
+        return false;
+    }
+    let a_empty = a_start == a_end;
+    let b_empty = b_start == b_end;
+    match (a_empty, b_empty) {
+        (false, false) => a_start < b_end && b_start < a_end,
+        (false, true) => b_start >= a_start && b_start < a_end,
+        (true, false) => a_start >= b_start && a_start < b_end,
+        (true, true) => a_start == b_start,
+    }
+}
+
 /// Half-open byte span `[start_byte, end_byte)` in rewritten source mapped to mutant attribution info.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionSpan {
@@ -29,21 +43,102 @@ impl AttributionSpan {
     ///
     /// Supports both non-empty half-open spans `[a, b)` and zero-length point spans `[p, p)`.
     pub fn overlaps(&self, start_byte: usize, end_byte: usize) -> bool {
-        if self.end_byte < self.start_byte || end_byte < start_byte {
-            return false;
-        }
-        let self_empty = self.start_byte == self.end_byte;
-        let query_empty = start_byte == end_byte;
-        match (self_empty, query_empty) {
-            (false, false) => self.start_byte < end_byte && start_byte < self.end_byte,
-            (false, true) => start_byte >= self.start_byte && start_byte < self.end_byte,
-            (true, false) => self.start_byte >= start_byte && self.start_byte < end_byte,
-            (true, true) => self.start_byte == start_byte,
-        }
+        ranges_overlap(self.start_byte, self.end_byte, start_byte, end_byte)
     }
 
     pub fn byte_len(&self) -> usize {
         self.end_byte.saturating_sub(self.start_byte)
+    }
+
+    pub fn contains_range(&self, start_byte: usize, end_byte: usize) -> bool {
+        if self.end_byte < self.start_byte || end_byte < start_byte {
+            return false;
+        }
+        self.start_byte <= start_byte && end_byte <= self.end_byte
+    }
+
+    pub fn strictly_encloses(&self, other: &Self) -> bool {
+        self.contains_range(other.start_byte, other.end_byte)
+            && (self.start_byte < other.start_byte || other.end_byte < self.end_byte)
+    }
+}
+
+/// Rewritten-source byte spans and active mutant IDs for a function carrying an
+/// emitted `FnValue` early-return prologue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnValuePrologueContext {
+    pub sig_start_byte: usize,
+    pub sig_end_byte: usize,
+    pub body_start_byte: usize,
+    pub body_end_byte: usize,
+    pub prologue_start_byte: usize,
+    pub prologue_end_byte: usize,
+    pub default_fallback_ids: Vec<MutantId>,
+    pub all_prologue_ids: Vec<MutantId>,
+}
+
+impl FnValuePrologueContext {
+    pub fn overlaps_sig(&self, start_byte: usize, end_byte: usize) -> bool {
+        ranges_overlap(self.sig_start_byte, self.sig_end_byte, start_byte, end_byte)
+    }
+
+    pub fn overlaps_prologue(&self, start_byte: usize, end_byte: usize) -> bool {
+        ranges_overlap(
+            self.prologue_start_byte,
+            self.prologue_end_byte,
+            start_byte,
+            end_byte,
+        )
+    }
+
+    /// Returns `true` when `[start_byte, end_byte)` is non-inverted, overlaps
+    /// `[body_start_byte, body_end_byte)`, and is not contained within
+    /// `[prologue_start_byte, prologue_end_byte)`.
+    pub fn overlaps_body_outside_prologue(&self, start_byte: usize, end_byte: usize) -> bool {
+        if !ranges_overlap(
+            self.body_start_byte,
+            self.body_end_byte,
+            start_byte,
+            end_byte,
+        ) {
+            return false;
+        }
+        let contained_in_prologue = if start_byte == end_byte {
+            self.overlaps_prologue(start_byte, end_byte)
+        } else {
+            self.prologue_start_byte <= self.prologue_end_byte
+                && self.prologue_start_byte <= start_byte
+                && end_byte <= self.prologue_end_byte
+        };
+        !contained_in_prologue
+    }
+}
+
+/// Stable original-source identity of a `const fn` whose `const` token was
+/// tentatively stripped during Stage-1 schemata generation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StrippedConstFnKey {
+    pub file: WorkspaceRelPath,
+    pub orig_const_start: usize,
+    pub orig_const_end: usize,
+}
+
+/// Rewritten-source attribution metadata for an actively stripped `const fn`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrippedConstFnContext {
+    pub key: StrippedConstFnKey,
+    pub package_name: String,
+    pub canonical_path: String,
+    pub fn_name: String,
+    pub is_associated: bool,
+    pub sig_start_byte: usize,
+    pub sig_end_byte: usize,
+    pub mutant_ids: Vec<MutantId>,
+}
+
+impl StrippedConstFnContext {
+    pub fn overlaps_sig(&self, start_byte: usize, end_byte: usize) -> bool {
+        ranges_overlap(self.sig_start_byte, self.sig_end_byte, start_byte, end_byte)
     }
 }
 
@@ -58,6 +153,8 @@ pub struct FileAttributionMap {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceAttributionMap {
     files: BTreeMap<WorkspaceRelPath, Vec<AttributionSpan>>,
+    fn_contexts: BTreeMap<WorkspaceRelPath, Vec<FnValuePrologueContext>>,
+    stripped_const_fns: BTreeMap<WorkspaceRelPath, Vec<StrippedConstFnContext>>,
 }
 
 impl WorkspaceAttributionMap {
@@ -66,11 +163,107 @@ impl WorkspaceAttributionMap {
     }
 
     pub fn insert(&mut self, file: WorkspaceRelPath, spans: Vec<AttributionSpan>) {
+        self.fn_contexts.remove(&file);
+        self.stripped_const_fns.remove(&file);
         self.files.insert(file, spans);
+    }
+
+    pub fn insert_with_fn_contexts(
+        &mut self,
+        file: WorkspaceRelPath,
+        spans: Vec<AttributionSpan>,
+        contexts: Vec<FnValuePrologueContext>,
+    ) {
+        if contexts.is_empty() {
+            self.fn_contexts.remove(&file);
+        } else {
+            self.fn_contexts.insert(file.clone(), contexts);
+        }
+        self.stripped_const_fns.remove(&file);
+        self.files.insert(file, spans);
+    }
+
+    pub fn insert_fn_contexts(
+        &mut self,
+        file: WorkspaceRelPath,
+        contexts: Vec<FnValuePrologueContext>,
+    ) {
+        if contexts.is_empty() {
+            self.fn_contexts.remove(&file);
+        } else {
+            self.fn_contexts.insert(file, contexts);
+        }
+    }
+
+    pub fn insert_stripped_const_fns(
+        &mut self,
+        file: WorkspaceRelPath,
+        stripped: Vec<StrippedConstFnContext>,
+    ) {
+        if stripped.is_empty() {
+            self.stripped_const_fns.remove(&file);
+        } else {
+            self.stripped_const_fns.insert(file, stripped);
+        }
+    }
+
+    pub fn fn_contexts_for(&self, file: &WorkspaceRelPath) -> &[FnValuePrologueContext] {
+        self.fn_contexts.get(file).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn stripped_const_fns_for(&self, file: &WorkspaceRelPath) -> &[StrippedConstFnContext] {
+        self.stripped_const_fns.get(file).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn all_stripped_const_fns(&self) -> impl Iterator<Item = &StrippedConstFnContext> {
+        self.stripped_const_fns
+            .values()
+            .flat_map(|entries| entries.iter())
+    }
+
+    pub fn stripped_const_fn_count(&self) -> usize {
+        self.stripped_const_fns.values().map(Vec::len).sum()
     }
 
     pub fn spans_for(&self, file: &WorkspaceRelPath) -> Option<&[AttributionSpan]> {
         self.files.get(file).map(Vec::as_slice)
+    }
+
+    pub fn enclosing_wrappers(
+        &self,
+        file: &WorkspaceRelPath,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Vec<&AttributionSpan> {
+        let Some(spans) = self.spans_for(file) else {
+            return Vec::new();
+        };
+        let mut wrappers: Vec<&AttributionSpan> = spans
+            .iter()
+            .filter(|span| {
+                matches!(span.kind, MutantSpanKind::NodeWrapper(_))
+                    && span.overlaps(start_byte, end_byte)
+            })
+            .collect();
+        wrappers.sort_by_key(|span| (span.byte_len(), span.start_byte, span.end_byte));
+        wrappers
+    }
+
+    pub fn overlapping_arms(
+        &self,
+        file: &WorkspaceRelPath,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Vec<&AttributionSpan> {
+        let Some(spans) = self.spans_for(file) else {
+            return Vec::new();
+        };
+        spans
+            .iter()
+            .filter(|span| {
+                matches!(span.kind, MutantSpanKind::Arm(_)) && span.overlaps(start_byte, end_byte)
+            })
+            .collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&WorkspaceRelPath, &[AttributionSpan])> {
@@ -138,6 +331,15 @@ pub struct RespliceResult {
     pub attribution_map: WorkspaceAttributionMap,
 }
 
+/// Single-mutant Stage-2 compile-time fallback source patch decoupling
+/// `turtles-exec` from `turtles-rewrite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stage2MutantPatch {
+    pub mutant_id: MutantId,
+    pub file: WorkspaceRelPath,
+    pub mutated_source: String,
+}
+
 /// Narrow L1 seam enabling `turtles-exec` to prune and resplice unviable mutants
 /// without depending directly on `turtles-rewrite`.
 pub trait PruneResplicer {
@@ -145,6 +347,14 @@ pub trait PruneResplicer {
         &mut self,
         disabled_ids: &BTreeSet<MutantId>,
     ) -> Result<RespliceResult, TurtlesError>;
+
+    fn resplice_with_restored_const_fns(
+        &mut self,
+        disabled_ids: &BTreeSet<MutantId>,
+        _restored_const_fns: &BTreeSet<StrippedConstFnKey>,
+    ) -> Result<RespliceResult, TurtlesError> {
+        self.resplice_disabled(disabled_ids)
+    }
 }
 
 #[cfg(test)]
@@ -153,7 +363,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        AttributionSpan, FileAttributionMap, MutantSpanKind, PruneResplicer, RespliceResult,
+        AttributionSpan, FileAttributionMap, FnValuePrologueContext, MutantSpanKind,
+        PruneResplicer, RespliceResult, StrippedConstFnContext, StrippedConstFnKey,
         WorkspaceAttributionMap,
     };
     use crate::error::TurtlesError;
@@ -329,5 +540,361 @@ mod tests {
                 .into_iter()
                 .collect::<BTreeSet<_>>()
         );
+    }
+
+    #[test]
+    fn enclosing_wrappers_and_prologue_disjoint() {
+        let outer = AttributionSpan {
+            start_byte: 100,
+            end_byte: 300,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2)]),
+        };
+        let inner = AttributionSpan {
+            start_byte: 140,
+            end_byte: 220,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(3), mid(4)]),
+        };
+        let inner_arm_3 = AttributionSpan {
+            start_byte: 160,
+            end_byte: 180,
+            kind: MutantSpanKind::Arm(mid(3)),
+        };
+        let inner_arm_4 = AttributionSpan {
+            start_byte: 185,
+            end_byte: 205,
+            kind: MutantSpanKind::Arm(mid(4)),
+        };
+        let outer_arm_1 = AttributionSpan {
+            start_byte: 240,
+            end_byte: 260,
+            kind: MutantSpanKind::Arm(mid(1)),
+        };
+        // Disjoint FnValue early-return prologue spans before the function body wrapper.
+        let prologue_wrapper = AttributionSpan {
+            start_byte: 10,
+            end_byte: 60,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(10), mid(11)]),
+        };
+        let prologue_arm_10 = AttributionSpan {
+            start_byte: 20,
+            end_byte: 38,
+            kind: MutantSpanKind::Arm(mid(10)),
+        };
+        let standalone_prologue_arm = AttributionSpan {
+            start_byte: 65,
+            end_byte: 85,
+            kind: MutantSpanKind::Arm(mid(12)),
+        };
+
+        // contains_range and strictly_encloses boundary & fail-closed inverted checks.
+        assert!(outer.contains_range(100, 300));
+        assert!(outer.contains_range(140, 220));
+        assert!(!outer.contains_range(99, 300));
+        assert!(!outer.contains_range(100, 301));
+        assert!(!outer.contains_range(200, 150));
+
+        assert!(!outer.strictly_encloses(&outer));
+        assert!(outer.strictly_encloses(&inner));
+        assert!(!inner.strictly_encloses(&outer));
+        assert!(inner.strictly_encloses(&inner_arm_3));
+        assert!(!outer.strictly_encloses(&prologue_wrapper));
+
+        let same_start_wider = AttributionSpan {
+            start_byte: 100,
+            end_byte: 301,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+        };
+        assert!(same_start_wider.strictly_encloses(&outer));
+        let same_end_wider = AttributionSpan {
+            start_byte: 99,
+            end_byte: 300,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+        };
+        assert!(same_end_wider.strictly_encloses(&outer));
+
+        let inverted = AttributionSpan {
+            start_byte: 250,
+            end_byte: 120,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(99)]),
+        };
+        assert!(!inverted.contains_range(130, 140));
+        assert!(!inverted.strictly_encloses(&inner));
+        assert!(!outer.strictly_encloses(&inverted));
+
+        let mut map = WorkspaceAttributionMap::new();
+        map.insert(
+            rel("src/lib.rs"),
+            vec![
+                prologue_wrapper.clone(),
+                prologue_arm_10.clone(),
+                standalone_prologue_arm.clone(),
+                outer.clone(),
+                inner.clone(),
+                inner_arm_3.clone(),
+                inner_arm_4.clone(),
+                outer_arm_1.clone(),
+            ],
+        );
+
+        // Nested wrapper ordering: innermost first.
+        let nested = map.enclosing_wrappers(&rel("src/lib.rs"), 165, 175);
+        assert_eq!(nested, vec![&inner, &outer]);
+
+        let outer_only = map.enclosing_wrappers(&rel("src/lib.rs"), 245, 255);
+        assert_eq!(outer_only, vec![&outer]);
+
+        // Prologue queries never touch function-body wrappers, and standalone prologue arms have no wrapper.
+        let prologue_wrappers = map.enclosing_wrappers(&rel("src/lib.rs"), 22, 30);
+        assert_eq!(prologue_wrappers, vec![&prologue_wrapper]);
+        assert!(
+            map.enclosing_wrappers(&rel("src/lib.rs"), 70, 80)
+                .is_empty()
+        );
+        assert!(
+            map.enclosing_wrappers(&rel("src/missing.rs"), 10, 20)
+                .is_empty()
+        );
+
+        // overlapping_arms queries (single arm, multi-arm wide span, standalone prologue arm, missing file).
+        assert_eq!(
+            map.overlapping_arms(&rel("src/lib.rs"), 165, 175),
+            vec![&inner_arm_3]
+        );
+        assert_eq!(
+            map.overlapping_arms(&rel("src/lib.rs"), 150, 210),
+            vec![&inner_arm_3, &inner_arm_4]
+        );
+        assert_eq!(
+            map.overlapping_arms(&rel("src/lib.rs"), 70, 80),
+            vec![&standalone_prologue_arm]
+        );
+        assert!(
+            map.overlapping_arms(&rel("src/missing.rs"), 10, 20)
+                .is_empty()
+        );
+
+        // expand_representative_reach expands prologue wrapper siblings and passes through standalone prologue arm.
+        let active: BTreeSet<MutantId> = [mid(10), mid(11), mid(12), mid(1), mid(2)]
+            .into_iter()
+            .collect();
+        let reached_prologue_wrapper: BTreeSet<MutantId> = [mid(10)].into_iter().collect();
+        assert_eq!(
+            map.expand_representative_reach(&reached_prologue_wrapper, &active),
+            [mid(10), mid(11)].into_iter().collect()
+        );
+        let reached_standalone: BTreeSet<MutantId> = [mid(12)].into_iter().collect();
+        assert_eq!(
+            map.expand_representative_reach(&reached_standalone, &active),
+            [mid(12)].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn fn_value_prologue_context_range_overlap_point_inverted_and_body_outside_prologue() {
+        let ctx = FnValuePrologueContext {
+            sig_start_byte: 10,
+            sig_end_byte: 40,
+            body_start_byte: 41,
+            body_end_byte: 200,
+            prologue_start_byte: 42,
+            prologue_end_byte: 120,
+            default_fallback_ids: vec![mid(2)],
+            all_prologue_ids: vec![mid(1), mid(2)],
+        };
+
+        // Signature overlap: disjoint, adjacent, overlapping, point, inverted.
+        assert!(!ctx.overlaps_sig(0, 10));
+        assert!(!ctx.overlaps_sig(40, 50));
+        assert!(ctx.overlaps_sig(10, 40));
+        assert!(ctx.overlaps_sig(35, 45));
+        assert!(ctx.overlaps_sig(10, 10));
+        assert!(ctx.overlaps_sig(39, 39));
+        assert!(!ctx.overlaps_sig(40, 40));
+        assert!(!ctx.overlaps_sig(30, 20));
+
+        // Prologue overlap: disjoint, adjacent, overlapping, point, inverted.
+        assert!(!ctx.overlaps_prologue(10, 42));
+        assert!(!ctx.overlaps_prologue(120, 150));
+        assert!(ctx.overlaps_prologue(42, 120));
+        assert!(ctx.overlaps_prologue(110, 130));
+        assert!(ctx.overlaps_prologue(42, 42));
+        assert!(ctx.overlaps_prologue(119, 119));
+        assert!(!ctx.overlaps_prologue(120, 120));
+        assert!(!ctx.overlaps_prologue(100, 50));
+
+        // Body outside prologue:
+        // - outside body -> false
+        assert!(!ctx.overlaps_body_outside_prologue(10, 40));
+        assert!(!ctx.overlaps_body_outside_prologue(200, 220));
+        // - inverted query -> false
+        assert!(!ctx.overlaps_body_outside_prologue(150, 130));
+        // - contained inside prologue -> false
+        assert!(!ctx.overlaps_body_outside_prologue(42, 120));
+        assert!(!ctx.overlaps_body_outside_prologue(50, 90));
+        assert!(!ctx.overlaps_body_outside_prologue(42, 42));
+        assert!(!ctx.overlaps_body_outside_prologue(119, 119));
+        // - inside body and outside prologue -> true
+        assert!(ctx.overlaps_body_outside_prologue(41, 42));
+        assert!(ctx.overlaps_body_outside_prologue(120, 150));
+        assert!(ctx.overlaps_body_outside_prologue(120, 120));
+        assert!(ctx.overlaps_body_outside_prologue(150, 150));
+        // - spans across prologue boundary into user body -> true
+        assert!(ctx.overlaps_body_outside_prologue(100, 130));
+        assert!(ctx.overlaps_body_outside_prologue(41, 120));
+
+        // Inverted prologue or body fail closed.
+        let inverted_prologue = FnValuePrologueContext {
+            prologue_start_byte: 120,
+            prologue_end_byte: 42,
+            ..ctx.clone()
+        };
+        assert!(!inverted_prologue.overlaps_prologue(50, 60));
+        assert!(inverted_prologue.overlaps_body_outside_prologue(50, 60));
+
+        let inverted_body = FnValuePrologueContext {
+            body_start_byte: 200,
+            body_end_byte: 41,
+            ..ctx
+        };
+        assert!(!inverted_body.overlaps_body_outside_prologue(130, 140));
+    }
+
+    #[test]
+    fn fn_value_prologue_context_workspace_map_storage_and_overwrite() {
+        let mut map = WorkspaceAttributionMap::new();
+        let file = rel("src/lib.rs");
+        assert!(map.fn_contexts_for(&file).is_empty());
+
+        let ctx = FnValuePrologueContext {
+            sig_start_byte: 0,
+            sig_end_byte: 20,
+            body_start_byte: 21,
+            body_end_byte: 80,
+            prologue_start_byte: 22,
+            prologue_end_byte: 60,
+            default_fallback_ids: vec![mid(2)],
+            all_prologue_ids: vec![mid(1), mid(2)],
+        };
+        let spans = vec![AttributionSpan {
+            start_byte: 22,
+            end_byte: 60,
+            kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2)]),
+        }];
+
+        map.insert_with_fn_contexts(file.clone(), spans.clone(), vec![ctx.clone()]);
+        assert_eq!(map.spans_for(&file), Some(spans.as_slice()));
+        assert_eq!(map.fn_contexts_for(&file), std::slice::from_ref(&ctx));
+
+        // Backward-compatible insert clears stale fn_contexts on overwrite.
+        map.insert(file.clone(), spans.clone());
+        assert_eq!(map.spans_for(&file), Some(spans.as_slice()));
+        assert!(map.fn_contexts_for(&file).is_empty());
+
+        // insert_fn_contexts attaches contexts and clears when empty.
+        map.insert_fn_contexts(file.clone(), vec![ctx.clone()]);
+        assert_eq!(map.fn_contexts_for(&file), std::slice::from_ref(&ctx));
+        map.insert_fn_contexts(file.clone(), Vec::new());
+        assert!(map.fn_contexts_for(&file).is_empty());
+
+        // insert_with_fn_contexts with empty vec keeps equality with plain insert.
+        let mut plain = WorkspaceAttributionMap::new();
+        plain.insert(file.clone(), spans.clone());
+        map.insert_with_fn_contexts(file.clone(), spans, Vec::new());
+        assert_eq!(map, plain);
+    }
+
+    #[test]
+    fn stripped_const_fn_context_overlap_overwrite_and_default_resplicer() {
+        let file = rel("src/lib.rs");
+        let key_a = StrippedConstFnKey {
+            file: file.clone(),
+            orig_const_start: 4,
+            orig_const_end: 9,
+        };
+        let key_b = StrippedConstFnKey {
+            file: file.clone(),
+            orig_const_start: 50,
+            orig_const_end: 55,
+        };
+        assert!(key_a < key_b);
+
+        let ctx = StrippedConstFnContext {
+            key: key_a.clone(),
+            package_name: "demo".to_owned(),
+            canonical_path: "add".to_owned(),
+            fn_name: "add".to_owned(),
+            is_associated: false,
+            sig_start_byte: 0,
+            sig_end_byte: 30,
+            mutant_ids: vec![mid(1), mid(2)],
+        };
+
+        assert!(ctx.overlaps_sig(0, 30));
+        assert!(ctx.overlaps_sig(10, 10));
+        assert!(ctx.overlaps_sig(25, 35));
+        assert!(!ctx.overlaps_sig(30, 40));
+        assert!(!ctx.overlaps_sig(30, 30));
+        assert!(!ctx.overlaps_sig(20, 10));
+
+        let mut map = WorkspaceAttributionMap::new();
+        assert_eq!(map.stripped_const_fn_count(), 0);
+        assert!(map.stripped_const_fns_for(&file).is_empty());
+        assert_eq!(map.all_stripped_const_fns().count(), 0);
+
+        let spans = vec![AttributionSpan {
+            start_byte: 10,
+            end_byte: 25,
+            kind: MutantSpanKind::Arm(mid(1)),
+        }];
+        map.insert(file.clone(), spans.clone());
+        map.insert_stripped_const_fns(file.clone(), vec![ctx.clone()]);
+        assert_eq!(map.stripped_const_fn_count(), 1);
+        assert_eq!(
+            map.stripped_const_fns_for(&file),
+            std::slice::from_ref(&ctx)
+        );
+        assert_eq!(map.all_stripped_const_fns().collect::<Vec<_>>(), vec![&ctx]);
+
+        // Overwriting via insert or insert_with_fn_contexts clears stale stripped_const_fns.
+        map.insert_with_fn_contexts(file.clone(), spans.clone(), Vec::new());
+        assert_eq!(map.stripped_const_fn_count(), 0);
+        assert!(map.stripped_const_fns_for(&file).is_empty());
+
+        map.insert_stripped_const_fns(file.clone(), vec![ctx.clone()]);
+        assert_eq!(map.stripped_const_fn_count(), 1);
+        map.insert(file.clone(), spans.clone());
+        assert_eq!(map.stripped_const_fn_count(), 0);
+
+        // insert_stripped_const_fns with empty vec clears entry.
+        map.insert_stripped_const_fns(file.clone(), vec![ctx]);
+        map.insert_stripped_const_fns(file.clone(), Vec::new());
+        assert_eq!(map.stripped_const_fn_count(), 0);
+
+        // Defaulted PruneResplicer::resplice_with_restored_const_fns delegates to resplice_disabled.
+        struct DelegatingResplicer(WorkspaceAttributionMap);
+        impl PruneResplicer for DelegatingResplicer {
+            fn resplice_disabled(
+                &mut self,
+                disabled_ids: &BTreeSet<MutantId>,
+            ) -> Result<RespliceResult, TurtlesError> {
+                let active = [mid(1), mid(2)]
+                    .into_iter()
+                    .filter(|id| !disabled_ids.contains(id))
+                    .collect();
+                Ok(RespliceResult {
+                    updated_files: vec![rel("src/lib.rs")],
+                    active_mutant_ids: active,
+                    attribution_map: self.0.clone(),
+                })
+            }
+        }
+
+        let mut resplicer = DelegatingResplicer(map);
+        let disabled: BTreeSet<MutantId> = [mid(1)].into_iter().collect();
+        let restored: BTreeSet<StrippedConstFnKey> = [key_a].into_iter().collect();
+        let res = resplicer
+            .resplice_with_restored_const_fns(&disabled, &restored)
+            .unwrap();
+        assert_eq!(res.active_mutant_ids, vec![mid(2)]);
     }
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tracing::{error, info, info_span};
+use tracing::{error, info, info_span, warn};
 use turtles_model::{
     BaselineFailureError, BaselineSummary, BaselineVerificationOutcome, CanonicalTestKey,
     ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MIN_TIMEOUT_MS, FlakyBaselineError,
@@ -25,13 +25,16 @@ use crate::baseline_excerpt::{
     format_baseline_failure_detail, format_baseline_stderr_detail, is_generic_fallback_summary,
 };
 use crate::ipc::{
-    ChildIpcEnv, ReachDir, ensure_reach_dir, extract_runtime_ipc_diagnostic, is_runtime_ipc_failure,
+    ChildIpcEnv, DivergenceReadOutcome, ReachDir, ensure_reach_dir, extract_runtime_ipc_diagnostic,
+    is_runtime_ipc_failure,
 };
 use crate::process::{
-    IsolatedCommandOutput, IsolatedCommandSpec, run_isolated_command, termination_mechanism_label,
+    EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec, LibtestEarlyStopPolicy,
+    run_isolated_command, run_isolated_command_with_early_stop, termination_mechanism_label,
 };
 use crate::prune::{CompiledTestBinary, PruneBuildOutcome};
 use crate::scratch::ScratchWorkspace;
+use crate::worker_tmp::{WorkerTempPool, WorkerTempSlot};
 use crate::workspace::TargetWorkspace;
 use crate::{CancellationToken, ExecError, os_type_label};
 
@@ -52,6 +55,7 @@ fn default_jobs() -> usize {
 #[derive(Debug, Clone)]
 pub struct BaselineRunConfig {
     pub exclude_flaky: bool,
+    pub weak_mutation_enabled: bool,
     pub timeout_multiplier: TimeoutMultiplier,
     pub min_timeout_ms: u64,
     pub baseline_test_timeout: Duration,
@@ -65,6 +69,7 @@ impl Default for BaselineRunConfig {
     fn default() -> Self {
         Self {
             exclude_flaky: false,
+            weak_mutation_enabled: true,
             timeout_multiplier: TimeoutMultiplier::default(),
             min_timeout_ms: DEFAULT_MIN_TIMEOUT_MS,
             baseline_test_timeout: Duration::from_millis(DEFAULT_BASELINE_TEST_TIMEOUT_MS),
@@ -85,6 +90,7 @@ impl BaselineRunConfig {
             .max(1);
         Self {
             exclude_flaky: cfg.exclude_flaky,
+            weak_mutation_enabled: cfg.weak_mutation_enabled,
             timeout_multiplier: cfg.timeout_multiplier,
             min_timeout_ms: cfg.min_timeout_ms,
             baseline_test_timeout: Duration::from_millis(
@@ -119,12 +125,21 @@ pub struct BaselineDiscoveryOutcome {
     pub filtered_out_tests: u64,
 }
 
+/// Aggregated baseline weak-mutation divergence telemetry collected across passing baseline tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaselineDivergenceData {
+    pub diverged_mutants: BTreeSet<MutantId>,
+    pub sink_initialized_tests: BTreeSet<CanonicalTestKey>,
+    pub ipc_fallback_tests: BTreeSet<CanonicalTestKey>,
+}
+
 /// Complete baseline verification result retaining discovered test binary metadata
 /// for subsequent mutant execution without re-running `--list --format terse`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaselineExecutionResult {
     pub outcome: BaselineVerificationOutcome,
     pub discovered_tests: BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    pub divergence: BaselineDivergenceData,
 }
 
 /// Concise sanitized failure metadata recorded for each failing baseline test.
@@ -201,6 +216,19 @@ pub trait BaselineCommandRunner: Send + Sync {
         spec: &IsolatedCommandSpec,
         cancel: &CancellationToken,
     ) -> Result<IsolatedCommandOutput, ExecError>;
+
+    fn run_command_with_early_stop(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        _policy: &LibtestEarlyStopPolicy,
+    ) -> Result<EarlyStopCommandOutput, ExecError> {
+        self.run_command(spec, cancel)
+            .map(|output| EarlyStopCommandOutput {
+                output,
+                early_stopped: false,
+            })
+    }
 }
 
 /// Production [`BaselineCommandRunner`] backed strictly by [`run_isolated_command`].
@@ -215,6 +243,15 @@ impl BaselineCommandRunner for ProcessBaselineCommandRunner {
     ) -> Result<IsolatedCommandOutput, ExecError> {
         run_isolated_command(spec, cancel)
     }
+
+    fn run_command_with_early_stop(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        policy: &LibtestEarlyStopPolicy,
+    ) -> Result<EarlyStopCommandOutput, ExecError> {
+        run_isolated_command_with_early_stop(spec, cancel, policy)
+    }
 }
 
 pub(crate) fn build_child_test_env(
@@ -225,6 +262,7 @@ pub(crate) fn build_child_test_env(
     let (mut env_set, mut env_remove) = ipc_env.to_isolated_env();
     env_remove.push(OsString::from("RUST_BACKTRACE"));
     env_remove.push(OsString::from("RUST_LIB_BACKTRACE"));
+    env_remove.push(OsString::from("LLVM_PROFILE_FILE"));
     env_set.push((
         OsString::from("CARGO_MANIFEST_DIR"),
         member_dir.as_os_str().to_os_string(),
@@ -473,6 +511,9 @@ enum SingleTestOutcome {
     Passed {
         timing: TestBaselineTiming,
         reached_mutants: BTreeSet<MutantId>,
+        diverged_mutants: BTreeSet<MutantId>,
+        divergence_sink_initialized: bool,
+        divergence_ipc_fallback: bool,
     },
     ExcludedFlaky {
         test_key: CanonicalTestKey,
@@ -489,6 +530,7 @@ fn run_single_baseline_test(
     idx: usize,
     test: &DiscoveredBaselineTest,
     reach_dir: &ReachDir,
+    worker_tmp: Option<&WorkerTempSlot>,
     scratch_ws_root: &Path,
     workspace_root: &Path,
     prune_outcome: &PruneBuildOutcome,
@@ -503,9 +545,24 @@ fn run_single_baseline_test(
         return Err(ExecError::Cancelled);
     }
 
+    if let Some(slot) = worker_tmp {
+        slot.verify_confined()?;
+    }
+
     let reach_file = reach_dir.create_reach_file(&format!("baseline-{idx}-attempt-0.reach"))?;
-    let ipc_env =
+    let divergence_file = if config.weak_mutation_enabled {
+        Some(reach_dir.create_divergence_file(&format!("baseline-{idx}-attempt-0.divergence"))?)
+    } else {
+        None
+    };
+    let mut ipc_env =
         ChildIpcEnv::baseline(Some(&reach_file)).with_test_executable(test.executable.as_path());
+    if let Some(div_file) = &divergence_file {
+        ipc_env = ipc_env.with_divergence_out(div_file);
+    }
+    if let Some(slot) = worker_tmp {
+        ipc_env = ipc_env.with_worker_temp_dir(slot.path());
+    }
     let (env_set, env_remove) =
         build_child_test_env(&ipc_env, &test.member_dir, &test.package_name);
 
@@ -529,6 +586,7 @@ fn run_single_baseline_test(
         termination_mechanism = termination_mechanism_label(),
         reach_out_confined = true,
         reach_out_mode_ok = true,
+        worker_tmp_confined = worker_tmp.is_some(),
         baseline_duration_ms = tracing::field::Empty,
         timeout_limit_ms = tracing::field::Empty,
         child_exit_signal = tracing::field::Empty,
@@ -537,7 +595,11 @@ fn run_single_baseline_test(
     let _entered = baseline_span.enter();
 
     let started_ms = clock.now_ms();
-    let out = runner.run_command(&spec, cancel)?;
+    let run_res = runner.run_command(&spec, cancel);
+    if let Some(slot) = worker_tmp {
+        slot.clean_contents();
+    }
+    let out = run_res?;
     let baseline_duration_ms = clock.now_ms().saturating_sub(started_ms);
 
     baseline_span.record("duration_ms", out.duration_ms);
@@ -577,6 +639,41 @@ fn run_single_baseline_test(
                 .attribution_map
                 .expand_representative_reach(&raw_reached, active_set)
         };
+        let (diverged_mutants, divergence_sink_initialized, divergence_ipc_fallback) =
+            if let Some(div_file) = &divergence_file {
+                let _div_span = info_span!(
+                    "ipc.divergence_collect",
+                    "otel.kind" = "internal",
+                    "os.type" = os_type_label(),
+                    test_key = %test.key,
+                    mutant_id = 0_u64,
+                    reach_out_confined = true,
+                    reach_out_mode_ok = true,
+                )
+                .entered();
+                match div_file.read_diverged(max_mutant_id)? {
+                    DivergenceReadOutcome::Parsed {
+                        sink_initialized,
+                        diverged,
+                    } => {
+                        let filtered = diverged
+                            .into_iter()
+                            .filter(|id| active_set.contains(id))
+                            .collect();
+                        (filtered, sink_initialized, false)
+                    }
+                    DivergenceReadOutcome::FallbackFullExec { reason } => {
+                        warn!(
+                            test_key = %test.key,
+                            reason,
+                            "weak-mutation divergence IPC fallback to full execution"
+                        );
+                        (BTreeSet::new(), false, true)
+                    }
+                }
+            } else {
+                (BTreeSet::new(), false, false)
+            };
         let timeout_limit_ms = compute_test_timeout_ms(
             baseline_duration_ms,
             config.timeout_multiplier,
@@ -603,6 +700,9 @@ fn run_single_baseline_test(
                 timeout_limit_ms,
             },
             reached_mutants,
+            diverged_mutants,
+            divergence_sink_initialized,
+            divergence_ipc_fallback,
         });
     }
 
@@ -632,7 +732,14 @@ fn run_single_baseline_test(
     );
     let _retry_entered = retry_span.enter();
 
-    let retry_ipc = ChildIpcEnv::baseline(None);
+    if let Some(slot) = worker_tmp {
+        slot.verify_confined()?;
+    }
+
+    let mut retry_ipc = ChildIpcEnv::baseline(None);
+    if let Some(slot) = worker_tmp {
+        retry_ipc = retry_ipc.with_worker_temp_dir(slot.path());
+    }
     let (retry_env_set, retry_env_remove) =
         build_child_test_env(&retry_ipc, &test.member_dir, &test.package_name);
     let retry_spec = IsolatedCommandSpec {
@@ -646,7 +753,11 @@ fn run_single_baseline_test(
         max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
     };
 
-    let retry_out = runner.run_command(&retry_spec, cancel)?;
+    let retry_res = runner.run_command(&retry_spec, cancel);
+    if let Some(slot) = worker_tmp {
+        slot.clean_contents();
+    }
+    let retry_out = retry_res?;
     retry_span.record("duration_ms", retry_out.duration_ms);
     if let Some(sig) = retry_out.exit_signal {
         retry_span.record("child_exit_signal", i64::from(sig));
@@ -783,13 +894,25 @@ pub fn run_baseline_checked(
 
     if total > 0 {
         let worker_count = config.jobs.max(1).min(total).max(1);
+        let worker_tmp_pool = if config.jobs > 1 {
+            Some(WorkerTempPool::create(
+                &scratch.worker_tmp_root(),
+                worker_count,
+            )?)
+        } else {
+            None
+        };
         let next_idx = AtomicUsize::new(0);
         let local_cancel = cancel.child();
         let parent_span = tracing::Span::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
         thread::scope(|scope| {
-            for _ in 0..worker_count {
+            for worker_idx in 0..worker_count {
+                let worker_id = (worker_idx as u64) + 1;
+                let worker_slot = worker_tmp_pool
+                    .as_ref()
+                    .and_then(|pool| pool.slot(worker_id));
                 let worker_dispatch = dispatch.clone();
                 let worker_span = parent_span.clone();
                 let worker_cancel = &local_cancel;
@@ -814,6 +937,7 @@ pub fn run_baseline_checked(
                                 idx,
                                 &tests_ref[idx],
                                 reach_dir_ref,
+                                worker_slot,
                                 scratch_ws_root_ref,
                                 workspace_root,
                                 prune_outcome,
@@ -835,6 +959,7 @@ pub fn run_baseline_checked(
                 });
             }
         });
+        drop(worker_tmp_pool);
     }
 
     if cancel.is_cancelled() {
@@ -860,6 +985,7 @@ pub fn run_baseline_checked(
     let mut active_tests = Vec::new();
     let mut timings = BTreeMap::new();
     let mut test_to_mutants = BTreeMap::new();
+    let mut divergence = BaselineDivergenceData::default();
     let mut failed_entries = Vec::new();
     let mut excluded_flaky_tests = Vec::new();
 
@@ -868,11 +994,21 @@ pub fn run_baseline_checked(
             SingleTestOutcome::Passed {
                 timing,
                 reached_mutants,
+                diverged_mutants,
+                divergence_sink_initialized,
+                divergence_ipc_fallback,
             } => {
                 let key = timing.test_key.clone();
                 active_tests.push(key.clone());
                 timings.insert(key.clone(), timing);
-                test_to_mutants.insert(key, reached_mutants);
+                test_to_mutants.insert(key.clone(), reached_mutants);
+                divergence.diverged_mutants.extend(diverged_mutants);
+                if divergence_sink_initialized {
+                    divergence.sink_initialized_tests.insert(key.clone());
+                }
+                if divergence_ipc_fallback {
+                    divergence.ipc_fallback_tests.insert(key);
+                }
             }
             SingleTestOutcome::ExcludedFlaky { test_key } => {
                 excluded_flaky_tests.push(test_key);
@@ -987,6 +1123,7 @@ pub fn run_baseline_checked(
             reach_graph,
         },
         discovered_tests,
+        divergence,
     }))
 }
 
@@ -1190,6 +1327,9 @@ harness = false
             active_mutant_ids: vec![mid(1), mid(2), mid(3)],
             compiled_test_binaries: bins,
             attribution_map: map,
+            const_fns_stripped: 0,
+            const_fns_restored_e0015: BTreeSet::new(),
+            stage2_routed_mutant_ids: BTreeSet::new(),
         }
     }
 
@@ -2035,6 +2175,7 @@ harness = false
             .returning(move |spec, _| {
                 assert!(spec.env_remove.contains(&OsString::from("RUST_BACKTRACE")));
                 assert!(spec.env_remove.contains(&OsString::from("RUST_LIB_BACKTRACE")));
+                assert!(spec.env_remove.contains(&OsString::from("LLVM_PROFILE_FILE")));
                 call += 1;
                 match call {
                     1 => Ok(ok_output("red_excerpt: test\n")),
@@ -2156,5 +2297,297 @@ harness = false
                 super::BaselineCheckOutcome::Passed(_) => panic!("expected flaky baseline failure"),
             }
         }
+    }
+
+    #[test]
+    fn baseline_divergence_collection_tracks_sentinel_diverged_and_fallback_tests() {
+        let (_dir, ws, scratch) = make_workspace_and_scratch();
+        let prune = sample_prune_outcome(vec![lib_binary(&scratch)]);
+        let cfg = BaselineRunConfig {
+            weak_mutation_enabled: true,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        };
+        let clock = FakeClock::new([0, 10, 20, 30, 40, 50, 60, 70]);
+        let cancel = CancellationToken::new();
+
+        let mut runner = MockBaselineCommandRunner::new();
+        let mut call = 0usize;
+        runner
+            .expect_run_command()
+            .times(5)
+            .returning(move |spec, _| {
+                call += 1;
+                match call {
+                    1 => Ok(ok_output(
+                        "t_div: test\nt_fallback: test\nt_sentinel: test\n",
+                    )),
+                    2 => Ok(ok_output("")),
+                    3..=5 => {
+                        let reach_path = spec
+                            .env_set
+                            .iter()
+                            .find(|(k, _)| k == &OsString::from(crate::ipc::REACH_OUT_ENV))
+                            .map(|(_, v)| PathBuf::from(v))
+                            .expect("TURTLES_REACH_OUT set");
+                        let div_path = spec
+                            .env_set
+                            .iter()
+                            .find(|(k, _)| k == &OsString::from(crate::ipc::DIVERGENCE_OUT_ENV))
+                            .map(|(_, v)| PathBuf::from(v))
+                            .expect("TURTLES_DIVERGENCE_OUT set");
+                        let test_name = spec.args[1].to_string_lossy();
+                        fs::write(&reach_path, "1\n2\n").unwrap();
+                        match test_name.as_ref() {
+                            "t_div" => fs::write(&div_path, "0\n2\n").unwrap(),
+                            "t_sentinel" => fs::write(&div_path, "0\n").unwrap(),
+                            "t_fallback" => fs::write(&div_path, "0\nbad_line\n").unwrap(),
+                            other => panic!("unexpected test {other}"),
+                        }
+                        Ok(ok_output(""))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+
+        let res = super::run_baseline_with_targets(
+            &ws, &scratch, &prune, 3, &runner, &clock, &cfg, &cancel,
+        )
+        .unwrap();
+
+        let k_div = CanonicalTestKey::try_from("mini-pkg::lib::mini_pkg::t_div").unwrap();
+        let k_sentinel = CanonicalTestKey::try_from("mini-pkg::lib::mini_pkg::t_sentinel").unwrap();
+        let k_fallback = CanonicalTestKey::try_from("mini-pkg::lib::mini_pkg::t_fallback").unwrap();
+
+        assert_eq!(
+            res.divergence.diverged_mutants,
+            BTreeSet::from([MutantId::try_from(2).unwrap()])
+        );
+        assert!(res.divergence.sink_initialized_tests.contains(&k_div));
+        assert!(res.divergence.sink_initialized_tests.contains(&k_sentinel));
+        assert!(!res.divergence.sink_initialized_tests.contains(&k_fallback));
+        assert!(res.divergence.ipc_fallback_tests.contains(&k_fallback));
+        assert!(!res.divergence.ipc_fallback_tests.contains(&k_div));
+
+        // Disabled weak_mutation_enabled strips TURTLES_DIVERGENCE_OUT and leaves divergence empty.
+        let (_dir2, ws2, scratch2) = make_workspace_and_scratch();
+        let prune2 = sample_prune_outcome(vec![lib_binary(&scratch2)]);
+        let cfg_off = BaselineRunConfig {
+            weak_mutation_enabled: false,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        };
+        let mut runner2 = MockBaselineCommandRunner::new();
+        let mut call2 = 0usize;
+        runner2
+            .expect_run_command()
+            .times(3)
+            .returning(move |spec, _| {
+                call2 += 1;
+                match call2 {
+                    1 => Ok(ok_output("t_one: test\n")),
+                    2 => Ok(ok_output("")),
+                    3 => {
+                        assert!(
+                            !spec
+                                .env_set
+                                .iter()
+                                .any(|(k, _)| k == &OsString::from(crate::ipc::DIVERGENCE_OUT_ENV))
+                        );
+                        assert!(
+                            spec.env_remove
+                                .contains(&OsString::from(crate::ipc::DIVERGENCE_OUT_ENV))
+                        );
+                        Ok(ok_output(""))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+        let res_off = super::run_baseline_with_targets(
+            &ws2,
+            &scratch2,
+            &prune2,
+            3,
+            &runner2,
+            &FakeClock::new([0, 5, 10]),
+            &cfg_off,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(res_off.divergence, super::BaselineDivergenceData::default());
+    }
+
+    #[test]
+    fn v5_16_baseline_parallel_workers_receive_distinct_confined_temp_dirs_and_clean_up() {
+        use std::sync::{Arc, Barrier};
+
+        use crate::worker_tmp::{TEMP_ENV, TMP_ENV, TMPDIR_ENV};
+
+        let (_dir, ws, scratch) = make_workspace_and_scratch();
+        let prune = sample_prune_outcome(vec![lib_binary(&scratch)]);
+        let worker_tmp_root = scratch.worker_tmp_root();
+
+        struct ParallelTempRunner {
+            barrier: Arc<Barrier>,
+            seen_dirs: Mutex<BTreeSet<PathBuf>>,
+            call_count: AtomicU64,
+        }
+
+        impl BaselineCommandRunner for ParallelTempRunner {
+            fn run_command(
+                &self,
+                spec: &IsolatedCommandSpec,
+                _cancel: &CancellationToken,
+            ) -> Result<IsolatedCommandOutput, ExecError> {
+                if spec.args.first().map(OsString::as_os_str)
+                    == Some(std::ffi::OsStr::new("--list"))
+                {
+                    if spec.args.iter().any(|a| a == "--ignored") {
+                        return Ok(ok_output(""));
+                    }
+                    return Ok(ok_output("t_a: test\nt_b: test\nt_c: test\n"));
+                }
+                let tmpdir = spec
+                    .env_set
+                    .iter()
+                    .find(|(k, _)| k == &OsString::from(TMPDIR_ENV))
+                    .map(|(_, v)| PathBuf::from(v))
+                    .expect("TMPDIR must be set on parallel baseline worker");
+                let temp = spec
+                    .env_set
+                    .iter()
+                    .find(|(k, _)| k == &OsString::from(TEMP_ENV))
+                    .map(|(_, v)| PathBuf::from(v))
+                    .expect("TEMP must be set");
+                let tmp = spec
+                    .env_set
+                    .iter()
+                    .find(|(k, _)| k == &OsString::from(TMP_ENV))
+                    .map(|(_, v)| PathBuf::from(v))
+                    .expect("TMP must be set");
+                assert_eq!(tmpdir, temp);
+                assert_eq!(tmpdir, tmp);
+                assert!(tmpdir.is_dir());
+
+                // Prior task must have cleaned its residue before the next task runs on the slot.
+                assert_eq!(
+                    fs::read_dir(&tmpdir).unwrap().count(),
+                    0,
+                    "worker temp slot must be empty before each baseline test"
+                );
+                fs::write(tmpdir.join("shared.tmp"), "in-flight").unwrap();
+
+                let n = self.call_count.fetch_add(1, Ordering::AcqRel);
+                if n < 2 {
+                    self.barrier.wait();
+                }
+                self.seen_dirs.lock().unwrap().insert(tmpdir);
+                Ok(ok_output(""))
+            }
+        }
+
+        let runner = ParallelTempRunner {
+            barrier: Arc::new(Barrier::new(2)),
+            seen_dirs: Mutex::new(BTreeSet::new()),
+            call_count: AtomicU64::new(0),
+        };
+        let cfg = BaselineRunConfig {
+            jobs: 2,
+            ..BaselineRunConfig::default()
+        };
+        let res = super::run_baseline_with_targets(
+            &ws,
+            &scratch,
+            &prune,
+            3,
+            &runner,
+            &FakeClock::new(0..20),
+            &cfg,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(res.outcome.active_tests.len(), 3);
+        let seen = runner.seen_dirs.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "two parallel baseline workers must receive two distinct confined temp slots: {seen:?}"
+        );
+        for dir in seen.iter() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+
+                use crate::worker_tmp::{MAX_UNIX_WORKER_SLOT_PATH_BYTES, WORKER_TMP_SHORT_PREFIX};
+
+                let parent = dir.parent().expect("worker slot must have a pool root");
+                let is_short = parent
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(WORKER_TMP_SHORT_PREFIX));
+                if is_short {
+                    assert!(
+                        dir.as_os_str().as_bytes().len() <= MAX_UNIX_WORKER_SLOT_PATH_BYTES,
+                        "expected Unix short worker slot <= {MAX_UNIX_WORKER_SLOT_PATH_BYTES} B, got {}",
+                        dir.display()
+                    );
+                } else {
+                    assert!(dir.starts_with(&worker_tmp_root));
+                }
+                assert!(
+                    !dir.exists(),
+                    "baseline worker slot must be removed on completion"
+                );
+                assert!(
+                    !parent.exists(),
+                    "baseline WorkerTempPool must tear down exact active pool root on completion"
+                );
+            }
+            #[cfg(not(unix))]
+            assert!(dir.starts_with(&worker_tmp_root));
+        }
+        assert!(
+            !worker_tmp_root.exists(),
+            "baseline WorkerTempPool must tear down worker-tmp after completion"
+        );
+
+        // Serial jobs = 1 leaves TMPDIR/TEMP/TMP untouched and creates no worker-tmp dir.
+        let (_dir2, ws2, scratch2) = make_workspace_and_scratch();
+        let prune2 = sample_prune_outcome(vec![lib_binary(&scratch2)]);
+        let worker_tmp_root2 = scratch2.worker_tmp_root();
+        let mut serial_runner = MockBaselineCommandRunner::new();
+        let mut call = 0usize;
+        serial_runner
+            .expect_run_command()
+            .times(3)
+            .returning(move |spec, _| {
+                call += 1;
+                match call {
+                    1 => Ok(ok_output("t_serial: test\n")),
+                    2 => Ok(ok_output("")),
+                    3 => {
+                        for var in [TMPDIR_ENV, TEMP_ENV, TMP_ENV] {
+                            assert!(!spec.env_set.iter().any(|(k, _)| k == &OsString::from(var)));
+                        }
+                        Ok(ok_output(""))
+                    }
+                    _ => unreachable!(),
+                }
+            });
+        super::run_baseline_with_targets(
+            &ws2,
+            &scratch2,
+            &prune2,
+            3,
+            &serial_runner,
+            &FakeClock::new(0..10),
+            &BaselineRunConfig {
+                jobs: 1,
+                ..BaselineRunConfig::default()
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(!worker_tmp_root2.exists());
     }
 }

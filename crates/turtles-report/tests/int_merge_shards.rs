@@ -10,11 +10,13 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 use proptest::prelude::*;
+#[cfg(unix)]
+use turtles_model::PathContainmentError;
 use turtles_model::{
     BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExcludeFilePattern,
     ExcludeRegexPattern, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
-    FramedHasher, MAX_NDJSON_LINE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    PathContainmentError, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, SchemaError,
+    FramedHasher, MAX_NDJSON_LINE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
+    OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, SchemaError,
     ScoreSeriesBreak, ScoreSeriesBreakReason, ShardSpec, SkipCategory, SkipsByCategory,
     TestFilterPattern, UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath,
     compute_viable_set_digest,
@@ -130,6 +132,8 @@ fn make_outcome(id: u32, seed: u64, verdict: Verdict, duration_ms: u64) -> Outco
         status_reason: None,
         source_snippet: Some(format!("let v_{id} = a + b;")),
         enclosing_item_path: Some(format!("demo::fn_{id}")),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     }
 }
 
@@ -154,6 +158,8 @@ fn make_unspliced_outcome(line: u32, seed: u64, verdict: Verdict, reason: &str) 
         status_reason: Some(reason.to_owned()),
         source_snippet: Some(format!("let eq_{line} = a + b;")),
         enclosing_item_path: Some(format!("demo::eq_{line}")),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     }
 }
 
@@ -221,7 +227,14 @@ fn make_shard_data(
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts,
         total: verdicts.total(),
@@ -235,6 +248,11 @@ fn make_shard_data(
         score_series_break: None,
         declined_reason: None,
         equivalent_ids,
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     ShardInputData { report, outcomes }
 }
@@ -1875,7 +1893,7 @@ fn merged_report_recomputes_score_formula_parity_metrics_and_rejects_v2_shards()
     assert!((merged.report.caught_over_tested.unwrap() - (200.0 / 3.0)).abs() < 1e-12);
 
     let merged_json = fs::read_to_string(ws.path().join("parity_merged/report.json")).unwrap();
-    assert!(merged_json.contains("\"schema_version\": 3"));
+    assert!(merged_json.contains("\"schema_version\": 4"));
     assert!(merged_json.contains("\"score_formula\": \"caught / viable\""));
     assert!(merged_json.contains("\"mutation_score\": 40.0"));
     assert!(merged_json.contains("\"killed_including_timeout\": 60.0"));
@@ -1984,4 +2002,453 @@ fn merged_report_recomputes_score_formula_parity_metrics_and_rejects_v2_shards()
     );
     assert!(!ws.path().join("v2_rejected_out").exists());
     assert!(counter_sum(&reader, "merge.abort_total") > aborts_before);
+}
+
+#[test]
+fn operator_family_merge_accepts_matching_and_aborts_fail_closed_on_mismatch() {
+    let ws = tempfile::tempdir().unwrap();
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let metrics = ReportMetrics::new(&provider.meter("turtles-report"));
+
+    let o1 = make_outcome(1, 10, Verdict::Caught, 5);
+    let o2 = make_outcome(2, 20, Verdict::Caught, 5);
+    let digest = compute_viable_set_digest([
+        (MutantId::try_from(1).unwrap(), &o1.fingerprint),
+        (MutantId::try_from(2).unwrap(), &o2.fingerprint),
+    ]);
+
+    // 1. Matching `operators` merges cleanly and propagates `scope.operators`.
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![o1.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    s1.report.scope.operators = vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison];
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![o2.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    s2.report.scope.operators = vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison];
+
+    let s1_dir = WorkspaceRelPath::try_from("op_match_1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("op_match_2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("op_match_merged").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert_eq!(
+        merged.report.scope.operators,
+        vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison]
+    );
+    assert!(merged.report.scope.exclude_operators.is_empty());
+
+    // 2. Mismatched `operators` aborts fail-closed with zero output written and increments abort metric.
+    let mut s2_diff_ops = s2.clone();
+    s2_diff_ops.report.scope.operators = vec![OperatorFamily::Arithmetic];
+    let s2_diff_ops_dir = WorkspaceRelPath::try_from("op_mismatch_2").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_diff_ops_dir,
+        &s2_diff_ops.report,
+        &s2_diff_ops.outcomes,
+    )
+    .unwrap();
+    let fail_ops_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("op_mismatch_out").unwrap())
+            .unwrap();
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let err = merge_shard_inputs(
+        ws.path(),
+        &[s1_dir, s2_diff_ops_dir],
+        &fail_ops_out,
+        &metrics,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ReportError::MergeAborted { .. }));
+    assert!(!ws.path().join("op_mismatch_out").exists());
+    assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
+
+    // 3. Mismatched `exclude_operators` aborts fail-closed with zero output written.
+    let mut e1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![o1],
+        passing_baseline(2, 10),
+        false,
+    );
+    e1.report.scope.exclude_operators = vec![OperatorFamily::Logical];
+    let mut e2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![o2],
+        passing_baseline(2, 10),
+        false,
+    );
+    e2.report.scope.exclude_operators = vec![OperatorFamily::Bitwise];
+    let e1_dir = WorkspaceRelPath::try_from("excl_mismatch_1").unwrap();
+    let e2_dir = WorkspaceRelPath::try_from("excl_mismatch_2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &e1_dir, &e1.report, &e1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &e2_dir, &e2.report, &e2.outcomes).unwrap();
+    let fail_excl_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("excl_mismatch_out").unwrap())
+            .unwrap();
+    let aborts_before_excl = counter_sum(&reader, "merge.abort_total");
+    let err_excl =
+        merge_shard_inputs(ws.path(), &[e1_dir, e2_dir], &fail_excl_out, &metrics).unwrap_err();
+    assert!(matches!(err_excl, ReportError::MergeAborted { .. }));
+    assert!(!ws.path().join("excl_mismatch_out").exists());
+    assert_eq!(
+        counter_sum(&reader, "merge.abort_total"),
+        aborts_before_excl + 1
+    );
+}
+
+#[test]
+fn v041_merge_catalog_identity_parity_and_fail_closed_mismatches() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let o1 = make_outcome(1, 10, Verdict::Caught, 5);
+    let o2 = make_outcome(2, 20, Verdict::Caught, 5);
+    let viable_digest = compute_viable_set_digest([
+        (MutantId::try_from(1).unwrap(), &o1.fingerprint),
+        (MutantId::try_from(2).unwrap(), &o2.fingerprint),
+    ]);
+    let cat_digest_a = fp_for(501);
+    let cat_digest_b = fp_for(502);
+
+    // 1. Matching 0.4.1 (Some(digest), Some(7)) merges cleanly and propagates both fields.
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        viable_digest.clone(),
+        vec![o1.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    s1.report.operator_set_digest = Some(cat_digest_a.clone());
+    s1.report.skip_rule_version = Some(7);
+
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        viable_digest.clone(),
+        vec![o2.clone()],
+        passing_baseline(2, 10),
+        false,
+    );
+    s2.report.operator_set_digest = Some(cat_digest_a.clone());
+    s2.report.skip_rule_version = Some(7);
+
+    let s1_dir = WorkspaceRelPath::try_from("cat_ok_1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("cat_ok_2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("cat_ok_merged").unwrap())
+            .unwrap();
+    let merged = merge_shard_inputs(
+        ws.path(),
+        &[s1_dir.clone(), s2_dir.clone()],
+        &ok_out,
+        &metrics,
+    )
+    .unwrap();
+    assert_eq!(
+        merged.report.operator_set_digest,
+        Some(cat_digest_a.clone())
+    );
+    assert_eq!(merged.report.skip_rule_version, Some(7));
+
+    // 2. Legacy 0.4.0 (None, None) shards merge cleanly and preserve (None, None).
+    let legacy_s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        viable_digest.clone(),
+        vec![o1],
+        passing_baseline(2, 10),
+        false,
+    );
+    let legacy_s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        viable_digest,
+        vec![o2],
+        passing_baseline(2, 10),
+        false,
+    );
+    let legacy_merged =
+        merge_shards_in_memory(vec![legacy_s1.clone(), legacy_s2.clone()], &metrics).unwrap();
+    assert_eq!(legacy_merged.report.operator_set_digest, None);
+    assert_eq!(legacy_merged.report.skip_rule_version, None);
+
+    // 3. Mismatched operator_set_digest aborts fail-closed with zero output written.
+    let mut s2_diff_digest = s2.clone();
+    s2_diff_digest.report.operator_set_digest = Some(cat_digest_b);
+    let s2_diff_digest_dir = WorkspaceRelPath::try_from("cat_diff_digest_2").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_diff_digest_dir,
+        &s2_diff_digest.report,
+        &s2_diff_digest.outcomes,
+    )
+    .unwrap();
+    let diff_digest_out = MergeOutputPaths::from_output_dir(
+        WorkspaceRelPath::try_from("cat_diff_digest_out").unwrap(),
+    )
+    .unwrap();
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let err = merge_shard_inputs(
+        ws.path(),
+        &[s1_dir.clone(), s2_diff_digest_dir],
+        &diff_digest_out,
+        &metrics,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ReportError::MergeAborted { .. }));
+    assert!(!ws.path().join("cat_diff_digest_out").exists());
+    assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
+
+    // 4. Mismatched skip_rule_version aborts fail-closed with zero output written.
+    let mut s2_diff_skip = s2;
+    s2_diff_skip.report.skip_rule_version = Some(6);
+    let s2_diff_skip_dir = WorkspaceRelPath::try_from("cat_diff_skip_2").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &s2_diff_skip_dir,
+        &s2_diff_skip.report,
+        &s2_diff_skip.outcomes,
+    )
+    .unwrap();
+    let diff_skip_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("cat_diff_skip_out").unwrap())
+            .unwrap();
+    let aborts_before_skip = counter_sum(&reader, "merge.abort_total");
+    let err_skip = merge_shard_inputs(
+        ws.path(),
+        &[s1_dir.clone(), s2_diff_skip_dir],
+        &diff_skip_out,
+        &metrics,
+    )
+    .unwrap_err();
+    assert!(matches!(err_skip, ReportError::MergeAborted { .. }));
+    assert!(!ws.path().join("cat_diff_skip_out").exists());
+    assert_eq!(
+        counter_sum(&reader, "merge.abort_total"),
+        aborts_before_skip + 1
+    );
+
+    // 5. Mixed 0.4.1 (Some, Some) + legacy 0.4.0 (None, None) aborts fail-closed with zero output.
+    let legacy_s2_dir = WorkspaceRelPath::try_from("cat_legacy_2").unwrap();
+    write_run_artifacts_atomic(
+        ws.path(),
+        &legacy_s2_dir,
+        &legacy_s2.report,
+        &legacy_s2.outcomes,
+    )
+    .unwrap();
+    let mixed_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("cat_mixed_out").unwrap())
+            .unwrap();
+    let aborts_before_mixed = counter_sum(&reader, "merge.abort_total");
+    let err_mixed =
+        merge_shard_inputs(ws.path(), &[s1_dir, legacy_s2_dir], &mixed_out, &metrics).unwrap_err();
+    assert!(matches!(err_mixed, ReportError::MergeAborted { .. }));
+    assert!(!ws.path().join("cat_mixed_out").exists());
+    assert_eq!(
+        counter_sum(&reader, "merge.abort_total"),
+        aborts_before_mixed + 1
+    );
+}
+
+#[test]
+fn v5_14_shard_merge_recomputes_gate_rejects_min_score_mismatch_and_validates_v2_export() {
+    use std::path::Path;
+
+    use serde_json::Value as JsonValue;
+    use turtles_model::{GateStatus, ScoreThreshold, evaluate_run_exit_code};
+    use turtles_report::build_v2_report;
+
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/schemas/mutation-testing-report-schema-v2.0.json");
+    let schema_json: JsonValue =
+        serde_json::from_str(&fs::read_to_string(&schema_path).unwrap()).unwrap();
+    let validator = jsonschema::validator_for(&schema_json).unwrap();
+
+    let threshold_75 = ScoreThreshold::try_from(75.0).unwrap();
+    let threshold_80 = ScoreThreshold::try_from(80.0).unwrap();
+
+    let make_gated_shard = |shard: ShardSpec,
+                            viable_total: u64,
+                            digest: Fingerprint,
+                            outcomes: Vec<OutcomeRecord>,
+                            min_score: Option<ScoreThreshold>| {
+        let mut data = make_shard_data(
+            shard,
+            viable_total,
+            digest,
+            outcomes,
+            passing_baseline(4, 15),
+            false,
+        );
+        data.report.scope.min_score = min_score;
+        let (exit_code, gate) =
+            evaluate_run_exit_code(false, false, &data.report.verdicts, min_score);
+        data.report.exit_code = exit_code;
+        data.report.verification_gate = gate;
+        data
+    };
+
+    // 1. Fail-to-pass recomputation: shard 1 = 100% (2/2, exit 0), shard 2 = 50% (1/2, exit 2).
+    //    Aggregate = 75% (3/4) >= 75.0% -> GateStatus::Passed, ExitCode::Success!
+    let o1 = make_outcome(1, 101, Verdict::Caught, 5);
+    let o2 = make_outcome(2, 102, Verdict::Caught, 5);
+    let o3 = make_outcome(3, 103, Verdict::Caught, 5);
+    let o4 = make_outcome(4, 104, Verdict::Missed, 5);
+    let digest_a = compute_viable_set_digest([
+        (o1.mutant_id.unwrap(), &o1.fingerprint),
+        (o2.mutant_id.unwrap(), &o2.fingerprint),
+        (o3.mutant_id.unwrap(), &o3.fingerprint),
+        (o4.mutant_id.unwrap(), &o4.fingerprint),
+    ]);
+
+    let s1_a = make_gated_shard(
+        ShardSpec::new(1, 2).unwrap(),
+        4,
+        digest_a.clone(),
+        vec![o1.clone(), o2.clone()],
+        Some(threshold_75),
+    );
+    let s2_a = make_gated_shard(
+        ShardSpec::new(2, 2).unwrap(),
+        4,
+        digest_a.clone(),
+        vec![o3.clone(), o4.clone()],
+        Some(threshold_75),
+    );
+    assert_eq!(s1_a.report.exit_code, ExitCode::Success);
+    assert_eq!(s2_a.report.exit_code, ExitCode::MissedMutant);
+    assert_eq!(
+        s2_a.report.verification_gate.unwrap().status,
+        GateStatus::Failed
+    );
+
+    let s1_a_dir = WorkspaceRelPath::try_from("gate_a_s1").unwrap();
+    let s2_a_dir = WorkspaceRelPath::try_from("gate_a_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_a_dir, &s1_a.report, &s1_a.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_a_dir, &s2_a.report, &s2_a.outcomes).unwrap();
+
+    let merged_a_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("gate_a_merged").unwrap())
+            .unwrap();
+    let merged_a = merge_shard_inputs(
+        ws.path(),
+        &[s1_a_dir.clone(), s2_a_dir],
+        &merged_a_out,
+        &metrics,
+    )
+    .unwrap();
+    assert_eq!(merged_a.report.exit_code, ExitCode::Success);
+    let gate_a = merged_a.report.verification_gate.expect("merged gate");
+    assert_eq!(gate_a.min_score, threshold_75);
+    assert_eq!(gate_a.actual_score, Some(75.0));
+    assert_eq!(gate_a.status, GateStatus::Passed);
+
+    // Merged Stryker v2.0 export validates offline both with and without workspace_root.
+    for root in [Some(ws.path()), None] {
+        let v2 =
+            build_v2_report(&merged_a.report, &merged_a.outcomes, root, Some(&metrics)).unwrap();
+        assert_eq!(v2.config.verification_gate, Some(gate_a));
+        let v2_val = serde_json::to_value(&v2).unwrap();
+        if let Err(err) = validator.validate(&v2_val) {
+            panic!("merged v2.0 export failed offline Stryker schema validation: {err}");
+        }
+    }
+
+    // 2. Pass-to-fail recomputation: shard 1 = 100% (2/2, exit 0), shard 2 = 0% (0/2, exit 2).
+    //    Aggregate = 50% (2/4) < 75.0% -> GateStatus::Failed, ExitCode::MissedMutant!
+    let o3_miss = make_outcome(3, 203, Verdict::Missed, 5);
+    let o4_miss = make_outcome(4, 204, Verdict::Missed, 5);
+    let digest_b = compute_viable_set_digest([
+        (o1.mutant_id.unwrap(), &o1.fingerprint),
+        (o2.mutant_id.unwrap(), &o2.fingerprint),
+        (o3_miss.mutant_id.unwrap(), &o3_miss.fingerprint),
+        (o4_miss.mutant_id.unwrap(), &o4_miss.fingerprint),
+    ]);
+    let s1_b = make_gated_shard(
+        ShardSpec::new(1, 2).unwrap(),
+        4,
+        digest_b.clone(),
+        vec![o1.clone(), o2.clone()],
+        Some(threshold_75),
+    );
+    let s2_b = make_gated_shard(
+        ShardSpec::new(2, 2).unwrap(),
+        4,
+        digest_b,
+        vec![o3_miss, o4_miss],
+        Some(threshold_75),
+    );
+    let merged_b = merge_shards_in_memory(vec![s1_b, s2_b], &metrics).unwrap();
+    assert_eq!(merged_b.report.exit_code, ExitCode::MissedMutant);
+    let gate_b = merged_b.report.verification_gate.expect("merged_b gate");
+    assert_eq!(gate_b.actual_score, Some(50.0));
+    assert_eq!(gate_b.status, GateStatus::Failed);
+
+    // 3. Threshold mismatch (75.0 vs 80.0 and Some(75.0) vs None) aborts fail-closed with zero output.
+    for (suffix, alt_threshold) in [("diff_val", Some(threshold_80)), ("some_vs_none", None)] {
+        let s2_bad = make_gated_shard(
+            ShardSpec::new(2, 2).unwrap(),
+            4,
+            digest_a.clone(),
+            vec![o3.clone(), o4.clone()],
+            alt_threshold,
+        );
+        let bad_dir = WorkspaceRelPath::try_from(format!("gate_mismatch_{suffix}")).unwrap();
+        write_run_artifacts_atomic(ws.path(), &bad_dir, &s2_bad.report, &s2_bad.outcomes).unwrap();
+
+        let out_rel = WorkspaceRelPath::try_from(format!("gate_mismatch_out_{suffix}")).unwrap();
+        let out_paths = MergeOutputPaths::from_output_dir(out_rel).unwrap();
+        let aborts_before = counter_sum(&reader, "merge.abort_total");
+        let err = merge_shard_inputs(
+            ws.path(),
+            &[s1_a_dir.clone(), bad_dir],
+            &out_paths,
+            &metrics,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReportError::MergeAborted { .. }));
+        assert!(err.to_string().contains("min_score"));
+        assert!(
+            !ws.path()
+                .join(format!("gate_mismatch_out_{suffix}"))
+                .exists()
+        );
+        assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
+    }
 }

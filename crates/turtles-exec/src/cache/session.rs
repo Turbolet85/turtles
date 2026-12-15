@@ -3,13 +3,14 @@ use std::path::Path;
 
 use tracing::{debug, info_span};
 use turtles_model::{
-    CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, CacheKey, CanonicalTestKey, Fingerprint, FramedHasher,
-    MutantId, ReachGraph, Verdict, WorkspaceRelPath,
+    CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, CacheKey, CanonicalTestKey, ExecutionMode, Fingerprint,
+    FramedHasher, MutantId, OperatorFamily, ReachGraph, Verdict, WorkspaceRelPath,
 };
 
 use super::keys::{
-    CacheKeyBasis, CacheKeyEnvironment, compute_verdict_cache_key, hash_normalized_cargo_lock,
-    hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
+    CacheKeyBasis, CacheKeyEnvironment, compute_verdict_cache_key,
+    empty_mirrored_sibling_assets_blake3, hash_normalized_cargo_lock, hash_reaching_test_inputs,
+    hash_workspace_and_sibling_sources,
 };
 use super::store::{AppendResult, ShardSnapshot, VerdictCacheStore, current_utc_rfc3339};
 use super::{
@@ -92,6 +93,13 @@ impl VerdictCacheSession {
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
         let current_basis = CacheKeyBasis::from_env(&env);
 
@@ -171,6 +179,71 @@ impl VerdictCacheSession {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches canonical sorted unique operator-family filter lists to this session's
+    /// cache key environment and recomputes the key basis.
+    pub fn with_operator_filters(
+        mut self,
+        operators: Vec<OperatorFamily>,
+        exclude_operators: Vec<OperatorFamily>,
+    ) -> Self {
+        self.env.operators = operators
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.env.exclude_operators = exclude_operators
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches the active [`ExecutionMode`] to this session's cache key environment
+    /// and recomputes the key basis.
+    pub fn with_execution_mode(mut self, execution_mode: ExecutionMode) -> Self {
+        self.env.execution_mode = execution_mode;
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches whether weak-mutation short-circuiting is enabled for this session
+    /// and recomputes the key basis.
+    pub fn with_weak_mutation_enabled(mut self, weak_mutation_enabled: bool) -> Self {
+        self.env.weak_mutation_enabled = weak_mutation_enabled;
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches canonical sorted unique `--test-target` names to this session's cache
+    /// key environment and recomputes the key basis.
+    pub fn with_test_targets(mut self, test_targets: Vec<String>) -> Self {
+        self.env.test_targets = test_targets
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches an optional workspace-relative manifest path to this session's cache
+    /// key environment and recomputes the key basis.
+    pub fn with_manifest_path(mut self, manifest_path: Option<WorkspaceRelPath>) -> Self {
+        self.env.manifest_path = manifest_path;
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches the mirrored sibling assets BLAKE3 digest to this session's cache
+    /// key environment and recomputes the key basis.
+    pub fn with_mirrored_sibling_assets_blake3(mut self, digest: CacheKey) -> Self {
+        self.env.mirrored_sibling_assets_blake3 = digest;
         self.current_basis = CacheKeyBasis::from_env(&self.env);
         self
     }
@@ -451,7 +524,8 @@ mod tests {
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use turtles_model::{
-        CacheKey, CanonicalTestKey, Fingerprint, MutantId, ReachGraph, Verdict, WorkspaceRelPath,
+        CacheKey, CanonicalTestKey, ExecutionMode, Fingerprint, MutantId, ReachGraph, Verdict,
+        WorkspaceRelPath,
     };
 
     use super::VerdictCacheSession;
@@ -462,8 +536,9 @@ mod tests {
     use crate::cache::{
         CACHE_FORMAT_VERSION, CacheInvalidationReason, CacheKeyEnvironment, CacheMetrics,
         CacheShardDescriptor, VerdictCacheStore, WorkspaceSourceSnapshot,
-        compute_verdict_cache_key, hash_effective_rustflags, hash_effective_rustflags_values,
-        hash_normalized_cargo_lock, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
+        compute_verdict_cache_key, empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
+        hash_effective_rustflags_values, hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
+        hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
     };
     use crate::cache_inputs::SourceCategoryDigests;
     use crate::execute::MutantDescriptor;
@@ -727,6 +802,13 @@ mod tests {
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
         let mut session = VerdictCacheSession::from_parts(store, env, BTreeMap::new());
         assert_eq!(session.store().cache_dir_rel(), &cache_rel);
@@ -976,6 +1058,13 @@ mod tests {
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
+                operators: Vec::new(),
+                exclude_operators: Vec::new(),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                weak_mutation_enabled: true,
+                test_targets: Vec::new(),
+                manifest_path: None,
+                mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             }
         };
 
@@ -1162,5 +1251,161 @@ mod tests {
             CacheInvalidationReason::ScopeChanged
         );
         assert_eq!(lookup.invalidation_reason.as_str(), "scope_changed");
+    }
+
+    #[test]
+    fn operator_family_session_filters_isolate_keys_and_emit_scope_changed() {
+        use turtles_model::OperatorFamily;
+
+        let dummy = CacheKey::try_from("1".repeat(64)).unwrap();
+        let fp = Fingerprint::try_from("2".repeat(64)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let shards = BTreeMap::from([(
+            MutantId::try_from(1).unwrap(),
+            CacheShardDescriptor::new("demo", "lib", "demo"),
+        )]);
+
+        let open_session = || {
+            VerdictCacheSession::open_for_workspace(
+                &ws,
+                None,
+                &cache_rel,
+                &out_rel,
+                "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "test",
+                Vec::new(),
+                dummy.clone(),
+                shards.clone(),
+                None,
+            )
+            .unwrap()
+        };
+
+        let s_ab = open_session().with_operator_filters(
+            vec![
+                OperatorFamily::Logical,
+                OperatorFamily::Arithmetic,
+                OperatorFamily::Arithmetic,
+            ],
+            vec![],
+        );
+        assert_eq!(
+            s_ab.environment().operators,
+            vec![OperatorFamily::Arithmetic, OperatorFamily::Logical]
+        );
+        assert!(s_ab.environment().exclude_operators.is_empty());
+
+        let desc = MutantDescriptor {
+            mutant_id: MutantId::try_from(1).unwrap(),
+            fingerprint: fp.clone(),
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(2),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "add".to_owned(),
+        };
+        let graph = ReachGraph::from_active_and_hits(&[desc.mutant_id], BTreeMap::new());
+        let mut s1 = open_session().with_operator_filters(vec![OperatorFamily::Arithmetic], vec![]);
+        let (shard1, key1) = s1.compute_key(&desc, &graph, &BTreeMap::new()).unwrap();
+        let _ = s1
+            .record_verdict(&shard1, &key1, &fp, Verdict::NoCoverage, 1, None)
+            .unwrap();
+
+        let mut s2 = open_session().with_operator_filters(vec![], vec![OperatorFamily::Logical]);
+        let (shard2, key2) = s2.compute_key(&desc, &graph, &BTreeMap::new()).unwrap();
+        assert_ne!(key1, key2);
+        let lookup = s2.lookup_with_reason(&shard2, &key2, Some(&fp)).unwrap();
+        assert!(lookup.entry.is_none());
+        assert_eq!(
+            lookup.invalidation_reason,
+            CacheInvalidationReason::ScopeChanged
+        );
+    }
+
+    #[test]
+    fn v5_cache_key_session_builders_set_defaults_and_isolate_keys() {
+        let dummy = CacheKey::try_from("1".repeat(64)).unwrap();
+        let fp = Fingerprint::try_from("2".repeat(64)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let shards = BTreeMap::from([(
+            MutantId::try_from(1).unwrap(),
+            CacheShardDescriptor::new("demo", "lib", "demo"),
+        )]);
+
+        let open = || {
+            VerdictCacheSession::open_for_workspace(
+                &ws,
+                None,
+                &cache_rel,
+                &out_rel,
+                "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "test",
+                Vec::new(),
+                dummy.clone(),
+                shards.clone(),
+                None,
+            )
+            .unwrap()
+        };
+
+        let base = open();
+        assert_eq!(
+            base.environment().execution_mode,
+            ExecutionMode::SingleBuildSchemata
+        );
+        assert!(base.environment().weak_mutation_enabled);
+        assert!(base.environment().test_targets.is_empty());
+        assert!(base.environment().manifest_path.is_none());
+        assert_eq!(
+            base.environment().mirrored_sibling_assets_blake3,
+            empty_mirrored_sibling_assets_blake3()
+        );
+
+        let asset_digest =
+            hash_mirrored_sibling_assets(&[("../shared/data.txt".to_owned(), b"1".to_vec())]);
+        let custom = open()
+            .with_execution_mode(ExecutionMode::TwoStageHybrid)
+            .with_weak_mutation_enabled(false)
+            .with_test_targets(vec![
+                "z_test".to_owned(),
+                "a_test".to_owned(),
+                "a_test".to_owned(),
+            ])
+            .with_manifest_path(Some(WorkspaceRelPath::try_from("sub/Cargo.toml").unwrap()))
+            .with_mirrored_sibling_assets_blake3(asset_digest.clone());
+        assert_eq!(
+            custom.environment().execution_mode,
+            ExecutionMode::TwoStageHybrid
+        );
+        assert!(!custom.environment().weak_mutation_enabled);
+        assert_eq!(custom.environment().test_targets, vec!["a_test", "z_test"]);
+        assert_eq!(
+            custom
+                .environment()
+                .manifest_path
+                .as_ref()
+                .map(WorkspaceRelPath::as_str),
+            Some("sub/Cargo.toml")
+        );
+        assert_eq!(
+            custom.environment().mirrored_sibling_assets_blake3,
+            asset_digest
+        );
+        assert_ne!(
+            compute_verdict_cache_key(base.environment(), &fp, "+", "-", &dummy, &dummy),
+            compute_verdict_cache_key(custom.environment(), &fp, "+", "-", &dummy, &dummy),
+        );
     }
 }

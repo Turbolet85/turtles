@@ -11,11 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::info_span;
 use turtles_model::{
-    DEFAULT_MAX_DIAGNOSTIC_BYTES, ExcludedTargetsSummary, MAX_JSON_NESTING_DEPTH,
-    MAX_REPORT_JSON_BYTES, MAX_SOURCE_FILE_BYTES, OutcomeRecord, PathContainmentError, RunReport,
-    SchemaError, ScoreSeriesBreak, SkipsByCategory, Verdict, WorkspaceRelPath,
-    exceeds_json_depth_limit, open_confined_readonly, read_bounded, read_bounded_utf8,
-    sanitize_diagnostic_fragment, validate_confined_dir_root,
+    ConstFallbackSummary, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExcludedTargetsSummary,
+    MAX_JSON_NESTING_DEPTH, MAX_REPORT_JSON_BYTES, MAX_SOURCE_FILE_BYTES, OutcomeRecord,
+    PathContainmentError, RunReport, SchemaError, ScoreSeriesBreak, SkipsByCategory, Verdict,
+    VerificationGate, WeakMutationSummary, WorkspaceRelPath, exceeds_json_depth_limit,
+    open_confined_readonly, read_bounded, read_bounded_utf8, sanitize_diagnostic_fragment,
+    validate_confined_dir_root,
 };
 
 use crate::{ReportError, ReportMetrics, map_json_parse_err, write_bytes_atomic_confined};
@@ -30,7 +31,7 @@ pub const CARGO_MUTANTS_DIFF_SCHEMA_VERSION: u32 = 1;
 pub const CARGO_MUTANTS_COMPAT_VERSION: &str = "27.1.0";
 
 /// Operator score-series notice recorded alongside `cargo-mutants` diff exports.
-pub const CARGO_MUTANTS_SCORE_SERIES_NOTE: &str = "turtles uses switch-native operator/boolean-literal schemata; cargo-mutants also mutates whole function bodies (FnValue). Cross-tool percentages are not directly comparable; parity checks verify zero false-caught verdicts on shared operator mutations.";
+pub const CARGO_MUTANTS_SCORE_SERIES_NOTE: &str = "turtles 0.5.2 uses single-build switch-native schemata across 13 operator families (arithmetic, comparison, logical, bitwise, compound_assign, unary, bool_literal, fn_value, match_arm, match_arm_guard, condition_negation, method_swap, and select_arm) with two-stage const fn mutation (E0015 restoration and isolated Stage-2 E0080 CTFE classification) and baseline weak-mutation local-divergence pre-filtering. Remaining differences vs cargo-mutants 27.1.0 include -> impl Trait skips in fn_value, disjoint_bitflag suppression, and single-build vs per-mutant-build score series. Cross-tool percentages are not directly comparable; parity checks verify zero false-caught verdicts on shared operator mutations.";
 
 /// Official Stryker v2.0 `MutantStatus` enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ pub struct V2PerformanceStats {
 }
 
 /// Free-format turtles run metadata embedded under v2.0 `config`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct V2ReportConfig {
     pub turtles_report_schema_version: u32,
     pub packages: Vec<String>,
@@ -142,10 +143,16 @@ pub struct V2ReportConfig {
     pub score_series_break: Option<ScoreSeriesBreak>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declined_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub const_fallback: Option<ConstFallbackSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weak_mutation: Option<WeakMutationSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_gate: Option<VerificationGate>,
 }
 
 /// Top-level `mutation-testing-report-schema` v2.0 JSON report.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MutationTestingV2Report {
     pub schema_version: String,
@@ -379,6 +386,9 @@ pub fn build_v2_report(
             excluded_targets: report.excluded_targets,
             score_series_break: report.score_series_break.clone(),
             declined_reason: report.declined_reason.clone(),
+            const_fallback: Some(report.const_fallback),
+            weak_mutation: Some(report.weak_mutation),
+            verification_gate: report.verification_gate,
         },
     })
 }
@@ -599,6 +609,8 @@ pub struct ExternalCargoMutantsOutcome {
     pub file: String,
     pub line: u32,
     pub column: u32,
+    pub end_line: Option<u32>,
+    pub function_start_line: Option<u32>,
     pub replacement: String,
     pub genre: Option<String>,
     pub summary: CargoMutantsOutcomeSummary,
@@ -612,6 +624,12 @@ fn parse_external_summary(raw: &str) -> Option<CargoMutantsOutcomeSummary> {
         "Unviable" => Some(CargoMutantsOutcomeSummary::Unviable),
         _ => None,
     }
+}
+
+fn parse_positive_u32(val: Option<&JsonValue>) -> Option<u32> {
+    val.and_then(JsonValue::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
 }
 
 /// Parses a bounded, depth-capped (`<= 128`) `cargo-mutants` v27.1.0 `outcomes.json` stream,
@@ -679,32 +697,33 @@ pub fn parse_cargo_mutants_outcomes_json<R: Read>(
             .get("genre")
             .and_then(JsonValue::as_str)
             .map(str::to_owned);
-        let start = mutant
-            .get("span")
+        let span = mutant.get("span").and_then(JsonValue::as_object);
+        let start = span
             .and_then(|s| s.get("start"))
             .and_then(JsonValue::as_object);
-        let line = start
-            .and_then(|s| s.get("line"))
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v >= 1)
-            .ok_or_else(|| {
-                ReportError::Schema(SchemaError::InvariantViolation {
-                    detail: "cargo-mutants mutant missing valid 1-based span.start.line".to_owned(),
-                })
-            })?;
-        let column = start
-            .and_then(|s| s.get("column"))
-            .and_then(JsonValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v >= 1)
-            .unwrap_or(1);
+        let line = parse_positive_u32(start.and_then(|s| s.get("line"))).ok_or_else(|| {
+            ReportError::Schema(SchemaError::InvariantViolation {
+                detail: "cargo-mutants mutant missing valid 1-based span.start.line".to_owned(),
+            })
+        })?;
+        let column = parse_positive_u32(start.and_then(|s| s.get("column"))).unwrap_or(1);
+        let end_line =
+            parse_positive_u32(span.and_then(|s| s.get("end")).and_then(|e| e.get("line")));
+        let function_start_line = parse_positive_u32(
+            mutant
+                .get("function")
+                .and_then(|f| f.get("span"))
+                .and_then(|s| s.get("start"))
+                .and_then(|s| s.get("line")),
+        );
 
         parsed.push(ExternalCargoMutantsOutcome {
             package,
             file,
             line,
             column,
+            end_line,
+            function_start_line,
             replacement,
             genre,
             summary,
@@ -723,6 +742,12 @@ pub struct ParityComparison {
     pub turtles_timeout: u64,
     pub turtles_unviable: u64,
     pub matched_sites: u64,
+    pub matched_fn_value_sites: u64,
+    pub matched_match_arm_sites: u64,
+    pub matched_match_arm_guard_sites: u64,
+    pub matched_caught_agreement: u64,
+    pub matched_missed_agreement: u64,
+    pub reference_compared_sites: u64,
     pub false_caught_count: u64,
     pub false_caught_details: Vec<String>,
     pub unviable_exceeds_caught: bool,
@@ -731,6 +756,74 @@ pub struct ParityComparison {
 impl ParityComparison {
     pub const fn is_healthy(&self) -> bool {
         self.false_caught_count == 0 && !self.unviable_exceeds_caught
+    }
+}
+
+const FN_VALUE_CANONICAL_REPLACEMENTS: &[(&str, &str)] = &[
+    ("::core::default::Default::default()", "Default::default()"),
+    ("::std::default::Default::default()", "Default::default()"),
+    ("::core::option::Option::None", "None"),
+    ("::std::option::Option::None", "None"),
+    ("::core::option::Option::Some(", "Some("),
+    ("::std::option::Option::Some(", "Some("),
+    ("::core::result::Result::Ok(", "Ok("),
+    ("::std::result::Result::Ok(", "Ok("),
+    ("::std::string::String::new()", "String::new()"),
+    ("::std::string::String::from(\"xyzzy\")", "\"xyzzy\".into()"),
+    ("String::from(\"xyzzy\")", "\"xyzzy\".into()"),
+    ("::std::vec::Vec::new()", "vec![]"),
+    ("Vec::new()", "vec![]"),
+    ("::std::vec![", "vec!["),
+    ("::std::collections::", ""),
+    ("::std::path::", ""),
+    ("::std::ffi::", ""),
+    ("::std::borrow::", ""),
+];
+
+fn canonicalize_fn_value_replacement(raw: &str) -> String {
+    let mut canonical = raw.trim().to_owned();
+    for &(from, to) in FN_VALUE_CANONICAL_REPLACEMENTS {
+        canonical = canonical.replace(from, to);
+    }
+    canonical
+}
+
+fn matches_reference_outcome(
+    outcome: &CargoMutantsDiffOutcome,
+    reference: &ExternalCargoMutantsOutcome,
+) -> bool {
+    if outcome.file != reference.file {
+        return false;
+    }
+    let ref_rep = reference.replacement.trim();
+    match reference.genre.as_deref() {
+        Some("FnValue") => {
+            let fn_start = reference.function_start_line.unwrap_or(reference.line);
+            outcome.operator == "fn"
+                && (fn_start..=reference.line).contains(&outcome.line)
+                && canonicalize_fn_value_replacement(&outcome.replacement)
+                    == canonicalize_fn_value_replacement(ref_rep)
+        }
+        Some("MatchArm") => {
+            let arm_end = reference.end_line.unwrap_or(reference.line);
+            outcome.operator == "=>"
+                && outcome.replacement == "delete_arm"
+                && (reference.line..=arm_end).contains(&outcome.line)
+        }
+        Some("MatchArmGuard") => {
+            outcome.operator == "if"
+                && outcome.line == reference.line
+                && outcome.replacement.trim() == ref_rep
+        }
+        Some("UnaryOperator") => {
+            matches!(outcome.operator.as_str(), "!" | "-")
+                && outcome.line == reference.line
+                && (ref_rep.is_empty() || outcome.replacement.trim() == ref_rep)
+        }
+        _ => {
+            outcome.line == reference.line
+                && (ref_rep.is_empty() || outcome.replacement.trim() == ref_rep)
+        }
     }
 }
 
@@ -745,47 +838,68 @@ pub fn compare_cargo_mutants_parity(
     metrics: Option<&ReportMetrics>,
 ) -> ParityComparison {
     let mut matched_sites = 0u64;
+    let mut matched_fn_value_sites = 0u64;
+    let mut matched_match_arm_sites = 0u64;
+    let mut matched_match_arm_guard_sites = 0u64;
+    let mut matched_caught_agreement = 0u64;
+    let mut matched_missed_agreement = 0u64;
+    let mut reference_compared_sites = 0u64;
     let mut false_caught_count = 0u64;
     let mut false_caught_details = Vec::new();
 
     for reference in reference_outcomes {
-        // Skip FnValue whole-body replacements that do not exist in turtles' operator catalog.
-        if reference.genre.as_deref() == Some("FnValue") {
-            continue;
-        }
-        let ref_rep = reference.replacement.trim();
+        reference_compared_sites = reference_compared_sites.saturating_add(1);
         let candidates: Vec<&CargoMutantsDiffOutcome> = turtles_export
             .outcomes
             .iter()
-            .filter(|o| {
-                o.file == reference.file
-                    && o.line == reference.line
-                    && (ref_rep.is_empty() || o.replacement.trim() == ref_rep)
-            })
+            .filter(|o| matches_reference_outcome(o, reference))
             .collect();
 
         if candidates.is_empty() {
             continue;
         }
         matched_sites = matched_sites.saturating_add(1);
-
-        if reference.summary == CargoMutantsOutcomeSummary::MissedMutant {
-            let any_missed_or_timeout = candidates.iter().any(|c| {
-                matches!(
-                    c.summary,
-                    CargoMutantsOutcomeSummary::MissedMutant | CargoMutantsOutcomeSummary::Timeout
-                )
-            });
-            let any_caught = candidates
-                .iter()
-                .any(|c| c.summary == CargoMutantsOutcomeSummary::CaughtMutant);
-            if any_caught && !any_missed_or_timeout {
-                false_caught_count = false_caught_count.saturating_add(1);
-                false_caught_details.push(format!(
-                    "{}:{} replacement '{}' caught by turtles but missed by cargo-mutants",
-                    reference.file, reference.line, reference.replacement
-                ));
+        match reference.genre.as_deref() {
+            Some("FnValue") => {
+                matched_fn_value_sites = matched_fn_value_sites.saturating_add(1);
             }
+            Some("MatchArm") => {
+                matched_match_arm_sites = matched_match_arm_sites.saturating_add(1);
+            }
+            Some("MatchArmGuard") => {
+                matched_match_arm_guard_sites = matched_match_arm_guard_sites.saturating_add(1);
+            }
+            _ => {}
+        }
+
+        let any_caught = candidates
+            .iter()
+            .any(|c| c.summary == CargoMutantsOutcomeSummary::CaughtMutant);
+        let any_missed_or_timeout = candidates.iter().any(|c| {
+            matches!(
+                c.summary,
+                CargoMutantsOutcomeSummary::MissedMutant | CargoMutantsOutcomeSummary::Timeout
+            )
+        });
+
+        match reference.summary {
+            CargoMutantsOutcomeSummary::CaughtMutant => {
+                if any_caught {
+                    matched_caught_agreement = matched_caught_agreement.saturating_add(1);
+                }
+            }
+            CargoMutantsOutcomeSummary::MissedMutant => {
+                if any_missed_or_timeout {
+                    matched_missed_agreement = matched_missed_agreement.saturating_add(1);
+                } else if any_caught {
+                    false_caught_count = false_caught_count.saturating_add(1);
+                    false_caught_details.push(format!(
+                        "{}:{} replacement '{}' caught by turtles but missed by cargo-mutants",
+                        reference.file, reference.line, reference.replacement
+                    ));
+                }
+            }
+            CargoMutantsOutcomeSummary::Timeout | CargoMutantsOutcomeSummary::Unviable => {}
         }
     }
 
@@ -814,6 +928,12 @@ pub fn compare_cargo_mutants_parity(
         turtles_timeout: turtles_export.timeout_count,
         turtles_unviable: turtles_export.unviable_count,
         matched_sites,
+        matched_fn_value_sites,
+        matched_match_arm_sites,
+        matched_match_arm_guard_sites,
+        matched_caught_agreement,
+        matched_missed_agreement,
+        reference_compared_sites,
         false_caught_count,
         false_caught_details,
         unviable_exceeds_caught,
@@ -828,11 +948,12 @@ mod tests {
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use turtles_model::{
-        BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExcludedTargetsSummary,
-        ExecutionMode, ExitCode, Fingerprint, MAX_SOURCE_FILE_BYTES, MutantId,
-        OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError, REPORT_SCHEMA_VERSION,
-        Rfc3339Utc, RunReport, RunScope, SkipsByCategory, Verdict, VerdictSummary,
-        WorkspaceRelPath,
+        BaselineSummary, CanonicalTestKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA,
+        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, GateStatus,
+        MAX_SOURCE_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+        PathContainmentError, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope,
+        ScoreThreshold, SkipsByCategory, Verdict, VerdictSummary, VerificationGate,
+        WeakMutationSummary, WorkspaceRelPath,
     };
 
     use super::{
@@ -878,7 +999,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary {
                 caught: 1,
@@ -900,6 +1028,11 @@ mod tests {
             score_series_break: None,
             declined_reason: Some("cap".to_owned()),
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         }
     }
 
@@ -935,6 +1068,8 @@ mod tests {
             status_reason: reason.map(str::to_owned),
             source_snippet: Some("a + b".to_owned()),
             enclosing_item_path: Some(format!("fn_{seed}")),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         }
     }
 
@@ -1113,11 +1248,14 @@ mod tests {
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[0].file, "src/lib.rs");
 
-        // Healthy parity: FnValue is ignored, operator Caught/Missed/Timeout/Unviable agree.
+        // Healthy parity: FnValue does not match `+` binary outcome, while operator Caught/Missed/Timeout/Unviable agree.
         let healthy = compare_cargo_mutants_parity(&diff, &parsed, "unit", Some(&metrics));
         assert!(healthy.is_healthy());
         assert_eq!(healthy.false_caught_count, 0);
+        assert_eq!(healthy.reference_compared_sites, 5);
         assert_eq!(healthy.matched_sites, 4);
+        assert_eq!(healthy.matched_caught_agreement, 1);
+        assert_eq!(healthy.matched_missed_agreement, 1);
 
         // False-caught detection: reference claims line 1 `-` was MissedMutant while turtles caught it.
         let false_ref = vec![
@@ -1126,6 +1264,8 @@ mod tests {
                 file: "src/lib.rs".to_owned(),
                 line: 1,
                 column: 5,
+                end_line: None,
+                function_start_line: None,
                 replacement: "-".to_owned(),
                 genre: Some("BinaryOperator".to_owned()),
                 summary: CargoMutantsOutcomeSummary::MissedMutant,
@@ -1135,6 +1275,8 @@ mod tests {
                 file: "src/unmatched.rs".to_owned(),
                 line: 99,
                 column: 1,
+                end_line: None,
+                function_start_line: None,
                 replacement: "*".to_owned(),
                 genre: Some("BinaryOperator".to_owned()),
                 summary: CargoMutantsOutcomeSummary::MissedMutant,
@@ -1177,5 +1319,354 @@ mod tests {
         ] {
             assert_eq!(verdict_name(v), expected);
         }
+    }
+
+    #[test]
+    fn fn_value_match_arm_and_guard_parity_matching_and_false_caught_cover_all_branches() {
+        let provider = SdkMeterProvider::builder().build();
+        let metrics = ReportMetrics::new(&provider.meter("turtles-report"));
+        let report = sample_report();
+
+        let make_custom = |id: u32,
+                           file: &str,
+                           line: u32,
+                           op: &str,
+                           rep: &str,
+                           verdict: Verdict|
+         -> OutcomeRecord {
+            let mut rec = make_outcome(Some(id), (id % 6) as u8, verdict, None);
+            rec.file = rel(file);
+            rec.line = line;
+            rec.end_line = Some(line);
+            rec.operator = op.to_owned();
+            rec.replacement = rep.to_owned();
+            rec.fingerprint = Fingerprint::try_from(format!("{:064x}", id)).unwrap();
+            rec
+        };
+
+        let outcomes = vec![
+            make_custom(
+                1,
+                "src/lib.rs",
+                10,
+                "fn",
+                "::core::default::Default::default()",
+                Verdict::Caught,
+            ),
+            make_custom(
+                2,
+                "src/lib.rs",
+                10,
+                "fn",
+                "::std::string::String::from(\"xyzzy\")",
+                Verdict::Missed,
+            ),
+            make_custom(
+                3,
+                "src/lib.rs",
+                10,
+                "fn",
+                "::core::option::Option::Some(::std::vec::Vec::new())",
+                Verdict::Caught,
+            ),
+            make_custom(
+                4,
+                "src/lib.rs",
+                10,
+                "fn",
+                "::core::result::Result::Ok(::std::collections::BTreeMap::new())",
+                Verdict::Caught,
+            ),
+            make_custom(
+                5,
+                "src/lib.rs",
+                10,
+                "fn",
+                "::std::borrow::Cow::Owned(::std::vec![0])",
+                Verdict::Unviable,
+            ),
+            make_custom(6, "src/lib.rs", 21, "=>", "delete_arm", Verdict::Caught),
+            make_custom(7, "src/lib.rs", 25, "=>", "delete_arm", Verdict::Missed),
+            make_custom(14, "src/lib.rs", 26, "=>", "custom_arm", Verdict::Caught),
+            make_custom(8, "src/lib.rs", 30, "if", "true", Verdict::Caught),
+            make_custom(9, "src/lib.rs", 30, "if", "false", Verdict::Missed),
+            make_custom(10, "src/lib.rs", 40, "!", "delete_not", Verdict::Caught),
+            make_custom(11, "src/lib.rs", 41, "-", "delete_neg", Verdict::Missed),
+            make_custom(12, "src/lib.rs", 50, "+", "-", Verdict::Caught),
+            make_custom(13, "src/lib.rs", 51, "+", "*", Verdict::Missed),
+        ];
+        let diff = build_cargo_mutants_diff(&report, &outcomes).unwrap();
+
+        // Parse JSON with valid/omitted/zero span.end.line and function.span.start.line.
+        let cm_json = serde_json::json!({
+            "outcomes": [
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 12, "column": 5 }, "end": { "line": 12, "column": 10 } },
+                        "function": { "span": { "start": { "line": 10, "column": 1 }, "end": { "line": 13, "column": 2 } } },
+                        "replacement": "Default::default()", "genre": "FnValue"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 10, "column": 5 }, "end": { "line": 0, "column": 0 } },
+                        "function": { "span": { "start": { "line": 0, "column": 0 } } },
+                        "replacement": "\"xyzzy\".into()", "genre": "FnValue"
+                    }},
+                    "summary": "MissedMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 12, "column": 5 } },
+                        "function": { "span": { "start": { "line": 10, "column": 1 } } },
+                        "replacement": "Some(vec![])", "genre": "FnValue"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 12, "column": 5 } },
+                        "function": { "span": { "start": { "line": 10, "column": 1 } } },
+                        "replacement": "Ok(BTreeMap::new())", "genre": "FnValue"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 12, "column": 5 } },
+                        "function": { "span": { "start": { "line": 10, "column": 1 } } },
+                        "replacement": "Cow::Owned(vec![0])", "genre": "FnValue"
+                    }},
+                    "summary": "MissedMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 20, "column": 9 }, "end": { "line": 22, "column": 15 } },
+                        "replacement": "", "genre": "MatchArm"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 25, "column": 9 } },
+                        "replacement": "", "genre": "MatchArm"
+                    }},
+                    "summary": "MissedMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 30, "column": 14 } },
+                        "replacement": "true", "genre": "MatchArmGuard"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 30, "column": 14 } },
+                        "replacement": "false", "genre": "MatchArmGuard"
+                    }},
+                    "summary": "MissedMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 40, "column": 5 } },
+                        "replacement": "", "genre": "UnaryOperator"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 41, "column": 5 } },
+                        "replacement": "delete_neg", "genre": "UnaryOperator"
+                    }},
+                    "summary": "MissedMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 50, "column": 5 } },
+                        "replacement": "", "genre": "BinaryOperator"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 51, "column": 5 } },
+                        "replacement": "*"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 12, "column": 5 } },
+                        "function": { "span": { "start": { "line": 10, "column": 1 } } },
+                        "replacement": "999", "genre": "FnValue"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 88, "column": 5 } },
+                        "function": { "span": { "start": { "line": 85, "column": 1 } } },
+                        "replacement": "Default::default()", "genre": "FnValue"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 99, "column": 1 }, "end": { "line": 100, "column": 1 } },
+                        "replacement": "", "genre": "MatchArm"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 30, "column": 14 } },
+                        "replacement": "other", "genre": "MatchArmGuard"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 91, "column": 14 } },
+                        "replacement": "true", "genre": "MatchArmGuard"
+                    }},
+                    "summary": "CaughtMutant"
+                },
+                {
+                    "scenario": { "Mutant": {
+                        "package": "demo", "file": "src/lib.rs",
+                        "span": { "start": { "line": 40, "column": 5 } },
+                        "replacement": "wrong_unary", "genre": "UnaryOperator"
+                    }},
+                    "summary": "CaughtMutant"
+                }
+            ]
+        });
+
+        let parsed =
+            parse_cargo_mutants_outcomes_json(serde_json::to_vec(&cm_json).unwrap().as_slice())
+                .unwrap();
+        assert_eq!(parsed[0].end_line, Some(12));
+        assert_eq!(parsed[0].function_start_line, Some(10));
+        assert_eq!(parsed[1].end_line, None);
+        assert_eq!(parsed[1].function_start_line, None);
+        assert_eq!(parsed[5].end_line, Some(22));
+        assert_eq!(parsed[6].end_line, None);
+
+        let healthy = compare_cargo_mutants_parity(&diff, &parsed, "multi-genre", Some(&metrics));
+        assert!(healthy.is_healthy(), "healthy={healthy:?}");
+        assert_eq!(healthy.reference_compared_sites, 19);
+        assert_eq!(healthy.matched_sites, 13);
+        assert_eq!(healthy.matched_fn_value_sites, 5);
+        assert_eq!(healthy.matched_match_arm_sites, 2);
+        assert_eq!(healthy.matched_match_arm_guard_sites, 2);
+        // Line 51 reference=CaughtMutant vs turtles=MissedMutant does not count as caught agreement.
+        assert_eq!(healthy.matched_caught_agreement, 7);
+        // Line 10 Cow::Owned reference=MissedMutant vs turtles=Unviable is neither agreement nor false-caught.
+        assert_eq!(healthy.matched_missed_agreement, 4);
+        assert_eq!(healthy.false_caught_count, 0);
+
+        // False-caught detection across FnValue, MatchArm, and MatchArmGuard.
+        let false_refs = vec![
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 12,
+                column: 5,
+                end_line: Some(12),
+                function_start_line: Some(10),
+                replacement: "Default::default()".to_owned(),
+                genre: Some("FnValue".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 20,
+                column: 9,
+                end_line: Some(22),
+                function_start_line: None,
+                replacement: String::new(),
+                genre: Some("MatchArm".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 14,
+                end_line: None,
+                function_start_line: None,
+                replacement: "true".to_owned(),
+                genre: Some("MatchArmGuard".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+        ];
+        let bad =
+            compare_cargo_mutants_parity(&diff, &false_refs, "multi-genre-bad", Some(&metrics));
+        assert!(!bad.is_healthy());
+        assert_eq!(bad.matched_fn_value_sites, 1);
+        assert_eq!(bad.matched_match_arm_sites, 1);
+        assert_eq!(bad.matched_match_arm_guard_sites, 1);
+        assert_eq!(bad.false_caught_count, 3);
+        assert_eq!(bad.false_caught_details.len(), 3);
+    }
+
+    #[test]
+    fn v5_render_export_v2_propagates_fallback_weak_mutation_and_verification_gate() {
+        let mut report = sample_report();
+        report.scope.min_score = Some(ScoreThreshold::try_from(80.0).unwrap());
+        report.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 1,
+            const_fns_restored_e0015: 0,
+            fallback_mutants_executed: 1,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        };
+        report.weak_mutation = WeakMutationSummary {
+            enabled: true,
+            probed_sites: 2,
+            infected_sites: 1,
+            uninfected_short_circuited: 1,
+            ipc_fallback_full_exec: 0,
+        };
+        report.verification_gate = Some(VerificationGate {
+            min_score: ScoreThreshold::try_from(80.0).unwrap(),
+            actual_score: Some(25.0),
+            status: GateStatus::Failed,
+        });
+
+        let mut missed_not_infected = make_outcome(Some(2), 1, Verdict::Missed, None);
+        missed_not_infected.not_infected = true;
+
+        let exported = build_v2_report(&report, &[missed_not_infected], None, None).unwrap();
+        assert_eq!(exported.config.turtles_report_schema_version, 4);
+        assert_eq!(exported.config.const_fallback, Some(report.const_fallback));
+        assert_eq!(exported.config.weak_mutation, Some(report.weak_mutation));
+        assert_eq!(exported.config.verification_gate, report.verification_gate);
+        assert_eq!(
+            exported.files["src/lib.rs"].mutants[0].status,
+            V2MutantStatus::Survived
+        );
     }
 }

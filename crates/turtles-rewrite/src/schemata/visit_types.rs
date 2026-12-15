@@ -6,7 +6,7 @@ use turtles_model::SkipMetricCategory;
 use super::attrs::{const_expr_has_skip_candidate, is_non_switchable_pat_lit};
 use super::collect::{PlanCollector, WorkItem};
 
-impl<'a> PlanCollector<'a> {
+impl<'a, 'src> PlanCollector<'a, 'src> {
     pub(super) fn push_qself_and_path(
         &mut self,
         qself: Option<&'a syn::QSelf>,
@@ -367,6 +367,7 @@ mod inner_mod {
             #[cfg(test)]
             0 => 99 + 1,
             true_or_neg @ (-1 | -2..=0) if true_or_neg > 0 => true_or_neg + 1,
+            n if let Some(v) = opt => n + v,
             pat_mac!() => 0,
             const { 1 + 1 } => 2,
             other => other + 1,

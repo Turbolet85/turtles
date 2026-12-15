@@ -23,13 +23,13 @@ use turtles_rewrite::RewriteError;
 pub use cli_error::{MAX_STDERR_LINE_BYTES, format_clap_error, format_sanitized_error};
 pub use commands::{
     Cli, CliOutputFormat, Command, EquivalentArgs, EquivalentCommand, FeatureListArg, InDiffArg,
-    MergeArgs, RunArgs, strip_cargo_subcommand_arg,
+    MergeArgs, OperatorFamilyListArg, RunArgs, strip_cargo_subcommand_arg,
 };
 pub use signal::SignalCancellationGuard;
 pub use telemetry::{
     DIAGNOSTICS_FILENAME, DeploymentEnvironment, ScopedTelemetryGuard, TelemetryConfig,
     TelemetryGuard, TelemetryInstruments, init_stage1_global, init_stage1_scoped,
-    install_stage0_panic_hook,
+    install_stage0_panic_hook, record_pre_init_input_rejected,
 };
 
 pub fn format_sanitized_panic_payload(
@@ -208,6 +208,7 @@ where
                 let _ = write!(stdout, "{}", clap_err.render());
                 return ExitCode::Success;
             }
+            record_pre_init_input_rejected("invalid_flag");
             let rendered = format_clap_error(clap_err, Some(workspace_root));
             let _ = writeln!(stderr, "{rendered}");
             return ExitCode::InternalOrUsageError;
@@ -683,7 +684,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                manifest_path: None,
+                weak_mutation_enabled: true,
+                min_score: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary::default(),
             total: 0,
@@ -697,6 +705,11 @@ mod tests {
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: turtles_model::ConstFallbackSummary::default(),
+            weak_mutation: turtles_model::WeakMutationSummary::default(),
+            verification_gate: None,
         };
         fs::write(
             ws.path().join("shard1.json"),
@@ -771,7 +784,7 @@ mod tests {
         let id2 = MutantId::try_from(2).unwrap();
         let digest = compute_viable_set_digest([(id1, &fp1), (id2, &fp2)]);
         let o1 = OutcomeRecord {
-            schema_version: 2,
+            schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(id1),
             fingerprint: fp1,
             cache_key: None,
@@ -790,9 +803,11 @@ mod tests {
             reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         };
         let o2 = OutcomeRecord {
-            schema_version: 2,
+            schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(id2),
             fingerprint: fp2,
             cache_key: None,
@@ -811,6 +826,8 @@ mod tests {
             reaching_tests: Vec::new(),
             cached: false,
             status_reason: None,
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         };
         let s1 = RunReport {
             exit_code: ExitCode::Success,

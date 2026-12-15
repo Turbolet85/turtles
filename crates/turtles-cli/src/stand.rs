@@ -1161,6 +1161,8 @@ mod tests {
                 file: "src/lib.rs".to_owned(),
                 line: 1,
                 column: 5,
+                end_line: None,
+                function_start_line: None,
                 replacement: "-".to_owned(),
                 genre: Some("BinaryOperator".to_owned()),
                 summary: CargoMutantsOutcomeSummary::CaughtMutant,
@@ -1170,6 +1172,8 @@ mod tests {
                 file: "src/lib.rs".to_owned(),
                 line: 2,
                 column: 5,
+                end_line: None,
+                function_start_line: None,
                 replacement: "+".to_owned(),
                 genre: Some("BinaryOperator".to_owned()),
                 summary: CargoMutantsOutcomeSummary::MissedMutant,
@@ -1210,6 +1214,8 @@ mod tests {
             file: "src/lib.rs".to_owned(),
             line: 1,
             column: 5,
+            end_line: None,
+            function_start_line: None,
             replacement: "-".to_owned(),
             genre: Some("BinaryOperator".to_owned()),
             summary: CargoMutantsOutcomeSummary::MissedMutant,
@@ -1280,5 +1286,248 @@ mod tests {
         assert!(metrics_text.contains("turtles.run.warm.duration_ms"));
         assert!(metrics_text.contains("turtles.parity.false_caught_total"));
         assert!(metrics_text.contains(os_type_label()));
+    }
+
+    #[test]
+    fn evaluate_and_record_stand_parity_verifies_fn_value_match_arm_and_guard_parity() {
+        let ws = tempfile::tempdir().unwrap();
+        let tcfg = TelemetryConfig {
+            workspace_root: ws.path().to_path_buf(),
+            output_dir: WorkspaceRelPath::try_from("target/turtles/stand-genre-unit").unwrap(),
+            deployment_env: DeploymentEnvironment::Local,
+            verbosity: Verbosity::<InfoLevel>::new(0, 0),
+            enable_stderr: false,
+        };
+        let scoped = init_stage1_scoped(&tcfg).expect("init stage1 scoped");
+        let diag_path = scoped.diagnostics_path().to_path_buf();
+        let report_metrics = ReportMetrics::new(&scoped.meter("turtles-report"));
+
+        let mut export = sample_export(4, 0);
+        export.missed_count = 2;
+        export.outcomes = vec![
+            CargoMutantsDiffOutcome {
+                file: "src/lib.rs".to_owned(),
+                line: 10,
+                column: 1,
+                end_line: 10,
+                end_column: 3,
+                operator: "fn".to_owned(),
+                replacement: "::std::string::String::from(\"xyzzy\")".to_owned(),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+                turtles_verdict: "caught".to_owned(),
+                fingerprint: "a".repeat(64),
+                duration_ms: 4,
+            },
+            CargoMutantsDiffOutcome {
+                file: "src/lib.rs".to_owned(),
+                line: 10,
+                column: 1,
+                end_line: 10,
+                end_column: 3,
+                operator: "fn".to_owned(),
+                replacement: "::std::string::String::new()".to_owned(),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+                turtles_verdict: "missed".to_owned(),
+                fingerprint: "b".repeat(64),
+                duration_ms: 4,
+            },
+            CargoMutantsDiffOutcome {
+                file: "src/lib.rs".to_owned(),
+                line: 22,
+                column: 10,
+                end_line: 22,
+                end_column: 12,
+                operator: "=>".to_owned(),
+                replacement: "delete_arm".to_owned(),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+                turtles_verdict: "caught".to_owned(),
+                fingerprint: "c".repeat(64),
+                duration_ms: 4,
+            },
+            CargoMutantsDiffOutcome {
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 12,
+                end_line: 30,
+                end_column: 14,
+                operator: "if".to_owned(),
+                replacement: "true".to_owned(),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+                turtles_verdict: "caught".to_owned(),
+                fingerprint: "d".repeat(64),
+                duration_ms: 4,
+            },
+            CargoMutantsDiffOutcome {
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 12,
+                end_line: 30,
+                end_column: 14,
+                operator: "if".to_owned(),
+                replacement: "false".to_owned(),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+                turtles_verdict: "missed".to_owned(),
+                fingerprint: "e".repeat(64),
+                duration_ms: 4,
+            },
+        ];
+
+        let healthy_ref = vec![
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 11,
+                column: 5,
+                end_line: Some(11),
+                function_start_line: Some(10),
+                replacement: "\"xyzzy\".into()".to_owned(),
+                genre: Some("FnValue".to_owned()),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 11,
+                column: 5,
+                end_line: Some(11),
+                function_start_line: Some(10),
+                replacement: "String::new()".to_owned(),
+                genre: Some("FnValue".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 21,
+                column: 9,
+                end_line: Some(23),
+                function_start_line: None,
+                replacement: String::new(),
+                genre: Some("MatchArm".to_owned()),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 14,
+                end_line: Some(30),
+                function_start_line: None,
+                replacement: "true".to_owned(),
+                genre: Some("MatchArmGuard".to_owned()),
+                summary: CargoMutantsOutcomeSummary::CaughtMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 14,
+                end_line: Some(30),
+                function_start_line: None,
+                replacement: "false".to_owned(),
+                genre: Some("MatchArmGuard".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+        ];
+
+        let ok_eval = evaluate_and_record_stand_parity(
+            &StandParityInput {
+                workspace_kind: StandWorkspaceKind::SyntheticStand,
+                turtles_export: &export,
+                reference_outcomes: &healthy_ref,
+                turtles_median_ms: 350.0,
+                cargo_mutants_median_ms: 1000.0,
+                turtles_max_ms: None,
+                cargo_mutants_max_ms: None,
+                cold_overhead_ratio: None,
+                warm_run_duration_ms: None,
+                scratch_disk_ratio: None,
+                in_diff_duration_secs: None,
+                budgets: StandBudgetConfig::default(),
+            },
+            Some(scoped.instruments()),
+            Some(&report_metrics),
+        )
+        .expect("healthy multi-genre stand parity");
+        assert_eq!(ok_eval.parity.reference_compared_sites, 5);
+        assert_eq!(ok_eval.parity.matched_sites, 5);
+        assert_eq!(ok_eval.parity.matched_fn_value_sites, 2);
+        assert_eq!(ok_eval.parity.matched_match_arm_sites, 1);
+        assert_eq!(ok_eval.parity.matched_match_arm_guard_sites, 2);
+        assert_eq!(ok_eval.parity.matched_caught_agreement, 3);
+        assert_eq!(ok_eval.parity.matched_missed_agreement, 2);
+        assert_eq!(ok_eval.parity.false_caught_count, 0);
+
+        // False-caught on FnValue, MatchArm, and MatchArmGuard must fail closed via BudgetExceeded.
+        let false_cases = [
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 11,
+                column: 5,
+                end_line: Some(11),
+                function_start_line: Some(10),
+                replacement: "\"xyzzy\".into()".to_owned(),
+                genre: Some("FnValue".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 21,
+                column: 9,
+                end_line: Some(23),
+                function_start_line: None,
+                replacement: String::new(),
+                genre: Some("MatchArm".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+            ExternalCargoMutantsOutcome {
+                package: "demo".to_owned(),
+                file: "src/lib.rs".to_owned(),
+                line: 30,
+                column: 14,
+                end_line: Some(30),
+                function_start_line: None,
+                replacement: "true".to_owned(),
+                genre: Some("MatchArmGuard".to_owned()),
+                summary: CargoMutantsOutcomeSummary::MissedMutant,
+            },
+        ];
+
+        for false_ref in false_cases {
+            let err = evaluate_and_record_stand_parity(
+                &StandParityInput {
+                    workspace_kind: StandWorkspaceKind::SyntheticStand,
+                    turtles_export: &export,
+                    reference_outcomes: std::slice::from_ref(&false_ref),
+                    turtles_median_ms: 350.0,
+                    cargo_mutants_median_ms: 1000.0,
+                    turtles_max_ms: None,
+                    cargo_mutants_max_ms: None,
+                    cold_overhead_ratio: None,
+                    warm_run_duration_ms: None,
+                    scratch_disk_ratio: None,
+                    in_diff_duration_secs: None,
+                    budgets: StandBudgetConfig::default(),
+                },
+                Some(scoped.instruments()),
+                Some(&report_metrics),
+            )
+            .expect_err("false-caught must fail closed via StandError::BudgetExceeded");
+            assert!(
+                matches!(
+                    err,
+                    StandError::BudgetExceeded { ref violations }
+                        if violations.iter().any(|v| v.contains("false_caught_count=1"))
+                ),
+                "unexpected error for {:?}: {err:?}",
+                false_ref.genre
+            );
+        }
+
+        scoped.shutdown();
+        let raw = fs::read_to_string(&diag_path).expect("read diagnostics.jsonl");
+        assert!(raw.contains("turtles.parity.false_caught_total"));
     }
 }

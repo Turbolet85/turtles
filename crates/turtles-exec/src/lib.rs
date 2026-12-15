@@ -14,7 +14,10 @@ pub mod baseline_excerpt;
 pub mod cache;
 pub mod cache_inputs;
 mod confined_symlink;
+mod const_fn_attr;
+pub mod const_fn_fallback;
 pub mod execute;
+pub mod flake_diag;
 pub mod host_cfg;
 pub mod ipc;
 pub mod process;
@@ -23,15 +26,17 @@ pub mod scope;
 pub mod scratch;
 pub mod scratch_reuse;
 pub mod shard;
+pub mod sibling_assets;
 mod sibling_inherit;
 pub mod warm_cache;
+pub mod worker_tmp;
 pub mod workspace;
 
 pub use baseline::{
-    BaselineCheckOutcome, BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineExecutionResult,
-    BaselineRunConfig, BaselineTestFailure, Clock, DEFAULT_BASELINE_TEST_TIMEOUT_MS,
-    DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest, ProcessBaselineCommandRunner,
-    SystemClock, compute_test_timeout_ms, discover_baseline_tests,
+    BaselineCheckOutcome, BaselineCommandRunner, BaselineDiscoveryOutcome, BaselineDivergenceData,
+    BaselineExecutionResult, BaselineRunConfig, BaselineTestFailure, Clock,
+    DEFAULT_BASELINE_TEST_TIMEOUT_MS, DEFAULT_TEST_LIST_TIMEOUT_MS, DiscoveredBaselineTest,
+    ProcessBaselineCommandRunner, SystemClock, compute_test_timeout_ms, discover_baseline_tests,
     run_baseline_and_build_reach_graph, run_baseline_checked, run_baseline_with_targets,
 };
 pub use baseline_excerpt::{
@@ -43,29 +48,43 @@ pub use cache::{
     COMPACTION_BLOAT_FACTOR, COMPACTION_MIN_LINES, CacheInvalidationReason, CacheKeyEnvironment,
     CacheLookupOutcome, CacheMetrics, CacheShardDescriptor, CompactionResult, ShardSnapshot,
     VerdictCacheSession, VerdictCacheStore, WorkspaceSourceSnapshot,
-    cargo_target_rustflags_env_name, compute_verdict_cache_key, hash_effective_rustflags,
-    hash_effective_rustflags_values, hash_normalized_cargo_lock, hash_normalized_cargo_lock_str,
-    hash_reaching_test_inputs, hash_workspace_and_sibling_sources, parse_rustc_host_triple,
-    query_rustc_version_verbose, shard_for_workspace_file,
+    cargo_target_rustflags_env_name, compute_verdict_cache_key,
+    empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
+    hash_effective_rustflags_values, hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
+    hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
+    parse_rustc_host_triple, query_rustc_version_verbose, shard_for_workspace_file,
 };
 pub use cache_inputs::SourceCategoryDigests;
+pub use const_fn_fallback::{
+    CONST_EVAL_E0080_STATUS_REASON, ConstFnFallbackConfig, Stage2BuildClassification,
+    Stage2ExecutionOutcome, Stage2MutantTask, classify_stage2_build_diagnostics,
+    execute_const_fn_fallback_mutants,
+};
 pub use execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_PROGRESS_INTERVAL_SECS, ExecMetrics, MutantDescriptor,
     MutantExecutionOutcome, MutantRunConfig, ProgressSink, ProgressSnapshot,
-    SingleBuildExecutionBackend, execute_mutants, execute_mutants_with_cache,
+    SingleBuildExecutionBackend, WeakMutationPlan, execute_mutants, execute_mutants_with_cache,
     execute_mutants_with_cache_and_sink, order_reaching_tests,
+};
+pub use flake_diag::{
+    FLAKE_SUSPECT_KILL_RATIO_THRESHOLD, FLAKE_SUSPECT_MIN_BASELINE_TESTS,
+    FLAKE_SUSPECT_MIN_CAUGHT_MUTANTS, FLAKE_SUSPECT_MIN_DISTINCT_FILES,
+    FLAKE_SUSPECT_MIN_KILLS_BY_TEST, FlakeDiagConfig, FlakeSuspect,
+    detect_concurrency_flake_suspects, emit_concurrency_flake_warnings,
 };
 pub use host_cfg::query_rustc_host_cfg;
 pub use ipc::{
-    CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV,
-    REACH_RUNNER_PID_ENV, REACH_TEST_EXE_ENV, RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX,
-    RUSTFLAGS_ENV, ReachDir, ReachFileHandle, STRIPPED_OTEL_ENV_VARS, ensure_reach_dir,
-    extract_runtime_ipc_diagnostic, hash_ambient_rustflags, hash_rustflags_pair,
-    is_runtime_ipc_failure, read_reach_file,
+    CARGO_ENCODED_RUSTFLAGS_ENV, ChildIpcEnv, DIVERGENCE_OUT_ENV, DivergenceFileHandle,
+    DivergenceReadOutcome, MUTANT_ID_ENV, REACH_DIR_REL, REACH_OUT_ENV, REACH_RUNNER_PID_ENV,
+    REACH_TEST_EXE_ENV, RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX, RUSTFLAGS_ENV, ReachDir,
+    ReachFileHandle, STRIPPED_OTEL_ENV_VARS, ensure_reach_dir, extract_runtime_ipc_diagnostic,
+    has_runtime_ipc_stderr, hash_ambient_rustflags, hash_rustflags_pair, is_runtime_ipc_failure,
+    read_divergence_file, read_reach_file,
 };
 pub use process::{
-    ChildFaultKind, IsolatedCommandOutput, IsolatedCommandSpec, classify_child_fault,
-    run_isolated_command, termination_mechanism_label,
+    ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec,
+    LibtestEarlyStopPolicy, classify_child_fault, run_isolated_command,
+    run_isolated_command_with_early_stop, termination_mechanism_label,
 };
 pub use prune::{
     AttributionOutcome, CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
@@ -83,15 +102,23 @@ pub use scratch_reuse::{
     prepare_reusable_scratch,
 };
 pub use shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
+pub use sibling_assets::{
+    MirroredSiblingAssetPlan, SiblingAssetCaps, ValidatedSiblingAssetFile,
+    hash_validated_sibling_assets, validate_and_collect_sibling_assets,
+};
 pub use turtles_model::ExcludedTargetsSummary;
 pub use warm_cache::{
     WARM_INDEX_SCHEMA_VERSION, WarmCacheResolution, WarmProbeOutcome, WarmProbeRequest,
     WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, hash_equivalents_ledger,
     persist_warm_snapshot, resolve_warm_cache_prebuild,
 };
+pub use worker_tmp::{
+    MAX_UNIX_WORKER_SLOT_PATH_BYTES, PREFERRED_UNIX_WORKER_SLOT_PATH_BYTES, TEMP_ENV, TMP_ENV,
+    TMPDIR_ENV, WORKER_TMP_DIR_REL, WORKER_TMP_SHORT_PREFIX, WorkerTempPool, WorkerTempSlot,
+};
 pub use workspace::{
     DiscoverOptions, ExcludedTargets, MutationTarget, SiblingDependency, TargetKind,
-    TargetWorkspace, WorkspaceMember, discover_workspace,
+    TargetWorkspace, WorkspaceMember, discover_workspace, validate_manifest_path_no_follow,
 };
 
 fn clean(raw: &str) -> String {

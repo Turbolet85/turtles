@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the design, crate boundaries, execution pipeline, storage integrity model, and security invariants of `turtles` (`0.3.0`).
+This document describes the design, crate boundaries, execution pipeline, storage integrity model, and security invariants of `turtles` (`0.5.2`).
 
 ## 1. Six-Crate Acyclic DAG
 
@@ -18,9 +18,10 @@ This document describes the design, crate boundaries, execution pipeline, storag
 ┌───────────────┐   ┌───────────────┐   ┌───────────────┐
 │turtles-rewrite│   │ turtles-exec  │   │turtles-report │  L2: sibling domain engines
 │ (AST schemata,│   │ (scratch,     │   │ (report.json, │      (no horizontal edges)
-│  diff, skips) │   │  cache/,      │   │  outcomes,    │
-│               │   │  warm_cache,  │   │  merge/,      │
-│               │   │  execute/)    │   │  exporters)   │
+│  purity, diff,│   │  prune/,      │   │  outcomes,    │
+│  skips)       │   │  cache/,      │   │  merge/,      │
+│               │   │  warm_cache,  │   │  exporters)   │
+│               │   │  execute/)    │   │               │
 └───────┬───────┘   └───────┬───────┘   └───────┬───────┘
         └─────────────┐     │     ┌─────────────┘
                       ▼     ▼     ▼
@@ -45,37 +46,41 @@ Key structural invariants:
 
 1. **Configuration & Discovery (`turtles-model`, `turtles-exec`):**
    - Loads `.turtles.toml` with a `256 KiB` pre-parse byte cap (`Read::take(LIMIT + 1)`) and `#[serde(deny_unknown_fields)]` (no `#[serde(flatten)]`).
-   - Resolves the target Cargo workspace via `cargo metadata` and applies package, file, glob, regex, and `--in-diff` (pure-Rust unified diff parser, `16 MiB` cap) filters.
+   - Resolves the target Cargo workspace via `cargo metadata` (supporting nested workspace roots via `--manifest-path` and integration binary selection via `--test-target`) and applies package, file, glob, regex, and `--in-diff` (pure-Rust unified diff parser with `16 MiB` cap, accepting workspace-relative paths, workspace-internal absolute paths normalized lexically without `Path::canonicalize()`, or stdin `-`) filters.
    - `--list` / `--dry-run` stops immediately after site discovery and exclusion accounting without building or touching disk.
 
-2. **Line-Preserving AST Schemata Rewriting (`turtles-rewrite`):**
+2. **Line-Preserving AST Schemata & Weak-Mutation Rewriting (`turtles-rewrite`):**
    - Parses each in-scope `.rs` file (`4 MiB` byte cap, `128`-level nesting cap) using `syn` + `proc-macro2` span locations.
-   - Categorizes safety exclusions (`unsafe` unless `--allow-unsafe`, `const` contexts, patterns/match guards, macro invocations, `build.rs`, proc-macro crates, test modules) into explicit `SkipRecord` counts instead of silently dropping sites.
-   - Emits switch-selectable schemata arms gated by `__turtles_runtime::active_mutant_id()` using span-based source splicing so compiler diagnostics and line numbers remain aligned with the original source.
+   - Applies a 13-family / 49-operator switch-native catalog (`arithmetic`, `comparison`, `logical`, `bitwise`, `compound_assign`, `unary`, `bool_literal`, `fn_value`, `match_arm`, `match_arm_guard`, `condition_negation`, `method_swap`, `select_arm`), filterable via `--operators` / `--exclude-operators` and `.turtles.toml` (see [docs/operators.md](operators.md)).
+   - Strips `const` from eligible `const fn` declarations during Stage 1 rewriting so runtime callers execute through single-build schemata (with const-safe `fn_value` literals) while non-function compile-time contexts (`const`/`static` items, enum discriminants, const generic defaults, `const { ... }` blocks) remain skipped under `const_context`.
+   - Categorizes safety and anti-noise exclusions across 10 closed `SkipCategory` buckets (`const_context`, `array_length`, `pattern`, `match_guard`, `unsafe_block`, `macro_invocation`, `non_switchable_operator`, `disjoint_bitflag`, `inactive_cfg`, `fn_value_excluded`) and 15 `SkipMetricCategory` labels (`SKIP_RULE_VERSION = 8`, including `fn_tuple_cartesian_cap`) instead of silently dropping sites.
+   - Emits switch-selectable schemata arms gated by `__turtles_runtime::record_and_is_active()` / `active_mutant_id()` using parenthesized span-based source splicing so compiler diagnostics and line numbers remain aligned with the original source. On pure, side-effect-free sites (`BorrowCompare`, `&&`/`||`, `MatchArmGuard` outside `unsafe`), `schemata::purity` also injects baseline weak-mutation local-divergence probes (`TURTLES_DIVERGENCE_OUT`).
 
-3. **Symlink-Safe Scratch Isolation & Reuse (`turtles-exec`):**
-   - Never modifies the target repository. Mirrors workspace files into a confined scratch workspace (`0700` on Unix, user-only ACL on Windows) while injecting `__turtles_runtime` as a local path dependency and overriding ambient `CARGO_TARGET_DIR`.
+3. **Symlink-Safe Scratch & Sibling Isolation (`turtles-exec`):**
+   - Never modifies the target repository. Mirrors workspace files, external `../sibling` Cargo path dependencies, and explicit read-only `--extra-sibling-asset` paths (confined to the invocation root via `symlink_metadata()` + `O_NOFOLLOW`/reparse checks without `Path::canonicalize()`) into a confined scratch workspace (`0700` on Unix, user-only ACL on Windows) while injecting `__turtles_runtime` as a local path dependency and overriding ambient `CARGO_TARGET_DIR`.
    - `scratch_reuse` maintains a lock-coordinated reusable scratch pool so incremental warm runs sync only changed files and reuse the Cargo `target/` directory safely, falling back cleanly to a fresh scratch mirror on any confinement, lock, or state-file anomaly.
 
-4. **Single-Build Unviable Pruning & Baseline Reach Capture (`turtles-exec`, `turtles-runtime`):**
-   - Compiles the mutated workspace once with `cargo test --no-run --message-format=json`. Any compiler diagnostics attributable to specific mutant arms prune those sites as `unviable` and recompile up to `--max-prune-iterations` (`1..=128`).
+4. **Two-Stage `const fn` + Single-Build Unviable Pruning & Baseline Capture (`turtles-exec/src/prune/`, `turtles-runtime`):**
+   - Single-build compiler-error pruning is decomposed into cohesive `prune/{mod,attribution,cargo_build,diagnostics,loop_driver}.rs` submodules. It compiles the mutated workspace once with `cargo test --no-run --message-format=json`, normalizes diagnostic file paths lexically without `Path::canonicalize()`, attributes diagnostics (including tuple/return `E0277` trait-bound errors and Tier 2b `&mut T` `E0382` move-origin diagnostics) to specific mutant arms, prunes unviable sites up to `--max-prune-iterations` (`1..=128`), and selectively restores `const` on any `const fn` whose compile-time callers (including qualified inherent method calls) fail with `E0015`.
+   - Restored compile-time `const fn` candidates execute in Stage 2 via isolated single-mutant builds (guarded so uninstrumented Stage-2 workspaces incur zero overhead when no `const fn` requires Stage-2 fallback), classifying `rustc` `E0080` CTFE evaluation traps directly as `caught` (`const_eval_trap`) and recording Stage-1/Stage-2 counts in `report.json` (`const_fallback`).
    - Runs baseline tests (`TURTLES_MUTANT_ID=0`). With default `exclude_flaky = false`, any baseline test failure aborts with exit code `4`.
-   - During baseline execution, each test records touched mutant site IDs into a lock-free `AtomicU64` reach bitset inside `turtles-runtime` (`TURTLES_REACH_OUT`), verified under `loom` and guarded against post-`fork` PID reuse so child processes never corrupt parent reach files.
-   - Sites reached by zero baseline tests are immediately recorded as `no_coverage` (contributing to exit code `2`) without spawning redundant mutant runs.
+   - During baseline execution, each test records touched mutant site IDs into a lock-free `AtomicU64` reach bitset (`TURTLES_REACH_OUT`) and local-divergence outcomes into a lock-free divergence bitset (`TURTLES_DIVERGENCE_OUT`) inside `turtles-runtime`, verified under `loom` and guarded against post-`fork` PID/executable reuse so child processes never corrupt parent IPC files.
+   - Sites reached by zero baseline tests are immediately recorded as `no_coverage` (contributing to exit code `2`). Unless `--no-weak-mutation` (or `.turtles.toml` `weak_mutation = false`) is set, probed pure sites proven locally non-diverging across every reaching test short-circuit immediately to `missed` (`not_infected`) with zero mutant test executions.
 
-5. **Parallel Mutant Execution & Process-Tree Reaping (`turtles-exec`):**
-   - Schedules only reaching tests per viable mutant across worker threads using `crossbeam-channel`, with per-mutant timeouts computed from `max(baseline_ms * timeout_multiplier, min_timeout_ms)`.
+5. **Fastest-First Tail-Straggler Execution, Worker Temp Isolation & Process-Tree Reaping (`turtles-exec`):**
+   - Schedules only reaching tests per viable mutant fastest-first by baseline duration across worker threads using `crossbeam-channel`, uses adaptive child wait wakeup (`process/wait.rs`) and streaming libtest batch early-stop on the first failing test to recover low cold-run overhead, and dispatches idle worker slots across remaining tests of straggler mutants (`TailScheduler`, deterministic `Caught > Timeout > Missed` reduction with `SiblingCancelled` cancellation), with per-mutant timeouts computed from `max(baseline_ms * timeout_multiplier, min_timeout_ms)`.
+   - For parallel runs (`jobs > 1`), `WorkerTempPool` assigns each worker a confined `0700` + `O_NOFOLLOW` short-root Unix temp directory (preferring `<= 32` B slots via the verified non-symlink writable platform short root `/tmp` or `/private/tmp` within the `48` B hard ceiling to preserve `AF_UNIX` `SUN_LEN` headroom, falling back to ambient temp `<= 48` B and then in-scratch slots) or user-only ACL + reparse-checked Windows temp directory (`TMPDIR`/`TEMP`/`TMP`) purged immediately post-reap between executions, and non-mutating `flake_diag` checks emit structured warnings on suspect parallel `Caught` verdicts without altering verdicts, caches, or `stdout`.
    - Every child process launches via `process-wrap` into an OS process group (Unix) or Windows Job Object (`KILL_ON_JOB_CLOSE`) and is reaped before waiting; raw `std::process::Command::spawn` is forbidden workspace-wide via `clippy.toml`.
    - `SIGINT` / `SIGTERM` transitions cleanly through `ctrlc` without stranding grandchildren.
 
 6. **Persistent Verdict Cache & Warm-Run Short-Circuiting (`turtles-exec/src/cache/`, `warm_cache.rs`):**
-   - Cache keys are length-framed BLAKE3 digests over compiler version (`rustc -vV`), target triple, Cargo profile, features, `RUSTFLAGS`, `Cargo.lock`, workspace sources, mutant fingerprint, and reaching-test inputs.
+   - Cache keys (`CACHE_FORMAT_VERSION = 2`) are length-framed BLAKE3 digests over compiler version (`rustc -vV`), target triple, Cargo profile, features, `RUSTFLAGS`, `Cargo.lock`, workspace and sibling-asset sources, operator/scope/test-target filters, weak-mutation mode, mutant fingerprint, and reaching-test inputs.
    - Shards are stored as confined NDJSON logs under `.lock` sidecars and persisted atomically via `NamedTempFile::persist()` (raw `std::fs::rename` is forbidden).
    - Transient verdicts (`timeout`, `declined`) are **never** cached.
-   - When every in-scope mutant hits the verdict cache and metadata matches a verified warm snapshot, `warm_cache` short-circuits the scratch build and emits a complete report directly.
+   - When every in-scope mutant hits the verdict cache and metadata matches a verified warm snapshot (`WARM_INDEX_SCHEMA_VERSION = 7`, failing closed on `< v7` snapshots), `warm_cache` short-circuits the scratch build and emits a complete report directly (including Stage-2 `const fn` / `E0080` verdicts).
 
-7. **Reporting, Sharding & Local Telemetry (`turtles-report`, `turtles-cli`):**
-   - `turtles-report` writes atomic `report.json` and streaming `outcomes.jsonl`, merges sharded runs fail-closed (`merge/{mod,validate,persist}.rs`), manages `.turtles/equivalents.toml`, and exports offline Draft 2020-12 JSON Schemas, `mutation-testing-report-schema` v2.0, and `cargo-mutants` v27.1.0 diff-adapter JSON.
+7. **Reporting, Score Gate, Sharding & Local Telemetry (`turtles-report`, `turtles-cli`):**
+   - `turtles-report` writes atomic `report.json` (`schema_version: 4`, recording paired `operator_set_digest` and `skip_rule_version`, `const_fallback`, `weak_mutation`, and optional `--min-score` `verification_gate`) and streaming `outcomes.jsonl` (`schema_version: 3`), merges sharded runs fail-closed (`merge/{mod,validate,persist}.rs`, enforcing cross-shard catalog, scope, and `--min-score` gate equality), manages `.turtles/equivalents.toml`, and exports offline Draft 2020-12 JSON Schemas, `mutation-testing-report-schema` v2.0, and `cargo-mutants` v27.1.0 diff-adapter JSON.
    - `turtles-cli` separates argument parsing and subcommand dispatch into `commands/{mod,args,run,equivalent,merge}.rs`, scrubs ANSI/OSC control codes, host paths, and ambient secrets before emitting diagnostics, keeps `stdout` strictly clean for machine output, and flushes local-only OTel traces/metrics (`diagnostics.jsonl`) in deterministic shutdown order (`SdkTracerProvider::force_flush` -> `SharedManualReader::collect` -> provider shutdown -> `WorkerGuard` drop).
 
 ## 3. Path Confinement & Security Boundaries
@@ -84,4 +89,5 @@ Every filesystem boundary obeys fail-closed confinement:
 - **No `Path::canonicalize()`:** banned workspace-wide via `clippy.toml`. Relative paths are validated component-by-component with `symlink_metadata()` and opened with `O_NOFOLLOW` on Unix or reparse-point checks on Windows, rejecting `..`, root prefixes, and symlinks escaping the confined root.
 - **Bounded deserialization:** explicit byte caps (`256 KiB` config, `4 MiB` source/ledger, `16 MiB` diff/reach, `64 KiB` NDJSON lines, `64 MiB` cache/report, `128 MiB` outcomes) and `128`-level JSON/AST nesting depth limits prevent resource exhaustion.
 - **No `unsafe` code:** `#![forbid(unsafe_code)]` is enforced across all 6 crates.
+- **Supply-chain integrity (`supply-chain/`):** Third-party crates are verified continuously via an active `cargo vet` audit ledger (`cargo vet --locked` / `cargo vet --locked --frozen`), `cargo deny --locked check`, and `cargo audit --no-fetch --deny warnings`.
 - **Execution trust boundary:** because `cargo test` compiles and executes the target workspace's `build.rs`, proc-macros, and test binaries under the invoking user's OS privileges, untrusted repositories must always be executed inside an external sandbox (container, VM, or ephemeral runner). See [SECURITY.md](../SECURITY.md) for the full threat model and release integrity controls.

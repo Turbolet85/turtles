@@ -60,7 +60,23 @@ fn compile_standalone_runtime_and_harness(dir: &Path, main_src: &str) -> PathBuf
         let stub_rs = dir.join("outer_runtime_stub.rs");
         fs::write(
             &stub_rs,
-            "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+            "#![forbid(unsafe_code)]\n\
+pub fn active_mutant() -> u32 { 0 }\n\
+pub fn record_reach(_id: u32) {}\n\
+pub fn record_and_is_not_active(_id: u32) -> bool { true }\n\
+pub fn should_probe_divergence() -> bool { false }\n\
+pub fn record_divergence(_id: u32) {}\n\
+pub struct DivergenceUnwindGuard<const N: usize>;\n\
+impl<const N: usize> DivergenceUnwindGuard<N> {\n\
+    pub const fn new(_ids: [u32; N]) -> Self { Self }\n\
+    pub fn disarm(self) {}\n\
+}\n\
+pub struct CompareProbe<'a, L: ?Sized, R: ?Sized>(pub &'a L, pub &'a R);\n\
+pub trait PrimitiveCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+pub trait FallbackCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+impl<L: ?Sized, R: ?Sized> FallbackCompareProbe for CompareProbe<'_, L, R> {\n\
+    fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8) {}\n\
+}\n",
         )
         .expect("write outer runtime stub");
         let stub_rlib = dir.join("lib__turtles_runtime.rlib");
@@ -236,6 +252,7 @@ fn main() {
         .arg("0")
         .env_remove("TURTLES_MUTANT_ID")
         .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_DIVERGENCE_OUT")
         .output()
         .expect("run baseline unset");
     assert!(
@@ -251,6 +268,7 @@ fn main() {
             .arg(expected)
             .env("TURTLES_MUTANT_ID", raw)
             .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_DIVERGENCE_OUT")
             .output()
             .expect("run active_mutant check");
         assert!(
@@ -910,5 +928,364 @@ fn main() {
         );
         assert!(cold_fork_out.stdout.is_empty());
         assert!(cold_fork_out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn scaled_bitset_and_record_and_is_not_active() {
+    let tmp = TestTempDir::new("scaled-bitset-rna");
+    let baseline_reach = create_confined_reach_file(tmp.path(), "scaled-baseline.reach");
+    let fail_closed_reach = create_confined_reach_file(tmp.path(), "scaled-fail-closed.reach");
+    let bin = compile_standalone_runtime_and_harness(
+        tmp.path(),
+        r#"
+fn main() {
+    let mode = std::env::args().nth(1).expect("mode arg");
+    let max_id = __turtles_runtime::MAX_WORKSPACE_MUTANT_SITES;
+    assert_eq!(__turtles_runtime::MAX_MUTANT_ID, max_id);
+    let probe_ids = [1u32, 63, 64, 65, 100_000, max_id];
+
+    match mode.as_str() {
+        "baseline" => {
+            assert_eq!(__turtles_runtime::active_mutant(), 0);
+            assert!(__turtles_runtime::record_and_is_not_active(0));
+            assert!(__turtles_runtime::record_and_is_not_active(max_id + 1));
+            for _ in 0..4 {
+                for &id in &probe_ids {
+                    assert!(__turtles_runtime::record_and_is_not_active(id));
+                }
+            }
+        }
+        "mutant" => {
+            let active: u32 = std::env::args()
+                .nth(2)
+                .expect("active id arg")
+                .parse()
+                .expect("parse active id");
+            assert_eq!(__turtles_runtime::active_mutant(), active);
+            assert!(!__turtles_runtime::record_and_is_not_active(active));
+            assert!(__turtles_runtime::record_and_is_not_active(0));
+            assert!(__turtles_runtime::record_and_is_not_active(max_id + 1));
+            for &id in &probe_ids {
+                if id != active {
+                    assert!(__turtles_runtime::record_and_is_not_active(id));
+                }
+            }
+        }
+        "cold_fork" => {
+            assert_eq!(__turtles_runtime::active_mutant(), 0);
+            for &id in &probe_ids {
+                assert!(__turtles_runtime::record_and_is_not_active(id));
+            }
+        }
+        "fail_closed" => {
+            let _ = __turtles_runtime::record_and_is_not_active(1);
+            unreachable!("invalid TURTLES_MUTANT_ID must exit(101) before returning");
+        }
+        other => panic!("unexpected mode: {other}"),
+    }
+}
+"#,
+    );
+
+    // 1. Baseline mode: scaled upper-bound reach recording + zero stdout/stderr.
+    let base_out = Command::new(&bin)
+        .arg("baseline")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &baseline_reach)
+        .env("TURTLES_REACH_RUNNER_PID", std::process::id().to_string())
+        .env("TURTLES_REACH_TEST_EXE", &bin)
+        .output()
+        .expect("run scaled baseline harness");
+    assert!(
+        base_out.status.success(),
+        "scaled baseline harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&base_out.stdout),
+        String::from_utf8_lossy(&base_out.stderr),
+    );
+    assert!(base_out.stdout.is_empty());
+    assert!(base_out.stderr.is_empty());
+    let base_lines: Vec<u32> = fs::read_to_string(&baseline_reach)
+        .expect("read scaled baseline reach file")
+        .lines()
+        .map(|line| line.parse::<u32>().expect("u32 line"))
+        .collect();
+    assert_eq!(base_lines, vec![1, 63, 64, 65, 100_000, 1_000_000]);
+
+    // 2. Active-mutant mode at upper bound MAX_WORKSPACE_MUTANT_SITES ignores invalid reach path.
+    let mut_out = Command::new(&bin)
+        .args(["mutant", "1000000"])
+        .env("TURTLES_MUTANT_ID", "1000000")
+        .env("TURTLES_REACH_OUT", "relative/ignored-in-mutant-mode.reach")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run scaled active-mutant harness");
+    assert!(
+        mut_out.status.success(),
+        "scaled active-mutant harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&mut_out.stdout),
+        String::from_utf8_lossy(&mut_out.stderr),
+    );
+    assert!(mut_out.stdout.is_empty());
+    assert!(mut_out.stderr.is_empty());
+
+    // 3. Cold-fork child mode on Unix skips reach I/O cleanly with zero stdout/stderr.
+    #[cfg(unix)]
+    {
+        let other_runner_pid = if std::process::id() == 1 { 2 } else { 1 };
+        let cold_out = Command::new(&bin)
+            .arg("cold_fork")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", "relative/unconfined-cold-fork.reach")
+            .env("TURTLES_REACH_RUNNER_PID", other_runner_pid.to_string())
+            .env("TURTLES_REACH_TEST_EXE", &bin)
+            .output()
+            .expect("run scaled cold-fork harness");
+        assert!(
+            cold_out.status.success(),
+            "scaled cold-fork harness failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&cold_out.stdout),
+            String::from_utf8_lossy(&cold_out.stderr),
+        );
+        assert!(cold_out.stdout.is_empty());
+        assert!(cold_out.stderr.is_empty());
+    }
+
+    // 4. Out-of-bounds TURTLES_MUTANT_ID=1000001 fails closed exit 101 without falling back to 0.
+    let bad_out = Command::new(&bin)
+        .arg("fail_closed")
+        .env("TURTLES_MUTANT_ID", "1000001")
+        .env("TURTLES_REACH_OUT", &fail_closed_reach)
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run fail-closed over-cap harness");
+    assert_eq!(bad_out.status.code(), Some(101));
+    assert!(bad_out.stdout.is_empty());
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("turtles-runtime:") && bad_stderr.contains("MAX_MUTANT_ID"),
+        "expected turtles-runtime MAX_MUTANT_ID error on stderr, got: {bad_stderr:?}"
+    );
+    assert_eq!(
+        fs::read(&fail_closed_reach)
+            .expect("read fail-closed reach file")
+            .len(),
+        0,
+        "out-of-bounds TURTLES_MUTANT_ID must never fall back to baseline 0"
+    );
+}
+
+#[test]
+fn divergence_sentinel_concurrent_dedup_zero_fd_mutant_ignore_and_post_fork_skip() {
+    let tmp = TestTempDir::new("divergence-ipc");
+    let sentinel_div = create_confined_reach_file(tmp.path(), "sentinel-only.divergence");
+    let concurrent_div = create_confined_reach_file(tmp.path(), "concurrent.divergence");
+    let mutant_div = create_confined_reach_file(tmp.path(), "mutant-stay-empty.divergence");
+    let bin = compile_standalone_runtime_and_harness(
+        tmp.path(),
+        r#"
+use std::path::PathBuf;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+#[cfg(target_os = "linux")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .count()
+}
+
+#[cfg(target_os = "macos")]
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/dev/fd")
+        .expect("read /dev/fd")
+        .count()
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).expect("mode arg");
+    match mode.as_str() {
+        "sentinel_only" => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let before = count_open_fds();
+            assert!(__turtles_runtime::should_probe_divergence());
+            assert!(__turtles_runtime::should_probe_divergence());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_eq!(count_open_fds(), before, "should_probe_divergence must not retain fd");
+        }
+        "concurrent" => {
+            let div_path =
+                PathBuf::from(std::env::var("TURTLES_DIVERGENCE_OUT").expect("TURTLES_DIVERGENCE_OUT"));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let before = count_open_fds();
+            assert!(__turtles_runtime::should_probe_divergence());
+
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for _ in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    barrier.wait();
+                    __turtles_runtime::record_divergence(0);
+                    __turtles_runtime::record_divergence(__turtles_runtime::MAX_MUTANT_ID + 1);
+                    for id in 1..=128 {
+                        __turtles_runtime::record_divergence(id);
+                        __turtles_runtime::record_divergence(id);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("join thread");
+            }
+
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_eq!(count_open_fds(), before, "concurrent divergence must not retain fd");
+            #[cfg(target_os = "linux")]
+            {
+                let name = div_path.file_name().expect("div file name");
+                for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                    if let Ok(entry) = entry
+                        && let Ok(link) = std::fs::read_link(entry.path())
+                    {
+                        assert_ne!(link.file_name(), Some(name));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = div_path;
+            std::process::exit(0);
+        }
+        "mutant" => {
+            assert!(!__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+            __turtles_runtime::record_divergence(42);
+        }
+        "unset" => {
+            assert!(!__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+        }
+        "cold_fork" => {
+            assert!(!__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(11);
+        }
+        other => panic!("unexpected divergence mode: {other}"),
+    }
+}
+"#,
+    );
+
+    // 1. Sentinel-only baseline probe entry emits strictly "0\n".
+    let sentinel_out = Command::new(&bin)
+        .arg("sentinel_only")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_DIVERGENCE_OUT", &sentinel_div)
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run sentinel_only");
+    assert!(
+        sentinel_out.status.success(),
+        "sentinel_only failed: {}",
+        String::from_utf8_lossy(&sentinel_out.stderr)
+    );
+    assert!(sentinel_out.stdout.is_empty());
+    assert!(sentinel_out.stderr.is_empty());
+    assert_eq!(
+        fs::read_to_string(&sentinel_div).expect("read sentinel_div"),
+        "0\n"
+    );
+
+    // 2. Concurrent baseline recording emits "0\n" followed by deduplicated 1..=128.
+    let conc_out = Command::new(&bin)
+        .arg("concurrent")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_DIVERGENCE_OUT", &concurrent_div)
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run concurrent divergence");
+    assert!(
+        conc_out.status.success(),
+        "concurrent divergence failed: {}",
+        String::from_utf8_lossy(&conc_out.stderr)
+    );
+    assert!(conc_out.stdout.is_empty());
+    assert!(conc_out.stderr.is_empty());
+    let raw = fs::read_to_string(&concurrent_div).expect("read concurrent_div");
+    assert!(raw.ends_with('\n'));
+    let lines: Vec<&str> = raw.lines().collect();
+    assert_eq!(lines.first().copied(), Some("0"));
+    assert_eq!(lines.len(), 129);
+    let parsed: BTreeSet<u32> = lines[1..]
+        .iter()
+        .map(|l| l.parse::<u32>().expect("u32 line"))
+        .collect();
+    assert_eq!(parsed, (1..=128).collect::<BTreeSet<u32>>());
+
+    // 3. Mutant mode ignores valid & invalid TURTLES_DIVERGENCE_OUT with zero writes.
+    let mut_valid = Command::new(&bin)
+        .arg("mutant")
+        .env("TURTLES_MUTANT_ID", "7")
+        .env("TURTLES_DIVERGENCE_OUT", &mutant_div)
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run mutant valid");
+    assert!(mut_valid.status.success());
+    assert!(mut_valid.stdout.is_empty());
+    assert!(mut_valid.stderr.is_empty());
+    assert_eq!(fs::read(&mutant_div).expect("read mutant_div").len(), 0);
+
+    let mut_invalid = Command::new(&bin)
+        .arg("mutant")
+        .env("TURTLES_MUTANT_ID", "7")
+        .env("TURTLES_DIVERGENCE_OUT", "relative/ignored.divergence")
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run mutant invalid");
+    assert!(mut_invalid.status.success());
+    assert!(mut_invalid.stdout.is_empty());
+    assert!(mut_invalid.stderr.is_empty());
+
+    // 4. Unset TURTLES_DIVERGENCE_OUT is silent no-op.
+    let unset_out = Command::new(&bin)
+        .arg("unset")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env_remove("TURTLES_DIVERGENCE_OUT")
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run unset");
+    assert!(unset_out.status.success());
+    assert!(unset_out.stdout.is_empty());
+    assert!(unset_out.stderr.is_empty());
+
+    // 5. Cold fork skips with zero FS syscalls even when TURTLES_DIVERGENCE_OUT is invalid.
+    #[cfg(unix)]
+    {
+        let other_runner_pid = if std::process::id() == 1 { 2 } else { 1 };
+        let cold_out = Command::new(&bin)
+            .arg("cold_fork")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env(
+                "TURTLES_DIVERGENCE_OUT",
+                "relative/unconfined-cold.divergence",
+            )
+            .env_remove("TURTLES_REACH_OUT")
+            .env("TURTLES_REACH_RUNNER_PID", other_runner_pid.to_string())
+            .env("TURTLES_REACH_TEST_EXE", &bin)
+            .output()
+            .expect("run cold_fork");
+        assert!(cold_out.status.success());
+        assert!(cold_out.stdout.is_empty());
+        assert!(cold_out.stderr.is_empty());
     }
 }

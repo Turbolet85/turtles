@@ -4,24 +4,29 @@ use std::io::Read;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    MAX_CARGO_FEATURES, MAX_EQUIVALENT_REASON_BYTES, MAX_TEST_PACKAGES, validate_feature_name,
-    validate_test_package_name,
+    MAX_CARGO_FEATURES, MAX_EQUIVALENT_REASON_BYTES, MAX_OPERATOR_FAMILIES, MAX_TEST_PACKAGES,
+    resolve_active_operator_families, validate_extra_sibling_asset_path, validate_feature_name,
+    validate_test_package_name, validate_test_target_name,
 };
 use crate::enums::{
-    ExecutionMode, ExitCode, PreviewExclusionReason, ScoreSeriesBreakReason, SkipCategory, Verdict,
+    ExecutionMode, ExitCode, GateStatus, OperatorFamily, PreviewExclusionReason,
+    ScoreSeriesBreakReason, SkipCategory, Verdict,
 };
 use crate::error::{SchemaError, TurtlesError};
 use crate::hash::FramedHasher;
-use crate::ids::{CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ShardSpec};
+use crate::ids::{
+    CacheKey, CanonicalTestKey, Fingerprint, MutantId, Rfc3339Utc, ScoreThreshold, ShardSpec,
+};
 use crate::limits::{
-    MAX_CACHE_SHARD_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_NDJSON_LINE_BYTES,
-    MAX_PREVIEW_JSON_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES, read_bounded,
+    MAX_CACHE_SHARD_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_EXTRA_SIBLING_ASSETS,
+    MAX_NDJSON_LINE_BYTES, MAX_PREVIEW_JSON_BYTES, MAX_REPORT_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES,
+    MAX_TEST_TARGETS, read_bounded,
 };
 use crate::path::WorkspaceRelPath;
 use crate::patterns::{ExcludeFilePattern, ExcludeRegexPattern, TestFilterPattern};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 3;
-pub const OUTCOME_SCHEMA_VERSION: u32 = 2;
+pub const REPORT_SCHEMA_VERSION: u32 = 4;
+pub const OUTCOME_SCHEMA_VERSION: u32 = 3;
 pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
 pub const SCORE_SERIES_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SCORE_FORMULA: &str = "caught / viable";
@@ -118,6 +123,10 @@ pub struct BaselineVerificationOutcome {
     pub reach_graph: ReachGraph,
 }
 
+fn default_weak_mutation_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -149,7 +158,21 @@ pub struct RunScope {
     pub test_filters: Vec<TestFilterPattern>,
     #[serde(default)]
     pub exclude_tests: Vec<TestFilterPattern>,
+    #[serde(default)]
+    pub operators: Vec<OperatorFamily>,
+    #[serde(default)]
+    pub exclude_operators: Vec<OperatorFamily>,
     pub diff_scoped: bool,
+    #[serde(default)]
+    pub test_targets: Vec<String>,
+    #[serde(default = "default_weak_mutation_enabled")]
+    pub weak_mutation_enabled: bool,
+    #[serde(default)]
+    pub min_score: Option<ScoreThreshold>,
+    #[serde(default)]
+    pub manifest_path: Option<WorkspaceRelPath>,
+    #[serde(default)]
+    pub extra_sibling_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +262,8 @@ pub struct SkipsByCategory {
     pub disjoint_bitflag: u64,
     #[serde(default)]
     pub inactive_cfg: u64,
+    #[serde(default)]
+    pub fn_value_excluded: u64,
 }
 
 impl SkipsByCategory {
@@ -257,6 +282,7 @@ impl SkipsByCategory {
             SkipCategory::NonSwitchableOperator => &mut self.non_switchable_operator,
             SkipCategory::DisjointBitflag => &mut self.disjoint_bitflag,
             SkipCategory::InactiveCfg => &mut self.inactive_cfg,
+            SkipCategory::FnValueExcluded => &mut self.fn_value_excluded,
         };
         *slot = slot.saturating_add(delta);
     }
@@ -273,6 +299,9 @@ impl SkipsByCategory {
             .saturating_add(other.non_switchable_operator);
         self.disjoint_bitflag = self.disjoint_bitflag.saturating_add(other.disjoint_bitflag);
         self.inactive_cfg = self.inactive_cfg.saturating_add(other.inactive_cfg);
+        self.fn_value_excluded = self
+            .fn_value_excluded
+            .saturating_add(other.fn_value_excluded);
     }
 
     pub const fn get(&self, category: SkipCategory) -> u64 {
@@ -286,6 +315,7 @@ impl SkipsByCategory {
             SkipCategory::NonSwitchableOperator => self.non_switchable_operator,
             SkipCategory::DisjointBitflag => self.disjoint_bitflag,
             SkipCategory::InactiveCfg => self.inactive_cfg,
+            SkipCategory::FnValueExcluded => self.fn_value_excluded,
         }
     }
 
@@ -299,6 +329,7 @@ impl SkipsByCategory {
             .saturating_add(self.non_switchable_operator)
             .saturating_add(self.disjoint_bitflag)
             .saturating_add(self.inactive_cfg)
+            .saturating_add(self.fn_value_excluded)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -469,6 +500,162 @@ impl ScoreSeriesSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConstFallbackSummary {
+    pub const_fns_stripped: u64,
+    pub const_fns_restored_e0015: u64,
+    pub fallback_mutants_executed: u64,
+    pub fallback_e0080_caught: u64,
+    pub fallback_unviable: u64,
+    pub fallback_timeouts: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WeakMutationSummary {
+    pub enabled: bool,
+    pub probed_sites: u64,
+    pub infected_sites: u64,
+    pub uninfected_short_circuited: u64,
+    pub ipc_fallback_full_exec: u64,
+}
+
+impl Default for WeakMutationSummary {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            probed_sites: 0,
+            infected_sites: 0,
+            uninfected_short_circuited: 0,
+            ipc_fallback_full_exec: 0,
+        }
+    }
+}
+
+impl WeakMutationSummary {
+    pub fn validate(&self) -> Result<(), SchemaError> {
+        if !self.enabled
+            && (self.probed_sites > 0
+                || self.infected_sites > 0
+                || self.uninfected_short_circuited > 0
+                || self.ipc_fallback_full_exec > 0)
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "weak_mutation counters must be zero when weak_mutation.enabled is false"
+                    .to_owned(),
+            });
+        }
+        let Some(outcome_sum) = self
+            .infected_sites
+            .checked_add(self.uninfected_short_circuited)
+            .and_then(|sum| sum.checked_add(self.ipc_fallback_full_exec))
+        else {
+            return Err(SchemaError::InvariantViolation {
+                detail: "weak_mutation outcome counters overflow u64".to_owned(),
+            });
+        };
+        if outcome_sum > self.probed_sites {
+            return Err(SchemaError::InvariantViolation {
+                detail: format!(
+                    "weak_mutation outcome sum ({outcome_sum}) exceeds probed_sites ({})",
+                    self.probed_sites
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct VerificationGate {
+    pub min_score: ScoreThreshold,
+    pub actual_score: Option<f64>,
+    pub status: GateStatus,
+}
+
+pub fn evaluate_run_exit_code(
+    baseline_failed: bool,
+    declined: bool,
+    verdicts: &VerdictSummary,
+    min_score: Option<ScoreThreshold>,
+) -> (ExitCode, Option<VerificationGate>) {
+    let actual_score = verdicts.mutation_score();
+    if baseline_failed {
+        let gate = min_score.map(|min_score| VerificationGate {
+            min_score,
+            actual_score,
+            status: GateStatus::NotEvaluated,
+        });
+        return (ExitCode::BaselineFailure, gate);
+    }
+    if declined {
+        let gate = min_score.map(|min_score| VerificationGate {
+            min_score,
+            actual_score,
+            status: GateStatus::NotEvaluated,
+        });
+        return (ExitCode::Declined, gate);
+    }
+    match min_score {
+        None => {
+            let exit_code = if verdicts.missed > 0 || verdicts.no_coverage > 0 {
+                ExitCode::MissedMutant
+            } else if verdicts.timeout > 0 {
+                ExitCode::Timeout
+            } else {
+                ExitCode::Success
+            };
+            (exit_code, None)
+        }
+        Some(threshold) => {
+            if verdicts.scorable_total() == 0 {
+                return (
+                    ExitCode::Success,
+                    Some(VerificationGate {
+                        min_score: threshold,
+                        actual_score: None,
+                        status: GateStatus::Vacuous,
+                    }),
+                );
+            }
+            let score = actual_score.unwrap_or(0.0);
+            if score < threshold.get() {
+                (
+                    ExitCode::MissedMutant,
+                    Some(VerificationGate {
+                        min_score: threshold,
+                        actual_score: Some(score),
+                        status: GateStatus::Failed,
+                    }),
+                )
+            } else if verdicts.timeout > 0 {
+                (
+                    ExitCode::Timeout,
+                    Some(VerificationGate {
+                        min_score: threshold,
+                        actual_score: Some(score),
+                        status: GateStatus::Passed,
+                    }),
+                )
+            } else {
+                (
+                    ExitCode::Success,
+                    Some(VerificationGate {
+                        min_score: threshold,
+                        actual_score: Some(score),
+                        status: GateStatus::Passed,
+                    }),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -494,6 +681,16 @@ pub struct RunReport {
     pub declined_reason: Option<String>,
     #[serde(default)]
     pub equivalent_ids: Vec<Fingerprint>,
+    #[serde(default)]
+    pub operator_set_digest: Option<Fingerprint>,
+    #[serde(default)]
+    pub skip_rule_version: Option<u32>,
+    #[serde(default)]
+    pub const_fallback: ConstFallbackSummary,
+    #[serde(default)]
+    pub weak_mutation: WeakMutationSummary,
+    #[serde(default)]
+    pub verification_gate: Option<VerificationGate>,
 }
 
 fn map_parse_err(err: serde_json::Error) -> SchemaError {
@@ -600,6 +797,85 @@ fn validate_scope_test_packages(
     Ok(())
 }
 
+fn validate_scope_operators(
+    operators: &[OperatorFamily],
+    exclude_operators: &[OperatorFamily],
+) -> Result<(), SchemaError> {
+    if operators.len() > MAX_OPERATOR_FAMILIES {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!("scope.operators exceeds maximum of {MAX_OPERATOR_FAMILIES} entries"),
+        });
+    }
+    if exclude_operators.len() > MAX_OPERATOR_FAMILIES {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!(
+                "scope.exclude_operators exceeds maximum of {MAX_OPERATOR_FAMILIES} entries"
+            ),
+        });
+    }
+    if operators.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SchemaError::InvariantViolation {
+            detail: "scope.operators must be strictly sorted and unique".to_owned(),
+        });
+    }
+    if exclude_operators.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SchemaError::InvariantViolation {
+            detail: "scope.exclude_operators must be strictly sorted and unique".to_owned(),
+        });
+    }
+    resolve_active_operator_families(operators, exclude_operators).map_err(|err| {
+        SchemaError::InvariantViolation {
+            detail: format!("invalid scope operator filters: {err}"),
+        }
+    })?;
+    Ok(())
+}
+
+fn validate_scope_test_targets(test_targets: &[String]) -> Result<(), SchemaError> {
+    if test_targets.len() > MAX_TEST_TARGETS {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!("scope.test_targets exceeds maximum of {MAX_TEST_TARGETS} entries"),
+        });
+    }
+    if test_targets.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SchemaError::InvariantViolation {
+            detail: "scope.test_targets must be strictly sorted and unique".to_owned(),
+        });
+    }
+    for target in test_targets {
+        validate_test_target_name(target).map_err(|err| SchemaError::InvariantViolation {
+            detail: format!("invalid scope.test_targets entry: {err}"),
+        })?;
+    }
+    Ok(())
+}
+
+fn validate_scope_extra_sibling_assets(extra_sibling_assets: &[String]) -> Result<(), SchemaError> {
+    if extra_sibling_assets.len() > MAX_EXTRA_SIBLING_ASSETS {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!(
+                "scope.extra_sibling_assets exceeds maximum of {MAX_EXTRA_SIBLING_ASSETS} entries"
+            ),
+        });
+    }
+    if extra_sibling_assets
+        .windows(2)
+        .any(|pair| pair[0] >= pair[1])
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "scope.extra_sibling_assets must be strictly sorted and unique".to_owned(),
+        });
+    }
+    for asset in extra_sibling_assets {
+        validate_extra_sibling_asset_path(asset).map_err(|err| {
+            SchemaError::InvariantViolation {
+                detail: format!("invalid scope.extra_sibling_assets entry: {err}"),
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn validate_optional_percentage(
     field: &str,
     actual: Option<f64>,
@@ -672,6 +948,9 @@ impl RunReport {
         )?;
         validate_scope_features(&self.scope.features)?;
         validate_scope_test_packages(&self.scope.test_packages, self.scope.test_workspace)?;
+        validate_scope_operators(&self.scope.operators, &self.scope.exclude_operators)?;
+        validate_scope_test_targets(&self.scope.test_targets)?;
+        validate_scope_extra_sibling_assets(&self.scope.extra_sibling_assets)?;
         match (
             self.scope.shard,
             self.scope.shard_viable_total,
@@ -707,6 +986,80 @@ impl RunReport {
                 detail: "equivalent_ids must be strictly sorted and unique".to_owned(),
             });
         }
+        match (self.operator_set_digest.as_ref(), self.skip_rule_version) {
+            (None, None) => {}
+            (Some(_), Some(v)) if v >= 1 => {}
+            (Some(_), Some(_)) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "report skip_rule_version must be >= 1".to_owned(),
+                });
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "report operator_set_digest and skip_rule_version must both be set or both be null".to_owned(),
+                });
+            }
+        }
+        if self.weak_mutation.enabled != self.scope.weak_mutation_enabled {
+            return Err(SchemaError::InvariantViolation {
+                detail: "report weak_mutation.enabled must match scope.weak_mutation_enabled"
+                    .to_owned(),
+            });
+        }
+        self.weak_mutation.validate()?;
+        match (self.scope.min_score, self.verification_gate) {
+            (None, None) => {}
+            (Some(min_score), Some(gate)) => {
+                if gate.min_score != min_score {
+                    return Err(SchemaError::InvariantViolation {
+                        detail: "report verification_gate.min_score must match scope.min_score"
+                            .to_owned(),
+                    });
+                }
+                validate_optional_percentage(
+                    "verification_gate.actual_score",
+                    gate.actual_score,
+                    self.verdicts.mutation_score(),
+                )?;
+                if matches!(
+                    self.exit_code,
+                    ExitCode::BaselineFailure | ExitCode::Declined | ExitCode::InternalOrUsageError
+                ) {
+                    if gate.status != GateStatus::NotEvaluated {
+                        return Err(SchemaError::InvariantViolation {
+                            detail: "report verification_gate.status must be not_evaluated when baseline failed, declined, or errored".to_owned(),
+                        });
+                    }
+                } else {
+                    let (expected_exit, expected_gate) =
+                        evaluate_run_exit_code(false, false, &self.verdicts, Some(min_score));
+                    let expected_status = expected_gate
+                        .expect("min_score Some always yields VerificationGate")
+                        .status;
+                    if gate.status != expected_status {
+                        return Err(SchemaError::InvariantViolation {
+                            detail: format!(
+                                "report verification_gate.status {:?} does not match expected {:?}",
+                                gate.status, expected_status
+                            ),
+                        });
+                    }
+                    if self.exit_code != expected_exit {
+                        return Err(SchemaError::InvariantViolation {
+                            detail: format!(
+                                "report exit_code {:?} does not match verification_gate expected {:?}",
+                                self.exit_code, expected_exit
+                            ),
+                        });
+                    }
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(SchemaError::InvariantViolation {
+                    detail: "report scope.min_score and verification_gate must both be set or both be null".to_owned(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -739,6 +1092,7 @@ pub struct PreviewCandidateMutant {
     pub end_line: u32,
     pub end_column: u32,
     pub enclosing_item_path: String,
+    pub operator_family: OperatorFamily,
     pub operator: String,
     pub replacement: String,
     pub source_snippet: String,
@@ -791,6 +1145,9 @@ impl DryRunPreview {
         }
         validate_scope_features(&self.scope.features)?;
         validate_scope_test_packages(&self.scope.test_packages, self.scope.test_workspace)?;
+        validate_scope_operators(&self.scope.operators, &self.scope.exclude_operators)?;
+        validate_scope_test_targets(&self.scope.test_targets)?;
+        validate_scope_extra_sibling_assets(&self.scope.extra_sibling_assets)?;
         if self
             .in_scope_files
             .windows(2)
@@ -915,6 +1272,10 @@ pub struct OutcomeRecord {
     pub source_snippet: Option<String>,
     #[serde(default)]
     pub enclosing_item_path: Option<String>,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    #[serde(default)]
+    pub not_infected: bool,
 }
 
 impl OutcomeRecord {
@@ -977,6 +1338,14 @@ impl OutcomeRecord {
         }
         if let Some(path) = &self.enclosing_item_path {
             validate_enclosing_item_path(path)?;
+        }
+        if self.not_infected
+            && (self.verdict != Verdict::Missed
+                || self.execution_mode != ExecutionMode::SingleBuildSchemata)
+        {
+            return Err(SchemaError::InvariantViolation {
+                detail: "outcome record not_infected may be true only when verdict is missed and execution_mode is single_build_schemata".to_owned(),
+            });
         }
         Ok(())
     }

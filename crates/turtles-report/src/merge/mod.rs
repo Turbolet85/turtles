@@ -396,13 +396,16 @@ pub(super) mod tests {
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use turtles_model::{
-        BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExcludedTargetsSummary,
-        ExecutionMode, ExitCode, Fingerprint, FramedHasher, MutantId, OUTCOME_SCHEMA_VERSION,
-        OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, ShardSpec,
-        SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath,
+        BaselineSummary, CanonicalTestKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA,
+        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, FramedHasher, GateStatus,
+        MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc,
+        RunReport, RunScope, ScoreThreshold, ShardSpec, SkipsByCategory, UserExclusionSummary,
+        Verdict, VerdictSummary, WeakMutationSummary, WorkspaceRelPath, compute_viable_set_digest,
+        evaluate_run_exit_code,
     };
 
-    use super::{ReportMetrics, ShardInputData};
+    use super::{ReportMetrics, ShardInputData, merge_shards_in_memory};
+    use crate::ReportError;
 
     pub(super) fn rel(raw: &str) -> WorkspaceRelPath {
         WorkspaceRelPath::try_from(raw).unwrap()
@@ -445,6 +448,8 @@ pub(super) mod tests {
             status_reason: (verdict == Verdict::Equivalent).then(|| "equiv".to_owned()),
             source_snippet: Some("a + b".to_owned()),
             enclosing_item_path: Some(format!("fn_{line}")),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         }
     }
 
@@ -490,7 +495,14 @@ pub(super) mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: false,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts,
             total: verdicts.total(),
@@ -504,7 +516,155 @@ pub(super) mod tests {
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: Vec::new(),
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         };
         ShardInputData { report, outcomes }
+    }
+
+    #[test]
+    fn v5_merge_rejects_cross_shard_conflicts_and_recomputes_fallback_weak_and_gate() {
+        let (_provider, metrics) = test_metrics();
+        let threshold = ScoreThreshold::try_from(50.0).unwrap();
+
+        let mut v1 = outcome(Some(1), 1, Verdict::Caught);
+        v1.execution_mode = ExecutionMode::ConstFnFallback;
+        let mut v2 = outcome(Some(2), 2, Verdict::Missed);
+        v2.not_infected = true;
+        let mut v3 = outcome(Some(3), 3, Verdict::Timeout);
+        v3.execution_mode = ExecutionMode::ConstFnFallback;
+        let mut unviable = outcome(Some(4), 4, Verdict::Unviable);
+        unviable.execution_mode = ExecutionMode::ConstFnFallback;
+
+        let digest = compute_viable_set_digest([
+            (v1.mutant_id.unwrap(), &v1.fingerprint),
+            (v2.mutant_id.unwrap(), &v2.fingerprint),
+            (v3.mutant_id.unwrap(), &v3.fingerprint),
+        ]);
+
+        let build_base = |index: u32, outcomes: Vec<OutcomeRecord>| {
+            let mut shard = make_shard(index, 2, 3, digest.clone(), outcomes, ExitCode::Success);
+            shard.report.scope.test_targets = vec!["int_a".to_owned()];
+            shard.report.scope.min_score = Some(threshold);
+            shard.report.scope.manifest_path = Some(rel("Cargo.toml"));
+            shard.report.scope.extra_sibling_assets = vec!["../shared".to_owned()];
+            shard.report.const_fallback = ConstFallbackSummary {
+                const_fns_stripped: 4,
+                const_fns_restored_e0015: 1,
+                fallback_mutants_executed: 2,
+                fallback_e0080_caught: if index == 1 { 1 } else { 2 },
+                fallback_unviable: 1,
+                fallback_timeouts: if index == 2 { 1 } else { 0 },
+            };
+            shard.report.weak_mutation = WeakMutationSummary {
+                enabled: true,
+                probed_sites: 5,
+                infected_sites: if index == 1 { 1 } else { 2 },
+                uninfected_short_circuited: if index == 1 { 1 } else { 0 },
+                ipc_fallback_full_exec: if index == 2 { 1 } else { 0 },
+            };
+            let (exit_code, gate) =
+                evaluate_run_exit_code(false, false, &shard.report.verdicts, Some(threshold));
+            shard.report.exit_code = exit_code;
+            shard.report.verification_gate = gate;
+            shard
+        };
+
+        let s1 = build_base(1, vec![unviable.clone(), v1.clone(), v2.clone()]);
+        let s2 = build_base(2, vec![unviable.clone(), v3.clone()]);
+
+        let merged = merge_shards_in_memory(vec![s2.clone(), s1.clone()], &metrics).unwrap();
+        assert_eq!(merged.dedup_count, 1);
+        assert_eq!(merged.report.const_fallback.const_fns_stripped, 4);
+        assert_eq!(merged.report.const_fallback.const_fns_restored_e0015, 1);
+        assert_eq!(merged.report.const_fallback.fallback_mutants_executed, 3);
+        assert_eq!(merged.report.const_fallback.fallback_e0080_caught, 3);
+        assert_eq!(merged.report.const_fallback.fallback_unviable, 1);
+        assert_eq!(merged.report.const_fallback.fallback_timeouts, 1);
+        assert!(merged.report.weak_mutation.enabled);
+        assert_eq!(merged.report.weak_mutation.probed_sites, 5);
+        assert_eq!(merged.report.weak_mutation.infected_sites, 3);
+        assert_eq!(merged.report.weak_mutation.uninfected_short_circuited, 1);
+        assert_eq!(merged.report.weak_mutation.ipc_fallback_full_exec, 1);
+        // 1 caught out of 3 scorable (33.33%) < 50.0% -> Failed, exit 2.
+        assert_eq!(merged.report.exit_code, ExitCode::MissedMutant);
+        let gate = merged.report.verification_gate.expect("verification gate");
+        assert_eq!(gate.status, GateStatus::Failed);
+        assert_eq!(gate.min_score, threshold);
+
+        // Cross-shard conflicts fail closed with MergeAborted.
+        let mut bad_min_score = s2.clone();
+        bad_min_score.report.scope.min_score = Some(ScoreThreshold::try_from(80.0).unwrap());
+        let (ec, g) = evaluate_run_exit_code(
+            false,
+            false,
+            &bad_min_score.report.verdicts,
+            bad_min_score.report.scope.min_score,
+        );
+        bad_min_score.report.exit_code = ec;
+        bad_min_score.report.verification_gate = g;
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_min_score], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_targets = s2.clone();
+        bad_targets.report.scope.test_targets = vec!["int_b".to_owned()];
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_targets], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_wm_enabled = s2.clone();
+        bad_wm_enabled.report.scope.weak_mutation_enabled = false;
+        bad_wm_enabled.report.weak_mutation = WeakMutationSummary {
+            enabled: false,
+            probed_sites: 0,
+            infected_sites: 0,
+            uninfected_short_circuited: 0,
+            ipc_fallback_full_exec: 0,
+        };
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_wm_enabled], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_manifest = s2.clone();
+        bad_manifest.report.scope.manifest_path = Some(rel("sub/Cargo.toml"));
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_manifest], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_assets = s2.clone();
+        bad_assets.report.scope.extra_sibling_assets = vec!["../other".to_owned()];
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_assets], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_cf = s2.clone();
+        bad_cf.report.const_fallback.const_fns_stripped = 9;
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_cf], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_probed = s2.clone();
+        bad_probed.report.weak_mutation.probed_sites = 9;
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1.clone(), bad_probed], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
+
+        let mut bad_dup_mode = s2;
+        bad_dup_mode.outcomes[0].execution_mode = ExecutionMode::SingleBuildSchemata;
+        assert!(matches!(
+            merge_shards_in_memory(vec![s1, bad_dup_mode], &metrics),
+            Err(ReportError::MergeAborted { .. })
+        ));
     }
 }

@@ -1,0 +1,999 @@
+//! Integration tests for `turtles` 0.5.0 model contracts, schema versions,
+//! threshold exit-code evaluation, additive configuration fields, and offline
+//! Draft 2020-12 JSON Schema validation.
+
+use std::collections::BTreeMap;
+
+use turtles_model::{
+    BaselineSummary, CONFIG_SCHEMA_VERSION, CacheKey, CanonicalTestKey, CliConfigOverrides,
+    ConfigError, ConstFallbackSummary, DEFAULT_SCORE_FORMULA, DryRunPreview,
+    EQUIVALENTS_SCHEMA_VERSION, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
+    GateStatus, IdValidationError, MAX_EXTRA_SIBLING_ASSETS, MAX_SIBLING_ASSET_PATH_BYTES,
+    MAX_TEST_TARGET_NAME_BYTES, MAX_TEST_TARGETS, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
+    ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreThreshold, SkipCategory, SkipMetricCategory,
+    SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary, VerificationGate,
+    WeakMutationSummary, WorkspaceRelPath, evaluate_run_exit_code,
+    validate_extra_sibling_asset_list, validate_extra_sibling_asset_path,
+    validate_test_target_list, validate_test_target_name,
+};
+
+fn fp(ch: char) -> Fingerprint {
+    Fingerprint::try_from(ch.to_string().repeat(64)).expect("valid fingerprint")
+}
+
+fn sample_baseline(passed: bool) -> BaselineSummary {
+    BaselineSummary {
+        ready: true,
+        passed,
+        tests_total: 4,
+        failed_tests: if passed {
+            Vec::new()
+        } else {
+            vec![CanonicalTestKey::try_from("demo::tests::broken").unwrap()]
+        },
+        excluded_flaky_tests: Vec::new(),
+        duration_ms: 15,
+    }
+}
+
+fn sample_scope() -> RunScope {
+    RunScope {
+        mode: ExecutionMode::TwoStageHybrid,
+        shard: None,
+        shard_viable_total: None,
+        shard_set_digest: None,
+        packages: vec!["demo".to_owned()],
+        test_packages: Vec::new(),
+        test_workspace: false,
+        features: Vec::new(),
+        all_features: false,
+        no_default_features: false,
+        files: Vec::new(),
+        exclude_files: Vec::new(),
+        exclude_re: Vec::new(),
+        test_filters: Vec::new(),
+        exclude_tests: Vec::new(),
+        operators: Vec::new(),
+        exclude_operators: Vec::new(),
+        diff_scoped: false,
+        test_targets: vec!["int_suite".to_owned(), "lib".to_owned()],
+        manifest_path: Some(WorkspaceRelPath::try_from("crates/demo/Cargo.toml").unwrap()),
+        weak_mutation_enabled: true,
+        min_score: Some(ScoreThreshold::try_from(80.0).unwrap()),
+        extra_sibling_assets: vec!["fixtures/data.json".to_owned()],
+    }
+}
+
+fn sample_report() -> RunReport {
+    let verdicts = VerdictSummary {
+        caught: 4,
+        missed: 1,
+        no_coverage: 0,
+        timeout: 0,
+        unviable: 0,
+        equivalent: 0,
+        declined: 0,
+    };
+    let min_score = Some(ScoreThreshold::try_from(80.0).unwrap());
+    let (exit_code, verification_gate) = evaluate_run_exit_code(false, false, &verdicts, min_score);
+    RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: Rfc3339Utc::try_from("2026-12-13T12:00:00Z").unwrap(),
+        execution_mode: ExecutionMode::TwoStageHybrid,
+        exit_code,
+        baseline: sample_baseline(true),
+        scope: sample_scope(),
+        verdicts,
+        total: verdicts.total(),
+        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        mutation_score: verdicts.mutation_score(),
+        killed_including_timeout: verdicts.killed_including_timeout_score(),
+        caught_over_tested: verdicts.caught_over_tested_score(),
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: Vec::new(),
+        operator_set_digest: Some(fp('a')),
+        skip_rule_version: Some(8),
+        const_fallback: ConstFallbackSummary {
+            const_fns_stripped: 2,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 1,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        },
+        weak_mutation: WeakMutationSummary {
+            enabled: true,
+            probed_sites: 4,
+            infected_sites: 3,
+            uninfected_short_circuited: 1,
+            ipc_fallback_full_exec: 0,
+        },
+        verification_gate,
+    }
+}
+
+fn sample_outcome(mode: ExecutionMode, verdict: Verdict, not_infected: bool) -> OutcomeRecord {
+    OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp('b'),
+        cache_key: Some(CacheKey::try_from("c".repeat(64)).unwrap()),
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 12,
+        column: Some(5),
+        end_line: Some(12),
+        end_column: Some(10),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict,
+        duration_ms: 9,
+        killing_test: None,
+        reaching_tests: Vec::new(),
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("demo::add".to_owned()),
+        execution_mode: mode,
+        not_infected,
+    }
+}
+
+#[test]
+fn schema_version_constants_and_enums_match_v050_contracts() {
+    assert_eq!(REPORT_SCHEMA_VERSION, 4);
+    assert_eq!(OUTCOME_SCHEMA_VERSION, 3);
+    assert_eq!(CONFIG_SCHEMA_VERSION, 1);
+    assert_eq!(EQUIVALENTS_SCHEMA_VERSION, 1);
+    assert_eq!(SCORE_SERIES_SCHEMA_VERSION, 1);
+
+    assert_eq!(
+        ExecutionMode::ALL,
+        [
+            ExecutionMode::SingleBuildSchemata,
+            ExecutionMode::ConstFnFallback,
+            ExecutionMode::TwoStageHybrid,
+        ]
+    );
+    for mode in ExecutionMode::ALL {
+        assert_eq!(mode.as_str().parse::<ExecutionMode>().unwrap(), mode);
+        assert_eq!(mode.to_string(), mode.as_str());
+        let json = serde_json::to_string(&mode).unwrap();
+        assert_eq!(serde_json::from_str::<ExecutionMode>(&json).unwrap(), mode);
+    }
+    for bad_mode in [
+        "",
+        "SINGLE_BUILD_SCHEMATA",
+        "single_build_schemata ",
+        "unknown",
+    ] {
+        assert!(bad_mode.parse::<ExecutionMode>().is_err());
+    }
+
+    assert_eq!(
+        GateStatus::ALL,
+        [
+            GateStatus::Passed,
+            GateStatus::Failed,
+            GateStatus::Vacuous,
+            GateStatus::NotEvaluated,
+        ]
+    );
+    for status in GateStatus::ALL {
+        assert_eq!(status.to_string(), status.as_str());
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<GateStatus>(&json).unwrap(), status);
+    }
+
+    assert_eq!(SkipMetricCategory::ALL.len(), 15);
+    assert_eq!(
+        SkipMetricCategory::FnTupleCartesianCap.as_str(),
+        "fn_tuple_cartesian_cap"
+    );
+    assert_eq!(
+        SkipMetricCategory::FnTupleCartesianCap.to_skip_category(),
+        SkipCategory::FnValueExcluded
+    );
+}
+
+#[test]
+fn score_threshold_validates_boundaries_normalizes_neg_zero_and_rejects_invalid() {
+    let zero = ScoreThreshold::try_from(0.0).unwrap();
+    let neg_zero = ScoreThreshold::try_from(-0.0).unwrap();
+    let hundred = ScoreThreshold::try_from(100.0).unwrap();
+    let mid = "82.5".parse::<ScoreThreshold>().unwrap();
+
+    assert_eq!(zero, neg_zero);
+    assert_eq!(neg_zero.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(f64::from(zero), 0.0);
+    assert_eq!(hundred.get(), 100.0);
+    assert_eq!(mid.get(), 82.5);
+    assert!(zero < mid && mid < hundred);
+
+    for bad in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0001,
+        100.0001,
+        -1.0,
+        101.0,
+    ] {
+        assert_eq!(
+            ScoreThreshold::try_from(bad),
+            Err(IdValidationError::InvalidScoreThreshold)
+        );
+    }
+
+    for bad_str in ["", " ", " 80", "80 ", "NaN", "inf", "-1", "100.1", "abc"] {
+        assert_eq!(
+            bad_str.parse::<ScoreThreshold>(),
+            Err(IdValidationError::InvalidScoreThreshold),
+            "expected InvalidScoreThreshold for {bad_str:?}"
+        );
+    }
+}
+
+#[test]
+fn evaluate_run_exit_code_truth_table_covers_all_threshold_and_precedence_cases() {
+    let threshold_80 = Some(ScoreThreshold::try_from(80.0).unwrap());
+
+    // 1. No threshold configured -> legacy exit semantics, verification_gate == None.
+    let v_missed = VerdictSummary {
+        caught: 4,
+        missed: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_missed, None);
+    assert_eq!(code, ExitCode::MissedMutant);
+    assert_eq!(gate, None);
+
+    let v_no_cov = VerdictSummary {
+        caught: 3,
+        no_coverage: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_no_cov, None);
+    assert_eq!(code, ExitCode::MissedMutant);
+    assert_eq!(gate, None);
+
+    let v_timeout_only = VerdictSummary {
+        caught: 3,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_timeout_only, None);
+    assert_eq!(code, ExitCode::Timeout);
+    assert_eq!(gate, None);
+
+    // 2. Threshold met (80.0% >= 80.0%) despite missed mutant -> exit 0, GateStatus::Passed.
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_missed, threshold_80);
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(
+        gate,
+        Some(VerificationGate {
+            min_score: ScoreThreshold::try_from(80.0).unwrap(),
+            actual_score: Some(80.0),
+            status: GateStatus::Passed,
+        })
+    );
+
+    // 3. Threshold met (80.0% >= 80.0%) with timeout present -> exit 3 (Timeout preserved), GateStatus::Passed.
+    let v_pass_with_timeout = VerdictSummary {
+        caught: 4,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_pass_with_timeout, threshold_80);
+    assert_eq!(code, ExitCode::Timeout);
+    assert_eq!(gate.unwrap().status, GateStatus::Passed);
+
+    // 4. Threshold failed (75.0% < 80.0%) -> exit 2 (MissedMutant), GateStatus::Failed.
+    let v_fail = VerdictSummary {
+        caught: 3,
+        missed: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_fail, threshold_80);
+    assert_eq!(code, ExitCode::MissedMutant);
+    assert_eq!(
+        gate,
+        Some(VerificationGate {
+            min_score: ScoreThreshold::try_from(80.0).unwrap(),
+            actual_score: Some(75.0),
+            status: GateStatus::Failed,
+        })
+    );
+
+    // 5. Threshold failed AND timeout present -> exit 2 beats exit 3 (precedence 2 > 3).
+    let v_fail_timeout = VerdictSummary {
+        caught: 2,
+        missed: 1,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_fail_timeout, threshold_80);
+    assert_eq!(code, ExitCode::MissedMutant);
+    assert_eq!(gate.unwrap().status, GateStatus::Failed);
+
+    // 6. Vacuous run (0 scorable mutants) with threshold -> exit 0, GateStatus::Vacuous.
+    let v_vacuous = VerdictSummary {
+        unviable: 2,
+        equivalent: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, false, &v_vacuous, threshold_80);
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(
+        gate,
+        Some(VerificationGate {
+            min_score: ScoreThreshold::try_from(80.0).unwrap(),
+            actual_score: None,
+            status: GateStatus::Vacuous,
+        })
+    );
+
+    // 7. Declined takes precedence over threshold (exit 5 > 2) and marks NotEvaluated.
+    let v_declined = VerdictSummary {
+        caught: 1,
+        missed: 4,
+        declined: 1,
+        ..VerdictSummary::default()
+    };
+    let (code, gate) = evaluate_run_exit_code(false, true, &v_declined, threshold_80);
+    assert_eq!(code, ExitCode::Declined);
+    assert_eq!(gate.unwrap().status, GateStatus::NotEvaluated);
+
+    // 8. Baseline failure takes precedence over declined & threshold (exit 4 > 5 > 2) and marks NotEvaluated.
+    let (code, gate) = evaluate_run_exit_code(true, true, &v_declined, threshold_80);
+    assert_eq!(code, ExitCode::BaselineFailure);
+    assert_eq!(gate.unwrap().status, GateStatus::NotEvaluated);
+}
+
+#[test]
+fn additive_project_config_fields_validate_resolve_and_fail_closed() {
+    // Defaults: weak_mutation_enabled = true, min_score = None, empty target/asset lists.
+    let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
+    assert!(defaults.weak_mutation_enabled);
+    assert_eq!(defaults.min_score, None);
+    assert!(defaults.test_targets.is_empty());
+    assert!(defaults.extra_sibling_assets.is_empty());
+
+    let toml = r#"
+schema_version = 1
+weak_mutation = false
+min_score = 85.5
+test_targets = ["int_b", "lib", "int_b", "app", "int_a"]
+extra_sibling_assets = ["fixtures/b.json", "fixtures/a.json", "fixtures/a.json"]
+"#;
+    let cfg = ProjectConfig::from_toml_reader(toml.as_bytes()).unwrap();
+    let resolved = ResolvedRunConfig::resolve(Some(&cfg), &CliConfigOverrides::default()).unwrap();
+    assert!(!resolved.weak_mutation_enabled);
+    assert_eq!(
+        resolved.min_score,
+        Some(ScoreThreshold::try_from(85.5).unwrap())
+    );
+    assert_eq!(
+        resolved.test_targets,
+        vec![
+            "app".to_owned(),
+            "int_a".to_owned(),
+            "int_b".to_owned(),
+            "lib".to_owned(),
+        ]
+    );
+    assert_eq!(
+        resolved.extra_sibling_assets,
+        vec!["fixtures/a.json".to_owned(), "fixtures/b.json".to_owned(),]
+    );
+
+    // CLI overrides replace file values cleanly.
+    let cli = CliConfigOverrides {
+        weak_mutation: Some(true),
+        min_score: Some(ScoreThreshold::try_from(92.0).unwrap()),
+        test_targets: Some(vec!["only".to_owned()]),
+        extra_sibling_assets: Some(vec!["assets/one.bin".to_owned()]),
+        ..CliConfigOverrides::default()
+    };
+    let overridden = ResolvedRunConfig::resolve(Some(&cfg), &cli).unwrap();
+    assert!(overridden.weak_mutation_enabled);
+    assert_eq!(
+        overridden.min_score,
+        Some(ScoreThreshold::try_from(92.0).unwrap())
+    );
+    assert_eq!(overridden.test_targets, vec!["only".to_owned()]);
+    assert_eq!(
+        overridden.extra_sibling_assets,
+        vec!["assets/one.bin".to_owned()]
+    );
+
+    // Unknown fields and invalid values fail closed.
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nunknown_v5_field = true\n" as &[u8]),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nmin_score = 101.0\n" as &[u8]),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(b"schema_version = 1\ntest_targets = []\n" as &[u8]),
+        Err(ConfigError::InvalidField {
+            field: "test_targets",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(
+            b"schema_version = 1\nextra_sibling_assets = []\n" as &[u8]
+        ),
+        Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            ..
+        })
+    ));
+
+    // Direct target & sibling-asset validators enforce caps and reject unsafe characters/paths.
+    let oversized_target = "a".repeat(MAX_TEST_TARGET_NAME_BYTES + 1);
+    for bad_target in [
+        "",
+        "   ",
+        " lead",
+        "trail ",
+        "-flag",
+        "bad\x1b[31m",
+        "bad\nline",
+        "foo:bar:baz",
+        ":empty_kind",
+        "test:",
+        "bad/slash",
+        oversized_target.as_str(),
+    ] {
+        assert!(
+            validate_test_target_name(bad_target).is_err(),
+            "expected error for test_target={bad_target:?}"
+        );
+    }
+    let too_many_targets: Vec<String> = (0..=MAX_TEST_TARGETS)
+        .map(|i| format!("t_{i:04}"))
+        .collect();
+    assert!(validate_test_target_list(&too_many_targets).is_err());
+
+    let oversized_asset = "a".repeat(MAX_SIBLING_ASSET_PATH_BYTES + 1);
+    assert!(validate_extra_sibling_asset_path("../sibling/fixtures/data.json").is_ok());
+    for bad_asset in [
+        "",
+        "..",
+        "../..",
+        "/abs/path.txt",
+        "C:drive.txt",
+        "back\\slash.txt",
+        "./dot.txt",
+        "double//slash.txt",
+        "-flag.txt",
+        oversized_asset.as_str(),
+    ] {
+        assert!(
+            validate_extra_sibling_asset_path(bad_asset).is_err(),
+            "expected error for extra_sibling_asset={bad_asset:?}"
+        );
+    }
+    let too_many_assets: Vec<String> = (0..=MAX_EXTRA_SIBLING_ASSETS)
+        .map(|i| format!("fixtures/f_{i:04}.txt"))
+        .collect();
+    assert!(validate_extra_sibling_asset_list(&too_many_assets).is_err());
+}
+
+#[test]
+fn report_preview_and_outcome_enforce_v050_invariants_fail_closed() {
+    let report = sample_report();
+    let json = report.to_json_pretty().unwrap();
+    assert!(json.contains("\"schema_version\": 4"));
+    assert_eq!(
+        RunReport::from_json_reader(json.as_bytes()).unwrap(),
+        report
+    );
+
+    // WeakMutationSummary invariant: enabled == false requires all counts == 0.
+    let mut bad_wm = report.clone();
+    bad_wm.scope.weak_mutation_enabled = false;
+    bad_wm.weak_mutation = WeakMutationSummary {
+        enabled: false,
+        probed_sites: 1,
+        infected_sites: 0,
+        uninfected_short_circuited: 0,
+        ipc_fallback_full_exec: 0,
+    };
+    assert!(matches!(
+        bad_wm.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // WeakMutationSummary invariant: outcome sum must not exceed probed_sites.
+    let mut bad_wm_sum = report.clone();
+    bad_wm_sum.weak_mutation = WeakMutationSummary {
+        enabled: true,
+        probed_sites: 2,
+        infected_sites: 2,
+        uninfected_short_circuited: 1,
+        ipc_fallback_full_exec: 0,
+    };
+    assert!(matches!(
+        bad_wm_sum.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Scope vs report weak_mutation.enabled mismatch fails closed.
+    let mut mismatch_wm = report.clone();
+    mismatch_wm.scope.weak_mutation_enabled = false;
+    mismatch_wm.weak_mutation = WeakMutationSummary::default(); // enabled: true
+    assert!(matches!(
+        mismatch_wm.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Scope.min_score vs verification_gate mismatch fails closed.
+    let mut missing_gate = report.clone();
+    missing_gate.verification_gate = None;
+    assert!(matches!(
+        missing_gate.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let mut wrong_threshold = report.clone();
+    wrong_threshold.verification_gate = Some(VerificationGate {
+        min_score: ScoreThreshold::try_from(90.0).unwrap(),
+        actual_score: Some(80.0),
+        status: GateStatus::Failed,
+    });
+    assert!(matches!(
+        wrong_threshold.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Unsorted scope.test_targets fails closed in both RunReport and DryRunPreview.
+    let mut unsorted_targets = report.clone();
+    unsorted_targets.scope.test_targets = vec!["z".to_owned(), "a".to_owned()];
+    assert!(matches!(
+        unsorted_targets.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: unsorted_targets.scope.clone(),
+        in_scope_files: Vec::new(),
+        excluded_files: Vec::new(),
+        excluded_sites: Vec::new(),
+        candidate_mutants: Vec::new(),
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    assert!(matches!(
+        preview.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // OutcomeRecord v3: not_infected == true only allowed for (Missed, SingleBuildSchemata).
+    let valid_not_infected =
+        sample_outcome(ExecutionMode::SingleBuildSchemata, Verdict::Missed, true);
+    let line = valid_not_infected.to_json_line().unwrap();
+    assert_eq!(
+        OutcomeRecord::from_json_line(line.as_bytes()).unwrap(),
+        valid_not_infected
+    );
+
+    let bad_caught_not_infected =
+        sample_outcome(ExecutionMode::SingleBuildSchemata, Verdict::Caught, true);
+    assert!(matches!(
+        bad_caught_not_infected.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let bad_const_not_infected =
+        sample_outcome(ExecutionMode::ConstFnFallback, Verdict::Missed, true);
+    assert!(matches!(
+        bad_const_not_infected.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    // Reject unknown fields on v4 report and v3 outcome.
+    let unknown_report_json = json.replacen(
+        "\"schema_version\": 4",
+        "\"schema_version\": 4, \"extra_v5_key\": true",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_report_json.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    let unknown_outcome_json = line.replacen(
+        "\"not_infected\":true",
+        "\"not_infected\":true,\"extra_v5_key\":1",
+        1,
+    );
+    assert!(matches!(
+        OutcomeRecord::from_json_line(unknown_outcome_json.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    // Reject prior schema versions fail-closed.
+    let mut old_report = report;
+    old_report.schema_version = 3;
+    assert!(matches!(
+        old_report.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "report.json",
+            found: 3,
+            expected: 4,
+        })
+    ));
+    let mut old_outcome = valid_not_infected;
+    old_outcome.schema_version = 2;
+    assert!(matches!(
+        old_outcome.validate(),
+        Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "outcomes.jsonl",
+            found: 2,
+            expected: 3,
+        })
+    ));
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn offline_draft_2020_12_schemas_validate_all_v050_contracts() {
+    let report = sample_report();
+    let outcome = sample_outcome(ExecutionMode::SingleBuildSchemata, Verdict::Missed, true);
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: sample_scope(),
+        in_scope_files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
+        excluded_files: Vec::new(),
+        excluded_sites: Vec::new(),
+        candidate_mutants: Vec::new(),
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let cfg = ProjectConfig::from_toml_reader(
+        b"schema_version = 1\nweak_mutation = true\nmin_score = 80.0\ntest_targets = [\"lib\"]\nextra_sibling_assets = [\"fixtures/a.txt\"]\n"
+            as &[u8],
+    )
+    .unwrap();
+
+    let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+    let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+    let cfg_props = cfg_schema["properties"].as_object().unwrap();
+    for key in [
+        "test_targets",
+        "weak_mutation",
+        "min_score",
+        "extra_sibling_assets",
+    ] {
+        assert!(
+            cfg_props.contains_key(key),
+            "ProjectConfig schema missing {key}"
+        );
+    }
+
+    let report_props = report_schema["properties"].as_object().unwrap();
+    for key in ["const_fallback", "weak_mutation", "verification_gate"] {
+        assert!(
+            report_props.contains_key(key),
+            "RunReport schema missing {key}"
+        );
+    }
+
+    let outcome_props = outcome_schema["properties"].as_object().unwrap();
+    for key in ["execution_mode", "not_infected"] {
+        assert!(
+            outcome_props.contains_key(key),
+            "OutcomeRecord schema missing {key}"
+        );
+    }
+
+    let cfg_validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
+    assert!(cfg_validator.is_valid(&serde_json::to_value(&cfg).unwrap()));
+    assert!(!cfg_validator.is_valid(&serde_json::json!({
+        "schema_version": 1,
+        "min_score": "eighty"
+    })));
+
+    let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+    assert!(report_validator.is_valid(&serde_json::to_value(&report).unwrap()));
+    assert!(!report_validator.is_valid(&serde_json::json!({
+        "schema_version": 4,
+        "unknown_field": true
+    })));
+
+    let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+    assert!(outcome_validator.is_valid(&serde_json::to_value(&outcome).unwrap()));
+    assert!(!outcome_validator.is_valid(&serde_json::json!({
+        "schema_version": 3,
+        "not_infected": "yes"
+    })));
+
+    let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+    assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn v5_15_offline_draft_2020_12_schemas_cover_all_gate_states_catalog_and_outcome_purity() {
+    fn collect_refs<'a>(val: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(r) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                    out.push(r);
+                }
+                for child in map.values() {
+                    collect_refs(child, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_refs(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+    let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+    let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+
+    for (name, schema_val) in [
+        ("RunReport", &report_schema),
+        ("OutcomeRecord", &outcome_schema),
+        ("DryRunPreview", &preview_schema),
+        ("ProjectConfig", &cfg_schema),
+    ] {
+        let mut refs = Vec::new();
+        collect_refs(schema_val, &mut refs);
+        for r in refs {
+            assert!(
+                !r.contains("http://") && !r.contains("https://"),
+                "{name} schema must not contain remote $ref URL: {r}"
+            );
+        }
+    }
+
+    let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+    let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+    let threshold_80 = ScoreThreshold::try_from(80.0).unwrap();
+
+    let build_report = |verdicts: VerdictSummary,
+                        baseline_failed: bool,
+                        declined: bool,
+                        min_score: Option<ScoreThreshold>,
+                        shard: Option<turtles_model::ShardSpec>| {
+        let (exit_code, verification_gate) =
+            evaluate_run_exit_code(baseline_failed, declined, &verdicts, min_score);
+        let mut scope = sample_scope();
+        scope.min_score = min_score;
+        scope.shard = shard;
+        scope.shard_viable_total = shard.map(|_| verdicts.scorable_total());
+        scope.shard_set_digest = shard.map(|_| fp('d'));
+        RunReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::try_from("2026-12-14T00:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::TwoStageHybrid,
+            exit_code,
+            baseline: sample_baseline(!baseline_failed),
+            scope,
+            verdicts,
+            total: verdicts.total(),
+            score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+            mutation_score: verdicts.mutation_score(),
+            killed_including_timeout: verdicts.killed_including_timeout_score(),
+            caught_over_tested: verdicts.caught_over_tested_score(),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: UserExclusionSummary::default(),
+            score_series_break: None,
+            declined_reason: declined.then(|| "candidate count exceeded max_mutants".to_owned()),
+            equivalent_ids: Vec::new(),
+            operator_set_digest: Some(fp('e')),
+            skip_rule_version: Some(8),
+            const_fallback: ConstFallbackSummary {
+                const_fns_stripped: 1,
+                const_fns_restored_e0015: 1,
+                fallback_mutants_executed: 1,
+                fallback_e0080_caught: 1,
+                fallback_unviable: 0,
+                fallback_timeouts: 0,
+            },
+            weak_mutation: WeakMutationSummary {
+                enabled: true,
+                probed_sites: 3,
+                infected_sites: 2,
+                uninfected_short_circuited: 1,
+                ipc_fallback_full_exec: 0,
+            },
+            verification_gate,
+        }
+    };
+
+    let cases = vec![
+        (
+            "single_passed",
+            build_report(
+                VerdictSummary {
+                    caught: 4,
+                    missed: 1,
+                    ..VerdictSummary::default()
+                },
+                false,
+                false,
+                Some(threshold_80),
+                Some(turtles_model::ShardSpec::new(1, 2).unwrap()),
+            ),
+            Some(GateStatus::Passed),
+        ),
+        (
+            "single_failed",
+            build_report(
+                VerdictSummary {
+                    caught: 3,
+                    missed: 1,
+                    ..VerdictSummary::default()
+                },
+                false,
+                false,
+                Some(threshold_80),
+                None,
+            ),
+            Some(GateStatus::Failed),
+        ),
+        (
+            "single_vacuous",
+            build_report(
+                VerdictSummary {
+                    unviable: 1,
+                    equivalent: 1,
+                    ..VerdictSummary::default()
+                },
+                false,
+                false,
+                Some(threshold_80),
+                None,
+            ),
+            Some(GateStatus::Vacuous),
+        ),
+        (
+            "single_not_evaluated_baseline",
+            build_report(
+                VerdictSummary::default(),
+                true,
+                false,
+                Some(threshold_80),
+                None,
+            ),
+            Some(GateStatus::NotEvaluated),
+        ),
+        (
+            "single_not_evaluated_declined",
+            build_report(
+                VerdictSummary {
+                    declined: 3,
+                    ..VerdictSummary::default()
+                },
+                false,
+                true,
+                Some(threshold_80),
+                None,
+            ),
+            Some(GateStatus::NotEvaluated),
+        ),
+        (
+            "merged_passed",
+            build_report(
+                VerdictSummary {
+                    caught: 8,
+                    missed: 2,
+                    ..VerdictSummary::default()
+                },
+                false,
+                false,
+                Some(threshold_80),
+                None,
+            ),
+            Some(GateStatus::Passed),
+        ),
+        (
+            "no_threshold",
+            build_report(
+                VerdictSummary {
+                    caught: 4,
+                    missed: 1,
+                    timeout: 1,
+                    ..VerdictSummary::default()
+                },
+                false,
+                false,
+                None,
+                None,
+            ),
+            None,
+        ),
+    ];
+
+    for (label, report, expected_status) in cases {
+        assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
+        assert_eq!(report.score_formula, DEFAULT_SCORE_FORMULA);
+        assert!(report.operator_set_digest.is_some());
+        assert_eq!(report.skip_rule_version, Some(8));
+        assert_eq!(
+            report.verification_gate.map(|g| g.status),
+            expected_status,
+            "unexpected gate status for {label}"
+        );
+        let json_str = report.to_json_pretty().unwrap();
+        assert_eq!(
+            RunReport::from_json_reader(json_str.as_bytes()).unwrap(),
+            report,
+            "round-trip failed for {label}"
+        );
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["score_formula"], "caught / viable");
+        assert!(val.get("operator_set_digest").is_some());
+        assert!(val.get("skip_rule_version").is_some());
+        assert!(val.get("mutation_score").is_some());
+        assert!(val.get("killed_including_timeout").is_some());
+        assert!(val.get("caught_over_tested").is_some());
+        assert!(val.get("const_fallback").is_some());
+        assert!(val.get("weak_mutation").is_some());
+        if let Err(err) = report_validator.validate(&val) {
+            panic!("RunReport v4 Draft 2020-12 schema failed for {label}: {err}");
+        }
+    }
+
+    // OutcomeRecord v3 stays strictly free of observability-only fields under both Draft 2020-12 and serde.
+    let valid_outcome = sample_outcome(ExecutionMode::SingleBuildSchemata, Verdict::Missed, true);
+    let valid_outcome_val = serde_json::to_value(&valid_outcome).unwrap();
+    assert!(outcome_validator.is_valid(&valid_outcome_val));
+
+    for obs_field in [
+        "trace_id",
+        "span_id",
+        "run_id",
+        "worker_id",
+        "level",
+        "target",
+    ] {
+        let mut polluted = valid_outcome_val.clone();
+        polluted
+            .as_object_mut()
+            .unwrap()
+            .insert(obs_field.to_owned(), serde_json::json!("leaked"));
+        assert!(
+            !outcome_validator.is_valid(&polluted),
+            "OutcomeRecord Draft 2020-12 schema must reject observability field {obs_field}"
+        );
+        let bytes = serde_json::to_vec(&polluted).unwrap();
+        assert!(
+            matches!(
+                OutcomeRecord::from_json_line(bytes.as_slice()),
+                Err(SchemaError::ParseFailed { .. })
+            ),
+            "OutcomeRecord::from_json_line must reject observability field {obs_field}"
+        );
+    }
+}

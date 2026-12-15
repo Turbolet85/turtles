@@ -158,7 +158,15 @@ mod tests {
         };
         let out = cmd
             .current_dir(ws.path())
-            .args(["run", "--format", "json", "--output-dir", &out_dir])
+            .args([
+                "run",
+                "--exclude-operators",
+                "fn_value",
+                "--format",
+                "json",
+                "--output-dir",
+                &out_dir,
+            ])
             .output()
             .expect("run temporary-borrowing equality fixture");
         assert_eq!(
@@ -581,7 +589,7 @@ mod tests {
     assert_eq!(rep3.schema_version, REPORT_SCHEMA_VERSION);
     assert_eq!(rep3.score_formula, DEFAULT_SCORE_FORMULA);
     assert!(rep3.verdicts.caught >= 2);
-    assert_eq!(rep3.verdicts.timeout, 1);
+    assert_eq!(rep3.verdicts.timeout, 2);
     assert!(rep3.verdicts.no_coverage >= 2);
     let base_score = rep3.mutation_score.expect("non-zero viable");
     let stryker_score = rep3

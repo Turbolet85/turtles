@@ -93,6 +93,8 @@ mod tests {
             "run",
             "--jobs",
             "2",
+            "--exclude-operators",
+            "fn_value",
             "--cache-dir",
             ".turtles/cache-init",
             "--output-dir",
@@ -201,6 +203,8 @@ mod tests {
             "run",
             "--jobs",
             "2",
+            "--exclude-operators",
+            "fn_value",
             "--cache-dir",
             ".turtles/cache-after-mark",
             "--output-dir",
@@ -309,6 +313,8 @@ mod tests {
             "run",
             "--jobs",
             "1",
+            "--operators",
+            "unary",
             "--cache-dir",
             ".turtles/cache-solo-1",
             "--output-dir",
@@ -350,6 +356,8 @@ mod tests {
             "run",
             "--jobs",
             "1",
+            "--operators",
+            "unary",
             "--cache-dir",
             ".turtles/cache-solo-2",
             "--output-dir",
@@ -468,7 +476,9 @@ mod tests {
     assert!(cold_report.scope.diff_scoped);
     assert!(cold_report.verdicts.caught >= 2);
     assert_eq!(cold_report.verdicts.no_coverage, 0);
-    assert!(cold_outcomes.iter().all(|o| o.line == 2 && !o.cached));
+    assert!(cold_outcomes.iter().all(|o| {
+        o.enclosing_item_path.as_deref() == Some("touched") && matches!(o.line, 1 | 2) && !o.cached
+    }));
 
     // 2. Warm re-run via `cargo-turtles turtles run --in-diff -` (piped stdin, git stripped).
     let warm_out = cargo_turtles_bin()
@@ -880,26 +890,53 @@ fn vector_1_2_security_boundaries_malformed_inputs_symlinks_and_cancellation() {
         );
     }
 
-    // Bad CLI path flags on --in-diff fail closed pre-init (clap rejects traversal/absolute with
-    // multi-line usage guidance; missing workspace-relative file fails post-parse single-line).
-    for bad_path in ["../outside.diff", "/etc/passwd"] {
-        let res = turtles_bin()
-            .current_dir(ws.path())
-            .args([
-                "-q",
-                "run",
-                "--in-diff",
-                bad_path,
-                "--output-dir",
-                "target/turtles/bad-path",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(res.status.code(), Some(1));
-        assert!(res.stdout.is_empty());
-        assert_clean_clap_stderr(&res.stderr);
-        assert!(!ws.path().join("target/turtles/bad-path").exists());
-    }
+    // Bad CLI path flags on --in-diff fail closed pre-init:
+    // - parent-traversal relative path is rejected at clap parse time with usage guidance;
+    // - external absolute path fails pre-init with single-line scrubbed `<external-path>` stderr
+    //   and zero host-path leakage;
+    // - missing workspace-relative file fails post-parse single-line.
+    let traversal_res = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "-q",
+            "run",
+            "--in-diff",
+            "../outside.diff",
+            "--output-dir",
+            "target/turtles/bad-path",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(traversal_res.status.code(), Some(1));
+    assert!(traversal_res.stdout.is_empty());
+    assert_clean_clap_stderr(&traversal_res.stderr);
+    assert!(!ws.path().join("target/turtles/bad-path").exists());
+
+    let external_abs_res = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "-q",
+            "run",
+            "--in-diff",
+            "/etc/passwd",
+            "--output-dir",
+            "target/turtles/bad-path",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(external_abs_res.status.code(), Some(1));
+    assert!(external_abs_res.stdout.is_empty());
+    assert_clean_single_line_stderr(&external_abs_res.stderr);
+    let external_stderr = String::from_utf8_lossy(&external_abs_res.stderr);
+    assert!(
+        external_stderr.contains("<external-path>"),
+        "expected scrubbed <external-path> marker in stderr, got: {external_stderr}"
+    );
+    assert!(
+        !external_stderr.contains("/etc/passwd"),
+        "external host path leaked into stderr: {external_stderr}"
+    );
+    assert!(!ws.path().join("target/turtles/bad-path").exists());
     let missing_res = turtles_bin()
         .current_dir(ws.path())
         .args([

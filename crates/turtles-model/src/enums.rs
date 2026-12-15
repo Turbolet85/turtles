@@ -1,3 +1,6 @@
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +33,90 @@ impl Verdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum OperatorFamily {
+    Arithmetic,
+    Comparison,
+    Logical,
+    Bitwise,
+    CompoundAssign,
+    Unary,
+    BoolLiteral,
+    FnValue,
+    MatchArm,
+    MatchArmGuard,
+    ConditionNegation,
+    MethodSwap,
+    SelectArm,
+}
+
+impl OperatorFamily {
+    pub const ALL: [Self; 13] = [
+        Self::Arithmetic,
+        Self::Comparison,
+        Self::Logical,
+        Self::Bitwise,
+        Self::CompoundAssign,
+        Self::Unary,
+        Self::BoolLiteral,
+        Self::FnValue,
+        Self::MatchArm,
+        Self::MatchArmGuard,
+        Self::ConditionNegation,
+        Self::MethodSwap,
+        Self::SelectArm,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Arithmetic => "arithmetic",
+            Self::Comparison => "comparison",
+            Self::Logical => "logical",
+            Self::Bitwise => "bitwise",
+            Self::CompoundAssign => "compound_assign",
+            Self::Unary => "unary",
+            Self::BoolLiteral => "bool_literal",
+            Self::FnValue => "fn_value",
+            Self::MatchArm => "match_arm",
+            Self::MatchArmGuard => "match_arm_guard",
+            Self::ConditionNegation => "condition_negation",
+            Self::MethodSwap => "method_swap",
+            Self::SelectArm => "select_arm",
+        }
+    }
+}
+
+impl fmt::Display for OperatorFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OperatorFamily {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "arithmetic" => Ok(Self::Arithmetic),
+            "comparison" => Ok(Self::Comparison),
+            "logical" => Ok(Self::Logical),
+            "bitwise" => Ok(Self::Bitwise),
+            "compound_assign" => Ok(Self::CompoundAssign),
+            "unary" => Ok(Self::Unary),
+            "bool_literal" => Ok(Self::BoolLiteral),
+            "fn_value" => Ok(Self::FnValue),
+            "match_arm" => Ok(Self::MatchArm),
+            "match_arm_guard" => Ok(Self::MatchArmGuard),
+            "condition_negation" => Ok(Self::ConditionNegation),
+            "method_swap" => Ok(Self::MethodSwap),
+            "select_arm" => Ok(Self::SelectArm),
+            _ => Err("unknown operator family"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SkipCategory {
     ConstContext,
     ArrayLength,
@@ -40,10 +127,11 @@ pub enum SkipCategory {
     NonSwitchableOperator,
     DisjointBitflag,
     InactiveCfg,
+    FnValueExcluded,
 }
 
 impl SkipCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ConstContext,
         Self::ArrayLength,
         Self::Pattern,
@@ -53,6 +141,7 @@ impl SkipCategory {
         Self::NonSwitchableOperator,
         Self::DisjointBitflag,
         Self::InactiveCfg,
+        Self::FnValueExcluded,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -66,6 +155,7 @@ impl SkipCategory {
             Self::NonSwitchableOperator => "non_switchable_operator",
             Self::DisjointBitflag => "disjoint_bitflag",
             Self::InactiveCfg => "inactive_cfg",
+            Self::FnValueExcluded => "fn_value_excluded",
         }
     }
 }
@@ -85,10 +175,14 @@ pub enum SkipMetricCategory {
     NonSwitchable,
     DisjointBitflag,
     InactiveCfg,
+    FnSignature,
+    FnStubBody,
+    FnTrivialBody,
+    FnTupleCartesianCap,
 }
 
 impl SkipMetricCategory {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::Const,
         Self::Static,
         Self::ConstFn,
@@ -100,6 +194,10 @@ impl SkipMetricCategory {
         Self::NonSwitchable,
         Self::DisjointBitflag,
         Self::InactiveCfg,
+        Self::FnSignature,
+        Self::FnStubBody,
+        Self::FnTrivialBody,
+        Self::FnTupleCartesianCap,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -115,6 +213,10 @@ impl SkipMetricCategory {
             Self::NonSwitchable => "non_switchable",
             Self::DisjointBitflag => "disjoint_bitflag",
             Self::InactiveCfg => "inactive_cfg",
+            Self::FnSignature => "fn_signature",
+            Self::FnStubBody => "fn_stub_body",
+            Self::FnTrivialBody => "fn_trivial_body",
+            Self::FnTupleCartesianCap => "fn_tuple_cartesian_cap",
         }
     }
 
@@ -129,6 +231,10 @@ impl SkipMetricCategory {
             Self::NonSwitchable => SkipCategory::NonSwitchableOperator,
             Self::DisjointBitflag => SkipCategory::DisjointBitflag,
             Self::InactiveCfg => SkipCategory::InactiveCfg,
+            Self::FnSignature
+            | Self::FnStubBody
+            | Self::FnTrivialBody
+            | Self::FnTupleCartesianCap => SkipCategory::FnValueExcluded,
         }
     }
 }
@@ -207,6 +313,77 @@ impl PreviewExclusionReason {
 pub enum ExecutionMode {
     #[default]
     SingleBuildSchemata,
+    ConstFnFallback,
+    TwoStageHybrid,
+}
+
+impl ExecutionMode {
+    pub const ALL: [Self; 3] = [
+        Self::SingleBuildSchemata,
+        Self::ConstFnFallback,
+        Self::TwoStageHybrid,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleBuildSchemata => "single_build_schemata",
+            Self::ConstFnFallback => "const_fn_fallback",
+            Self::TwoStageHybrid => "two_stage_hybrid",
+        }
+    }
+}
+
+impl fmt::Display for ExecutionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExecutionMode {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "single_build_schemata" => Ok(Self::SingleBuildSchemata),
+            "const_fn_fallback" => Ok(Self::ConstFnFallback),
+            "two_stage_hybrid" => Ok(Self::TwoStageHybrid),
+            _ => Err("unknown execution mode"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum GateStatus {
+    Passed,
+    Failed,
+    Vacuous,
+    NotEvaluated,
+}
+
+impl GateStatus {
+    pub const ALL: [Self; 4] = [
+        Self::Passed,
+        Self::Failed,
+        Self::Vacuous,
+        Self::NotEvaluated,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Vacuous => "vacuous",
+            Self::NotEvaluated => "not_evaluated",
+        }
+    }
+}
+
+impl fmt::Display for GateStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -291,9 +468,11 @@ impl TryFrom<u8> for ExitCode {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::str::FromStr;
+
     use super::{
-        ExecutionMode, ExitCode, PreviewExclusionReason, ScoreSeriesBreakReason, SkipCategory,
-        SkipMetricCategory, UserExclusionKind, Verdict,
+        ExecutionMode, ExitCode, GateStatus, OperatorFamily, PreviewExclusionReason,
+        ScoreSeriesBreakReason, SkipCategory, SkipMetricCategory, UserExclusionKind, Verdict,
     };
 
     #[test]
@@ -321,10 +500,45 @@ mod tests {
             serde_json::to_string(&Verdict::NoCoverage).unwrap(),
             "\"no_coverage\""
         );
-        assert_eq!(
-            serde_json::to_string(&ExecutionMode::SingleBuildSchemata).unwrap(),
-            "\"single_build_schemata\""
-        );
+        let expected_execution_modes = [
+            (ExecutionMode::SingleBuildSchemata, "single_build_schemata"),
+            (ExecutionMode::ConstFnFallback, "const_fn_fallback"),
+            (ExecutionMode::TwoStageHybrid, "two_stage_hybrid"),
+        ];
+        assert_eq!(ExecutionMode::ALL.len(), expected_execution_modes.len());
+        assert_eq!(ExecutionMode::default(), ExecutionMode::SingleBuildSchemata);
+        for (variant, expected) in expected_execution_modes {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(ExecutionMode::from_str(expected), Ok(variant));
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: ExecutionMode = serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
+        for bad in ["", "single-build", "TwoStageHybrid", "unknown"] {
+            assert!(ExecutionMode::from_str(bad).is_err());
+        }
+
+        let expected_gate_statuses = [
+            (GateStatus::Passed, "passed"),
+            (GateStatus::Failed, "failed"),
+            (GateStatus::Vacuous, "vacuous"),
+            (GateStatus::NotEvaluated, "not_evaluated"),
+        ];
+        assert_eq!(GateStatus::ALL.len(), expected_gate_statuses.len());
+        for (variant, expected) in expected_gate_statuses {
+            assert_eq!(variant.as_str(), expected);
+            assert_eq!(variant.to_string(), expected);
+            assert_eq!(
+                serde_json::to_string(&variant).unwrap(),
+                format!("\"{expected}\"")
+            );
+            let parsed: GateStatus = serde_json::from_str(&format!("\"{expected}\"")).unwrap();
+            assert_eq!(parsed, variant);
+        }
 
         let expected_skip_categories = [
             (SkipCategory::ConstContext, "const_context"),
@@ -339,6 +553,7 @@ mod tests {
             ),
             (SkipCategory::DisjointBitflag, "disjoint_bitflag"),
             (SkipCategory::InactiveCfg, "inactive_cfg"),
+            (SkipCategory::FnValueExcluded, "fn_value_excluded"),
         ];
         assert_eq!(SkipCategory::ALL.len(), expected_skip_categories.len());
         for (variant, expected) in expected_skip_categories {
@@ -406,6 +621,26 @@ mod tests {
                 SkipMetricCategory::InactiveCfg,
                 "inactive_cfg",
                 SkipCategory::InactiveCfg,
+            ),
+            (
+                SkipMetricCategory::FnSignature,
+                "fn_signature",
+                SkipCategory::FnValueExcluded,
+            ),
+            (
+                SkipMetricCategory::FnStubBody,
+                "fn_stub_body",
+                SkipCategory::FnValueExcluded,
+            ),
+            (
+                SkipMetricCategory::FnTrivialBody,
+                "fn_trivial_body",
+                SkipCategory::FnValueExcluded,
+            ),
+            (
+                SkipMetricCategory::FnTupleCartesianCap,
+                "fn_tuple_cartesian_cap",
+                SkipCategory::FnValueExcluded,
             ),
         ];
         assert_eq!(
@@ -517,5 +752,92 @@ mod tests {
             let _ = code.to_process_exit_code();
         }
         assert!(ExitCode::try_from(6).is_err());
+    }
+
+    #[test]
+    fn operator_family_roundtrip_ordering_and_strict_parsing() {
+        let expected = [
+            (OperatorFamily::Arithmetic, "arithmetic"),
+            (OperatorFamily::Comparison, "comparison"),
+            (OperatorFamily::Logical, "logical"),
+            (OperatorFamily::Bitwise, "bitwise"),
+            (OperatorFamily::CompoundAssign, "compound_assign"),
+            (OperatorFamily::Unary, "unary"),
+            (OperatorFamily::BoolLiteral, "bool_literal"),
+            (OperatorFamily::FnValue, "fn_value"),
+            (OperatorFamily::MatchArm, "match_arm"),
+            (OperatorFamily::MatchArmGuard, "match_arm_guard"),
+            (OperatorFamily::ConditionNegation, "condition_negation"),
+            (OperatorFamily::MethodSwap, "method_swap"),
+            (OperatorFamily::SelectArm, "select_arm"),
+        ];
+        assert_eq!(OperatorFamily::ALL.len(), expected.len());
+        for (idx, (variant, name)) in expected.iter().enumerate() {
+            assert_eq!(OperatorFamily::ALL[idx], *variant);
+            assert_eq!(variant.as_str(), *name);
+            assert_eq!(variant.to_string(), *name);
+            assert_eq!(OperatorFamily::from_str(name), Ok(*variant));
+            let json = serde_json::to_string(variant).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            let parsed: OperatorFamily = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, *variant);
+        }
+
+        // Strict deterministic Ord matches ALL order.
+        for pair in OperatorFamily::ALL.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+
+        // Reject empty, whitespace, uppercase, control characters, and unknown names.
+        for bad in [
+            "",
+            " ",
+            " arithmetic",
+            "arithmetic ",
+            "Arithmetic",
+            "ARITHMETIC",
+            "arithmetic\n",
+            "arithmetic\x1b[31m",
+            "fn-value",
+            "unknown_family",
+            "all",
+        ] {
+            assert!(
+                OperatorFamily::from_str(bad).is_err(),
+                "expected FromStr rejection for {bad:?}"
+            );
+            let quoted = serde_json::to_string(bad).unwrap();
+            assert!(
+                serde_json::from_str::<OperatorFamily>(&quoted).is_err(),
+                "expected serde rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fn_value_excluded_skip_enums_roundtrip_and_fold() {
+        assert_eq!(SkipCategory::FnValueExcluded.as_str(), "fn_value_excluded");
+        assert_eq!(
+            serde_json::to_string(&SkipCategory::FnValueExcluded).unwrap(),
+            "\"fn_value_excluded\""
+        );
+        for (metric, label) in [
+            (SkipMetricCategory::FnSignature, "fn_signature"),
+            (SkipMetricCategory::FnStubBody, "fn_stub_body"),
+            (SkipMetricCategory::FnTrivialBody, "fn_trivial_body"),
+            (
+                SkipMetricCategory::FnTupleCartesianCap,
+                "fn_tuple_cartesian_cap",
+            ),
+        ] {
+            assert_eq!(metric.as_str(), label);
+            assert_eq!(metric.to_skip_category(), SkipCategory::FnValueExcluded);
+            let encoded = serde_json::to_string(&metric).unwrap();
+            assert_eq!(encoded, format!("\"{label}\""));
+            assert_eq!(
+                serde_json::from_str::<SkipMetricCategory>(&encoded).unwrap(),
+                metric
+            );
+        }
     }
 }

@@ -16,7 +16,9 @@ use common::{
 use serde_json::Value as JsonValue;
 use turtles_cli::run_from_args_with_cancel;
 use turtles_exec::CancellationToken;
-use turtles_model::{DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode};
+#[cfg(unix)]
+use turtles_model::DEFAULT_MAX_DIAGNOSTIC_BYTES;
+use turtles_model::ExitCode;
 
 fn sum_metric_by_attr(
     records: &[JsonValue],

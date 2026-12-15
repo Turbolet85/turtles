@@ -16,6 +16,7 @@ fn workspace_root() -> PathBuf {
 }
 
 const ALLOWED_PUBLIC_SCRIPTS: &[&str] = &[
+    "scripts/**",
     "scripts/ci-gates.sh",
     "scripts/ci-gates.ps1",
     "scripts/ci-gates.{sh,ps1}",
@@ -41,7 +42,7 @@ fn assert_only_public_scripts_referenced(label: &str, text: &str) {
         let end = rest
             .find(|c: char| {
                 !(c.is_ascii_alphanumeric()
-                    || matches!(c, '/' | '_' | '.' | ',' | '{' | '}' | '$' | '-'))
+                    || matches!(c, '/' | '_' | '.' | ',' | '{' | '}' | '$' | '-' | '*'))
             })
             .unwrap_or(rest.len());
         let token = rest[..end].trim_end_matches(['.', ',']);
@@ -524,6 +525,17 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
     assert_only_public_target_dirs(".github/workflows/ci.yml", &raw);
 
     for required in [
+        "paths:",
+        "crates/**",
+        "tests/**",
+        "scripts/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "deny.toml",
+        "supply-chain/**",
+        ".github/workflows/**",
+        "workflow_dispatch:",
+        "!github.event.repository.private || github.event_name == 'workflow_dispatch'",
         "ubuntu-24.04",
         "macos-15",
         "windows-2025",
@@ -531,6 +543,7 @@ fn ci_workflow_enforces_least_privilege_sha_pins_fail_fast_and_sha256_digests() 
         "1.89.0",
         "fetch-depth: 0",
         "taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6",
+        "cargo-vet@0.10.4",
         "scripts/ci-gates.sh",
         "scripts/ci-gates.ps1",
         "target/ci-gates/",
@@ -638,9 +651,19 @@ fn stand_parity_workflow_enforces_least_privilege_sha_pins_and_cargo_mutants_pin
         "scripts/ci-gates.sh run --stand",
         "target/ci-gates/",
         "TURTLES_REAL_WORKSPACES_DIR",
+        "stand-parity:",
+        "self-mutation:",
+        "fail-fast: false",
+        "--shard",
+        "--test-tool nextest",
+        "TARGET_CRATE: ${{ matrix.crate }}",
+        "SHARD_SPEC: ${{ matrix.shard }}",
         "turtles-model",
         "turtles-rewrite",
         "turtles-report",
+        "($caught > 0 and $unviable <= $caught)",
+        "name: stand-parity-artifacts",
+        "name: self-mutation-${{ matrix.crate }}-shard-${{ matrix.shard_idx }}-artifacts",
     ] {
         assert!(
             raw.contains(required),
@@ -648,9 +671,17 @@ fn stand_parity_workflow_enforces_least_privilege_sha_pins_and_cargo_mutants_pin
         );
     }
 
+    assert_eq!(
+        raw.matches("b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f")
+            .count(),
+        2,
+        "stand-parity.yml must verify jq-1.8.2 SHA-256 independently in both jobs"
+    );
+
     let lines: Vec<&str> = raw.lines().collect();
     let mut uses_count = 0usize;
     let mut checkout_count = 0usize;
+    let mut upload_count = 0usize;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("uses:") {
@@ -674,16 +705,29 @@ fn stand_parity_workflow_enforces_least_privilege_sha_pins_and_cargo_mutants_pin
                     "every actions/checkout step must set persist-credentials: false"
                 );
             }
+
+            if action_ref.starts_with("actions/upload-artifact@") {
+                upload_count += 1;
+                let prev = &lines[idx.saturating_sub(3)..idx];
+                assert!(
+                    prev.iter().any(|l| l.trim() == "if: always()"),
+                    "every actions/upload-artifact step in stand-parity.yml must set if: always()"
+                );
+            }
         }
     }
 
     assert!(
-        uses_count >= 5,
-        "expected >= 5 pinned actions in stand-parity.yml, got {uses_count}"
+        uses_count >= 10,
+        "expected >= 10 pinned actions across the two jobs in stand-parity.yml, got {uses_count}"
     );
     assert_eq!(
-        checkout_count, 1,
-        "expected 1 actions/checkout step in stand-parity.yml"
+        checkout_count, 2,
+        "expected 2 actions/checkout steps in stand-parity.yml (one per job)"
+    );
+    assert_eq!(
+        upload_count, 2,
+        "expected 2 distinct unconditional actions/upload-artifact steps in stand-parity.yml"
     );
 }
 
@@ -985,13 +1029,29 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             "--outcomes",
             "--release",
             "latest.jsonl",
+            "supply-chain/config.toml",
             "supply-chain/audits.toml",
-            "turtles-0.4.0",
+            "supply-chain/imports.lock",
             "--no-git",
         ] {
             assert!(
                 content.contains(required),
                 "{name} missing required parity token: {required}"
+            );
+        }
+        assert!(
+            !content.contains("deferred to turtles-0.5.0"),
+            "{name} must not retain legacy deferred cargo-vet waiver"
+        );
+        if name.ends_with(".sh") {
+            assert!(
+                content.contains("cargo vet --locked"),
+                "{name} must invoke cargo vet --locked"
+            );
+        } else {
+            assert!(
+                content.contains("@('vet', '--locked')"),
+                "{name} must invoke cargo vet --locked"
             );
         }
 
@@ -1045,6 +1105,10 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             raw.contains("fetch-depth: 0"),
             "{wf} must use fetch-depth: 0 so commit-level gitleaks detect scans full history"
         );
+        assert!(
+            raw.contains("scripts/ci-gates.sh run --static-gates"),
+            "{wf} must invoke scripts/ci-gates.sh run --static-gates"
+        );
     }
 
     #[cfg(unix)]
@@ -1057,11 +1121,15 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
         let fake_bin = tempfile::tempdir().unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         let gitleaks_args_file = state_dir.path().join("gitleaks-args.txt");
+        let cargo_args_file = state_dir.path().join("cargo-args.txt");
 
         let stub_cargo = fake_bin.path().join("cargo");
         fs::write(
             &stub_cargo,
-            "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"metadata\" ]; then\n  printf '%s\\n' '{\"packages\":[{\"name\":\"turtles-runtime\",\"dependencies\":[]}]}'\nfi\nexit 0\n",
+            format!(
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"metadata\" ]; then\n  printf '%s\\n' '{{\"packages\":[{{\"name\":\"turtles-runtime\",\"dependencies\":[]}}]}}'\nfi\nexit 0\n",
+                cargo_args_file.display()
+            ),
         )
         .unwrap();
         fs::set_permissions(&stub_cargo, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1091,7 +1159,7 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             symlink(real_path, fake_bin.path().join(tool)).unwrap();
         }
 
-        // Strict mode fails closed when gitleaks/cargo-shear are missing.
+        // Strict mode fails closed when gitleaks/cargo-shear/cargo-vet are missing.
         let strict_out = Command::new("bash")
             .current_dir(&root)
             .args(["scripts/ci-gates.sh", "run", "--static-gates"])
@@ -1103,7 +1171,7 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             .expect("run strict-mode ci-gates check");
         assert!(
             !strict_out.status.success(),
-            "TURTLES_STRICT_TOOLS=1 must fail closed when gitleaks/cargo-shear are absent"
+            "TURTLES_STRICT_TOOLS=1 must fail closed when gitleaks/cargo-shear/cargo-vet are absent"
         );
         let latest_strict = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
             .expect("read strict latest.jsonl");
@@ -1134,9 +1202,7 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             "non-strict log must record warn gate_check for missing gitleaks: {latest_local}"
         );
 
-        // With stubbed gitleaks & cargo-shear, strict mode succeeds, invokes commit-level
-        // gitleaks detect (without --no-git inside a git repo), and emits non-silent deferred
-        // cargo-vet warning on stderr + JSONL.
+        // Add stubbed gitleaks & cargo-shear while keeping cargo-vet absent from fake_bin.
         let stub_gitleaks = fake_bin.path().join("gitleaks");
         fs::write(
             &stub_gitleaks,
@@ -1151,6 +1217,60 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
         let stub_shear = fake_bin.path().join("cargo-shear");
         fs::write(&stub_shear, "#!/usr/bin/env bash\nexit 0\n").unwrap();
         fs::set_permissions(&stub_shear, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // (a) With gitleaks & cargo-shear present but NO cargo-vet, strict mode fails closed.
+        let strict_no_vet = Command::new("bash")
+            .current_dir(&root)
+            .args(["scripts/ci-gates.sh", "run", "--static-gates"])
+            .env("PATH", fake_bin.path())
+            .env("TURTLES_CI_STATE_DIR", state_dir.path())
+            .env("TURTLES_STRICT_TOOLS", "1")
+            .env_remove("CI")
+            .output()
+            .expect("run strict ci-gates check without cargo-vet");
+        assert!(
+            !strict_no_vet.status.success(),
+            "TURTLES_STRICT_TOOLS=1 must fail closed when cargo-vet is absent"
+        );
+        let latest_strict_no_vet = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
+            .expect("read strict-no-vet latest.jsonl");
+        assert!(
+            latest_strict_no_vet.lines().any(|line| {
+                line.contains("\"command\":\"cargo_vet\"") && line.contains("\"level\":\"error\"")
+            }),
+            "strict-mode log must record error gate_check for missing cargo-vet: {latest_strict_no_vet}"
+        );
+
+        // (b) Outside strict mode with NO cargo-vet, ci-gates warns and exits 0.
+        let local_no_vet = Command::new("bash")
+            .current_dir(&root)
+            .args(["scripts/ci-gates.sh", "run", "--static-gates"])
+            .env("PATH", fake_bin.path())
+            .env("TURTLES_CI_STATE_DIR", state_dir.path())
+            .env("TURTLES_STRICT_TOOLS", "0")
+            .env_remove("CI")
+            .output()
+            .expect("run non-strict ci-gates check without cargo-vet");
+        assert!(
+            local_no_vet.status.success(),
+            "non-strict mode should warn and succeed when cargo-vet is absent: {}",
+            String::from_utf8_lossy(&local_no_vet.stderr)
+        );
+        let latest_local_no_vet = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
+            .expect("read local-no-vet latest.jsonl");
+        assert!(
+            latest_local_no_vet.lines().any(|line| {
+                line.contains("\"command\":\"cargo_vet\"") && line.contains("\"level\":\"warn\"")
+            }),
+            "non-strict log must record warn gate_check for missing cargo-vet: {latest_local_no_vet}"
+        );
+
+        // (c) With stubbed cargo-vet in fake_bin, strict mode invokes `cargo vet --locked`
+        // and records info exit_code=0 alongside commit-level gitleaks detect.
+        let stub_vet = fake_bin.path().join("cargo-vet");
+        fs::write(&stub_vet, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        fs::set_permissions(&stub_vet, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&cargo_args_file);
 
         let ok_out = Command::new("bash")
             .current_dir(&root)
@@ -1179,22 +1299,71 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
                 "gitleaks must run commit-level scan (without --no-git) when .git exists: {captured_gitleaks_args}"
             );
         }
+        let captured_cargo_args =
+            fs::read_to_string(&cargo_args_file).expect("read captured cargo args");
+        assert!(
+            captured_cargo_args
+                .lines()
+                .any(|line| line.trim() == "vet --locked"),
+            "ci-gates.sh must actively invoke `cargo vet --locked`, got:\n{captured_cargo_args}"
+        );
+        let latest_ok = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
+            .expect("read ok latest.jsonl");
+        assert!(
+            latest_ok.lines().any(|line| {
+                line.contains("\"command\":\"cargo_vet\"")
+                    && line.contains("\"level\":\"info\"")
+                    && line.contains("\"exit_code\":0")
+            }),
+            "active cargo-vet must record info exit_code=0 JSONL event: {latest_ok}"
+        );
 
-        if !root.join("supply-chain/audits.toml").exists() {
-            let stderr = String::from_utf8_lossy(&ok_out.stderr);
-            assert!(
-                stderr.contains("cargo-vet") && stderr.contains("turtles-0.4.0"),
-                "deferred cargo-vet must emit explicit stderr notice, got: {stderr}"
-            );
-            let latest_ok = fs::read_to_string(state_dir.path().join("logs/latest.jsonl"))
-                .expect("read ok latest.jsonl");
-            assert!(
-                latest_ok.contains("\"command\":\"cargo_vet\"")
-                    && latest_ok.contains("\"level\":\"warn\"")
-                    && latest_ok.contains("turtles-0.4.0"),
-                "deferred cargo-vet must emit explicit warn JSONL event: {latest_ok}"
-            );
-        }
+        // (d) Temp workspace copy missing supply-chain/imports.lock fails closed even when
+        // stubbed cargo-vet, gitleaks, and cargo-shear are present.
+        let missing_ws = tempfile::tempdir().unwrap();
+        let missing_state = tempfile::tempdir().unwrap();
+        fs::create_dir_all(missing_ws.path().join("scripts")).unwrap();
+        fs::create_dir_all(missing_ws.path().join("supply-chain")).unwrap();
+        let ws_script = missing_ws.path().join("scripts/ci-gates.sh");
+        fs::copy(&sh_path, &ws_script).unwrap();
+        fs::set_permissions(&ws_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::copy(
+            root.join("supply-chain/config.toml"),
+            missing_ws.path().join("supply-chain/config.toml"),
+        )
+        .unwrap();
+        fs::copy(
+            root.join("supply-chain/audits.toml"),
+            missing_ws.path().join("supply-chain/audits.toml"),
+        )
+        .unwrap();
+
+        let missing_out = Command::new("bash")
+            .current_dir(missing_ws.path())
+            .args(["scripts/ci-gates.sh", "run", "--static-gates"])
+            .env("PATH", fake_bin.path())
+            .env("TURTLES_CI_STATE_DIR", missing_state.path())
+            .env("TURTLES_STRICT_TOOLS", "1")
+            .env_remove("CI")
+            .output()
+            .expect("run ci-gates.sh in workspace missing supply-chain/imports.lock");
+        assert!(
+            !missing_out.status.success(),
+            "ci-gates.sh must fail closed when supply-chain/imports.lock is missing"
+        );
+        let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+        assert!(
+            missing_stderr.contains("supply-chain/"),
+            "missing ledger must emit stderr error referencing supply-chain/, got: {missing_stderr}"
+        );
+        let latest_missing = fs::read_to_string(missing_state.path().join("logs/latest.jsonl"))
+            .expect("read missing-ledger latest.jsonl");
+        assert!(
+            latest_missing.lines().any(|line| {
+                line.contains("\"command\":\"cargo_vet\"") && line.contains("\"level\":\"error\"")
+            }),
+            "missing ledger must emit error cargo_vet JSONL event: {latest_missing}"
+        );
 
         // Read-only live verification of `status` and `logs --tail 20` against isolated state_dir.
         let status_out = Command::new("bash")
@@ -1247,4 +1416,434 @@ fn ci_gates_scripts_and_workflows_enforce_decoupled_public_ci_parity() {
             "expected gate_check event in ci-gates.sh logs output: {logs_stdout}"
         );
     }
+}
+
+#[test]
+fn manifests_enforce_msrv_1_89_0_and_zero_serde_in_turtles_exec() {
+    let root = workspace_root();
+
+    let root_raw = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let root_doc: toml::Value = toml::from_str(&root_raw).expect("parse root Cargo.toml");
+    assert_eq!(
+        root_doc["workspace"]["package"]["rust-version"].as_str(),
+        Some("1.89.0"),
+        "root [workspace.package].rust-version must be pinned to 1.89.0"
+    );
+    assert_eq!(
+        root_doc["workspace"]["package"]["version"].as_str(),
+        Some("0.5.2"),
+        "root [workspace.package].version must be 0.5.2"
+    );
+
+    let nextest_raw =
+        fs::read_to_string(root.join(".config/nextest.toml")).expect("read .config/nextest.toml");
+    let nextest_doc: toml::Value =
+        toml::from_str(&nextest_raw).expect("parse .config/nextest.toml");
+    assert_eq!(
+        nextest_doc["profile"]["default"]["retries"].as_integer(),
+        Some(0),
+        ".config/nextest.toml [profile.default] must enforce retries = 0"
+    );
+    assert_eq!(
+        nextest_doc["profile"]["ci"]["retries"].as_integer(),
+        Some(0),
+        ".config/nextest.toml [profile.ci] must enforce retries = 0"
+    );
+
+    for member in [
+        "turtles-runtime",
+        "turtles-model",
+        "turtles-rewrite",
+        "turtles-exec",
+        "turtles-report",
+        "turtles-cli",
+    ] {
+        let member_raw = fs::read_to_string(root.join("crates").join(member).join("Cargo.toml"))
+            .expect("read member Cargo.toml");
+        let member_doc: toml::Value = toml::from_str(&member_raw).expect("parse member Cargo.toml");
+        assert_eq!(
+            member_doc["package"]["rust-version"]["workspace"].as_bool(),
+            Some(true),
+            "{member} must set package.rust-version.workspace = true"
+        );
+        assert_eq!(
+            member_doc["package"]["version"]["workspace"].as_bool(),
+            Some(true),
+            "{member} must set package.version.workspace = true"
+        );
+    }
+
+    let tmpl_raw =
+        fs::read_to_string(root.join("crates/turtles-exec/runtime_template/Cargo.toml.tmpl"))
+            .expect("read runtime_template/Cargo.toml.tmpl");
+    let tmpl_doc: toml::Value =
+        toml::from_str(&tmpl_raw).expect("parse runtime_template/Cargo.toml.tmpl");
+    assert_eq!(
+        tmpl_doc["package"]["rust-version"].as_str(),
+        Some("1.89.0"),
+        "runtime_template/Cargo.toml.tmpl must set rust-version = \"1.89.0\""
+    );
+    assert_eq!(
+        tmpl_doc["package"]["version"].as_str(),
+        Some("0.1.0"),
+        "runtime_template/Cargo.toml.tmpl must remain version = \"0.1.0\""
+    );
+    assert_eq!(
+        tmpl_doc["package"]["publish"].as_bool(),
+        Some(false),
+        "runtime_template/Cargo.toml.tmpl must set publish = false"
+    );
+
+    let exec_raw = fs::read_to_string(root.join("crates/turtles-exec/Cargo.toml"))
+        .expect("read turtles-exec Cargo.toml");
+    let exec_doc: toml::Value = toml::from_str(&exec_raw).expect("parse turtles-exec Cargo.toml");
+    for section in ["dependencies", "dev-dependencies"] {
+        if let Some(table) = exec_doc.get(section).and_then(toml::Value::as_table) {
+            assert!(
+                !table.contains_key("serde"),
+                "crates/turtles-exec/Cargo.toml [{section}] must not depend on serde"
+            );
+        }
+    }
+}
+
+#[test]
+fn supply_chain_cargo_vet_ledger_and_workflows_enforce_locked_audits() {
+    let root = workspace_root();
+
+    let config_raw =
+        fs::read_to_string(root.join("supply-chain/config.toml")).expect("read config.toml");
+    let audits_raw =
+        fs::read_to_string(root.join("supply-chain/audits.toml")).expect("read audits.toml");
+    let imports_raw =
+        fs::read_to_string(root.join("supply-chain/imports.lock")).expect("read imports.lock");
+
+    for (name, raw) in [
+        ("supply-chain/config.toml", &config_raw),
+        ("supply-chain/audits.toml", &audits_raw),
+        ("supply-chain/imports.lock", &imports_raw),
+    ] {
+        assert!(!raw.contains('\r'), "{name} must use LF-only line endings");
+        assert!(!raw.trim().is_empty(), "{name} must be non-empty");
+    }
+
+    let config_doc: toml::Value =
+        toml::from_str(&config_raw).expect("parse supply-chain/config.toml");
+    let audits_doc: toml::Value =
+        toml::from_str(&audits_raw).expect("parse supply-chain/audits.toml");
+    let imports_doc: toml::Value =
+        toml::from_str(&imports_raw).expect("parse supply-chain/imports.lock");
+
+    assert_eq!(
+        config_doc["cargo-vet"]["version"].as_str(),
+        Some("0.10"),
+        "supply-chain/config.toml must declare [cargo-vet] version = \"0.10\""
+    );
+
+    let imports = config_doc["imports"]
+        .as_table()
+        .expect("supply-chain/config.toml [imports] table");
+    for (feed, expected_host_fragment) in [
+        ("mozilla", "mozilla"),
+        ("google", "google"),
+        ("bytecode-alliance", "bytecodealliance"),
+    ] {
+        let url = imports
+            .get(feed)
+            .and_then(|v| v.get("url"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("missing [imports.{feed}].url in config.toml"));
+        assert!(
+            url.starts_with("https://") && url.contains(expected_host_fragment),
+            "import feed {feed} must use HTTPS URL containing {expected_host_fragment}, got: {url}"
+        );
+    }
+
+    let policy = config_doc["policy"]
+        .as_table()
+        .expect("supply-chain/config.toml [policy] table");
+    for member in [
+        "turtles-model",
+        "turtles-rewrite",
+        "turtles-exec",
+        "turtles-report",
+        "turtles-cli",
+    ] {
+        assert_eq!(
+            policy
+                .get(member)
+                .and_then(|v| v.get("audit-as-crates-io"))
+                .and_then(toml::Value::as_bool),
+            Some(false),
+            "[policy.{member}] must set audit-as-crates-io = false"
+        );
+    }
+
+    if let Some(exemptions) = config_doc.get("exemptions").and_then(toml::Value::as_table) {
+        for crate_name in exemptions.keys() {
+            assert!(
+                !crate_name.starts_with("turtles-"),
+                "workspace crate {crate_name} must not appear in [exemptions]"
+            );
+        }
+    }
+
+    assert!(
+        audits_doc
+            .get("audits")
+            .and_then(toml::Value::as_table)
+            .is_some(),
+        "supply-chain/audits.toml must declare an [audits] table"
+    );
+    assert!(
+        imports_doc
+            .get("audits")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| !t.is_empty()),
+        "supply-chain/imports.lock must contain populated locked upstream audits"
+    );
+
+    for (name, raw) in [
+        ("supply-chain/config.toml", &config_raw),
+        ("supply-chain/audits.toml", &audits_raw),
+    ] {
+        assert_only_public_scripts_referenced(name, raw);
+        assert_only_public_target_dirs(name, raw);
+        for forbidden in ["/home/", "/Users/", "C:\\", "deferred to turtles-0.5.0"] {
+            assert!(
+                !raw.contains(forbidden),
+                "{name} must not contain host path or non-public token: {forbidden}"
+            );
+        }
+    }
+
+    let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
+    assert!(
+        ci_yml.contains("\"supply-chain/**\""),
+        "ci.yml must include \"supply-chain/**\" in on.push.paths"
+    );
+    for wf in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/release-plz.yml",
+    ] {
+        let raw = fs::read_to_string(root.join(wf)).expect("read workflow");
+        assert!(
+            raw.contains("cargo-vet@0.10.4"),
+            "{wf} must pin cargo-vet@0.10.4 via taiki-e/install-action"
+        );
+        assert!(
+            raw.contains("scripts/ci-gates.sh run --static-gates"),
+            "{wf} must execute scripts/ci-gates.sh run --static-gates"
+        );
+    }
+
+    for rel in ["scripts/ci-gates.sh", "scripts/ci-gates.ps1"] {
+        let raw = fs::read_to_string(root.join(rel)).expect("read gate script");
+        assert!(!raw.contains('\r'), "{rel} must use LF-only line endings");
+        assert!(
+            !raw.contains("deferred to turtles-0.5.0"),
+            "{rel} must not retain deferred cargo-vet waiver"
+        );
+        for required in [
+            "supply-chain/config.toml",
+            "supply-chain/audits.toml",
+            "supply-chain/imports.lock",
+        ] {
+            assert!(
+                raw.contains(required),
+                "{rel} must check required ledger file {required}"
+            );
+        }
+        if rel.ends_with(".sh") {
+            assert!(
+                raw.contains("cargo vet --locked"),
+                "{rel} must invoke cargo vet --locked"
+            );
+        } else {
+            assert!(
+                raw.contains("@('vet', '--locked')"),
+                "{rel} must invoke cargo vet --locked"
+            );
+        }
+    }
+
+    let security_md = fs::read_to_string(root.join("SECURITY.md")).expect("read SECURITY.md");
+    assert!(
+        security_md.contains("cargo vet --locked"),
+        "SECURITY.md must document cargo vet --locked under pre-publish security gates"
+    );
+}
+
+#[test]
+fn stand_parity_workflow_enforces_timeout_exit_code_and_contiguous_shards() {
+    let root = workspace_root();
+    let wf_path = root.join(".github/workflows/stand-parity.yml");
+    let raw = fs::read_to_string(&wf_path).expect("read .github/workflows/stand-parity.yml");
+
+    assert!(
+        !raw.contains('\r'),
+        "stand-parity.yml must use LF-only line endings"
+    );
+    assert!(
+        !raw.contains("|| true"),
+        "stand-parity.yml must remain fail-closed without `|| true`"
+    );
+    assert!(
+        raw.contains(r#"if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 2 ] && [ "${rc}" -ne 3 ]; then"#),
+        "stand-parity.yml self-mutation must enforce exact fail-closed {{0, 2, 3}} exit-code guard"
+    );
+    assert!(
+        raw.contains(r#"exit "${rc}""#),
+        "stand-parity.yml self-mutation must propagate unexpected exit codes"
+    );
+    assert!(
+        raw.contains("($caught > 0 and $unviable <= $caught)"),
+        "stand-parity.yml self-mutation must enforce jq quality gate `$caught > 0 and $unviable <= $caught`"
+    );
+    assert!(
+        raw.contains(
+            "name: self-mutation-${{ matrix.crate }}-shard-${{ matrix.shard_idx }}-artifacts"
+        ),
+        "stand-parity.yml must bind artifact name to both matrix.crate and matrix.shard_idx"
+    );
+
+    // Parse the `self-mutation` matrix `include:` list deterministically.
+    let mut in_self_mutation = false;
+    let mut in_include = false;
+    let mut current_crate: Option<String> = None;
+    let mut current_shard: Option<String> = None;
+    let mut current_idx: Option<String> = None;
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+
+    let flush_entry = |entries: &mut Vec<(String, String, String)>,
+                       c: &mut Option<String>,
+                       s: &mut Option<String>,
+                       i: &mut Option<String>| {
+        if c.is_some() || s.is_some() || i.is_some() {
+            entries.push((
+                c.take().expect("matrix entry missing crate"),
+                s.take().expect("matrix entry missing shard"),
+                i.take().expect("matrix entry missing shard_idx"),
+            ));
+        }
+    };
+
+    for line in raw.lines() {
+        if line == "  self-mutation:" {
+            in_self_mutation = true;
+            continue;
+        }
+        if !in_self_mutation {
+            continue;
+        }
+        if !in_include {
+            if line.trim() == "include:" {
+                in_include = true;
+            }
+            continue;
+        }
+        if line.starts_with("    steps:") {
+            flush_entry(
+                &mut entries,
+                &mut current_crate,
+                &mut current_shard,
+                &mut current_idx,
+            );
+            break;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- crate:") {
+            flush_entry(
+                &mut entries,
+                &mut current_crate,
+                &mut current_shard,
+                &mut current_idx,
+            );
+            current_crate = Some(rest.trim().trim_matches('"').to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("shard:") {
+            current_shard = Some(rest.trim().trim_matches('"').to_owned());
+        } else if let Some(rest) = trimmed.strip_prefix("shard_idx:") {
+            current_idx = Some(rest.trim().trim_matches('"').to_owned());
+        }
+    }
+
+    assert!(
+        !entries.is_empty(),
+        "failed to parse self-mutation matrix entries from stand-parity.yml"
+    );
+
+    let mut per_crate: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut artifact_names: BTreeSet<String> = BTreeSet::new();
+
+    for (crate_name, shard_spec, shard_idx_raw) in &entries {
+        let (k_str, n_str) = shard_spec
+            .split_once('/')
+            .unwrap_or_else(|| panic!("invalid shard spec {shard_spec:?} for {crate_name}"));
+        let k: usize = k_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid shard index {k_str:?} in {shard_spec:?}"));
+        let n: usize = n_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid shard total {n_str:?} in {shard_spec:?}"));
+        let shard_idx: usize = shard_idx_raw
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid shard_idx {shard_idx_raw:?} for {crate_name}"));
+        assert_eq!(
+            shard_idx, k,
+            "shard_idx ({shard_idx}) must match shard numerator ({k}) for {crate_name} {shard_spec}"
+        );
+        let artifact = format!("self-mutation-{crate_name}-shard-{shard_idx}-artifacts");
+        assert!(
+            artifact_names.insert(artifact.clone()),
+            "duplicate self-mutation artifact name: {artifact}"
+        );
+        per_crate
+            .entry(crate_name.clone())
+            .or_default()
+            .push((k, n));
+    }
+
+    assert_eq!(
+        per_crate.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "turtles-model".to_owned(),
+            "turtles-report".to_owned(),
+            "turtles-rewrite".to_owned(),
+        ],
+        "unexpected crate set in self-mutation matrix"
+    );
+
+    for (crate_name, shards) in &per_crate {
+        let total = shards[0].1;
+        assert!(total > 0, "{crate_name} shard total must be > 0");
+        assert!(
+            shards.iter().all(|&(_, n)| n == total),
+            "{crate_name} has mixed shard denominators: {shards:?}"
+        );
+        let mut seen = BTreeSet::new();
+        for &(k, _) in shards {
+            assert!(
+                k < total,
+                "{crate_name} shard index {k} out of range 0..{total}"
+            );
+            assert!(
+                seen.insert(k),
+                "{crate_name} has duplicate shard index {k}/{total}"
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            total,
+            "{crate_name} shard partition has gaps: seen={seen:?}, expected 0..{total}"
+        );
+    }
+
+    assert_eq!(per_crate["turtles-report"].len(), 1);
+    assert_eq!(per_crate["turtles-model"].len(), 3);
+    assert!(
+        per_crate["turtles-rewrite"].len() >= 16,
+        "turtles-rewrite must be partitioned into at least 16 shards, got {}",
+        per_crate["turtles-rewrite"].len()
+    );
 }

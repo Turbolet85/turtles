@@ -15,7 +15,10 @@ pub mod prune;
 pub mod schemata;
 pub mod source;
 
-pub use bitflag::{eval_const_bitmask, is_disjoint_constant_bitor};
+pub use bitflag::{
+    ConstBitflagEnv, MAX_CONST_EVAL_STEPS, eval_const_bitmask, eval_const_bitmask_in_env,
+    is_disjoint_constant_bitor, is_disjoint_constant_bitor_in_env,
+};
 pub use diff::DiffScope;
 pub use exclusions::{
     SKIP_RULE_VERSION, ScoreSeriesDescriptor, SkipBreakdown, detect_score_series_breaks,
@@ -25,7 +28,10 @@ pub use fingerprint::{
     normalize_ast_context,
 };
 pub use operators::{
-    OperandEvalStrategy, OperatorKind, OperatorRegistry, OperatorReplacement, operator_pairs_digest,
+    CONDITION_NEGATION_REPLACEMENT_LABELS, MATCH_ARM_GUARD_REPLACEMENT_LABELS,
+    MATCH_ARM_REPLACEMENT_LABELS, OperandEvalStrategy, OperatorKind, OperatorRegistry,
+    OperatorReplacement, RECURSIVE_FN_VALUE_REPLACEMENT_LABELS, SELECT_ARM_REPLACEMENT_LABELS,
+    operator_pairs_digest,
 };
 pub use prune::{
     EquivalentSiteMatch, PreviewSiteExclusion, RewriteTargetRoot, WorkspaceFilter,
@@ -34,15 +40,18 @@ pub use prune::{
     scan_workspace_active_sites,
 };
 pub use schemata::{
-    MutantSite, OutOfLineModDecl, PARSE_THREAD_STACK_BYTES, REWRITE_PER_KLOC_MS_BUCKETS,
-    RecordedSkip, RewriteConfig, RewriteMetrics, RewriteOutput, RewritePlan,
-    detect_and_record_score_series_breaks, plan_file_mutations, rewrite_file,
-    rewrite_file_with_disabled,
+    MAX_FN_VALUE_CANDIDATES_PER_FN, MAX_FN_VALUE_TUPLE_DEFAULT_CANDIDATES, MAX_FN_VALUE_TYPE_DEPTH,
+    MAX_PURITY_AST_DEPTH, MutantSite, OutOfLineModDecl, PARSE_THREAD_STACK_BYTES, PlannedConstFn,
+    REWRITE_PER_KLOC_MS_BUCKETS, RecordedSkip, RewriteConfig, RewriteMetrics, RewriteOutput,
+    RewritePlan, detect_and_record_score_series_breaks, is_pure_expr, is_pure_skippable_bool_expr,
+    plan_file_mutations, rewrite_file, rewrite_file_with_disabled,
+    rewrite_file_with_disabled_and_restored, rewrite_single_mutant_const_safe,
 };
 pub use source::{
     LineIndex, SourceFile, SourceLocation, SourceSpan, TextEdit, pad_replacement_newlines,
     splice_line_preserving,
 };
+pub use turtles_model::OperatorFamily;
 
 fn clean(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)

@@ -1,6 +1,6 @@
 [package]
 name = "turtles-model"
-description = "Domain models, fail-closed validators, and sanitized diagnostics for turtles mutation testing (internal API unstable in 0.3.x)."
+description = "Domain models, fail-closed validators, and sanitized diagnostics for turtles mutation testing (internal API unstable in 0.5.x)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

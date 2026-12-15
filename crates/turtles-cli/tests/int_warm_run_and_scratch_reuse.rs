@@ -21,8 +21,10 @@ use serial_test::file_serial;
 use turtles_cli::pipeline::{
     PipelineOptions, WorkspaceRunFilter, prepare_and_prune_workspace_filtered,
 };
+#[cfg(unix)]
+use turtles_exec::ExecError;
 use turtles_exec::{
-    CancellationToken, DiscoverOptions, ExecError, ScratchReuseFallbackReason, ScratchReuseOptions,
+    CancellationToken, DiscoverOptions, ScratchReuseFallbackReason, ScratchReuseOptions,
     cleanup_reusable_scratch_pool, discover_workspace, prepare_reusable_scratch,
 };
 use turtles_model::{CliConfigOverrides, ResolvedRunConfig};
@@ -583,6 +585,8 @@ fn v1_06_transient_exclusion_zero_write_and_corrupt_warm_index_fallback() {
         .current_dir(slow_ws.path())
         .args([
             "run",
+            "--exclude-operators",
+            "fn_value",
             "--min-timeout-ms",
             "500",
             "--output-dir",
@@ -790,6 +794,8 @@ fn v1_06_locked_confined_scratch_reuse_pipeline_incremental_target_and_zero_resi
         wait_for_lock: false,
         max_dir_depth: 128,
         ephemeral_fallback_parent: Some(fallback_parent.clone()),
+        sibling_assets: None,
+        sibling_asset_caps: turtles_exec::SiblingAssetCaps::default(),
     };
     let active_lease = prepare_reusable_scratch(&discovered, &reuse_opts, None).unwrap();
     assert!(active_lease.reused);

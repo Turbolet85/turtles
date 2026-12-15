@@ -633,7 +633,9 @@ mod tests {
         ExcludeFilePattern, ExcludeRegexPattern, MAX_GLOB_WILDCARD_TOKENS, MAX_PATTERN_BYTES,
         MAX_PATTERN_NEST_LIMIT, TestFilterPattern, validate_exclude_file_confinement,
     };
-    use crate::error::{ConfigError, PathContainmentError};
+    use crate::error::ConfigError;
+    #[cfg(unix)]
+    use crate::error::PathContainmentError;
     use crate::path::WorkspaceRelPath;
 
     #[test]

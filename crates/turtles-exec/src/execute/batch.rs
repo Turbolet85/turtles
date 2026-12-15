@@ -58,36 +58,43 @@ pub(super) fn compute_batch_test_threads(
 
 /// One reaching test scheduled inside a [`PlannedTestBatch`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PlannedBatchTest<'a> {
-    pub(super) key: &'a CanonicalTestKey,
-    pub(super) discovered: &'a DiscoveredBaselineTest,
-    pub(super) timing: &'a TestBaselineTiming,
-    pub(super) effective_timeout_ms: u64,
+pub(crate) struct PlannedBatchTest<'a> {
+    pub(crate) ordered_index: usize,
+    pub(crate) key: &'a CanonicalTestKey,
+    pub(crate) discovered: &'a DiscoveredBaselineTest,
+    pub(crate) timing: &'a TestBaselineTiming,
+    pub(crate) effective_timeout_ms: u64,
 }
 
 /// A bounded slice of tests sharing one compiled test binary, member working directory,
 /// and package name.
 #[derive(Debug, Clone)]
-pub(super) struct PlannedTestBatch<'a> {
-    pub(super) executable: &'a Path,
-    pub(super) member_dir: &'a Path,
-    pub(super) package_name: &'a str,
-    pub(super) tests: Vec<PlannedBatchTest<'a>>,
-    pub(super) min_baseline_ms: u64,
-    pub(super) total_baseline_ms: u64,
-    pub(super) sum_timeout_ms: u64,
-    pub(super) max_single_timeout_ms: u64,
-    pub(super) total_timeout_ms: u64,
-    pub(super) test_threads: usize,
+pub(crate) struct PlannedTestBatch<'a> {
+    pub(crate) executable: &'a Path,
+    pub(crate) member_dir: &'a Path,
+    pub(crate) package_name: &'a str,
+    pub(crate) tests: Vec<PlannedBatchTest<'a>>,
+    pub(crate) min_baseline_ms: u64,
+    pub(crate) total_baseline_ms: u64,
+    pub(crate) sum_timeout_ms: u64,
+    pub(crate) max_single_timeout_ms: u64,
+    pub(crate) total_timeout_ms: u64,
+    pub(crate) test_threads: usize,
+    pub(crate) is_slow_tier: bool,
     args_bytes: usize,
 }
 
 impl<'a> PlannedTestBatch<'a> {
-    pub(super) fn single(first: PlannedBatchTest<'a>) -> Self {
-        Self::new(first, 1)
+    pub(crate) fn single(first: PlannedBatchTest<'a>) -> Self {
+        let is_slow_tier = first.timing.baseline_duration_ms > MAX_BATCH_BASELINE_MS;
+        Self::new(first, 1, is_slow_tier)
     }
 
-    fn new(first: PlannedBatchTest<'a>, reserved_threads_for_budget: usize) -> Self {
+    fn new(
+        first: PlannedBatchTest<'a>,
+        reserved_threads_for_budget: usize,
+        is_slow_tier: bool,
+    ) -> Self {
         let first_arg_bytes = multi_batch_base_args_bytes(reserved_threads_for_budget)
             + first.discovered.test_name.len()
             + 1;
@@ -101,6 +108,7 @@ impl<'a> PlannedTestBatch<'a> {
             max_single_timeout_ms: first.effective_timeout_ms,
             total_timeout_ms: first.effective_timeout_ms,
             test_threads: 1,
+            is_slow_tier,
             args_bytes: first_arg_bytes,
             tests: vec![first],
         }
@@ -179,14 +187,13 @@ impl<'a> PlannedTestBatch<'a> {
         effective_workers: usize,
         available_cpus: usize,
         timeout_multiplier: TimeoutMultiplier,
-        is_slow_tier: bool,
     ) {
         self.test_threads = compute_batch_test_threads(
             jobs,
             effective_workers,
             available_cpus,
             self.tests.len(),
-            is_slow_tier,
+            self.is_slow_tier,
         );
         self.args_bytes = multi_batch_base_args_bytes(self.test_threads)
             + self
@@ -208,7 +215,22 @@ impl<'a> PlannedTestBatch<'a> {
     }
 }
 
-/// Partitions fastest-first reaching tests into two-tier same-binary batches:
+/// Re-finalizes `--test-threads=<N>` and timeout budgets for a mutant's planned batches
+/// once the pool's effective worker count is known (`jobs.min(total_batches).max(1)`).
+pub(crate) fn finalize_batches_for_workers(
+    batches: &mut [PlannedTestBatch<'_>],
+    jobs: usize,
+    effective_workers: usize,
+    available_cpus: usize,
+    timeout_multiplier: TimeoutMultiplier,
+) {
+    for batch in batches {
+        batch.finalize_schedule(jobs, effective_workers, available_cpus, timeout_multiplier);
+    }
+}
+
+/// Partitions fastest-first reaching tests into two-tier same-binary batches (or
+/// fastest-first single-test batches when `single_test_only` is `true`):
 ///
 /// - **Tier 1 (fast fail-fast):** Contiguous same-binary batches of tests with
 ///   `baseline_duration_ms <= MAX_BATCH_BASELINE_MS`, strictly `--test-threads=1`,
@@ -218,7 +240,7 @@ impl<'a> PlannedTestBatch<'a> {
 ///   partitioned by `MAX_BATCH_TESTS`, `MAX_BATCH_ARGS_BYTES`, and slow duration-bucket
 ///   spread, and scheduled with bounded `--test-threads=<N>` concurrency.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_same_binary_batches<'a>(
+pub(crate) fn plan_same_binary_batches<'a>(
     mutant_id: MutantId,
     ordered_tests: &'a [CanonicalTestKey],
     timings: &'a BTreeMap<CanonicalTestKey, TestBaselineTiming>,
@@ -228,12 +250,11 @@ pub(super) fn plan_same_binary_batches<'a>(
     jobs: usize,
     effective_workers: usize,
     available_cpus: usize,
+    single_test_only: bool,
 ) -> Result<Vec<PlannedTestBatch<'a>>, ExecError> {
-    let mut fast_items: Vec<PlannedBatchTest<'a>> = Vec::new();
-    let mut slow_by_binary: BTreeMap<(&'a Path, &'a Path, &'a str), Vec<PlannedBatchTest<'a>>> =
-        BTreeMap::new();
+    let mut items: Vec<PlannedBatchTest<'a>> = Vec::with_capacity(ordered_tests.len());
 
-    for test_key in ordered_tests {
+    for (ordered_index, test_key) in ordered_tests.iter().enumerate() {
         let Some(timing) = timings.get(test_key) else {
             return Err(ExecError::IpcContract {
                 detail: format!(
@@ -253,21 +274,32 @@ pub(super) fn plan_same_binary_batches<'a>(
         let effective_timeout_ms = timeout_override_ms.map_or(timing.timeout_limit_ms, |cap| {
             timing.timeout_limit_ms.min(cap)
         });
-        let item = PlannedBatchTest {
+        items.push(PlannedBatchTest {
+            ordered_index,
             key: test_key,
             discovered,
             timing,
             effective_timeout_ms,
-        };
+        });
+    }
 
-        if timing.baseline_duration_ms <= MAX_BATCH_BASELINE_MS {
+    if single_test_only {
+        return Ok(items.into_iter().map(PlannedTestBatch::single).collect());
+    }
+
+    let mut fast_items: Vec<PlannedBatchTest<'a>> = Vec::new();
+    let mut slow_by_binary: BTreeMap<(&'a Path, &'a Path, &'a str), Vec<PlannedBatchTest<'a>>> =
+        BTreeMap::new();
+
+    for item in items {
+        if item.timing.baseline_duration_ms <= MAX_BATCH_BASELINE_MS {
             fast_items.push(item);
         } else {
             slow_by_binary
                 .entry((
-                    discovered.executable.as_path(),
-                    discovered.member_dir.as_path(),
-                    discovered.package_name.as_str(),
+                    item.discovered.executable.as_path(),
+                    item.discovered.member_dir.as_path(),
+                    item.discovered.package_name.as_str(),
                 ))
                 .or_default()
                 .push(item);
@@ -282,18 +314,16 @@ pub(super) fn plan_same_binary_batches<'a>(
         {
             current.push(item);
         } else {
-            batches.push(PlannedTestBatch::new(item, 1));
+            batches.push(PlannedTestBatch::new(item, 1, false));
         }
     }
-    for batch in &mut batches {
-        batch.finalize_schedule(
-            jobs,
-            effective_workers,
-            available_cpus,
-            timeout_multiplier,
-            false,
-        );
-    }
+    finalize_batches_for_workers(
+        &mut batches,
+        jobs,
+        effective_workers,
+        available_cpus,
+        timeout_multiplier,
+    );
 
     // Tier 2: slow same-binary batches ordered by each batch's minimum baseline duration.
     let mut slow_groups: Vec<Vec<PlannedBatchTest<'a>>> = slow_by_binary.into_values().collect();
@@ -314,7 +344,7 @@ pub(super) fn plan_same_binary_batches<'a>(
             {
                 current.push(item);
             } else {
-                slow_batches.push(PlannedTestBatch::new(item, MAX_PARALLEL_TEST_THREADS));
+                slow_batches.push(PlannedTestBatch::new(item, MAX_PARALLEL_TEST_THREADS, true));
             }
         }
     }
@@ -325,15 +355,13 @@ pub(super) fn plan_same_binary_batches<'a>(
             .then_with(|| a.tests[0].key.cmp(b.tests[0].key))
     });
 
-    for batch in &mut slow_batches {
-        batch.finalize_schedule(
-            jobs,
-            effective_workers,
-            available_cpus,
-            timeout_multiplier,
-            true,
-        );
-    }
+    finalize_batches_for_workers(
+        &mut slow_batches,
+        jobs,
+        effective_workers,
+        available_cpus,
+        timeout_multiplier,
+    );
 
     batches.extend(slow_batches);
     Ok(batches)
@@ -344,7 +372,7 @@ pub(super) fn plan_same_binary_batches<'a>(
 /// Multi-test batches pass `["--exact", "--test-threads=<N>", "--", name1, name2, ...]`
 /// (never passing unstable/post-1.89 flags such as `--fail-fast`), isolating all test
 /// names behind `"--"` so dash-prefixed names cannot be parsed as flags.
-pub(super) fn build_batch_args(batch: &PlannedTestBatch<'_>) -> Vec<OsString> {
+pub(crate) fn build_batch_args(batch: &PlannedTestBatch<'_>) -> Vec<OsString> {
     if batch.tests.len() == 1 {
         let name = &batch.tests[0].discovered.test_name;
         if name.starts_with('-') {
@@ -373,7 +401,7 @@ pub(super) fn build_batch_args(batch: &PlannedTestBatch<'_>) -> Vec<OsString> {
 
 /// Parses failed test names from standard `libtest` stdout (`test <name> ... FAILED`
 /// lines and the trailing `failures:` summary list).
-pub(super) fn parse_libtest_failed_tests(stdout: &[u8]) -> BTreeSet<String> {
+pub(crate) fn parse_libtest_failed_tests(stdout: &[u8]) -> BTreeSet<String> {
     let text = String::from_utf8_lossy(stdout);
     let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches('\r')).collect();
     let mut failed = BTreeSet::new();
@@ -416,10 +444,34 @@ pub(super) fn parse_libtest_failed_tests(stdout: &[u8]) -> BTreeSet<String> {
     failed
 }
 
+/// Parses passed test names from standard `libtest` stdout (`test <name> ... ok` lines)
+/// regardless of completion order, stopping before any trailing `failures:` or
+/// `test result:` section so captured test output cannot spoof passing tests.
+pub(crate) fn parse_libtest_passed_tests(stdout: &[u8]) -> BTreeSet<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut passed = BTreeSet::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed == "failures:" || trimmed.starts_with("test result:") {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("test ")
+            && let Some(name) = rest.strip_suffix(" ... ok")
+        {
+            let name_trimmed = name.trim();
+            if !name_trimmed.is_empty() {
+                passed.insert(name_trimmed.to_owned());
+            }
+        }
+    }
+    passed
+}
+
 /// Selects the earliest failing test in fastest-first batch order, preserving
 /// deterministic fastest-first winner attribution even though `libtest` runs
 /// batched tests alphabetically.
-pub(super) fn select_fastest_failing_test<'a>(
+pub(crate) fn select_fastest_failing_test<'a>(
     batch_tests: &[PlannedBatchTest<'a>],
     failed_names: &BTreeSet<String>,
 ) -> Option<(usize, &'a CanonicalTestKey)> {
@@ -441,8 +493,8 @@ mod tests {
 
     use super::{
         MAX_BATCH_ARGS_BYTES, MAX_BATCH_TESTS, MAX_PARALLEL_TEST_THREADS, build_batch_args,
-        compute_batch_test_threads, parse_libtest_failed_tests, plan_same_binary_batches,
-        select_fastest_failing_test,
+        compute_batch_test_threads, finalize_batches_for_workers, parse_libtest_failed_tests,
+        parse_libtest_passed_tests, plan_same_binary_batches, select_fastest_failing_test,
     };
     use crate::baseline::DiscoveredBaselineTest;
 
@@ -506,9 +558,19 @@ mod tests {
         ]);
 
         let mult = TimeoutMultiplier::default();
-        let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, mult, 4, 2, 8)
-                .unwrap();
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            false,
+        )
+        .unwrap();
         // Batch 0: [k1, k2] (/bin/a, 5+12=17ms, single floor = 5_000ms)
         // Batch 1: [k3] (/bin/b, interrupts contiguity!)
         // Batch 2: [k4] (/bin/a, 18ms)
@@ -546,9 +608,19 @@ mod tests {
             ordered.push(k);
         }
         let mult = TimeoutMultiplier::default();
-        let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, mult, 4, 2, 8)
-                .unwrap();
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            false,
+        )
+        .unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].tests.len(), MAX_BATCH_TESTS);
         assert_eq!(batches[1].tests.len(), 4);
@@ -581,6 +653,7 @@ mod tests {
             4,
             2,
             8,
+            false,
         )
         .unwrap();
         assert_eq!(long_batches.len(), 2);
@@ -604,6 +677,7 @@ mod tests {
             4,
             2,
             8,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -636,9 +710,19 @@ mod tests {
             ),
         ]);
         let mult = TimeoutMultiplier::default();
-        let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, mult, 4, 2, 8)
-                .unwrap();
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            false,
+        )
+        .unwrap();
         assert_eq!(batches.len(), 1);
 
         // libtest executes alphabetically (`a_slow` before `z_fast`), both fail.
@@ -757,9 +841,19 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
 
         // With jobs=4, effective_workers=2, available_cpus=8:
         let mult = TimeoutMultiplier::default();
-        let batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, mult, 4, 2, 8)
-                .unwrap();
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            false,
+        )
+        .unwrap();
         assert_eq!(batches.len(), 4);
 
         assert_eq!(batches[0].tests.len(), 2);
@@ -799,9 +893,19 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
 
         // With jobs=1, Tier 2 strictly forces `--test-threads=1` and computes a single-floor
         // baseline-relative budget (700ms * 5.0 = 3_500ms < 7_000ms floor -> 7_000ms).
-        let serial_batches =
-            plan_same_binary_batches(mid(1), &ordered, &timings, &discovered, None, mult, 1, 1, 8)
-                .unwrap();
+        let serial_batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            1,
+            1,
+            8,
+            false,
+        )
+        .unwrap();
         assert_eq!(serial_batches[1].test_threads, 1);
         assert_eq!(serial_batches[1].total_timeout_ms, 7_000);
         assert_eq!(
@@ -836,6 +940,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
                 8,
                 4,
                 8,
+                false,
             )
             .unwrap();
             assert_eq!(batches.len(), 1);
@@ -866,6 +971,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             4,
             2,
             8,
+            false,
         )
         .unwrap();
         assert_eq!(scaled_batches.len(), 1);
@@ -889,6 +995,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             4,
             1,
             8,
+            false,
         )
         .unwrap();
         assert_eq!(single_exact[0].total_timeout_ms, 5_000);
@@ -902,6 +1009,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             4,
             1,
             8,
+            false,
         )
         .unwrap();
         assert_eq!(single_capped[0].total_timeout_ms, 1_250);
@@ -928,6 +1036,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             1,
             1,
             4,
+            false,
         )
         .unwrap();
         assert_eq!(slow_serial.len(), 1);
@@ -946,6 +1055,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             4,
             1,
             4,
+            false,
         )
         .unwrap();
         assert_eq!(slow_parallel.len(), 1);
@@ -963,10 +1073,217 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             4,
             2,
             4,
+            false,
         )
         .unwrap();
         assert_eq!(slow_two_threads.len(), 1);
         assert_eq!(slow_two_threads[0].test_threads, 2);
         assert_eq!(slow_two_threads[0].total_timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn single_test_only_emits_fastest_first_unbatched_entries_with_exact_timeouts() {
+        let k_fast = tkey("tests::fast_unit");
+        let k_mid = tkey("tests::mid_caller");
+        let k_slow = tkey("tests::slow_caller");
+        let ordered = vec![k_fast.clone(), k_mid.clone(), k_slow.clone()];
+        let timings = BTreeMap::from([
+            (k_fast.clone(), make_timing(&k_fast, 5, 5_000)),
+            (k_mid.clone(), make_timing(&k_mid, 12, 6_000)),
+            (k_slow.clone(), make_timing(&k_slow, 400, 7_500)),
+        ]);
+        let discovered = BTreeMap::from([
+            (
+                k_fast.clone(),
+                make_disc(&k_fast, "/bin/a", "demo", "tests::fast_unit"),
+            ),
+            (
+                k_mid.clone(),
+                make_disc(&k_mid, "/bin/a", "demo", "tests::mid_caller"),
+            ),
+            (
+                k_slow.clone(),
+                make_disc(&k_slow, "/bin/a", "demo", "tests::slow_caller"),
+            ),
+        ]);
+        let mult = TimeoutMultiplier::default();
+
+        let single_batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            true,
+        )
+        .unwrap();
+        assert_eq!(single_batches.len(), 3);
+        assert!(
+            single_batches
+                .iter()
+                .all(|b| b.tests.len() == 1 && b.test_threads == 1)
+        );
+        assert_eq!(single_batches[0].tests[0].key, &k_fast);
+        assert_eq!(single_batches[0].total_timeout_ms, 5_000);
+        assert_eq!(single_batches[1].tests[0].key, &k_mid);
+        assert_eq!(single_batches[1].total_timeout_ms, 6_000);
+        assert_eq!(single_batches[2].tests[0].key, &k_slow);
+        assert_eq!(single_batches[2].total_timeout_ms, 7_500);
+        assert_eq!(
+            build_batch_args(&single_batches[0]),
+            vec![
+                OsString::from("--exact"),
+                OsString::from("tests::fast_unit")
+            ]
+        );
+
+        let capped = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            Some(5_500),
+            mult,
+            4,
+            2,
+            8,
+            true,
+        )
+        .unwrap();
+        assert_eq!(capped[0].total_timeout_ms, 5_000);
+        assert_eq!(capped[1].total_timeout_ms, 5_500);
+        assert_eq!(capped[2].total_timeout_ms, 5_500);
+    }
+
+    #[test]
+    fn ordered_index_and_slow_tier_preserved_across_tiers_and_single_test_only() {
+        let k0 = tkey("tests::fast_0");
+        let k1 = tkey("tests::fast_1");
+        let k2 = tkey("tests::slow_a0");
+        let k3 = tkey("tests::slow_b0");
+        let k4 = tkey("tests::slow_a1");
+        let k5 = tkey("tests::slow_b1");
+        let ordered = vec![
+            k0.clone(),
+            k1.clone(),
+            k2.clone(),
+            k3.clone(),
+            k4.clone(),
+            k5.clone(),
+        ];
+        let timings = BTreeMap::from([
+            (k0.clone(), make_timing(&k0, 5, 5_000)),
+            (k1.clone(), make_timing(&k1, 250, 5_000)),
+            (k2.clone(), make_timing(&k2, 300, 5_000)),
+            (k3.clone(), make_timing(&k3, 320, 5_000)),
+            (k4.clone(), make_timing(&k4, 340, 5_000)),
+            (k5.clone(), make_timing(&k5, 360, 5_000)),
+        ]);
+        let discovered = BTreeMap::from([
+            (k0.clone(), make_disc(&k0, "/bin/a", "demo", "fast_0")),
+            (k1.clone(), make_disc(&k1, "/bin/b", "demo", "fast_1")),
+            (k2.clone(), make_disc(&k2, "/bin/a", "demo", "slow_a0")),
+            (k3.clone(), make_disc(&k3, "/bin/b", "demo", "slow_b0")),
+            (k4.clone(), make_disc(&k4, "/bin/a", "demo", "slow_a1")),
+            (k5.clone(), make_disc(&k5, "/bin/b", "demo", "slow_b1")),
+        ]);
+        let mult = TimeoutMultiplier::default();
+
+        // Mixed Tier 1 (fast) + binary-grouped Tier 2 (slow) batches retain global ordered_index.
+        let mut batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            1,
+            8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 4);
+        assert!(!batches[0].is_slow_tier);
+        assert_eq!(batches[0].tests[0].ordered_index, 0);
+        assert!(!batches[1].is_slow_tier);
+        assert_eq!(batches[1].tests[0].ordered_index, 1);
+
+        // Tier 2 groups /bin/a [k2(2), k4(4)] before /bin/b [k3(3), k5(5)].
+        assert!(batches[2].is_slow_tier);
+        assert_eq!(
+            batches[2]
+                .tests
+                .iter()
+                .map(|t| t.ordered_index)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        assert!(batches[3].is_slow_tier);
+        assert_eq!(
+            batches[3]
+                .tests
+                .iter()
+                .map(|t| t.ordered_index)
+                .collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+
+        // Re-finalizing for worker_count = 4 keeps Tier 1 at 1 thread and Tier 2 bounded cleanly.
+        finalize_batches_for_workers(&mut batches, 4, 4, 8, mult);
+        assert_eq!(batches[0].test_threads, 1);
+        assert_eq!(batches[1].test_threads, 1);
+        assert_eq!(batches[2].test_threads, 2);
+        assert_eq!(batches[3].test_threads, 2);
+
+        // single_test_only preserves 0..6 ordered_index and exact > MAX_BATCH_BASELINE_MS slow flag.
+        let mut singles = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            true,
+        )
+        .unwrap();
+        assert_eq!(singles.len(), 6);
+        for (idx, batch) in singles.iter().enumerate() {
+            assert_eq!(batch.tests.len(), 1);
+            assert_eq!(batch.tests[0].ordered_index, idx);
+            assert_eq!(batch.is_slow_tier, idx >= 2);
+            assert_eq!(batch.test_threads, 1);
+        }
+        finalize_batches_for_workers(&mut singles, 4, 4, 8, mult);
+        assert!(singles.iter().all(|b| b.test_threads == 1));
+    }
+
+    #[test]
+    fn parses_passed_tests_out_of_order_and_ignores_captured_failure_stdout() {
+        let stdout = b"\
+running 3 tests\r\n\
+test tests::z_second ... ok\r\n\
+test tests::a_first ... ok\r\n\
+test tests::m_failed ... FAILED\r\n\
+\r\n\
+failures:\r\n\
+\r\n\
+---- tests::m_failed stdout ----\r\n\
+test tests::spoofed_ok ... ok\r\n\
+\r\n\
+test result: FAILED. 2 passed; 1 failed; 0 ignored\r\n";
+
+        let passed = parse_libtest_passed_tests(stdout);
+        assert_eq!(
+            passed,
+            BTreeSet::from(["tests::a_first".to_owned(), "tests::z_second".to_owned()])
+        );
     }
 }

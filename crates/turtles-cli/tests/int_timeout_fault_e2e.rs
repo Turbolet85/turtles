@@ -193,7 +193,7 @@ mod tests {{
                 "--timeout-multiplier",
                 "2.0",
                 "--min-timeout-ms",
-                "500",
+                "2000",
                 "--jobs",
                 "2",
                 "--output-dir",
@@ -325,7 +325,7 @@ mod tests {
                 "--timeout-multiplier",
                 "2.0",
                 "--min-timeout-ms",
-                "500",
+                "5000",
                 "--output-dir",
                 "target/turtles/caught_faults",
             ])

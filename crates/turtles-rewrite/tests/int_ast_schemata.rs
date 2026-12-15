@@ -41,6 +41,30 @@ fn runtime_source_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../turtles-runtime/src/lib.rs")
 }
 
+fn rustc_supports_if_let_guards() -> bool {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .arg("--version")
+        .output()
+        .expect("query rustc --version");
+    assert!(out.status.success(), "rustc --version failed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = stdout
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("unexpected rustc --version output: {stdout}"));
+    let mut parts = version.split('.');
+    let major: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid rustc major version in {stdout}"));
+    let minor: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid rustc minor version in {stdout}"));
+    (major, minor) >= (1, 95)
+}
+
 /// Runs `cmd` with stdout/stderr redirected to temp files and enforces a hard `timeout`
 /// by polling `try_wait()` and killing/reaping the child if it exceeds the budget.
 #[allow(clippy::disallowed_methods)]
@@ -105,7 +129,23 @@ impl TestToolchain {
             let stub_rs = stub_dir.join("outer_runtime_stub.rs");
             fs::write(
                 &stub_rs,
-                "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+                "#![forbid(unsafe_code)]\n\
+pub fn active_mutant() -> u32 { 0 }\n\
+pub fn record_reach(_id: u32) {}\n\
+pub fn record_and_is_not_active(_id: u32) -> bool { true }\n\
+pub fn should_probe_divergence() -> bool { false }\n\
+pub fn record_divergence(_id: u32) {}\n\
+pub struct DivergenceUnwindGuard<const N: usize>;\n\
+impl<const N: usize> DivergenceUnwindGuard<N> {\n\
+    pub const fn new(_ids: [u32; N]) -> Self { Self }\n\
+    pub fn disarm(self) {}\n\
+}\n\
+pub struct CompareProbe<'a, L: ?Sized, R: ?Sized>(pub &'a L, pub &'a R);\n\
+pub trait PrimitiveCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+pub trait FallbackCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+impl<L: ?Sized, R: ?Sized> FallbackCompareProbe for CompareProbe<'_, L, R> {\n\
+    fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8) {}\n\
+}\n",
             )
             .expect("write outer runtime stub");
             let stub_rlib = stub_dir.join("lib__turtles_runtime.rlib");
@@ -373,7 +413,7 @@ use std::ops::{Add, Mul, Sub};
 #[derive(Debug, PartialEq, Eq)]
 struct Tag(u32);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct OwnedVec2(i32, i32);
 
 impl Add for OwnedVec2 {
@@ -644,9 +684,13 @@ fn main() {
     let baseline = tc.run_ok(&bin, 0, "ml_base");
     assert_eq!(baseline.trim(), expected_exact);
 
-    // Every single mutant must also preserve exact `line!()` numbers (note: when `<` flips to `>`
+    // Every expression mutant must also preserve exact `line!()` numbers (note: when `<` flips to `>`
     // the `else` branch returns `0`, while `l_before..l_after` still match exact original lines).
-    for site in &out.active_sites {
+    for site in out
+        .active_sites
+        .iter()
+        .filter(|s| s.operator != OperatorKind::FnValue)
+    {
         let got = tc.run_ok(&bin, site.id.get(), &format!("ml_m{}", site.id.get()));
         let prefix = format!(
             "({}, {}, {}, {}, {}, ",
@@ -713,7 +757,7 @@ fn main() {
             (
                 s.enclosing_item_path.as_str(),
                 s.operator,
-                s.replacement,
+                s.replacement.clone(),
                 s.site_occurrence_index,
                 s.fingerprint.as_str(),
             )
@@ -726,7 +770,7 @@ fn main() {
             (
                 s.enclosing_item_path.as_str(),
                 s.operator,
-                s.replacement,
+                s.replacement.clone(),
                 s.site_occurrence_index,
                 s.fingerprint.as_str(),
             )
@@ -776,7 +820,7 @@ fn selective_pruning_disables_type_unviable_arms_and_full_pruning_is_byte_identi
 
 use std::ops::{Add, Mul};
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Scale(i32);
 
 impl Add for Scale {
@@ -822,7 +866,7 @@ fn main() {
         .sites()
         .iter()
         .filter(|s| {
-            s.enclosing_item_path == "greet"
+            (s.enclosing_item_path == "greet" && s.operator == OperatorKind::Add)
                 || (s.enclosing_item_path == "combine_scale" && s.replacement.label == "-")
         })
         .map(|s| s.id)
@@ -899,7 +943,7 @@ fn only_guarded(x: i32) -> i32 {
     let c = const { 1 + 2 };
     let arr: [u8; 2 + 2] = [0u8; 2 + 2];
     let guarded = match x {
-        n if n > 0 => n,
+        n if let Some(v) = n.checked_add(0) && v > 0 => v,
         _ => 0,
     };
     let u = unsafe {
@@ -945,19 +989,23 @@ fn main() {
 
     let (_source, out) = rewrite_code(code);
 
-    // Every const/static/discriminant/const-param/unsafe/macro/guard/test/signed-min site must be guarded:
-    // ONLY the runtime `+` additions inside `only_guarded`'s return expression and `live_runtime` are mutated.
+    // Every non-function const/static/discriminant/const-param/unsafe/macro/guard/test/signed-min site must be guarded;
+    // Stage-1 stripped `const fn` items (`const_add`, `Fixed<N>::len_plus_zero`) are mutated alongside runtime functions.
     assert!(
-        out.active_sites
-            .iter()
-            .all(|s| s.enclosing_item_path == "only_guarded"
-                || s.enclosing_item_path == "live_runtime"),
+        out.active_sites.iter().all(|s| {
+            s.enclosing_item_path == "only_guarded"
+                || s.enclosing_item_path == "live_runtime"
+                || s.enclosing_item_path == "const_add"
+                || s.enclosing_item_path == "Fixed<N>::len_plus_zero"
+                || (s.enclosing_item_path == "main" && s.operator == OperatorKind::FnValue)
+        }),
         "unexpected site in guarded context: {:?}",
         out.active_sites
             .iter()
             .map(|s| (&s.enclosing_item_path, &s.normalized_ast_context))
             .collect::<Vec<_>>()
     );
+    assert_eq!(out.stripped_const_fns.len(), 2);
     assert!(
         !out.active_sites
             .iter()
@@ -969,8 +1017,8 @@ fn main() {
     let breakdown = out.skip_breakdown();
     assert_eq!(breakdown.const_items, 7);
     assert_eq!(breakdown.static_items, 1);
-    assert_eq!(breakdown.const_fns, 2);
-    assert_eq!(skips.const_context, 10);
+    assert_eq!(breakdown.const_fns, 0);
+    assert_eq!(skips.const_context, 8);
     assert_eq!(skips.array_length, 2);
     assert_eq!(skips.pattern, 0);
     assert_eq!(skips.match_guard, 1);
@@ -979,13 +1027,25 @@ fn main() {
     assert_eq!(skips.non_switchable_operator, 5);
     assert_eq!(out.excluded_test_items(), 1);
     assert_eq!(breakdown.total(), skips.total());
-    assert_eq!(skips.total(), 22);
+    assert_eq!(skips.total(), 20);
 
-    let bin = tc.compile("guarded_contexts", &out.rewritten_source);
+    let msrv_rewritten;
+    let compile_out = if rustc_supports_if_let_guards() {
+        &out
+    } else {
+        const IF_LET_GUARD_LINE: &str =
+            "        n if let Some(v) = n.checked_add(0) && v > 0 => v,\n";
+        assert!(code.contains(IF_LET_GUARD_LINE));
+        let msrv_code = code.replacen(IF_LET_GUARD_LINE, "", 1);
+        msrv_rewritten = rewrite_code(&msrv_code).1;
+        &msrv_rewritten
+    };
+
+    let bin = tc.compile("guarded_contexts", &compile_out.rewritten_source);
     let baseline = tc.run_ok(&bin, 0, "guarded_base");
     assert!(baseline.trim().ends_with("|11"));
 
-    let live_sub = out
+    let live_sub = compile_out
         .active_sites
         .iter()
         .find(|s| s.enclosing_item_path == "live_runtime" && s.replacement.label == "-")
@@ -1126,7 +1186,7 @@ fn main() {
         .active_sites
         .iter()
         .filter(|s| s.location.line == 6 && s.operator == OperatorKind::BitOr)
-        .map(|s| s.replacement.label)
+        .map(|s| s.replacement.label.as_ref())
         .collect();
     assert_eq!(line6_reps, BTreeSet::from(["&", "^"]));
 
@@ -1134,7 +1194,7 @@ fn main() {
         .active_sites
         .iter()
         .filter(|s| s.location.line == 7 && s.operator == OperatorKind::BitOr)
-        .map(|s| s.replacement.label)
+        .map(|s| s.replacement.label.as_ref())
         .collect();
     assert_eq!(line7_reps, BTreeSet::from(["&", "^"]));
 
@@ -1142,7 +1202,7 @@ fn main() {
         .active_sites
         .iter()
         .filter(|s| s.location.line == 8 && s.operator == OperatorKind::BitOrAssign)
-        .map(|s| s.replacement.label)
+        .map(|s| s.replacement.label.as_ref())
         .collect();
     assert_eq!(line8_reps, BTreeSet::from(["&=", "^="]));
 
@@ -1180,7 +1240,9 @@ fn main() {
     let long_site = out
         .active_sites
         .iter()
-        .find(|s| s.enclosing_item_path == "secret_and_long_line")
+        .find(|s| {
+            s.enclosing_item_path == "secret_and_long_line" && s.operator == OperatorKind::Add
+        })
         .expect("expected site in secret_and_long_line");
     assert!(long_site.source_snippet.len() <= turtles_model::MAX_SOURCE_SNIPPET_BYTES);
     assert!(!long_site.source_snippet.contains("ghp_1234567890abcdef"));
@@ -1206,7 +1268,7 @@ fn typed_constant_path_bitflags_suppress_only_xor() {
     let code = r#"#![forbid(unsafe_code)]
 #![deny(warnings)]
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct OFlags(u32);
 impl OFlags {
     const RDONLY: Self = Self(0x01);
@@ -1245,6 +1307,7 @@ mod libc {
 
 const FOO: u32 = 0x10;
 const BAR: u32 = 0x20;
+const OVERLAP: u32 = 0x18;
 
 fn typed_flags_cases(mut base: OFlags) -> (u32, u32, u32, u32, u32, u32, u32) {
     let disjoint_oflags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -1254,8 +1317,17 @@ fn typed_flags_cases(mut base: OFlags) -> (u32, u32, u32, u32, u32, u32, u32) {
     let accmode = libc::O_ACCMODE | libc::O_CLOEXEC;
     let dyn_flags = base | OFlags::NONBLOCK;
     let unqual = FOO | BAR;
+    let overlap = FOO | OVERLAP;
     base |= OFlags::NONBLOCK;
-    (disjoint_oflags.0, disjoint_libc, dup.0, mask.0, accmode, dyn_flags.0, unqual + base.0)
+    (
+        disjoint_oflags.0,
+        disjoint_libc,
+        dup.0,
+        mask.0,
+        accmode,
+        dyn_flags.0,
+        unqual + base.0 + overlap,
+    )
 }
 
 fn main() {
@@ -1264,13 +1336,14 @@ fn main() {
 "#;
 
     let (source, out) = rewrite_code(code);
-    assert_eq!(turtles_rewrite::SKIP_RULE_VERSION, 4);
+    assert_eq!(turtles_rewrite::SKIP_RULE_VERSION, 8);
 
-    // Line 45 (`OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW`) has 2 `|` ops -> 2 skips.
-    // Line 46 (`libc::O_RDONLY | libc::O_CLOEXEC`) has 1 `|` op -> 1 skip.
-    // All other lines (dup, mask, accmode, dyn_flags, unqual, `|=`) must remain fully mutated!
-    assert_eq!(out.skips().disjoint_bitflag, 3);
-    assert_eq!(out.skip_breakdown().disjoint_bitflag, 3);
+    // `OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW` has 2 `|` ops -> 2 skips.
+    // `libc::O_RDONLY | libc::O_CLOEXEC` has 1 `|` op -> 1 skip.
+    // Module-local disjoint `FOO | BAR` has 1 `|` op -> 1 skip (total 4).
+    // All other lines (dup, mask, accmode, dyn_flags, overlap, `|=`) must remain fully mutated!
+    assert_eq!(out.skips().disjoint_bitflag, 4);
+    assert_eq!(out.skip_breakdown().disjoint_bitflag, 4);
 
     let line_of = |needle: &str| -> u32 {
         source
@@ -1285,7 +1358,7 @@ fn main() {
         out.active_sites
             .iter()
             .filter(|s| s.location.line == line && s.operator == op)
-            .map(|s| s.replacement.label)
+            .map(|s| s.replacement.label.as_ref())
             .collect()
     };
 
@@ -1297,13 +1370,17 @@ fn main() {
         reps_on_line(line_of("let disjoint_libc"), OperatorKind::BitOr),
         vec!["&"]
     );
+    assert_eq!(
+        reps_on_line(line_of("let unqual"), OperatorKind::BitOr),
+        vec!["&"]
+    );
 
     for kept_needle in [
         "let dup",
         "let mask",
         "let accmode",
         "let dyn_flags",
-        "let unqual",
+        "let overlap",
     ] {
         let reps: BTreeSet<&str> = reps_on_line(line_of(kept_needle), OperatorKind::BitOr)
             .into_iter()
@@ -1331,7 +1408,7 @@ fn main() {
     let bin = tc.compile("typed_const_bitflags", &out.rewritten_source);
     assert_eq!(
         tc.run_ok(&bin, 0, "typed_flags_base").trim(),
-        "(7, 3, 2, 15, 3, 9, 57)"
+        "(7, 3, 2, 15, 3, 9, 81)"
     );
 }
 
@@ -1421,6 +1498,233 @@ fn main() {
                 .ends_with(&format!(", 1, {l_before}, {l_after})")),
             "mutant {} must evaluate operands once and preserve exact line!(): got {mutated}",
             site.id
+        );
+    }
+}
+
+#[test]
+fn operator_family_filtered_rewrite_emits_only_selected_families_and_preserves_lines() {
+    use turtles_model::OperatorFamily;
+    use turtles_rewrite::OperatorRegistry;
+
+    let code = r#"pub fn sample(a: i32, b: i32, c: bool) -> (i32, bool) {
+    let mut x = a + b;
+    x += 1;
+    let bits = (x & 3) | 1;
+    let cmp = bits > 2;
+    let logic = cmp && !c;
+    let lit = if logic { true } else { false };
+    (bits, lit)
+}
+"#;
+    let source = SourceFile::from_text(
+        WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        code.to_owned(),
+    )
+    .expect("valid source");
+
+    for family in [
+        OperatorFamily::Arithmetic,
+        OperatorFamily::Comparison,
+        OperatorFamily::Logical,
+        OperatorFamily::Bitwise,
+        OperatorFamily::CompoundAssign,
+        OperatorFamily::Unary,
+        OperatorFamily::BoolLiteral,
+    ] {
+        let mut cfg = RewriteConfig::new("demo");
+        cfg.registry =
+            OperatorRegistry::default_v1().with_enabled_families([family].into_iter().collect());
+        let mut next_id = 1u32;
+        let out =
+            rewrite_file(&source, &cfg, &mut next_id, None).expect("filtered rewrite succeeds");
+        assert!(
+            !out.active_sites.is_empty(),
+            "expected at least one active site for {family:?}"
+        );
+        assert!(
+            out.active_sites
+                .iter()
+                .all(|site| site.operator.family() == family),
+            "unexpected operator family emitted when filtering to {family:?}"
+        );
+        assert_eq!(
+            out.rewritten_source.bytes().filter(|&b| b == b'\n').count(),
+            code.bytes().filter(|&b| b == b'\n').count(),
+            "filtered rewrite must preserve exact line count for {family:?}"
+        );
+    }
+
+    // Excluding Arithmetic emits every other expression family and zero Arithmetic sites.
+    let mut all_minus_arith: BTreeSet<OperatorFamily> = OperatorFamily::ALL.into_iter().collect();
+    all_minus_arith.remove(&OperatorFamily::Arithmetic);
+    let mut cfg_excl = RewriteConfig::new("demo");
+    cfg_excl.registry = OperatorRegistry::default_v1().with_enabled_families(all_minus_arith);
+    let mut next_id = 1u32;
+    let out_excl =
+        rewrite_file(&source, &cfg_excl, &mut next_id, None).expect("excluded rewrite succeeds");
+    assert!(!out_excl.active_sites.is_empty());
+    assert!(
+        out_excl
+            .active_sites
+            .iter()
+            .all(|site| site.operator.family() != OperatorFamily::Arithmetic)
+    );
+    assert_eq!(
+        out_excl
+            .rewritten_source
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count(),
+        code.bytes().filter(|&b| b == b'\n').count()
+    );
+}
+
+#[test]
+fn all_13_operator_families_fingerprints_are_domain_separated_and_line_shift_invariant() {
+    use turtles_model::{Fingerprint, OperatorFamily};
+    use turtles_rewrite::OperatorRegistry;
+
+    let code = r#"pub fn all_families(a: i32, b: i32, c: bool, mut acc: i32, opt: Option<u32>) -> i32 {
+    let arith = a + b;
+    let cmp = arith < 10;
+    let logic = cmp && c;
+    let bits = (a & 3) | 1;
+    acc += bits;
+    let un = !c;
+    let neg = -a;
+    let lit = if logic && un { true } else { false };
+    let matched = match a {
+        n if n > 5 => n,
+        1 => 42,
+        _ => 0,
+    };
+    let sat = (acc as u32).saturating_add(1);
+    let has_opt = opt.is_some();
+    if lit {
+        matched + neg + (sat as i32) + i32::from(has_opt)
+    } else {
+        0
+    }
+}
+
+pub async fn select_site(x: i32) -> i32 {
+    tokio::select! {
+        v = ready_fut(x) => { v + 10 }
+        else => { 0 }
+    }
+}
+"#;
+
+    let shift_prefix = "// leading comment line 1\n\n// leading comment line 3\n\n";
+    let shift_lines = shift_prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let shifted_code = format!("{shift_prefix}{code}");
+
+    let src_base = SourceFile::from_text(
+        WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        code.to_owned(),
+    )
+    .expect("valid base source");
+    let src_shifted = SourceFile::from_text(
+        WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        shifted_code,
+    )
+    .expect("valid shifted source");
+
+    let cfg_all = RewriteConfig::new("demo");
+    let mut next_id_base = 1u32;
+    let out_base = rewrite_file(&src_base, &cfg_all, &mut next_id_base, None)
+        .expect("full 13-family rewrite succeeds");
+    let mut next_id_shifted = 1u32;
+    let out_shifted = rewrite_file(&src_shifted, &cfg_all, &mut next_id_shifted, None)
+        .expect("shifted 13-family rewrite succeeds");
+
+    // Verify every direct operator family (12 families) emitted at least one active site.
+    let emitted_families: BTreeSet<OperatorFamily> = out_base
+        .active_sites
+        .iter()
+        .map(|s| s.operator.family())
+        .collect();
+    for expected_family in [
+        OperatorFamily::Arithmetic,
+        OperatorFamily::Comparison,
+        OperatorFamily::Logical,
+        OperatorFamily::Bitwise,
+        OperatorFamily::CompoundAssign,
+        OperatorFamily::Unary,
+        OperatorFamily::BoolLiteral,
+        OperatorFamily::FnValue,
+        OperatorFamily::MatchArm,
+        OperatorFamily::MatchArmGuard,
+        OperatorFamily::ConditionNegation,
+        OperatorFamily::MethodSwap,
+    ] {
+        assert!(
+            emitted_families.contains(&expected_family),
+            "expected at least one active site for {expected_family:?}; emitted={emitted_families:?}"
+        );
+    }
+
+    // Verify SelectArm (13th family) descended into `tokio::select!` arm bodies, and disabling
+    // SelectArm suppresses that arm site under SkipCategory::MacroInvocation.
+    let select_sites_enabled: Vec<_> = out_base
+        .active_sites
+        .iter()
+        .filter(|s| s.enclosing_item_path == "select_site" && s.operator == OperatorKind::Add)
+        .collect();
+    assert!(
+        !select_sites_enabled.is_empty(),
+        "expected SelectArm descent to emit sites inside tokio::select! arm body"
+    );
+
+    let mut without_select: BTreeSet<OperatorFamily> = OperatorFamily::ALL.into_iter().collect();
+    without_select.remove(&OperatorFamily::SelectArm);
+    let mut cfg_no_select = RewriteConfig::new("demo");
+    cfg_no_select.registry = OperatorRegistry::default_v1().with_enabled_families(without_select);
+    let mut next_id_no_select = 1u32;
+    let out_no_select = rewrite_file(&src_base, &cfg_no_select, &mut next_id_no_select, None)
+        .expect("rewrite without SelectArm succeeds");
+    assert!(
+        !out_no_select
+            .active_sites
+            .iter()
+            .any(|s| s.enclosing_item_path == "select_site" && s.operator == OperatorKind::Add),
+        "disabling SelectArm must suppress mutation inside tokio::select! arm body"
+    );
+    assert!(
+        out_no_select.skips().macro_invocation > out_base.skips().macro_invocation,
+        "disabling SelectArm must record the skipped tokio::select! macro"
+    );
+
+    // All active sites must carry pairwise distinct domain-separated BLAKE3 fingerprints.
+    let unique_fps: BTreeSet<&Fingerprint> = out_base
+        .active_sites
+        .iter()
+        .map(|s| &s.fingerprint)
+        .collect();
+    assert_eq!(
+        unique_fps.len(),
+        out_base.active_sites.len(),
+        "all active sites across all 13 operator families must have distinct fingerprints"
+    );
+
+    // Line-shift invariance: prepending comments/blank lines shifts every site's line number by
+    // `+shift_lines` while preserving every site fingerprint identically.
+    assert_eq!(out_base.active_sites.len(), out_shifted.active_sites.len());
+    for (base_site, shifted_site) in out_base
+        .active_sites
+        .iter()
+        .zip(out_shifted.active_sites.iter())
+    {
+        assert_eq!(
+            base_site.fingerprint, shifted_site.fingerprint,
+            "fingerprint changed across line shift for {:?} ({:?} -> {:?})",
+            base_site.enclosing_item_path, base_site.operator, base_site.replacement.label
+        );
+        assert_eq!(
+            shifted_site.location.line,
+            base_site.location.line + shift_lines,
+            "expected shifted site line to increase by {shift_lines}"
         );
     }
 }

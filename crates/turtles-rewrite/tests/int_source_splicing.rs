@@ -1,9 +1,11 @@
 use std::fs;
 
 use rstest::rstest;
+#[cfg(unix)]
+use turtles_model::PathContainmentError;
 use turtles_model::{
     DeclinedError, MAX_CONSECUTIVE_UNARY_OPS, MAX_DELIMITER_NESTING_DEPTH, MAX_SOURCE_FILE_BYTES,
-    PathContainmentError, RespliceHook, TurtlesError, WorkspaceRelPath,
+    RespliceHook, TurtlesError, WorkspaceRelPath,
 };
 use turtles_rewrite::{
     LineIndex, RewriteError, SourceFile, SourceSpan, TextEdit, pad_replacement_newlines,

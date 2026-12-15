@@ -8,11 +8,14 @@ use opentelemetry::KeyValue;
 use tracing::level_filters::LevelFilter;
 use turtles_exec::{
     CacheMetrics, CancellationToken, ExecError, ExecMetrics, ProgressSink, ProgressSnapshot,
-    PruneMetrics, ScratchMetrics,
+    PruneMetrics, ScratchMetrics, SiblingAssetCaps, validate_and_collect_sibling_assets,
+    validate_manifest_path_no_follow,
 };
 use turtles_model::{
-    CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, ExitCode, ResolvedRunConfig,
-    TurtlesError, WorkspaceRelPath, open_confined_readonly, validate_exclude_file_confinement,
+    CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, ExitCode, OperatorFamily,
+    ResolvedRunConfig, ScoreThreshold, TurtlesError, WorkspaceRelPath,
+    normalize_workspace_internal_absolute_path, open_confined_readonly,
+    validate_exclude_file_confinement,
 };
 use turtles_report::{
     ReportError, ReportMetrics, RunSummaryMetrics, build_cargo_mutants_diff, build_v2_report,
@@ -27,7 +30,7 @@ use super::{
     load_optional_project_config, rejected_schema_artifact, render_stdout_if_requested,
     validate_cache_dir_confinement, validate_export_target_confinement,
 };
-use crate::telemetry::{DeploymentEnvironment, TelemetryConfig};
+use crate::telemetry::{DeploymentEnvironment, TelemetryConfig, record_pre_init_input_rejected};
 use crate::{ActiveTelemetryGuard, TelemetryInitMode, pipeline};
 
 #[allow(clippy::too_many_arguments)]
@@ -47,7 +50,10 @@ pub(crate) fn execute_run(
         return Err(ExecError::Cancelled.into());
     }
 
-    let (resolved, equivalents, diff_scope, diff_source) = {
+    let enclosing_ceiling = workspace_root.to_path_buf();
+    let manifest_path = args.manifest_path;
+
+    let (effective_workspace_root, resolved, equivalents, diff_scope, diff_source) = {
         let _validate_span = tracing::info_span!(
             "cli.validate_inputs",
             "otel.kind" = "internal",
@@ -56,9 +62,36 @@ pub(crate) fn execute_run(
         )
         .entered();
 
-        let file_cfg = load_optional_project_config(workspace_root, args.config.as_ref())?;
+        let effective_workspace_root = match manifest_path.as_ref() {
+            Some(manifest_rel) => {
+                validate_manifest_path_no_follow(&enclosing_ceiling, manifest_rel)
+                    .inspect_err(|_| record_pre_init_input_rejected("invalid_flag"))?
+            }
+            None => enclosing_ceiling.clone(),
+        };
+
+        let file_cfg =
+            load_optional_project_config(&effective_workspace_root, args.config.as_ref())
+                .inspect_err(|err| {
+                    if matches!(
+                        err.downcast_ref::<TurtlesError>(),
+                        Some(TurtlesError::Config(_))
+                    ) {
+                        record_pre_init_input_rejected("invalid_config");
+                    }
+                })?;
         let cli_features: Vec<String> = args
             .features
+            .into_iter()
+            .flat_map(|group| group.0)
+            .collect();
+        let cli_operators: Vec<OperatorFamily> = args
+            .operators
+            .into_iter()
+            .flat_map(|group| group.0)
+            .collect();
+        let cli_exclude_operators: Vec<OperatorFamily> = args
+            .exclude_operators
             .into_iter()
             .flat_map(|group| group.0)
             .collect();
@@ -85,32 +118,53 @@ pub(crate) fn execute_run(
             exclude_re: (!args.exclude_re.is_empty()).then_some(args.exclude_re),
             tests: (!args.test.is_empty()).then_some(args.test),
             exclude_tests: (!args.exclude_test.is_empty()).then_some(args.exclude_test),
+            operators: (!cli_operators.is_empty()).then_some(cli_operators),
+            exclude_operators: (!cli_exclude_operators.is_empty()).then_some(cli_exclude_operators),
+            test_targets: (!args.test_target.is_empty()).then_some(args.test_target),
+            weak_mutation: args.no_weak_mutation.then_some(false),
+            min_score: args.min_score,
+            extra_sibling_assets: (!args.extra_sibling_asset.is_empty())
+                .then_some(args.extra_sibling_asset),
         };
 
         let resolved = ResolvedRunConfig::resolve(file_cfg.as_ref(), &overrides)
+            .inspect_err(|_| record_pre_init_input_rejected("invalid_flag"))
             .map_err(TurtlesError::from)?;
 
         for rel in &resolved.files {
-            let _ = open_confined_readonly(workspace_root, rel).map_err(TurtlesError::from)?;
+            let _ = open_confined_readonly(&effective_workspace_root, rel)
+                .map_err(TurtlesError::from)?;
         }
         for pat in &resolved.exclude_files {
-            validate_exclude_file_confinement(workspace_root, pat).map_err(TurtlesError::from)?;
+            validate_exclude_file_confinement(&effective_workspace_root, pat)
+                .map_err(TurtlesError::from)?;
         }
 
         if let Some(ref export_v2) = args.export_v2 {
-            validate_export_target_confinement(workspace_root, export_v2)
+            validate_export_target_confinement(&effective_workspace_root, export_v2)
                 .map_err(TurtlesError::from)?;
         }
         if let Some(ref export_diff) = args.export_cargo_mutants_diff {
-            validate_export_target_confinement(workspace_root, export_diff)
+            validate_export_target_confinement(&effective_workspace_root, export_diff)
                 .map_err(TurtlesError::from)?;
         }
+
+        // Pre-init zero-write confinement and cap validation for extra sibling assets.
+        let _pre_init_sibling_plan = validate_and_collect_sibling_assets(
+            &enclosing_ceiling,
+            &effective_workspace_root,
+            &resolved.extra_sibling_assets,
+            SiblingAssetCaps::default(),
+            None,
+        )
+        .inspect_err(|_| record_pre_init_input_rejected("path_escape"))?;
 
         // Pre-init validation of optional equivalents ledger and --in-diff stream so Vector 1-2
         // rejections exit 1 with sanitized single-line stderr and zero disk/diagnostics writes.
         let equivalents_rel =
             WorkspaceRelPath::try_from(DEFAULT_EQUIVALENTS_REL_PATH).map_err(TurtlesError::from)?;
-        let equivalents = read_optional_equivalents_ledger(workspace_root, &equivalents_rel)?;
+        let equivalents =
+            read_optional_equivalents_ledger(&effective_workspace_root, &equivalents_rel)?;
 
         let (diff_scope, diff_source) = match args.in_diff {
             Some(InDiffArg::Stdin) => (
@@ -118,7 +172,19 @@ pub(crate) fn execute_run(
                 Some("stdin".to_owned()),
             ),
             Some(InDiffArg::File(rel_path)) => {
-                let file = open_confined_readonly(workspace_root, &rel_path)
+                let file = open_confined_readonly(&effective_workspace_root, &rel_path)
+                    .map_err(TurtlesError::from)?;
+                (
+                    Some(DiffScope::parse_reader(file)?),
+                    Some(rel_path.as_str().to_owned()),
+                )
+            }
+            Some(InDiffArg::AbsoluteFile(raw_abs)) => {
+                let rel_path =
+                    normalize_workspace_internal_absolute_path(&effective_workspace_root, &raw_abs)
+                        .inspect_err(|_| record_pre_init_input_rejected("path_escape"))
+                        .map_err(TurtlesError::from)?;
+                let file = open_confined_readonly(&effective_workspace_root, &rel_path)
                     .map_err(TurtlesError::from)?;
                 (
                     Some(DiffScope::parse_reader(file)?),
@@ -128,12 +194,23 @@ pub(crate) fn execute_run(
             None => (None, None),
         };
 
-        (resolved, equivalents, diff_scope, diff_source)
+        (
+            effective_workspace_root,
+            resolved,
+            equivalents,
+            diff_scope,
+            diff_source,
+        )
     };
 
     let output_format = args.format;
     let export_v2_path = args.export_v2;
     let export_diff_path = args.export_cargo_mutants_diff;
+    let pipeline_opts = pipeline::PipelineOptions {
+        manifest_path: manifest_path.clone(),
+        enclosing_ceiling: Some(enclosing_ceiling),
+        ..pipeline::PipelineOptions::default()
+    };
 
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled.into());
@@ -147,9 +224,8 @@ pub(crate) fn execute_run(
             diff_source,
             equivalents,
         };
-        let pipeline_opts = pipeline::PipelineOptions::default();
         let preview = pipeline::run_dry_run_preview(
-            workspace_root,
+            &effective_workspace_root,
             &resolved,
             &pipeline_opts,
             &run_filter,
@@ -168,7 +244,7 @@ pub(crate) fn execute_run(
     }
 
     let telemetry_cfg = TelemetryConfig {
-        workspace_root: workspace_root.to_path_buf(),
+        workspace_root: effective_workspace_root.clone(),
         output_dir: resolved.output_dir.clone(),
         deployment_env,
         verbosity,
@@ -185,6 +261,10 @@ pub(crate) fn execute_run(
             run_id = %run_id,
             output_dir = %resolved.output_dir,
             allow_unsafe = resolved.allow_unsafe,
+            "scope.min_score" = resolved.min_score.map(ScoreThreshold::get),
+            "gate.min_score" = tracing::field::Empty,
+            "gate.actual_score" = tracing::field::Empty,
+            "gate.status" = tracing::field::Empty,
         );
         let _entered = root_span.enter();
 
@@ -206,6 +286,8 @@ pub(crate) fn execute_run(
             (!resolved.packages.is_empty()).then(|| resolved.packages.join(","));
         let scope_test_packages_str =
             (!resolved.test_packages.is_empty()).then(|| resolved.test_packages.join(","));
+        let scope_test_targets_str =
+            (!resolved.test_targets.is_empty()).then(|| resolved.test_targets.join(","));
         let scope_features_str =
             (!resolved.features.is_empty()).then(|| resolved.features.join(","));
         let scope_files_str = (!resolved.files.is_empty()).then(|| {
@@ -216,6 +298,30 @@ pub(crate) fn execute_run(
                 .collect::<Vec<_>>()
                 .join(",")
         });
+        let scope_operators_str = (!resolved.operators.is_empty()).then(|| {
+            resolved
+                .operators
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        let scope_exclude_operators_str = (!resolved.exclude_operators.is_empty()).then(|| {
+            resolved
+                .exclude_operators
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        let scope_active_operators_str = resolved
+            .active_operator_families()
+            .into_iter()
+            .map(|f| f.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let scope_extra_sibling_assets_str = (!resolved.extra_sibling_assets.is_empty())
+            .then(|| resolved.extra_sibling_assets.join(","));
         tracing::info!(
             command = "run",
             stage = "stage1_initialized",
@@ -225,11 +331,19 @@ pub(crate) fn execute_run(
             "scope.packages" = scope_packages_str.as_deref(),
             "scope.test_packages" = scope_test_packages_str.as_deref(),
             "scope.test_workspace" = resolved.test_workspace,
+            "scope.test_targets" = scope_test_targets_str.as_deref(),
             "scope.features" = scope_features_str.as_deref(),
             "scope.all_features" = resolved.all_features,
             "scope.no_default_features" = resolved.no_default_features,
             "scope.locked" = resolved.locked,
             "scope.files" = scope_files_str.as_deref(),
+            "scope.operators" = scope_operators_str.as_deref(),
+            "scope.exclude_operators" = scope_exclude_operators_str.as_deref(),
+            "scope.active_operators" = scope_active_operators_str.as_str(),
+            "scope.weak_mutation_enabled" = resolved.weak_mutation_enabled,
+            "scope.min_score" = resolved.min_score.map(ScoreThreshold::get),
+            "scope.manifest_path" = manifest_path.as_ref().map(WorkspaceRelPath::as_str),
+            "scope.extra_sibling_assets" = scope_extra_sibling_assets_str.as_deref(),
             "stage1 telemetry initialized"
         );
 
@@ -260,8 +374,11 @@ pub(crate) fn execute_run(
         let cache_metrics = CacheMetrics::new(&exec_meter);
         let report_metrics = ReportMetrics::new(&guard.meter("turtles-report"));
 
-        let cache_validated =
-            validate_cache_dir_confinement(workspace_root, &resolved.cache_dir, &cache_metrics);
+        let cache_validated = validate_cache_dir_confinement(
+            &effective_workspace_root,
+            &resolved.cache_dir,
+            &cache_metrics,
+        );
 
         let run_filter = pipeline::WorkspaceRunFilter {
             diff_scope,
@@ -279,9 +396,8 @@ pub(crate) fn execute_run(
         let run_result = match cache_validated {
             Err(err) => Err(err.into()),
             Ok(()) => {
-                let pipeline_opts = pipeline::PipelineOptions::default();
                 match pipeline::try_resolve_warm_run_prebuild(
-                    workspace_root,
+                    &effective_workspace_root,
                     &resolved,
                     &pipeline_opts,
                     &run_filter,
@@ -321,7 +437,7 @@ pub(crate) fn execute_run(
                         }
                         finalize_run_artifacts_and_emit(
                             &artifacts,
-                            workspace_root,
+                            &effective_workspace_root,
                             &resolved,
                             &run_id,
                             output_format,
@@ -335,7 +451,7 @@ pub(crate) fn execute_run(
                         )
                     }
                     Ok(None) => match pipeline::prepare_and_prune_workspace_filtered(
-                        workspace_root,
+                        &effective_workspace_root,
                         &resolved,
                         &pipeline_opts,
                         &run_filter,
@@ -346,14 +462,14 @@ pub(crate) fn execute_run(
                     ) {
                         Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
                             let series_break = pipeline::resolve_score_series_break(
-                                workspace_root,
+                                &effective_workspace_root,
                                 &resolved,
                                 Some(&rewrite_metrics),
                             )?
                             .0;
                             match pipeline::emit_declined_workspace_run_with_series_break(
                                 *declined,
-                                workspace_root,
+                                &effective_workspace_root,
                                 &resolved,
                                 Some(&exec_metrics),
                                 series_break,
@@ -363,10 +479,14 @@ pub(crate) fn execute_run(
                                         let v2 = build_v2_report(
                                             &artifacts.report,
                                             &artifacts.outcomes,
-                                            Some(workspace_root),
+                                            Some(&effective_workspace_root),
                                             Some(&report_metrics),
                                         )?;
-                                        write_v2_export_atomic(workspace_root, rel_v2, &v2)?;
+                                        write_v2_export_atomic(
+                                            &effective_workspace_root,
+                                            rel_v2,
+                                            &v2,
+                                        )?;
                                     }
                                     if let Some(ref rel_diff) = export_diff_path {
                                         let diff = build_cargo_mutants_diff(
@@ -374,7 +494,7 @@ pub(crate) fn execute_run(
                                             &artifacts.outcomes,
                                         )?;
                                         write_cargo_mutants_diff_atomic(
-                                            workspace_root,
+                                            &effective_workspace_root,
                                             rel_diff,
                                             &diff,
                                         )?;
@@ -394,12 +514,25 @@ pub(crate) fn execute_run(
                                     )?;
                                     let reason_label =
                                         artifacts.report.declined_reason.as_deref().unwrap_or("");
+                                    let gate = artifacts.report.verification_gate.as_ref();
+                                    if let Some(gate) = gate {
+                                        root_span.record("gate.min_score", gate.min_score.get());
+                                        if let Some(actual) = gate.actual_score {
+                                            root_span.record("gate.actual_score", actual);
+                                        }
+                                        root_span.record("gate.status", gate.status.as_str());
+                                    }
                                     tracing::warn!(
                                         command = "run",
                                         stage = "run_declined",
                                         run_id = %run_id,
                                         max_mutants = resolved.max_mutants.map(u64::from),
                                         declined_reason = reason_label,
+                                        "scope.min_score" =
+                                            resolved.min_score.map(ScoreThreshold::get),
+                                        "gate.min_score" = gate.map(|g| g.min_score.get()),
+                                        "gate.actual_score" = gate.and_then(|g| g.actual_score),
+                                        "gate.status" = gate.map(|g| g.status.as_str()),
                                         prune_rounds = artifacts.prune_rounds,
                                         build_duration_ms = artifacts.build_duration_ms,
                                         cache_hits = artifacts.cache_hits,
@@ -449,7 +582,7 @@ pub(crate) fn execute_run(
                             );
                             match pipeline::execute_sharded_workspace_run_with_progress(
                                 *pruned,
-                                workspace_root,
+                                &effective_workspace_root,
                                 &resolved,
                                 &run_id,
                                 cancel,
@@ -461,7 +594,7 @@ pub(crate) fn execute_run(
                                 Ok(pipeline::ShardedRunOutcome::Completed(artifacts)) => {
                                     finalize_run_artifacts_and_emit(
                                         &artifacts,
-                                        workspace_root,
+                                        &effective_workspace_root,
                                         &resolved,
                                         &run_id,
                                         output_format,
@@ -478,6 +611,13 @@ pub(crate) fn execute_run(
                                     report,
                                     error,
                                 }) => {
+                                    if let Some(gate) = &report.verification_gate {
+                                        root_span.record("gate.min_score", gate.min_score.get());
+                                        if let Some(actual) = gate.actual_score {
+                                            root_span.record("gate.actual_score", actual);
+                                        }
+                                        root_span.record("gate.status", gate.status.as_str());
+                                    }
                                     if matches!(output_format, Some(CliOutputFormat::Json)) {
                                         let rendered = render_json_report(&report)?;
                                         stdout.write_all(rendered.as_bytes()).map_err(|err| {
@@ -508,6 +648,7 @@ pub(crate) fn execute_run(
                         field: "packages"
                             | "test_packages"
                             | "test_workspace"
+                            | "test_targets"
                             | "features"
                             | "all_features"
                             | "no_default_features"

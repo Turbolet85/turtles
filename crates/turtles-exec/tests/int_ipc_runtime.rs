@@ -13,13 +13,17 @@ use std::time::Duration;
 use cargo_metadata::Message;
 use common::{cargo_bin, write_file};
 use turtles_exec::{
-    CancellationToken, ChildIpcEnv, DiscoverOptions, ExecError, IsolatedCommandSpec, MUTANT_ID_ENV,
-    RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX, STRIPPED_OTEL_ENV_VARS, ScratchOptions,
-    discover_workspace, ensure_reach_dir, extract_runtime_ipc_diagnostic, hash_ambient_rustflags,
-    hash_rustflags_pair, is_runtime_ipc_failure, prepare_scratch, read_reach_file,
-    run_isolated_command,
+    CancellationToken, ChildIpcEnv, DIVERGENCE_OUT_ENV, DiscoverOptions, DivergenceReadOutcome,
+    ExecError, IsolatedCommandSpec, MUTANT_ID_ENV, RUNTIME_IPC_EXIT_CODE, RUNTIME_STDERR_PREFIX,
+    STRIPPED_OTEL_ENV_VARS, ScratchOptions, discover_workspace, ensure_reach_dir,
+    extract_runtime_ipc_diagnostic, hash_ambient_rustflags, hash_rustflags_pair,
+    is_runtime_ipc_failure, prepare_scratch, run_isolated_command,
 };
-use turtles_model::{MAX_BUILD_STDERR_BYTES, MAX_REACH_FILE_BYTES, MutantId, WorkspaceRelPath};
+#[cfg(unix)]
+use turtles_exec::{read_divergence_file, read_reach_file};
+#[cfg(unix)]
+use turtles_model::WorkspaceRelPath;
+use turtles_model::{MAX_BUILD_STDERR_BYTES, MAX_REACH_FILE_BYTES, MutantId};
 
 fn build_scratch_test_binaries(workspace_dir: &Path, target_dir: &Path) -> Vec<(String, PathBuf)> {
     let out = Command::new(cargo_bin())
@@ -874,4 +878,240 @@ mod tests {
         kill_out.exit_code,
         &kill_out.stderr
     ));
+}
+
+#[test]
+fn divergence_ipc_parallel_sentinel_post_fork_overflow_fallback_and_otel_stripping() {
+    let base = tempfile::tempdir().unwrap();
+    let pkg = base.path().join("div_ipc_pkg");
+    write_file(
+        &pkg.join("Cargo.toml"),
+        r#"[package]
+name = "div-ipc-pkg"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &pkg.join("src/lib.rs"),
+        r#"pub fn check_lt(x: i32) -> bool {
+    __turtles_runtime::record_reach(1);
+    let __turtles_l = &(x);
+    let __turtles_r = &(5);
+    match __turtles_runtime::active_mutant() {
+        1 => __turtles_l <= __turtles_r,
+        2 => __turtles_l == __turtles_r,
+        _ => {
+            if __turtles_runtime::should_probe_divergence() {
+                let __turtles_guard = __turtles_runtime::DivergenceUnwindGuard::new([1u32, 2u32]);
+                let __turtles_orig: bool = __turtles_l < __turtles_r;
+                {
+                    #[allow(unused_imports, unused_parens)]
+                    use __turtles_runtime::{FallbackCompareProbe as _, PrimitiveCompareProbe as _};
+                    let __turtles_p = __turtles_runtime::CompareProbe(__turtles_l, __turtles_r);
+                    (&&__turtles_p).probe_ord_arm(1u32, __turtles_orig, 3u8);
+                    (&&__turtles_p).probe_ord_arm(2u32, __turtles_orig, 0u8);
+                }
+                __turtles_guard.disarm();
+                __turtles_orig
+            } else {
+                __turtles_l < __turtles_r
+            }
+        }
+    }
+}
+
+pub fn probe_sentinel_only(a: bool, b: bool) -> bool {
+    __turtles_runtime::record_reach(3);
+    if __turtles_runtime::should_probe_divergence() {
+        let _ = (a, b);
+    }
+    a && b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t_diverges_eq_not_le() {
+        for var in [
+            "traceparent",
+            "tracestate",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_RESOURCE_ATTRIBUTES",
+            "OTEL_SERVICE_NAME",
+        ] {
+            assert!(std::env::var_os(var).is_none());
+        }
+        assert!(super::check_lt(1));
+    }
+
+    #[test]
+    fn t_sentinel_only() {
+        assert!(super::probe_sentinel_only(true, true));
+    }
+
+    #[test]
+    fn t_post_fork_skip() {
+        assert!(super::check_lt(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "true"]);
+            unsafe {
+                cmd.pre_exec(|| {
+                    // Would diverge on id=1 (5 < 5 false vs 5 <= 5 true) if not skipped post-fork.
+                    let _ = super::check_lt(5);
+                    Ok(())
+                });
+            }
+            assert!(cmd.status().expect("pre_exec").success());
+        }
+    }
+}
+"#,
+    );
+
+    let discovered = discover_workspace(
+        &pkg,
+        &DiscoverOptions {
+            cargo_path: Some(cargo_bin()),
+            ..DiscoverOptions::default()
+        },
+    )
+    .unwrap();
+    let scratch = prepare_scratch(&discovered, &ScratchOptions::default(), None).unwrap();
+    scratch.inject_runtime(&discovered, 3).unwrap();
+
+    let bins = build_scratch_test_binaries(&scratch.workspace_root(), &scratch.cargo_target_dir());
+    let (_, pkg_bin) = bins
+        .iter()
+        .find(|(name, _)| name == "div_ipc_pkg" || name == "div-ipc-pkg")
+        .expect("div-ipc-pkg test binary");
+
+    let reach_dir = ensure_reach_dir(&scratch).unwrap();
+
+    // 1. Parallel baseline divergence collection with OTel stripping & sentinel-only test.
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for (idx, test_name) in [
+        "tests::t_diverges_eq_not_le",
+        "tests::t_sentinel_only",
+        "tests::t_post_fork_skip",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let barrier = Arc::clone(&barrier);
+        let bin = pkg_bin.clone();
+        let reach_file = reach_dir
+            .create_reach_file(&format!("div-par-{idx}.reach"))
+            .unwrap();
+        let div_file = reach_dir
+            .create_divergence_file(&format!("div-par-{idx}.divergence"))
+            .unwrap();
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mut cmd = Command::new(&bin);
+            cmd.args(["--exact", test_name, "--test-threads=1"]);
+            for var in STRIPPED_OTEL_ENV_VARS {
+                cmd.env(var, "ambient-runner-otel");
+            }
+            ChildIpcEnv::baseline(Some(&reach_file))
+                .with_divergence_out(&div_file)
+                .with_test_executable(&bin)
+                .apply(&mut cmd);
+            let out = cmd.output().expect("run parallel divergence test");
+            assert!(
+                out.status.success(),
+                "{test_name} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            (test_name, div_file.read_diverged(3).unwrap())
+        }));
+    }
+    for handle in handles {
+        let (test_name, outcome) = handle.join().expect("join divergence worker");
+        match test_name {
+            "tests::t_diverges_eq_not_le" | "tests::t_post_fork_skip" => {
+                assert_eq!(
+                    outcome,
+                    DivergenceReadOutcome::Parsed {
+                        sink_initialized: true,
+                        diverged: BTreeSet::from([MutantId::try_from(2).unwrap()]),
+                    },
+                    "{test_name} must leave id=1 uninfected and record only id=2"
+                );
+            }
+            "tests::t_sentinel_only" => {
+                assert_eq!(
+                    outcome,
+                    DivergenceReadOutcome::Parsed {
+                        sink_initialized: true,
+                        diverged: BTreeSet::new(),
+                    }
+                );
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+
+    // 2. Mutant run explicitly strips TURTLES_DIVERGENCE_OUT.
+    let mut_div = reach_dir.create_divergence_file("mut.divergence").unwrap();
+    let (mut_set, mut_remove) =
+        ChildIpcEnv::mutant(MutantId::try_from(1).unwrap()).to_isolated_env();
+    assert!(
+        !mut_set
+            .iter()
+            .any(|(k, _)| k == &OsString::from(DIVERGENCE_OUT_ENV))
+    );
+    assert!(mut_remove.contains(&OsString::from(DIVERGENCE_OUT_ENV)));
+    assert_eq!(fs::read(mut_div.path()).unwrap().len(), 0);
+
+    // 3. Oversized (> 16 MiB) and malformed/truncated divergence payloads fail closed to FallbackFullExec.
+    let oversized = reach_dir
+        .create_divergence_file("oversized.divergence")
+        .unwrap();
+    let mut big = vec![b'1'; MAX_REACH_FILE_BYTES + 1];
+    big[MAX_REACH_FILE_BYTES] = b'\n';
+    fs::write(oversized.path(), &big).unwrap();
+    assert_eq!(
+        oversized.read_diverged(10).unwrap(),
+        DivergenceReadOutcome::FallbackFullExec {
+            reason: "divergence_file_size_cap_exceeded",
+        }
+    );
+
+    let trunc = reach_dir
+        .create_divergence_file("truncated.divergence")
+        .unwrap();
+    fs::write(trunc.path(), "0\n1").unwrap();
+    assert_eq!(
+        trunc.read_diverged(10).unwrap(),
+        DivergenceReadOutcome::FallbackFullExec {
+            reason: "divergence_file_truncated_line",
+        }
+    );
+
+    // 4. Symlink / bad permissions fail closed with fatal Err(ExecError::IpcContract).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let real = reach_dir.create_divergence_file("real.divergence").unwrap();
+        fs::write(real.path(), "0\n1\n").unwrap();
+        let sym = reach_dir.path().join("sym.divergence");
+        symlink(real.path(), &sym).unwrap();
+        let sym_rel = WorkspaceRelPath::try_from("reach/sym.divergence").unwrap();
+        assert!(matches!(
+            read_divergence_file(scratch.scratch_root(), &sym_rel, 10),
+            Err(ExecError::IpcContract { .. })
+        ));
+        fs::set_permissions(real.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            real.read_diverged(10),
+            Err(ExecError::IpcContract { .. })
+        ));
+    }
 }

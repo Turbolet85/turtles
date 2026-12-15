@@ -5,13 +5,16 @@
 //! `turtles.exec.heartbeat` telemetry.
 
 mod backend;
-mod batch;
+pub(crate) mod batch;
 mod pool;
 mod prepare;
+mod scheduler;
+mod timeout_control;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -21,9 +24,11 @@ use opentelemetry::metrics::{Counter, Gauge, Meter};
 use turtles_model::{
     CanonicalTestKey, ExecutionMode, ExitCode, Fingerprint, MAX_BUILD_STDERR_BYTES,
     MAX_BUILD_STDOUT_BYTES, MutantId, OutcomeRecord, ReachGraph, ResolvedRunConfig,
-    TestBaselineTiming, TimeoutMultiplier, Verdict, VerdictSummary, WorkspaceRelPath,
+    TestBaselineTiming, TimeoutMultiplier, Verdict, VerdictSummary, WeakMutationSummary,
+    WorkspaceRelPath,
 };
 
+use crate::flake_diag::FlakeSuspect;
 use crate::process::{ChildFaultKind, termination_mechanism_label};
 use crate::{ExecError, os_type_label};
 
@@ -66,12 +71,10 @@ fn default_jobs() -> usize {
 }
 
 pub(super) const fn execution_mode_label(mode: ExecutionMode) -> &'static str {
-    match mode {
-        ExecutionMode::SingleBuildSchemata => "single_build_schemata",
-    }
+    mode.as_str()
 }
 
-const fn verdict_status_label(verdict: Verdict) -> &'static str {
+pub(super) const fn verdict_status_label(verdict: Verdict) -> &'static str {
     match verdict {
         Verdict::Caught => "caught",
         Verdict::Missed => "missed",
@@ -99,6 +102,18 @@ pub struct MutantDescriptor {
     pub enclosing_item_path: String,
 }
 
+/// Execution-local weak-mutation pre-filter inputs collected from workspace rewriting
+/// and baseline divergence IPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeakMutationPlan {
+    pub enabled: bool,
+    pub workspace_probed_sites: u64,
+    pub probed_mutants: BTreeSet<MutantId>,
+    pub diverged_mutants: BTreeSet<MutantId>,
+    pub sink_initialized_tests: BTreeSet<CanonicalTestKey>,
+    pub ipc_fallback_tests: BTreeSet<CanonicalTestKey>,
+}
+
 /// Execution-local configuration for isolated mutant execution.
 #[derive(Clone)]
 pub struct MutantRunConfig {
@@ -113,6 +128,8 @@ pub struct MutantRunConfig {
     pub execution_mode: ExecutionMode,
     pub unviable_mutants: u64,
     pub equivalent_mutants: u64,
+    pub weak_mutation: WeakMutationPlan,
+    pub worker_tmp_root: Option<PathBuf>,
 }
 
 impl fmt::Debug for MutantRunConfig {
@@ -129,6 +146,8 @@ impl fmt::Debug for MutantRunConfig {
             .field("execution_mode", &self.execution_mode)
             .field("unviable_mutants", &self.unviable_mutants)
             .field("equivalent_mutants", &self.equivalent_mutants)
+            .field("weak_mutation", &self.weak_mutation)
+            .field("has_worker_tmp_root", &self.worker_tmp_root.is_some())
             .finish()
     }
 }
@@ -147,6 +166,8 @@ impl Default for MutantRunConfig {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             unviable_mutants: 0,
             equivalent_mutants: 0,
+            weak_mutation: WeakMutationPlan::default(),
+            worker_tmp_root: None,
         }
     }
 }
@@ -170,34 +191,47 @@ impl MutantRunConfig {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             unviable_mutants: 0,
             equivalent_mutants: 0,
+            weak_mutation: WeakMutationPlan::default(),
+            worker_tmp_root: None,
         }
+    }
+
+    pub fn with_worker_tmp_root(mut self, worker_tmp_root: impl Into<PathBuf>) -> Self {
+        self.worker_tmp_root = Some(worker_tmp_root.into());
+        self
     }
 }
 
 /// Deterministic summary and ordered per-mutant verdicts produced by [`execute_mutants`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MutantExecutionOutcome {
     pub execution_mode: ExecutionMode,
     pub outcomes: Vec<OutcomeRecord>,
     pub summary: VerdictSummary,
+    pub weak_mutation: WeakMutationSummary,
     pub exit_code: ExitCode,
     pub total_test_invocations: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub heartbeats_emitted: u64,
+    pub tail_parallel_slots_peak: u64,
     pub duration_ms: u64,
+    pub worker_tmp_confined: bool,
+    pub flake_suspects: Vec<FlakeSuspect>,
 }
 
 /// Caller-injected OpenTelemetry metrics handle for mutant execution.
 ///
 /// Registers `turtles.verdicts_total` with the exact same name, description, and default
-/// unit as [`crate::PruneMetrics::new`] so both handles share one conflict-free OTel counter
-/// series on the `"turtles-exec"` meter.
+/// unit as [`crate::PruneMetrics::new`] and `exec.scratch.confinement_rejected_total` with
+/// the exact same name, description, and default unit as [`crate::ScratchMetrics::new`] so
+/// handles share conflict-free OTel counter series on the `"turtles-exec"` meter.
 #[derive(Debug, Clone)]
 pub struct ExecMetrics {
     verdicts_total: Counter<u64>,
     active_workers: Gauge<u64>,
     child_faults_isolated: Counter<u64>,
+    confinement_rejected_total: Counter<u64>,
 }
 
 impl ExecMetrics {
@@ -214,10 +248,15 @@ impl ExecMetrics {
             .u64_counter("exec.child.fault_isolated_total")
             .with_description("Total mutant child faults isolated by mechanism and fault class")
             .build();
+        let confinement_rejected_total = meter
+            .u64_counter("exec.scratch.confinement_rejected_total")
+            .with_description("Total scratch entries rejected for symlink or reparse confinement")
+            .build();
         Self {
             verdicts_total,
             active_workers,
             child_faults_isolated,
+            confinement_rejected_total,
         }
     }
 
@@ -240,6 +279,11 @@ impl ExecMetrics {
                 KeyValue::new("fault", fault.as_str()),
             ],
         );
+    }
+
+    pub fn record_confinement_rejected(&self) {
+        self.confinement_rejected_total
+            .add(1, &[KeyValue::new("os.type", os_type_label())]);
     }
 }
 
@@ -292,7 +336,8 @@ pub(super) mod test_support {
     use opentelemetry_sdk::metrics::reader::MetricReader;
     use opentelemetry_sdk::metrics::{InstrumentKind, ManualReader, Pipeline, Temporality};
     use turtles_model::{
-        CanonicalTestKey, Fingerprint, MutantId, TestBaselineTiming, WorkspaceRelPath,
+        CanonicalTestKey, ExecutionMode, Fingerprint, MutantId, TestBaselineTiming,
+        WorkspaceRelPath,
     };
 
     use super::MutantDescriptor;
@@ -300,7 +345,7 @@ pub(super) mod test_support {
     use crate::cache::{
         CACHE_FORMAT_VERSION, CacheKeyEnvironment, CacheMetrics, CacheShardDescriptor,
         VerdictCacheSession, VerdictCacheStore, WorkspaceSourceSnapshot,
-        hash_effective_rustflags_values,
+        empty_mirrored_sibling_assets_blake3, hash_effective_rustflags_values,
     };
     use crate::ipc::MUTANT_ID_ENV;
     use crate::process::{IsolatedCommandOutput, IsolatedCommandSpec};
@@ -549,6 +594,13 @@ pub(super) mod test_support {
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
         let shards = ids
             .iter()
@@ -681,10 +733,15 @@ mod tests {
             },
         )
         .unwrap();
-        let from_cfg = MutantRunConfig::from_run_config(&resolved, "run-abc");
+        let from_cfg = MutantRunConfig::from_run_config(&resolved, "run-abc")
+            .with_worker_tmp_root("/tmp/secret-host-path/worker-tmp");
         assert_eq!(from_cfg.jobs, 3);
         assert_eq!(from_cfg.timeout_multiplier, custom_mult);
         assert_eq!(from_cfg.run_id, "run-abc");
+        assert!(from_cfg.worker_tmp_root.is_some());
+        let debug_str = format!("{from_cfg:?}");
+        assert!(debug_str.contains("has_worker_tmp_root: true"));
+        assert!(!debug_str.contains("secret-host-path"));
 
         assert_eq!(verdict_status_label(Verdict::Caught), "caught");
         assert_eq!(verdict_status_label(Verdict::Missed), "missed");

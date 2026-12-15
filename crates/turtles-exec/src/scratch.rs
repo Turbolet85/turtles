@@ -18,6 +18,10 @@ use turtles_model::{
     scrub_host_path, validate_confined_dir_root,
 };
 
+use crate::sibling_assets::{
+    ENCLOSING_SCRATCH_SUBDIR, MirroredSiblingAssetPlan, SiblingAssetCaps,
+    clear_readonly_for_teardown, copy_mirrored_sibling_assets,
+};
 use crate::workspace::{lexical_is_under, lexical_relative, lexical_resolve};
 use crate::{ExecError, TargetWorkspace, os_type_label};
 
@@ -35,6 +39,11 @@ pub struct ScratchOptions {
     pub parent_dir: Option<PathBuf>,
     /// Maximum directory depth mirrored from any source root.
     pub max_dir_depth: usize,
+    /// Optional pre-validated plan for read-only extra sibling assets mirrored
+    /// beneath `<scratch>/enclosing/`.
+    pub sibling_assets: Option<MirroredSiblingAssetPlan>,
+    /// Pre-copy and runtime caps enforced when mirroring extra sibling assets.
+    pub sibling_asset_caps: SiblingAssetCaps,
 }
 
 impl Default for ScratchOptions {
@@ -42,6 +51,8 @@ impl Default for ScratchOptions {
         Self {
             parent_dir: None,
             max_dir_depth: DEFAULT_MAX_DIR_DEPTH,
+            sibling_assets: None,
+            sibling_asset_caps: SiblingAssetCaps::default(),
         }
     }
 }
@@ -87,6 +98,7 @@ pub struct ScratchStats {
     pub source_bytes: u64,
     pub scratch_bytes: u64,
     pub excluded_dirs: u64,
+    pub mirrored_sibling_assets_files: u64,
 }
 
 impl ScratchStats {
@@ -119,16 +131,28 @@ pub(crate) enum ScratchBacking {
 #[derive(Debug)]
 pub struct ScratchWorkspace {
     backing: ScratchBacking,
+    workspace_rel_in_scratch: WorkspaceRelPath,
     stats: ScratchStats,
+}
+
+impl Drop for ScratchWorkspace {
+    fn drop(&mut self) {
+        if let ScratchBacking::Ephemeral(temp) = &self.backing {
+            let enclosing_dir = temp.path().join(ENCLOSING_SCRATCH_SUBDIR);
+            let _ = clear_readonly_for_teardown(&enclosing_dir, temp.path(), None);
+        }
+    }
 }
 
 impl ScratchWorkspace {
     pub(crate) fn from_reusable(
         guard: crate::scratch_reuse::ReusableScratchGuard,
+        workspace_rel_in_scratch: WorkspaceRelPath,
         stats: ScratchStats,
     ) -> Self {
         Self {
             backing: ScratchBacking::Reusable(guard),
+            workspace_rel_in_scratch,
             stats,
         }
     }
@@ -157,7 +181,8 @@ impl ScratchWorkspace {
     }
 
     pub fn workspace_root(&self) -> PathBuf {
-        self.scratch_root().join("workspace")
+        self.workspace_rel_in_scratch
+            .to_confined_path(self.scratch_root())
     }
 
     /// Dedicated `CARGO_TARGET_DIR` for builds inside the scratch mirror.
@@ -171,6 +196,11 @@ impl ScratchWorkspace {
 
     pub fn runtime_crate_root(&self) -> PathBuf {
         self.scratch_root().join(RUNTIME_CRATE_NAME)
+    }
+
+    pub fn worker_tmp_root(&self) -> PathBuf {
+        self.scratch_root()
+            .join(crate::worker_tmp::WORKER_TMP_DIR_REL)
     }
 
     pub fn stats(&self) -> &ScratchStats {
@@ -268,10 +298,13 @@ impl ScratchWorkspace {
         let mut updated_manifests = Vec::new();
         let mut workspace_exclude_updated = false;
 
-        // Update root `workspace/Cargo.toml` once (handling both `[workspace].exclude`
-        // and root-package `[dependencies]` in a single consistent write).
-        let root_scratch_rel =
-            WorkspaceRelPath::try_from("workspace/Cargo.toml").map_err(containment)?;
+        // Update root `<workspace_rel_in_scratch>/Cargo.toml` once (handling both
+        // `[workspace].exclude` and root-package `[dependencies]` in a single consistent write).
+        let root_scratch_rel = WorkspaceRelPath::try_from(format!(
+            "{}/Cargo.toml",
+            self.workspace_rel_in_scratch.as_str()
+        ))
+        .map_err(containment)?;
         let mut root_doc = read_scratch_manifest_toml(scratch_root, &root_scratch_rel)?;
         let mut root_changed = false;
 
@@ -329,9 +362,12 @@ impl ScratchWorkspace {
             if member.manifest_rel.as_str() == "Cargo.toml" {
                 continue;
             }
-            let member_scratch_rel =
-                WorkspaceRelPath::try_from(format!("workspace/{}", member.manifest_rel.as_str()))
-                    .map_err(containment)?;
+            let member_scratch_rel = WorkspaceRelPath::try_from(format!(
+                "{}/{}",
+                self.workspace_rel_in_scratch.as_str(),
+                member.manifest_rel.as_str()
+            ))
+            .map_err(containment)?;
             let member_dir = match member.manifest_rel.parent() {
                 Some(parent) => parent.to_confined_path(&workspace_dir),
                 None => workspace_dir.clone(),
@@ -378,7 +414,11 @@ impl ScratchWorkspace {
         }
 
         let scratch_root = self.scratch_root();
-        let lock_rel = WorkspaceRelPath::try_from("workspace/Cargo.lock").map_err(containment)?;
+        let lock_rel = WorkspaceRelPath::try_from(format!(
+            "{}/Cargo.lock",
+            self.workspace_rel_in_scratch.as_str()
+        ))
+        .map_err(containment)?;
         let mut file = open_confined_readonly(scratch_root, &lock_rel).map_err(containment)?;
         let text = match read_bounded_utf8(&mut file, MAX_REACH_FILE_BYTES) {
             Ok(text) => text,
@@ -670,7 +710,10 @@ pub fn prepare_scratch(
 
     verify_scratch_root_permissions(&scratch_root)?;
 
-    let workspace_dir_rel = WorkspaceRelPath::try_from("workspace").map_err(containment)?;
+    let workspace_dir_rel = match &options.sibling_assets {
+        Some(plan) => plan.workspace_rel_in_scratch(),
+        None => WorkspaceRelPath::try_from("workspace").map_err(containment)?,
+    };
     let siblings_dir_rel = WorkspaceRelPath::try_from("siblings").map_err(containment)?;
     let target_dir_rel = WorkspaceRelPath::try_from("target").map_err(containment)?;
     create_confined_dir_all(&scratch_root, &workspace_dir_rel).map_err(containment)?;
@@ -706,7 +749,23 @@ pub fn prepare_scratch(
         }
     }
 
-    rewrite_scratch_manifests(workspace, &scratch_root, &workspace_dir, &siblings_dir)?;
+    if let Some(plan) = &options.sibling_assets {
+        copy_mirrored_sibling_assets(
+            &scratch_root,
+            plan,
+            options.sibling_asset_caps,
+            &mut stats,
+            metrics,
+        )?;
+    }
+
+    rewrite_scratch_manifests(
+        workspace,
+        &scratch_root,
+        &workspace_dir_rel,
+        &workspace_dir,
+        &siblings_dir,
+    )?;
 
     if let Some(metrics) = metrics {
         metrics.record_disk_ratio(stats.disk_ratio());
@@ -714,6 +773,7 @@ pub fn prepare_scratch(
 
     Ok(ScratchWorkspace {
         backing: ScratchBacking::Ephemeral(temp),
+        workspace_rel_in_scratch: workspace_dir_rel,
         stats,
     })
 }
@@ -980,6 +1040,7 @@ pub(crate) fn source_containment(
 pub(crate) fn rewrite_scratch_manifests(
     workspace: &TargetWorkspace,
     scratch_root: &Path,
+    workspace_rel_in_scratch: &WorkspaceRelPath,
     workspace_dir: &Path,
     siblings_dir: &Path,
 ) -> Result<(), ExecError> {
@@ -1005,7 +1066,7 @@ pub(crate) fn rewrite_scratch_manifests(
     push_manifest(ScratchManifest {
         file: workspace_dir.join("Cargo.toml"),
         source_dir: workspace.root.clone(),
-        rel_to_scratch: "workspace/Cargo.toml".to_owned(),
+        rel_to_scratch: format!("{}/Cargo.toml", workspace_rel_in_scratch.as_str()),
         parent_workspace_root: None,
     });
     for member in &workspace.members {
@@ -1016,7 +1077,11 @@ pub(crate) fn rewrite_scratch_manifests(
         push_manifest(ScratchManifest {
             file: member.manifest_rel.to_confined_path(workspace_dir),
             source_dir,
-            rel_to_scratch: format!("workspace/{}", member.manifest_rel.as_str()),
+            rel_to_scratch: format!(
+                "{}/{}",
+                workspace_rel_in_scratch.as_str(),
+                member.manifest_rel.as_str()
+            ),
             parent_workspace_root: None,
         });
     }
@@ -1248,8 +1313,10 @@ mod tests {
         insert_runtime_dependency, map_manifest_bounded_err, measure_confined_tree_bytes,
         parent_label, prepare_scratch, read_scratch_manifest_toml, reject_confinement,
         render_runtime_config, resolve_dep_scratch_dir, source_containment,
-        source_file_scratch_mode, validate_source_root, verify_scratch_root_permissions,
+        source_file_scratch_mode,
     };
+    #[cfg(unix)]
+    use super::{validate_source_root, verify_scratch_root_permissions};
     use crate::{
         DiscoverOptions, ExecError, SiblingDependency, TargetWorkspace, discover_workspace,
     };
@@ -1288,6 +1355,7 @@ mod tests {
             &ScratchOptions {
                 parent_dir: Some(scratch_parent.clone()),
                 max_dir_depth: 2,
+                ..ScratchOptions::default()
             },
             None,
         )
@@ -1333,6 +1401,7 @@ mod tests {
             parent_label(&ScratchOptions {
                 parent_dir: Some(PathBuf::from("/tmp/example")),
                 max_dir_depth: 8,
+                ..ScratchOptions::default()
             }),
             "."
         );
@@ -1560,6 +1629,7 @@ mod tests {
                 &ScratchOptions {
                     parent_dir: Some(root.path().join("no-such-parent")),
                     max_dir_depth: 16,
+                    ..ScratchOptions::default()
                 },
                 None,
             ),
@@ -1776,5 +1846,88 @@ mod tests {
             fs::read_to_string(&mirrored_readme).unwrap(),
             "# shared readme\n"
         );
+    }
+
+    #[test]
+    fn prepare_scratch_enclosing_layout_mirrors_readonly_assets_and_patches_runtime_and_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let ceiling = dir.path().join("enclosing");
+        let nested = ceiling.join("nested");
+        let schemas = ceiling.join("schemas");
+        fs::create_dir_all(nested.join("crates/app/src")).unwrap();
+        fs::create_dir_all(&schemas).unwrap();
+        fs::write(schemas.join("v1.json"), b"{\"ok\":true}\n").unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("crates/app/src/lib.rs"),
+            "pub fn f(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let manifest_rel = WorkspaceRelPath::try_from("nested/Cargo.toml").unwrap();
+        let discovered = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(manifest_rel),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let plan = crate::sibling_assets::validate_and_collect_sibling_assets(
+            &ceiling,
+            &discovered.root,
+            &["../schemas".to_owned()],
+            crate::sibling_assets::SiblingAssetCaps::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let scratch = prepare_scratch(
+            &discovered,
+            &ScratchOptions {
+                sibling_assets: Some(plan),
+                ..ScratchOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scratch.workspace_root(),
+            scratch.scratch_root().join("enclosing/nested")
+        );
+        assert_eq!(scratch.stats().mirrored_sibling_assets_files, 1);
+        assert_eq!(
+            fs::read_to_string(scratch.workspace_root().join("../schemas/v1.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+
+        let injected = scratch.inject_runtime(&discovered, 8).unwrap();
+        assert!(injected.workspace_exclude_updated);
+        let root_toml = fs::read_to_string(scratch.workspace_root().join("Cargo.toml")).unwrap();
+        assert!(root_toml.contains("../../__turtles_runtime"));
+        let member_toml =
+            fs::read_to_string(scratch.workspace_root().join("crates/app/Cargo.toml")).unwrap();
+        assert!(member_toml.contains("../../../../__turtles_runtime"));
+
+        scratch
+            .patch_lockfile_for_runtime(&discovered, &injected)
+            .unwrap();
+        let lock_text = fs::read_to_string(scratch.workspace_root().join("Cargo.lock")).unwrap();
+        assert!(lock_text.contains("__turtles_runtime"));
     }
 }

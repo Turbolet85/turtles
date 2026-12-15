@@ -1,6 +1,6 @@
 [package]
 name = "turtles-exec"
-description = "Symlink-safe scratch mirroring, runtime injection, and isolated mutant execution for turtles mutation testing (internal API unstable in 0.3.x)."
+description = "Symlink-safe scratch mirroring, runtime injection, and isolated mutant execution for turtles mutation testing (internal API unstable in 0.5.x)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

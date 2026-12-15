@@ -29,7 +29,7 @@ fn telemetry_stage0_errors_and_version_produce_zero_external_writes_and_pure_std
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
     assert!(
         !workspace.path().join("target").exists(),
@@ -995,7 +995,7 @@ mod tests {{
 }
 
 #[test]
-fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
+fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
     let workspace = tempfile::tempdir().unwrap();
 
     turtles_bin()
@@ -1003,7 +1003,7 @@ fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
@@ -1011,7 +1011,7 @@ fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
         .args(["turtles", "--version"])
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
 
     let out = turtles_bin()
@@ -1028,7 +1028,7 @@ fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
         .iter()
         .find(|r| r.get("span_name").and_then(JsonValue::as_str) == Some("cli.run"))
         .expect("NDJSON log record inside cli.run span");
-    assert_eq!(log_record["service.version"], "0.3.0");
+    assert_eq!(log_record["service.version"], "0.5.2");
 
     let trace_record = records
         .iter()
@@ -1036,8 +1036,8 @@ fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
         .expect("OTLP/JSON resourceSpans record");
     assert!(
         trace_record.to_string().contains("\"service.version\"")
-            && trace_record.to_string().contains("\"0.3.0\""),
-        "resourceSpans must carry service.version 0.3.0: {trace_record}"
+            && trace_record.to_string().contains("\"0.5.2\""),
+        "resourceSpans must carry service.version 0.5.2: {trace_record}"
     );
 
     let metrics_record = records
@@ -1046,7 +1046,320 @@ fn telemetry_version_reports_0_3_0_across_cli_and_diagnostics() {
         .expect("OTLP/JSON resourceMetrics record");
     assert!(
         metrics_record.to_string().contains("\"service.version\"")
-            && metrics_record.to_string().contains("\"0.3.0\""),
-        "resourceMetrics must carry service.version 0.3.0: {metrics_record}"
+            && metrics_record.to_string().contains("\"0.5.2\""),
+        "resourceMetrics must carry service.version 0.5.2: {metrics_record}"
+    );
+}
+
+#[test]
+fn telemetry_operator_family_allowlist_zero_dynamic_labels_and_stage0_rejection_counter() {
+    use std::sync::{Arc, Weak};
+    use std::time::Duration;
+
+    use opentelemetry_sdk::error::OTelSdkResult;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+    use opentelemetry_sdk::metrics::reader::MetricReader;
+    use opentelemetry_sdk::metrics::{
+        InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
+    };
+    use turtles_cli::run_from_args;
+    use turtles_model::{ExitCode, MAX_OPERATOR_FAMILIES, OperatorFamily};
+
+    #[derive(Debug, Clone)]
+    struct LocalManualReader(Arc<ManualReader>);
+    impl LocalManualReader {
+        fn new() -> Self {
+            Self(Arc::new(ManualReader::builder().build()))
+        }
+    }
+    impl MetricReader for LocalManualReader {
+        fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
+            self.0.register_pipeline(pipeline);
+        }
+        fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
+            self.0.collect(rm)
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.force_flush()
+        }
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.0.shutdown_with_timeout(timeout)
+        }
+        fn temporality(&self, kind: InstrumentKind) -> Temporality {
+            self.0.temporality(kind)
+        }
+    }
+
+    let collect_rejected = |reader: &LocalManualReader, reason: &str| -> u64 {
+        let mut rm = ResourceMetrics::default();
+        reader.collect(&mut rm).unwrap();
+        let mut total = 0u64;
+        for scope in rm.scope_metrics() {
+            for metric in scope.metrics() {
+                if metric.name() == "cli.input.rejected_total"
+                    && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
+                {
+                    for dp in sum.data_points() {
+                        let matched = dp
+                            .attributes()
+                            .any(|kv| kv.key.as_str() == "reason" && kv.value.as_str() == reason);
+                        if matched {
+                            total += dp.value();
+                        }
+                    }
+                }
+            }
+        }
+        total
+    };
+
+    // 1. Ruling R-20261208-0001: Stage-0 pre-init operator-filter rejections record
+    //    `cli.input.rejected_total` in memory via `opentelemetry::global::meter` with
+    //    closed-enum reason labels and strictly zero filesystem or JSONL writes.
+    let reader = LocalManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    opentelemetry::global::set_meter_provider(provider.clone());
+
+    let ws_pre = tempfile::tempdir().unwrap();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+
+    // Unknown family (clap rejection) -> reason="invalid_flag", zero writes.
+    assert_eq!(
+        run_from_args(
+            ["turtles", "run", "--operators", "bogus_family"],
+            ws_pre.path(),
+            &mut stdout,
+            &mut stderr,
+        ),
+        ExitCode::InternalOrUsageError
+    );
+    assert!(stdout.is_empty());
+    assert_eq!(collect_rejected(&reader, "invalid_flag"), 1);
+
+    // Conflicting --operators + --exclude-operators -> reason="invalid_flag".
+    stderr.clear();
+    assert_eq!(
+        run_from_args(
+            [
+                "turtles",
+                "run",
+                "--operators",
+                "arithmetic",
+                "--exclude-operators",
+                "logical",
+            ],
+            ws_pre.path(),
+            &mut stdout,
+            &mut stderr,
+        ),
+        ExitCode::InternalOrUsageError
+    );
+    assert_eq!(collect_rejected(&reader, "invalid_flag"), 2);
+
+    // Excluding all 13 families via CLI (post-clap pre-init resolve) -> reason="invalid_flag".
+    let all_13 = OperatorFamily::ALL
+        .iter()
+        .map(|f| f.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    stderr.clear();
+    assert_eq!(
+        run_from_args(
+            ["turtles", "run", "--exclude-operators", &all_13],
+            ws_pre.path(),
+            &mut stdout,
+            &mut stderr,
+        ),
+        ExitCode::InternalOrUsageError
+    );
+    assert_eq!(collect_rejected(&reader, "invalid_flag"), 3);
+
+    // Over-cap repeated --operators via CLI -> reason="invalid_flag".
+    let mut over_cap_args = vec!["turtles".to_owned(), "run".to_owned()];
+    for _ in 0..=MAX_OPERATOR_FAMILIES {
+        over_cap_args.push("--operators".to_owned());
+        over_cap_args.push("arithmetic".to_owned());
+    }
+    stderr.clear();
+    assert_eq!(
+        run_from_args(over_cap_args, ws_pre.path(), &mut stdout, &mut stderr),
+        ExitCode::InternalOrUsageError
+    );
+    assert_eq!(collect_rejected(&reader, "invalid_flag"), 4);
+
+    // Invalid .turtles.toml operator config -> reason="invalid_config", zero writes.
+    fs::write(
+        ws_pre.path().join(".turtles.toml"),
+        "schema_version = 1\noperators = [\"arithmetic\"]\nexclude_operators = [\"logical\"]\n",
+    )
+    .unwrap();
+    stderr.clear();
+    assert_eq!(
+        run_from_args(["turtles", "run"], ws_pre.path(), &mut stdout, &mut stderr),
+        ExitCode::InternalOrUsageError
+    );
+    assert_eq!(collect_rejected(&reader, "invalid_config"), 1);
+
+    assert!(
+        !ws_pre.path().join("target").exists(),
+        "Stage-0 rejections must never create target/turtles or diagnostics.jsonl"
+    );
+    assert!(
+        !ws_pre.path().join(".turtles").exists(),
+        "Stage-0 rejections must never create .turtles"
+    );
+    let _ = provider.shutdown();
+    opentelemetry::global::set_meter_provider(SdkMeterProvider::builder().build());
+
+    // 2. Stage-1 real run logs allowlisted `scope.operators`, `scope.exclude_operators`,
+    //    and `scope.active_operators` in structured NDJSON logs while keeping operator-family
+    //    lists strictly out of OTel metric labels.
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"op_tel_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        r#"pub fn calc(a: i32, b: i32, flag: bool) -> i32 {
+    if flag { a + b } else { a - b }
+}
+#[cfg(test)]
+mod tests {
+    use super::calc;
+    #[test]
+    fn calc_works() {
+        assert_eq!(calc(5, 2, true), 7);
+        assert_eq!(calc(5, 2, false), 3);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let out = turtles_bin()
+        .current_dir(ws.path())
+        .args([
+            "run",
+            "--operators",
+            "arithmetic",
+            "--output-dir",
+            "target/turtles/op-tel",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+
+    let diag_path = ws.path().join("target/turtles/op-tel/diagnostics.jsonl");
+    let records = parse_diagnostics_stream(&diag_path);
+    let init_log = records
+        .iter()
+        .find(|r| r["fields"]["stage"] == "stage1_initialized")
+        .expect("stage1_initialized log");
+    assert_eq!(init_log["fields"]["scope.operators"], "arithmetic");
+    assert_eq!(init_log["fields"]["scope.active_operators"], "arithmetic");
+
+    let done_log = records
+        .iter()
+        .find(|r| r["fields"]["stage"] == "mutant_execution_completed")
+        .expect("mutant_execution_completed log");
+    assert_eq!(done_log["fields"]["scope.operators"], "arithmetic");
+    assert_eq!(done_log["fields"]["scope.active_operators"], "arithmetic");
+
+    let metrics_blob: String = records
+        .iter()
+        .filter(|r| r.get("resourceMetrics").is_some())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !metrics_blob.contains("scope.operators")
+            && !metrics_blob.contains("scope.exclude_operators")
+            && !metrics_blob.contains("scope.active_operators")
+            && !metrics_blob.contains("arithmetic"),
+        "operator-family lists must never appear as dynamic OTel metric labels"
+    );
+}
+
+#[test]
+fn telemetry_v050_allowlist_scrubs_new_fields_and_records_fn_tuple_cartesian_cap_metric() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cfg = TelemetryConfig {
+        workspace_root: workspace.path().to_path_buf(),
+        output_dir: WorkspaceRelPath::try_from("target/turtles/v050-obs").unwrap(),
+        deployment_env: DeploymentEnvironment::Ci,
+        verbosity: Verbosity::<InfoLevel>::new(1, 0),
+        enable_stderr: false,
+    };
+
+    let scoped = init_stage1_scoped(&cfg).expect("init stage1 scoped");
+    let diag_path = scoped.diagnostics_path().to_path_buf();
+    let rewrite_metrics = RewriteMetrics::new(&scoped.meter("turtles-rewrite"));
+
+    let mut breakdown = turtles_rewrite::SkipBreakdown::default();
+    breakdown.record(turtles_model::SkipMetricCategory::FnTupleCartesianCap);
+    rewrite_metrics.record_skips(&breakdown);
+
+    tracing::info!(
+        target: "turtles_cli",
+        stage = "v050_contract_probe",
+        const_fn_fallback_count = 1_u64,
+        const_fn_restored_count = 1_u64,
+        const_fn_stripped_count = 2_u64,
+        const_fn_trap_caught_count = 1_u64,
+        fallback_stage = "stage2_const_fn \x1b[31m/srv/outside/secret.txt\x1b[0m",
+        flake_suspect_kill_ratio = 0.75_f64,
+        flake_suspect_test_key = "demo::tests::suspect",
+        "gate.actual_score" = 85.0_f64,
+        "gate.min_score" = 80.0_f64,
+        "gate.status" = "passed",
+        mirrored_sibling_assets_count = 2_u64,
+        not_infected = true,
+        "scope.extra_sibling_assets" = "fixtures/a.bin",
+        "scope.manifest_path" = "Cargo.toml",
+        "scope.min_score" = 80.0_f64,
+        "scope.test_targets" = "lib",
+        "scope.weak_mutation_enabled" = true,
+        tail_parallel_slots = 4_u64,
+        "weak_mutation.enabled" = true,
+        "weak_mutation.infected_count" = 3_u64,
+        "weak_mutation.ipc_fallback_count" = 0_u64,
+        "weak_mutation.probed_count" = 4_u64,
+        "weak_mutation.short_circuited_count" = 1_u64,
+        worker_tmp_confined = true,
+        unlisted_v050_probe_key = "MUST_NOT_APPEAR",
+        "v0.5.0 telemetry allowlist and skip metric flushed"
+    );
+
+    scoped.shutdown();
+
+    let raw = fs::read_to_string(&diag_path).expect("read diagnostics.jsonl");
+    assert!(!raw.contains('\x1b'));
+    assert!(!raw.contains("/srv/outside/"));
+    assert!(!raw.contains("MUST_NOT_APPEAR"));
+
+    let records = parse_diagnostics_stream(&diag_path);
+    let log = records
+        .iter()
+        .find(|r| r["fields"]["stage"] == "v050_contract_probe")
+        .expect("v050_contract_probe log record");
+    assert_eq!(
+        log["fields"]["fallback_stage"],
+        "stage2_const_fn <external-path>"
+    );
+    assert!(log["fields"].get("unlisted_v050_probe_key").is_none());
+    assert_eq!(
+        sum_metric_counter(
+            &records,
+            "turtles.rewrite.skips_total",
+            Some(("category", "fn_tuple_cartesian_cap")),
+        ),
+        1
     );
 }

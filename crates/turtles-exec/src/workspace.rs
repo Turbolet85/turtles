@@ -24,6 +24,9 @@ pub struct DiscoverOptions {
     /// Overrides the `cargo` binary used for `cargo metadata`; defaults to the
     /// ambient `CARGO` environment variable, then plain `cargo`.
     pub cargo_path: Option<PathBuf>,
+    /// Optional workspace-relative path (relative to the enclosing invocation root)
+    /// to a target workspace root `Cargo.toml`.
+    pub manifest_path: Option<WorkspaceRelPath>,
     pub features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
@@ -74,6 +77,7 @@ pub struct WorkspaceMember {
     pub extra_target_paths: Vec<WorkspaceRelPath>,
     pub excluded: ExcludedTargets,
     pub harness_false_targets: BTreeSet<(String, String)>,
+    pub integration_test_targets: BTreeSet<String>,
 }
 
 impl WorkspaceMember {
@@ -434,7 +438,7 @@ fn discovery_detail(root: &Path, raw: &str) -> String {
 
 /// Anchors a possibly relative target root against the current directory
 /// without calling `Path::canonicalize()`.
-fn anchor_absolute(target_root: &Path) -> Result<PathBuf, ExecError> {
+pub(crate) fn anchor_absolute(target_root: &Path) -> Result<PathBuf, ExecError> {
     if target_root.is_absolute() {
         return match LexParts::parse(target_root) {
             Some(parts) => Ok(parts.to_path()),
@@ -456,17 +460,55 @@ fn anchor_absolute(target_root: &Path) -> Result<PathBuf, ExecError> {
     }
 }
 
+/// Validates a confined `--manifest-path` relative to `enclosing_root` without
+/// `Path::canonicalize()` or symlink traversal, returning the derived anchored
+/// `effective_workspace_root` directory.
+pub fn validate_manifest_path_no_follow(
+    enclosing_root: &Path,
+    manifest_rel: &WorkspaceRelPath,
+) -> Result<PathBuf, ExecError> {
+    if manifest_rel.file_name() != "Cargo.toml" {
+        return Err(discovery_msg("manifest_path must end with Cargo.toml"));
+    }
+    let enclosing = anchor_absolute(enclosing_root)?;
+    validate_confined_dir_root(&enclosing).map_err(discovery_err)?;
+    open_confined_readonly(&enclosing, manifest_rel).map_err(discovery_err)?;
+    let effective_workspace_root = match manifest_rel.parent() {
+        Some(parent_rel) => parent_rel.to_confined_path(&enclosing),
+        None => enclosing,
+    };
+    validate_confined_dir_root(&effective_workspace_root).map_err(discovery_err)?;
+    Ok(effective_workspace_root)
+}
+
+fn lexical_roots_equal(expected: &Path, actual: &Path) -> bool {
+    let expected_posix = expected.to_string_lossy().replace('\\', "/");
+    let actual_posix = actual.to_string_lossy().replace('\\', "/");
+    let exp_no_ext = expected_posix
+        .strip_prefix("//?/")
+        .unwrap_or(&expected_posix);
+    let act_no_ext = actual_posix.strip_prefix("//?/").unwrap_or(&actual_posix);
+    let exp_norm = strip_macos_private_prefix(exp_no_ext);
+    let act_norm = strip_macos_private_prefix(act_no_ext);
+    parse_normalized_segments(exp_norm) == parse_normalized_segments(act_norm)
+}
+
 pub fn discover_workspace(
     target_root: &Path,
     options: &DiscoverOptions,
 ) -> Result<TargetWorkspace, ExecError> {
     let _span_guard = info_span!("exec.discover_workspace", "os.type" = os_type_label()).entered();
 
-    let root = anchor_absolute(target_root)?;
-    validate_confined_dir_root(&root).map_err(discovery_err)?;
-
-    let manifest_rel = WorkspaceRelPath::try_from("Cargo.toml").map_err(discovery_err)?;
-    open_confined_readonly(&root, &manifest_rel).map_err(discovery_err)?;
+    let root = match &options.manifest_path {
+        Some(manifest_rel) => validate_manifest_path_no_follow(target_root, manifest_rel)?,
+        None => {
+            let anchored = anchor_absolute(target_root)?;
+            validate_confined_dir_root(&anchored).map_err(discovery_err)?;
+            let manifest_rel = WorkspaceRelPath::try_from("Cargo.toml").map_err(discovery_err)?;
+            open_confined_readonly(&anchored, &manifest_rel).map_err(discovery_err)?;
+            anchored
+        }
+    };
 
     let lockfile_rel = WorkspaceRelPath::try_from("Cargo.lock").map_err(discovery_err)?;
     let has_lockfile = match open_confined_readonly(&root, &lockfile_rel) {
@@ -513,6 +555,14 @@ pub fn discover_workspace(
         Ok(metadata) => metadata,
         Err(err) => return Err(discovery_msg(discovery_detail(&root, &err.to_string()))),
     };
+
+    if options.manifest_path.is_some()
+        && !lexical_roots_equal(&root, metadata.workspace_root.as_std_path())
+    {
+        return Err(discovery_msg(
+            "manifest_path points to an inner member of an enclosing workspace; specify the workspace root Cargo.toml instead",
+        ));
+    }
 
     let active_features = resolve_active_workspace_features(
         &metadata,
@@ -741,6 +791,15 @@ fn collect_members(
     Ok(members)
 }
 
+fn target_required_features_satisfied(
+    required_features: &[String],
+    active_features: Option<&BTreeSet<String>>,
+) -> bool {
+    required_features.is_empty()
+        || active_features
+            .is_some_and(|active| required_features.iter().all(|req| active.contains(req)))
+}
+
 fn build_member(
     root: &Path,
     package: &Package,
@@ -755,18 +814,12 @@ fn build_member(
     let mut targets = Vec::new();
     let mut extra_target_paths = BTreeSet::new();
     let mut excluded = ExcludedTargets::default();
+    let mut integration_test_targets = BTreeSet::new();
     for target in &package.targets {
         let rel_path = rel_from_root(workspace_root, target.src_path.as_std_path())?;
         match classify_target(&target.kind)? {
             Classified::Production(kind) => {
-                let satisfied = target.required_features.is_empty()
-                    || active_features.is_some_and(|active| {
-                        target
-                            .required_features
-                            .iter()
-                            .all(|req| active.contains(req))
-                    });
-                if satisfied {
+                if target_required_features_satisfied(&target.required_features, active_features) {
                     targets.push(MutationTarget {
                         name: target.name.clone(),
                         kind,
@@ -781,7 +834,15 @@ fn build_member(
                 match kind {
                     ExcludedKind::ProcMacro => excluded.proc_macro += 1,
                     ExcludedKind::CustomBuild => excluded.custom_build += 1,
-                    ExcludedKind::Test => excluded.test += 1,
+                    ExcludedKind::Test => {
+                        excluded.test += 1;
+                        if target_required_features_satisfied(
+                            &target.required_features,
+                            active_features,
+                        ) {
+                            integration_test_targets.insert(target.name.clone());
+                        }
+                    }
                     ExcludedKind::Example => excluded.example += 1,
                     ExcludedKind::Bench => excluded.bench += 1,
                 }
@@ -804,6 +865,7 @@ fn build_member(
         extra_target_paths: extra_target_paths.into_iter().collect(),
         excluded,
         harness_false_targets,
+        integration_test_targets,
     })
 }
 
@@ -1220,11 +1282,13 @@ fn slugify(name: &str) -> String {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::collections::BTreeSet;
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
 
     use cargo_metadata::TargetKind as CargoTargetKind;
+    #[cfg(unix)]
     use rstest::rstest;
 
     use super::{
@@ -1591,6 +1655,7 @@ harness = false
             extra_target_paths: Vec::new(),
             excluded: super::ExcludedTargets::default(),
             harness_false_targets: harness_false,
+            integration_test_targets: BTreeSet::new(),
         };
         let ws = super::TargetWorkspace {
             root: PathBuf::from("/var/folders/tmp/ws"),
@@ -2332,6 +2397,237 @@ helper = { path = "crates/helper" }
         assert_eq!(sib_names, vec!["helper", "shared"]);
         for sib in &nested.siblings {
             assert_eq!(sib.parent_workspace_root.as_deref(), Some(repo.as_path()));
+        }
+    }
+
+    #[test]
+    fn discovers_integration_test_targets_respecting_required_features() {
+        assert!(!super::target_required_features_satisfied(
+            &["extra_feat".to_owned()],
+            None,
+        ));
+        assert!(super::target_required_features_satisfied(&[], None));
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("it_targets_ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+
+        fs::write(
+            ws.join("Cargo.toml"),
+            r#"[package]
+name = "it-demo"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["default_feat"]
+default_feat = []
+extra_feat = []
+
+[[test]]
+name = "basic_it"
+path = "tests/basic_it.rs"
+
+[[test]]
+name = "default_feat_it"
+path = "tests/default_feat_it.rs"
+required-features = ["default_feat"]
+
+[[test]]
+name = "extra_feat_it"
+path = "tests/extra_feat_it.rs"
+required-features = ["extra_feat"]
+"#,
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        fs::write(ws.join("tests/basic_it.rs"), "#[test] fn t() {}\n").unwrap();
+        fs::write(ws.join("tests/default_feat_it.rs"), "#[test] fn t() {}\n").unwrap();
+        fs::write(ws.join("tests/extra_feat_it.rs"), "#[test] fn t() {}\n").unwrap();
+
+        // Default features: basic_it + default_feat_it active; extra_feat_it gated out.
+        let default_ws = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+        assert_eq!(default_ws.members[0].excluded.test, 3);
+        assert_eq!(
+            default_ws.members[0].integration_test_targets,
+            BTreeSet::from(["basic_it".to_owned(), "default_feat_it".to_owned()])
+        );
+
+        // --no-default-features: only unconditional basic_it active.
+        let no_def_ws = discover_workspace(
+            &ws,
+            &DiscoverOptions {
+                no_default_features: true,
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(no_def_ws.members[0].excluded.test, 3);
+        assert_eq!(
+            no_def_ws.members[0].integration_test_targets,
+            BTreeSet::from(["basic_it".to_owned()])
+        );
+
+        // --no-default-features --features extra_feat: basic_it + extra_feat_it active.
+        let extra_ws = discover_workspace(
+            &ws,
+            &DiscoverOptions {
+                features: vec!["extra_feat".to_owned()],
+                no_default_features: true,
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            extra_ws.members[0].integration_test_targets,
+            BTreeSet::from(["basic_it".to_owned(), "extra_feat_it".to_owned()])
+        );
+
+        // --all-features: all three integration-test targets active.
+        let all_ws = discover_workspace(
+            &ws,
+            &DiscoverOptions {
+                all_features: true,
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            all_ws.members[0].integration_test_targets,
+            BTreeSet::from([
+                "basic_it".to_owned(),
+                "default_feat_it".to_owned(),
+                "extra_feat_it".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn manifest_path_discovers_nested_workspace_and_rejects_invalid_or_inner_member() {
+        assert!(super::lexical_roots_equal(
+            Path::new("/var/folders/x/nested"),
+            Path::new("/private/var/folders/x/nested"),
+        ));
+        assert!(super::lexical_roots_equal(
+            Path::new(r"\\?\C:\Work\nested"),
+            Path::new(r"C:\Work\nested"),
+        ));
+        assert!(!super::lexical_roots_equal(
+            Path::new("/work/enclosing/member"),
+            Path::new("/work/enclosing"),
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let enclosing = dir.path().join("enclosing");
+        let nested = enclosing.join("nested");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            r#"[workspace]
+members = ["."]
+
+[package]
+name = "nested-pkg"
+version = "0.1.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        fs::write(nested.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+
+        // 1. Nested workspace discovery succeeds with manifest_path = "nested/Cargo.toml".
+        let nested_rel = WorkspaceRelPath::try_from("nested/Cargo.toml").unwrap();
+        let discovered = discover_workspace(
+            &enclosing,
+            &DiscoverOptions {
+                manifest_path: Some(nested_rel.clone()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(discovered.root, nested);
+        assert_eq!(discovered.members.len(), 1);
+        assert_eq!(discovered.members[0].name, "nested-pkg");
+
+        // 2. Direct root manifest_path = "Cargo.toml" (parent() == None) succeeds.
+        let root_rel = WorkspaceRelPath::try_from("Cargo.toml").unwrap();
+        let direct = discover_workspace(
+            &nested,
+            &DiscoverOptions {
+                manifest_path: Some(root_rel),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(direct.root, nested);
+
+        // 3. Non-Cargo.toml manifest_path is rejected.
+        let not_manifest = WorkspaceRelPath::try_from("nested/Other.toml").unwrap();
+        let err = super::validate_manifest_path_no_follow(&enclosing, &not_manifest).unwrap_err();
+        assert!(matches!(err, ExecError::WorkspaceDiscovery { .. }));
+
+        // 4. Missing manifest_path is rejected.
+        let missing_manifest = WorkspaceRelPath::try_from("missing/Cargo.toml").unwrap();
+        let err = discover_workspace(
+            &enclosing,
+            &DiscoverOptions {
+                manifest_path: Some(missing_manifest),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::WorkspaceDiscovery { .. }));
+
+        // 5. Inner member of a parent workspace is rejected fail-closed.
+        let parent_ws = dir.path().join("parent_ws");
+        let member_dir = parent_ws.join("crates/inner");
+        fs::create_dir_all(member_dir.join("src")).unwrap();
+        fs::write(
+            parent_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/inner\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            member_dir.join("Cargo.toml"),
+            "[package]\nname = \"inner\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(member_dir.join("src/lib.rs"), "pub fn x() -> i32 { 2 }\n").unwrap();
+        let inner_rel = WorkspaceRelPath::try_from("crates/inner/Cargo.toml").unwrap();
+        let err = discover_workspace(
+            &parent_ws,
+            &DiscoverOptions {
+                manifest_path: Some(inner_rel),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ExecError::WorkspaceDiscovery { ref detail } if detail.contains("inner member")),
+            "expected inner member rejection, got {err:?}"
+        );
+
+        // 6. Symlinked manifest and symlinked directory are rejected without following.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let sym_manifest_dir = enclosing.join("sym_manifest");
+            fs::create_dir_all(&sym_manifest_dir).unwrap();
+            symlink(
+                nested.join("Cargo.toml"),
+                sym_manifest_dir.join("Cargo.toml"),
+            )
+            .unwrap();
+            let sym_m_rel = WorkspaceRelPath::try_from("sym_manifest/Cargo.toml").unwrap();
+            let err = super::validate_manifest_path_no_follow(&enclosing, &sym_m_rel).unwrap_err();
+            assert!(matches!(err, ExecError::WorkspaceDiscovery { .. }));
+
+            symlink(&nested, enclosing.join("sym_dir")).unwrap();
+            let sym_d_rel = WorkspaceRelPath::try_from("sym_dir/Cargo.toml").unwrap();
+            let err = super::validate_manifest_path_no_follow(&enclosing, &sym_d_rel).unwrap_err();
+            assert!(matches!(err, ExecError::WorkspaceDiscovery { .. }));
         }
     }
 }

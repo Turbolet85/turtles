@@ -29,6 +29,7 @@
 5. **Target Workspace & Child Process Isolation Boundary:**
    - Target repositories are never mutated; all scratch, cache, output, and IPC paths are confined with component-by-component `symlink_metadata()` checks and `O_NOFOLLOW` / Windows reparse-point checks (`Path::canonicalize()` is forbidden).
    - Scratch directories use `0700` permissions on Unix (user-only ACLs on Windows) and override ambient `CARGO_TARGET_DIR`.
+   - Parallel workers (`jobs > 1`) receive confined per-worker temporary directories (`TMPDIR`/`TEMP`/`TMP`) protected by `0700` permissions and `O_NOFOLLOW` verification under a short Unix root (`<= 48` bytes per worker slot to preserve `AF_UNIX` `SUN_LEN` headroom) or user-only Windows ACLs and reparse checks, with immediate post-reap cleanup between executions and on drop.
    - Child processes launch through `process-wrap` into OS process groups (Unix) or Job Objects with `KILL_ON_JOB_CLOSE` (Windows) and are reaped before waiting (raw `Command::spawn` is forbidden).
 
 ## Release Integrity & Verification
@@ -40,7 +41,7 @@ All GitHub Actions workflows (`.github/workflows/ci.yml`, `stand-parity.yml`, `r
 - Top-level `permissions: {}` with minimal job-scoped permissions and explanatory comments on every write scope.
 - Full 40-character commit SHA pins on every `uses:` Action reference and `persist-credentials: false` on every `actions/checkout`.
 - Zero static `CARGO_REGISTRY_TOKEN` secrets and zero `pull_request` triggers on release workflows.
-- Hermetic release builds (no build cache restoration in `release-plz.yml` or `release.yml`) and pre-publish security gates (`cargo fmt`, `cargo clippy`, `cargo deny`, `cargo audit`, `cargo shear`, `gitleaks`, `zizmor --pedantic`, offline `cargo package`, `cargo dist plan`, and canonical `cargo-binstall` URL checks).
+- Hermetic release builds (no build cache restoration in `release-plz.yml` or `release.yml`) and pre-publish security gates (`cargo fmt`, `cargo clippy`, `cargo deny`, `cargo audit`, `cargo vet --locked`, `cargo shear`, `gitleaks`, `zizmor --pedantic`, offline `cargo package`, `cargo dist plan`, and canonical `cargo-binstall` URL checks).
 - Strict `environment: release` reviewer protection on all jobs requesting `id-token: write` or `attestations: write`, preceded in `release.yml` by a dedicated read-only `verify-checksums` (`permissions: { contents: read }`) stage that validates all four cross-OS archives, dual-binary layouts, and `SHA256SUMS.txt` before entering `environment: release`.
 - Unconditional (`if: always()`) 30-day sanitized failure diagnostic uploads and `if: failure()` step summaries across all four jobs of `release.yml` (with zero ambient env dumps and explicit `actions/download-artifact` payload filters so diagnostic artifacts never enter release asset staging).
 - Workspace Cargo publication cooldown (`global-min-publish-age = "7 days"` in `.cargo/config.toml`).

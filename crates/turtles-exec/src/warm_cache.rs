@@ -10,16 +10,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use tracing::{info_span, warn};
 use turtles_model::{
-    BaselineSummary, CacheKey, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger,
-    Fingerprint, FramedHasher, MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId,
-    OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError, ReadBoundedError, SchemaError,
-    ShardSpec, SkipsByCategory, TurtlesError, UserExclusionSummary, Verdict, WorkspaceRelPath,
+    BaselineSummary, CacheKey, CanonicalTestKey, ConstFallbackSummary,
+    DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger, ExecutionMode, Fingerprint, FramedHasher,
+    MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
+    OutcomeRecord, PathContainmentError, ReadBoundedError, SchemaError, ShardSpec, SkipsByCategory,
+    TurtlesError, UserExclusionSummary, Verdict, WeakMutationSummary, WorkspaceRelPath,
     exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_lock_file,
-    open_confined_readonly, read_bounded, sanitize_diagnostic_fragment,
+    open_confined_readonly, read_bounded, resolve_active_operator_families,
+    sanitize_diagnostic_fragment,
 };
 
 use crate::cache::{
@@ -28,12 +31,13 @@ use crate::cache::{
     hash_normalized_cargo_lock, hash_reaching_test_inputs_from_packages,
     hash_workspace_and_sibling_sources, shard_for_workspace_file, write_and_persist_bytes,
 };
+use crate::const_fn_fallback::CONST_EVAL_E0080_STATUS_REASON;
 use crate::shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
 use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
 
 /// On-disk schema version for `<cache_dir>/v1/warm-<scope_hash16>.json`.
-pub const WARM_INDEX_SCHEMA_VERSION: u32 = 5;
+pub const WARM_INDEX_SCHEMA_VERSION: u32 = 7;
 
 fn clean_diag(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
@@ -77,6 +81,8 @@ pub struct WarmScopeDescriptor {
     pub exclude_re: Vec<String>,
     pub test_filters: Vec<String>,
     pub exclude_tests: Vec<String>,
+    pub operators: Vec<OperatorFamily>,
+    pub exclude_operators: Vec<OperatorFamily>,
     pub is_scoped: bool,
     pub allow_unsafe: bool,
     pub exclude_flaky: bool,
@@ -87,6 +93,11 @@ pub struct WarmScopeDescriptor {
     pub diff_scoped: bool,
     pub diff_scope_blake3: Option<CacheKey>,
     pub equivalents_blake3: Option<CacheKey>,
+    pub execution_mode: ExecutionMode,
+    pub weak_mutation_enabled: bool,
+    pub test_targets: Vec<String>,
+    pub manifest_path: Option<WorkspaceRelPath>,
+    pub extra_sibling_assets: Vec<String>,
 }
 
 impl WarmScopeDescriptor {
@@ -97,6 +108,12 @@ impl WarmScopeDescriptor {
         let build_packages: BTreeSet<&str> =
             self.build_packages.iter().map(String::as_str).collect();
         let test_packages: BTreeSet<&str> = self.test_packages.iter().map(String::as_str).collect();
+        let test_targets: BTreeSet<&str> = self.test_targets.iter().map(String::as_str).collect();
+        let extra_sibling_assets: BTreeSet<&str> = self
+            .extra_sibling_assets
+            .iter()
+            .map(String::as_str)
+            .collect();
         let features: BTreeSet<&str> = self.features.iter().map(String::as_str).collect();
         let selected_files: BTreeSet<&str> = self
             .selected_files
@@ -107,9 +124,15 @@ impl WarmScopeDescriptor {
         let exclude_re: BTreeSet<&str> = self.exclude_re.iter().map(String::as_str).collect();
         let test_filters: BTreeSet<&str> = self.test_filters.iter().map(String::as_str).collect();
         let exclude_tests: BTreeSet<&str> = self.exclude_tests.iter().map(String::as_str).collect();
+        let operators: BTreeSet<OperatorFamily> = self.operators.iter().copied().collect();
+        let exclude_operators: BTreeSet<OperatorFamily> =
+            self.exclude_operators.iter().copied().collect();
 
-        let mut hasher = FramedHasher::new("turtles:warm-scope:v1");
-        hasher.update_u64(selected_packages.len() as u64);
+        let mut hasher = FramedHasher::new("turtles:warm-scope:v2");
+        hasher
+            .update_str(self.execution_mode.as_str())
+            .update_u32(u32::from(self.weak_mutation_enabled))
+            .update_u64(selected_packages.len() as u64);
         for pkg in selected_packages {
             hasher.update_str(pkg);
         }
@@ -122,6 +145,16 @@ impl WarmScopeDescriptor {
             .update_u64(test_packages.len() as u64);
         for pkg in test_packages {
             hasher.update_str(pkg);
+        }
+        hasher.update_u64(test_targets.len() as u64);
+        for target in test_targets {
+            hasher.update_str(target);
+        }
+        hasher
+            .update_opt_str(self.manifest_path.as_ref().map(WorkspaceRelPath::as_str))
+            .update_u64(extra_sibling_assets.len() as u64);
+        for asset in extra_sibling_assets {
+            hasher.update_str(asset);
         }
         hasher
             .update_u32(u32::from(self.all_features))
@@ -149,6 +182,14 @@ impl WarmScopeDescriptor {
         hasher.update_u64(exclude_tests.len() as u64);
         for pat in exclude_tests {
             hasher.update_str(pat);
+        }
+        hasher.update_u64(operators.len() as u64);
+        for op in operators {
+            hasher.update_str(op.as_str());
+        }
+        hasher.update_u64(exclude_operators.len() as u64);
+        for op in exclude_operators {
+            hasher.update_str(op.as_str());
         }
         hasher
             .update_u32(u32::from(self.is_scoped))
@@ -213,6 +254,8 @@ pub struct WarmViableMutant {
     pub enclosing_item_path: String,
     pub reaching_tests: Vec<CanonicalTestKey>,
     pub reaching_test_packages: Vec<String>,
+    pub execution_mode: ExecutionMode,
+    pub not_infected: bool,
 }
 
 impl WarmViableMutant {
@@ -241,6 +284,8 @@ impl WarmViableMutant {
             enclosing_item_path: entry.enclosing_item_path.clone(),
             reaching_tests,
             reaching_test_packages: pkg_set.into_iter().collect(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         }
     }
 
@@ -333,6 +378,14 @@ impl WarmViableMutant {
                     .collect(),
             ),
         );
+        map.insert(
+            "execution_mode".to_owned(),
+            JsonValue::String(self.execution_mode.as_str().to_owned()),
+        );
+        map.insert(
+            "not_infected".to_owned(),
+            JsonValue::Bool(self.not_infected),
+        );
         JsonValue::Object(map)
     }
 
@@ -380,6 +433,11 @@ impl WarmViableMutant {
         }
         let reaching_tests = take_test_key_vec(&mut map, "reaching_tests")?;
         let reaching_test_packages = take_string_vec(&mut map, "reaching_test_packages")?;
+        let execution_mode = take_execution_mode(&mut map, "execution_mode")?;
+        let not_infected = take_bool(&mut map, "not_infected")?;
+        if not_infected && execution_mode != ExecutionMode::SingleBuildSchemata {
+            return Err("invalid_field");
+        }
 
         if !map.is_empty() {
             return Err("unknown_field");
@@ -402,6 +460,8 @@ impl WarmViableMutant {
             enclosing_item_path,
             reaching_tests,
             reaching_test_packages,
+            execution_mode,
+            not_infected,
         })
     }
 }
@@ -424,6 +484,14 @@ pub struct WarmRunSnapshot {
     pub no_default_features: bool,
     pub test_packages: Vec<String>,
     pub test_workspace: bool,
+    pub operators: Vec<OperatorFamily>,
+    pub exclude_operators: Vec<OperatorFamily>,
+    pub execution_mode: ExecutionMode,
+    pub weak_mutation_enabled: bool,
+    pub test_targets: Vec<String>,
+    pub manifest_path: Option<WorkspaceRelPath>,
+    pub extra_sibling_assets: Vec<String>,
+    pub mirrored_sibling_assets_blake3: CacheKey,
     pub encoded_rustflags_blake3: CacheKey,
     pub has_lockfile: bool,
     pub cargo_lock_blake3: CacheKey,
@@ -433,6 +501,8 @@ pub struct WarmRunSnapshot {
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
     pub user_exclusions: UserExclusionSummary,
+    pub const_fallback: ConstFallbackSummary,
+    pub weak_mutation: WeakMutationSummary,
     pub unviable_outcomes: Vec<OutcomeRecord>,
     pub equivalent_outcomes: Vec<OutcomeRecord>,
     pub viable_mutants: Vec<WarmViableMutant>,
@@ -506,6 +576,55 @@ impl WarmRunSnapshot {
             "test_workspace".to_owned(),
             JsonValue::Bool(self.test_workspace),
         );
+        let mut operators_json = Vec::with_capacity(self.operators.len());
+        for op in &self.operators {
+            operators_json.push(JsonValue::String(op.as_str().to_owned()));
+        }
+        map.insert("operators".to_owned(), JsonValue::Array(operators_json));
+        let mut exclude_operators_json = Vec::with_capacity(self.exclude_operators.len());
+        for op in &self.exclude_operators {
+            exclude_operators_json.push(JsonValue::String(op.as_str().to_owned()));
+        }
+        map.insert(
+            "exclude_operators".to_owned(),
+            JsonValue::Array(exclude_operators_json),
+        );
+        map.insert(
+            "execution_mode".to_owned(),
+            JsonValue::String(self.execution_mode.as_str().to_owned()),
+        );
+        map.insert(
+            "weak_mutation_enabled".to_owned(),
+            JsonValue::Bool(self.weak_mutation_enabled),
+        );
+        map.insert(
+            "test_targets".to_owned(),
+            JsonValue::Array(
+                self.test_targets
+                    .iter()
+                    .map(|t| JsonValue::String(t.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "manifest_path".to_owned(),
+            self.manifest_path.as_ref().map_or(JsonValue::Null, |p| {
+                JsonValue::String(p.as_str().to_owned())
+            }),
+        );
+        map.insert(
+            "extra_sibling_assets".to_owned(),
+            JsonValue::Array(
+                self.extra_sibling_assets
+                    .iter()
+                    .map(|p| JsonValue::String(p.clone()))
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "mirrored_sibling_assets_blake3".to_owned(),
+            JsonValue::String(self.mirrored_sibling_assets_blake3.as_str().to_owned()),
+        );
         map.insert(
             "encoded_rustflags_blake3".to_owned(),
             JsonValue::String(self.encoded_rustflags_blake3.as_str().to_owned()),
@@ -549,6 +668,14 @@ impl WarmRunSnapshot {
             JsonValue::from(self.user_exclusions.regex_sites_excluded),
         );
         map.insert("user_exclusions".to_owned(), JsonValue::Object(ux_map));
+        map.insert(
+            "const_fallback".to_owned(),
+            encode_const_fallback(self.const_fallback),
+        );
+        map.insert(
+            "weak_mutation".to_owned(),
+            encode_weak_mutation(self.weak_mutation),
+        );
         map.insert(
             "unviable_outcomes".to_owned(),
             serde_json::to_value(&self.unviable_outcomes).map_err(map_serde_err)?,
@@ -610,6 +737,17 @@ impl WarmRunSnapshot {
         let no_default_features = take_bool(&mut map, "no_default_features")?;
         let test_packages = take_string_vec(&mut map, "test_packages")?;
         let test_workspace = take_bool(&mut map, "test_workspace")?;
+        let operators = take_operator_family_vec(&mut map, "operators")?;
+        let exclude_operators = take_operator_family_vec(&mut map, "exclude_operators")?;
+        resolve_active_operator_families(&operators, &exclude_operators)
+            .map_err(|_| "invalid_field")?;
+        let execution_mode = take_execution_mode(&mut map, "execution_mode")?;
+        let weak_mutation_enabled = take_bool(&mut map, "weak_mutation_enabled")?;
+        let test_targets = take_string_vec(&mut map, "test_targets")?;
+        let manifest_path = take_opt_workspace_rel_path(&mut map, "manifest_path")?;
+        let extra_sibling_assets = take_string_vec(&mut map, "extra_sibling_assets")?;
+        let mirrored_sibling_assets_blake3 =
+            take_cache_key(&mut map, "mirrored_sibling_assets_blake3")?;
         let encoded_rustflags_blake3 = take_cache_key(&mut map, "encoded_rustflags_blake3")?;
         let has_lockfile = take_bool(&mut map, "has_lockfile")?;
         let cargo_lock_blake3 = take_cache_key(&mut map, "cargo_lock_blake3")?;
@@ -640,6 +778,11 @@ impl WarmRunSnapshot {
             Some(_) => return Err("invalid_field"),
             None => UserExclusionSummary::default(),
         };
+        let const_fallback = take_const_fallback(&mut map, "const_fallback")?;
+        let weak_mutation = take_weak_mutation(&mut map, "weak_mutation")?;
+        if weak_mutation.enabled != weak_mutation_enabled || weak_mutation.validate().is_err() {
+            return Err("invalid_field");
+        }
 
         let unviable_val = map.remove("unviable_outcomes").ok_or("invalid_field")?;
         let unviable_outcomes: Vec<OutcomeRecord> =
@@ -692,6 +835,14 @@ impl WarmRunSnapshot {
             no_default_features,
             test_packages,
             test_workspace,
+            operators,
+            exclude_operators,
+            execution_mode,
+            weak_mutation_enabled,
+            test_targets,
+            manifest_path,
+            extra_sibling_assets,
+            mirrored_sibling_assets_blake3,
             encoded_rustflags_blake3,
             has_lockfile,
             cargo_lock_blake3,
@@ -701,6 +852,8 @@ impl WarmRunSnapshot {
             skips_by_category,
             excluded_inline_test_items,
             user_exclusions,
+            const_fallback,
+            weak_mutation,
             unviable_outcomes,
             equivalent_outcomes,
             viable_mutants,
@@ -722,6 +875,7 @@ pub struct WarmProbeRequest<'a> {
     pub all_features: bool,
     pub no_default_features: bool,
     pub encoded_rustflags_blake3: &'a CacheKey,
+    pub mirrored_sibling_assets_blake3: &'a CacheKey,
     pub skip_rule_version: u32,
     pub report_schema_version: u32,
     pub metrics: Option<&'a CacheMetrics>,
@@ -732,10 +886,13 @@ pub struct WarmProbeRequest<'a> {
 #[derive(Debug, Clone)]
 pub struct WarmCacheResolution {
     pub partition: ShardPartition,
+    pub execution_mode: ExecutionMode,
     pub baseline_summary: BaselineSummary,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
     pub user_exclusions: UserExclusionSummary,
+    pub const_fallback: ConstFallbackSummary,
+    pub weak_mutation: WeakMutationSummary,
     pub diff_scoped: bool,
     pub unviable_outcomes: Vec<OutcomeRecord>,
     pub equivalent_outcomes: Vec<OutcomeRecord>,
@@ -948,6 +1105,34 @@ pub fn resolve_warm_cache_prebuild(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
+        operators: req
+            .scope
+            .operators
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        exclude_operators: req
+            .scope
+            .exclude_operators
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        execution_mode: req.scope.execution_mode,
+        weak_mutation_enabled: req.scope.weak_mutation_enabled,
+        test_targets: req
+            .scope
+            .test_targets
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        manifest_path: req.scope.manifest_path.clone(),
+        mirrored_sibling_assets_blake3: req.mirrored_sibling_assets_blake3.clone(),
     };
 
     let mut peeked_shards: BTreeMap<String, ShardSnapshot> = BTreeMap::new();
@@ -979,6 +1164,7 @@ pub fn resolve_warm_cache_prebuild(
         if !cached_entry.verdict.is_cacheable()
             || cached_entry.validate().is_err()
             || cached_entry.fingerprint != mutant.fingerprint
+            || (mutant.not_infected && cached_entry.verdict != Verdict::Missed)
         {
             return Ok(WarmProbeOutcome::Fallback);
         }
@@ -1008,6 +1194,10 @@ pub fn resolve_warm_cache_prebuild(
         let Some(entry) = lookup.entry else {
             return Ok(WarmProbeOutcome::Fallback);
         };
+        let status_reason = (mutant.execution_mode == ExecutionMode::ConstFnFallback
+            && entry.verdict == Verdict::Caught
+            && entry.killing_test.is_none())
+        .then(|| CONST_EVAL_E0080_STATUS_REASON.to_owned());
         viable_outcomes.push(OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(mutant.mutant_id),
@@ -1025,11 +1215,13 @@ pub fn resolve_warm_cache_prebuild(
             killing_test: entry.killing_test,
             reaching_tests: mutant.reaching_tests.clone(),
             cached: true,
-            status_reason: None,
+            status_reason,
             source_snippet: (!mutant.source_snippet.is_empty())
                 .then(|| mutant.source_snippet.clone()),
             enclosing_item_path: (!mutant.enclosing_item_path.is_empty())
                 .then(|| mutant.enclosing_item_path.clone()),
+            execution_mode: mutant.execution_mode,
+            not_infected: mutant.not_infected,
         });
     }
 
@@ -1038,10 +1230,13 @@ pub fn resolve_warm_cache_prebuild(
 
     Ok(WarmProbeOutcome::Hit(Box::new(WarmCacheResolution {
         partition,
+        execution_mode: snapshot.execution_mode,
         baseline_summary: snapshot.baseline_summary,
         skips_by_category: snapshot.skips_by_category,
         excluded_inline_test_items: snapshot.excluded_inline_test_items,
         user_exclusions: snapshot.user_exclusions,
+        const_fallback: snapshot.const_fallback,
+        weak_mutation: snapshot.weak_mutation,
         diff_scoped: snapshot.diff_scoped,
         unviable_outcomes: snapshot.unviable_outcomes,
         equivalent_outcomes: snapshot.equivalent_outcomes,
@@ -1073,8 +1268,10 @@ fn compute_warm_mutant_key(env: &CacheKeyEnvironment, mutant: &WarmViableMutant)
         &env.member_dir_prefixes,
         &env.source_snapshot,
     );
+    let mut mutant_env = env.clone();
+    mutant_env.execution_mode = mutant.execution_mode;
     compute_verdict_cache_key(
-        env,
+        &mutant_env,
         &mutant.fingerprint,
         &mutant.operator,
         &mutant.replacement,
@@ -1098,6 +1295,28 @@ fn snapshot_matches_metadata(snapshot: &WarmRunSnapshot, req: &WarmProbeRequest<
         req.scope.test_packages.iter().map(String::as_str).collect();
     let snapshot_test_packages: BTreeSet<&str> =
         snapshot.test_packages.iter().map(String::as_str).collect();
+    let expected_operators: BTreeSet<OperatorFamily> =
+        req.scope.operators.iter().copied().collect();
+    let snapshot_operators: BTreeSet<OperatorFamily> = snapshot.operators.iter().copied().collect();
+    let expected_exclude_operators: BTreeSet<OperatorFamily> =
+        req.scope.exclude_operators.iter().copied().collect();
+    let snapshot_exclude_operators: BTreeSet<OperatorFamily> =
+        snapshot.exclude_operators.iter().copied().collect();
+    let expected_test_targets: BTreeSet<&str> =
+        req.scope.test_targets.iter().map(String::as_str).collect();
+    let snapshot_test_targets: BTreeSet<&str> =
+        snapshot.test_targets.iter().map(String::as_str).collect();
+    let expected_extra_sibling_assets: BTreeSet<&str> = req
+        .scope
+        .extra_sibling_assets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let snapshot_extra_sibling_assets: BTreeSet<&str> = snapshot
+        .extra_sibling_assets
+        .iter()
+        .map(String::as_str)
+        .collect();
 
     snapshot.schema_version == WARM_INDEX_SCHEMA_VERSION
         && snapshot.cache_format_version == CACHE_FORMAT_VERSION
@@ -1113,6 +1332,14 @@ fn snapshot_matches_metadata(snapshot: &WarmRunSnapshot, req: &WarmProbeRequest<
         && snapshot.no_default_features == req.no_default_features
         && snapshot_test_packages == expected_test_packages
         && snapshot.test_workspace == req.scope.test_workspace
+        && snapshot_operators == expected_operators
+        && snapshot_exclude_operators == expected_exclude_operators
+        && snapshot.execution_mode == req.scope.execution_mode
+        && snapshot.weak_mutation_enabled == req.scope.weak_mutation_enabled
+        && snapshot_test_targets == expected_test_targets
+        && snapshot.manifest_path == req.scope.manifest_path
+        && snapshot_extra_sibling_assets == expected_extra_sibling_assets
+        && snapshot.mirrored_sibling_assets_blake3 == *req.mirrored_sibling_assets_blake3
         && snapshot.encoded_rustflags_blake3 == *req.encoded_rustflags_blake3
         && snapshot.has_lockfile == req.workspace.has_lockfile
         && snapshot.diff_scoped == req.scope.diff_scoped
@@ -1379,6 +1606,132 @@ fn take_test_key_vec(
     Ok(out)
 }
 
+fn take_operator_family_vec(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<Vec<OperatorFamily>, &'static str> {
+    let strings = take_string_vec(map, key)?;
+    let mut out = Vec::with_capacity(strings.len());
+    for raw in strings {
+        let parsed = OperatorFamily::from_str(&raw).map_err(|_| "invalid_field")?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+fn take_execution_mode(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<ExecutionMode, &'static str> {
+    let raw = take_non_empty_string(map, key)?;
+    ExecutionMode::from_str(&raw).map_err(|_| "invalid_field")
+}
+
+fn take_opt_workspace_rel_path(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<Option<WorkspaceRelPath>, &'static str> {
+    match map.remove(key).ok_or("invalid_field")? {
+        JsonValue::Null => Ok(None),
+        JsonValue::String(s) => WorkspaceRelPath::try_from(s)
+            .map(Some)
+            .map_err(|_| "invalid_field"),
+        _ => Err("invalid_field"),
+    }
+}
+
+fn encode_const_fallback(summary: ConstFallbackSummary) -> JsonValue {
+    let mut map = JsonMap::new();
+    map.insert(
+        "const_fns_stripped".to_owned(),
+        JsonValue::from(summary.const_fns_stripped),
+    );
+    map.insert(
+        "const_fns_restored_e0015".to_owned(),
+        JsonValue::from(summary.const_fns_restored_e0015),
+    );
+    map.insert(
+        "fallback_mutants_executed".to_owned(),
+        JsonValue::from(summary.fallback_mutants_executed),
+    );
+    map.insert(
+        "fallback_e0080_caught".to_owned(),
+        JsonValue::from(summary.fallback_e0080_caught),
+    );
+    map.insert(
+        "fallback_unviable".to_owned(),
+        JsonValue::from(summary.fallback_unviable),
+    );
+    map.insert(
+        "fallback_timeouts".to_owned(),
+        JsonValue::from(summary.fallback_timeouts),
+    );
+    JsonValue::Object(map)
+}
+
+fn take_const_fallback(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<ConstFallbackSummary, &'static str> {
+    let Some(JsonValue::Object(mut sub)) = map.remove(key) else {
+        return Err("invalid_field");
+    };
+    let summary = ConstFallbackSummary {
+        const_fns_stripped: take_u64(&mut sub, "const_fns_stripped")?,
+        const_fns_restored_e0015: take_u64(&mut sub, "const_fns_restored_e0015")?,
+        fallback_mutants_executed: take_u64(&mut sub, "fallback_mutants_executed")?,
+        fallback_e0080_caught: take_u64(&mut sub, "fallback_e0080_caught")?,
+        fallback_unviable: take_u64(&mut sub, "fallback_unviable")?,
+        fallback_timeouts: take_u64(&mut sub, "fallback_timeouts")?,
+    };
+    if !sub.is_empty() {
+        return Err("unknown_field");
+    }
+    Ok(summary)
+}
+
+fn encode_weak_mutation(summary: WeakMutationSummary) -> JsonValue {
+    let mut map = JsonMap::new();
+    map.insert("enabled".to_owned(), JsonValue::Bool(summary.enabled));
+    map.insert(
+        "probed_sites".to_owned(),
+        JsonValue::from(summary.probed_sites),
+    );
+    map.insert(
+        "infected_sites".to_owned(),
+        JsonValue::from(summary.infected_sites),
+    );
+    map.insert(
+        "uninfected_short_circuited".to_owned(),
+        JsonValue::from(summary.uninfected_short_circuited),
+    );
+    map.insert(
+        "ipc_fallback_full_exec".to_owned(),
+        JsonValue::from(summary.ipc_fallback_full_exec),
+    );
+    JsonValue::Object(map)
+}
+
+fn take_weak_mutation(
+    map: &mut JsonMap<String, JsonValue>,
+    key: &str,
+) -> Result<WeakMutationSummary, &'static str> {
+    let Some(JsonValue::Object(mut sub)) = map.remove(key) else {
+        return Err("invalid_field");
+    };
+    let summary = WeakMutationSummary {
+        enabled: take_bool(&mut sub, "enabled")?,
+        probed_sites: take_u64(&mut sub, "probed_sites")?,
+        infected_sites: take_u64(&mut sub, "infected_sites")?,
+        uninfected_short_circuited: take_u64(&mut sub, "uninfected_short_circuited")?,
+        ipc_fallback_full_exec: take_u64(&mut sub, "ipc_fallback_full_exec")?,
+    };
+    if !sub.is_empty() {
+        return Err("unknown_field");
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1397,9 +1750,10 @@ mod tests {
     };
     use turtles_model::{
         BaselineSummary, CACHE_ENTRY_SCHEMA_VERSION, CacheEntry, CacheKey, CanonicalTestKey,
-        EquivalentEntry, EquivalentsLedger, Fingerprint, FramedHasher, MAX_REACH_FILE_BYTES,
-        MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc,
-        ShardSpec, SkipsByCategory, UserExclusionSummary, Verdict, WorkspaceRelPath,
+        ConstFallbackSummary, EquivalentEntry, EquivalentsLedger, ExecutionMode, Fingerprint,
+        FramedHasher, MAX_REACH_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
+        OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, ShardSpec, SkipsByCategory,
+        UserExclusionSummary, Verdict, WeakMutationSummary, WorkspaceRelPath,
     };
 
     use super::{
@@ -1410,7 +1764,8 @@ mod tests {
     use crate::ExecError;
     use crate::cache::{
         CACHE_FORMAT_VERSION, CacheKeyEnvironment, CacheMetrics, VerdictCacheStore,
-        hash_effective_rustflags_values, hash_normalized_cargo_lock,
+        empty_mirrored_sibling_assets_blake3, hash_effective_rustflags_values,
+        hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
         hash_workspace_and_sibling_sources, shard_for_workspace_file,
     };
     use crate::shard::ShardMutantEntry;
@@ -1501,6 +1856,7 @@ mod tests {
                 extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
+                integration_test_targets: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -1520,6 +1876,8 @@ mod tests {
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
             is_scoped: false,
             allow_unsafe: false,
             exclude_flaky: false,
@@ -1530,6 +1888,11 @@ mod tests {
             diff_scoped: false,
             diff_scope_blake3: None,
             equivalents_blake3: None,
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            extra_sibling_assets: Vec::new(),
         }
     }
 
@@ -1595,6 +1958,20 @@ mod tests {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let sorted_operators: Vec<OperatorFamily> = scope
+            .operators
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let sorted_exclude_operators: Vec<OperatorFamily> = scope
+            .exclude_operators
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let env = CacheKeyEnvironment {
             cache_format_version: CACHE_FORMAT_VERSION,
             turtles_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1615,6 +1992,19 @@ mod tests {
             exclude_re: scope.exclude_re.clone(),
             test_filters: scope.test_filters.clone(),
             exclude_tests: scope.exclude_tests.clone(),
+            operators: sorted_operators.clone(),
+            exclude_operators: sorted_exclude_operators.clone(),
+            execution_mode: scope.execution_mode,
+            weak_mutation_enabled: scope.weak_mutation_enabled,
+            test_targets: scope
+                .test_targets
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            manifest_path: scope.manifest_path.clone(),
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
 
         let store = VerdictCacheStore::open(&ws.root, cache_dir, None).unwrap();
@@ -1650,6 +2040,26 @@ mod tests {
             no_default_features: scope.no_default_features,
             test_packages: sorted_test_packages,
             test_workspace: scope.test_workspace,
+            operators: sorted_operators,
+            exclude_operators: sorted_exclude_operators,
+            execution_mode: scope.execution_mode,
+            weak_mutation_enabled: scope.weak_mutation_enabled,
+            test_targets: scope
+                .test_targets
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            manifest_path: scope.manifest_path.clone(),
+            extra_sibling_assets: scope
+                .extra_sibling_assets
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             encoded_rustflags_blake3: rustflags.clone(),
             has_lockfile: ws.has_lockfile,
             cargo_lock_blake3,
@@ -1666,6 +2076,11 @@ mod tests {
             skips_by_category: SkipsByCategory::default(),
             excluded_inline_test_items: 1,
             user_exclusions: UserExclusionSummary::default(),
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary {
+                enabled: scope.weak_mutation_enabled,
+                ..WeakMutationSummary::default()
+            },
             unviable_outcomes: Vec::new(),
             equivalent_outcomes: Vec::new(),
             viable_mutants: mutants,
@@ -1734,6 +2149,7 @@ mod tests {
             // Absent cache returns Fallback with zero directory writes.
             let rustflags_init =
                 hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+            let empty_assets = empty_mirrored_sibling_assets_blake3();
             let probe_absent = WarmProbeRequest {
                 workspace: &ws,
                 cache_dir: &cache_dir,
@@ -1747,6 +2163,7 @@ mod tests {
                 all_features: false,
                 no_default_features: false,
                 encoded_rustflags_blake3: &rustflags_init,
+                mirrored_sibling_assets_blake3: &empty_assets,
                 skip_rule_version: 1,
                 report_schema_version: REPORT_SCHEMA_VERSION,
                 metrics: Some(&metrics),
@@ -1784,6 +2201,7 @@ mod tests {
                 all_features: false,
                 no_default_features: false,
                 encoded_rustflags_blake3: &rustflags,
+                mirrored_sibling_assets_blake3: &empty_assets,
                 skip_rule_version: 1,
                 report_schema_version: REPORT_SCHEMA_VERSION,
                 metrics: Some(&metrics),
@@ -1898,6 +2316,8 @@ mod tests {
             status_reason: None,
             source_snippet: Some("a + b".to_owned()),
             enclosing_item_path: Some("bad_fn".to_owned()),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         });
         assert_eq!(
             WarmRunSnapshot::from_json_bytes(&bad_unviable.to_json_bytes().unwrap()),
@@ -1915,6 +2335,7 @@ mod tests {
             .join(".turtles/cache")
             .join(scope.snapshot_rel_path().as_str());
 
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let probe = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -1928,6 +2349,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: Some(&metrics),
@@ -2016,6 +2438,7 @@ mod tests {
         );
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
 
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let probe = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -2029,6 +2452,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: None,
@@ -2178,6 +2602,7 @@ mod tests {
 
         // Pre-build resolution hits strictly for matching filter scope and falls back for unfiltered scope.
         persist_warm_snapshot(&ws.root, &cache_dir, &with_tf, &snapshot, None).unwrap();
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let hit_probe = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -2191,6 +2616,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: None,
@@ -2212,7 +2638,7 @@ mod tests {
 
     #[test]
     fn warm_scope_and_snapshot_isolate_feature_modes_under_v4_schema() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 5);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
 
         let default_scope = sample_scope();
         let mut no_default_scope = default_scope.clone();
@@ -2254,7 +2680,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 5);
+        assert_eq!(decoded.schema_version, 7);
         assert_eq!(decoded.sorted_cargo_features, vec!["a", "b"]);
         assert!(!decoded.all_features);
         assert!(!decoded.no_default_features);
@@ -2277,6 +2703,7 @@ mod tests {
 
         // Equivalent reordered/duplicate feature list resolves 100% warm hit.
         let baa_list = vec!["b".to_owned(), "a".to_owned(), "a".to_owned()];
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let hit_probe = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -2290,6 +2717,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: None,
@@ -2336,7 +2764,7 @@ mod tests {
 
     #[test]
     fn warm_cache_v5_isolates_test_scope_and_round_trips() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 5);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
 
         let default_scope = sample_scope();
         let mut ws_test_scope = default_scope.clone();
@@ -2382,7 +2810,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 5);
+        assert_eq!(decoded.schema_version, 7);
         assert_eq!(decoded.test_packages, vec!["consumer", "integration"]);
         assert!(!decoded.test_workspace);
 
@@ -2398,6 +2826,7 @@ mod tests {
         persist_warm_snapshot(&ws.root, &cache_dir, &pkg_ab_scope, &snapshot, None).unwrap();
 
         // Equivalent reordered/duplicate test_packages list hits warm cache with 0-build parity.
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let hit_probe = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -2411,6 +2840,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: None,
@@ -2505,6 +2935,7 @@ mod tests {
             &[Verdict::Caught],
         );
 
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let req = WarmProbeRequest {
             workspace: &ws,
             cache_dir: &cache_dir,
@@ -2518,6 +2949,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: None,
@@ -2525,6 +2957,7 @@ mod tests {
         assert!(super::snapshot_matches_metadata(&base_snap, &req));
 
         let other_key = CacheKey::try_from("9".repeat(64)).unwrap();
+        let other_key_assets = other_key.clone();
         type Mutator = Box<dyn FnOnce(&mut WarmRunSnapshot)>;
         let mutations: Vec<(&str, Mutator)> = vec![
             ("schema_version", Box::new(|s| s.schema_version = 4)),
@@ -2574,6 +3007,40 @@ mod tests {
                 Box::new(|s| s.test_packages = vec!["other".to_owned()]),
             ),
             ("test_workspace", Box::new(|s| s.test_workspace = true)),
+            (
+                "operators",
+                Box::new(|s| s.operators = vec![OperatorFamily::Arithmetic]),
+            ),
+            (
+                "exclude_operators",
+                Box::new(|s| s.exclude_operators = vec![OperatorFamily::Logical]),
+            ),
+            (
+                "execution_mode",
+                Box::new(|s| s.execution_mode = ExecutionMode::TwoStageHybrid),
+            ),
+            (
+                "weak_mutation_enabled",
+                Box::new(|s| s.weak_mutation_enabled = false),
+            ),
+            (
+                "test_targets",
+                Box::new(|s| s.test_targets = vec!["int_foo".to_owned()]),
+            ),
+            (
+                "manifest_path",
+                Box::new(|s| {
+                    s.manifest_path = Some(WorkspaceRelPath::try_from("sub/Cargo.toml").unwrap());
+                }),
+            ),
+            (
+                "extra_sibling_assets",
+                Box::new(|s| s.extra_sibling_assets = vec!["../shared".to_owned()]),
+            ),
+            (
+                "mirrored_sibling_assets_blake3",
+                Box::new(move |s| s.mirrored_sibling_assets_blake3 = other_key_assets),
+            ),
             (
                 "encoded_rustflags_blake3",
                 Box::new(move |s| s.encoded_rustflags_blake3 = other_key),
@@ -2648,6 +3115,7 @@ mod tests {
                 extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
+                integration_test_targets: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         };
@@ -2693,6 +3161,13 @@ mod tests {
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
 
         // Missing file in source_snapshot hits the `None` arm in `compute_warm_mutant_key`.
@@ -2732,6 +3207,14 @@ mod tests {
             no_default_features: false,
             test_packages: Vec::new(),
             test_workspace: false,
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            extra_sibling_assets: Vec::new(),
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             encoded_rustflags_blake3: rustflags.clone(),
             has_lockfile: true,
             cargo_lock_blake3: lock_hash,
@@ -2748,6 +3231,8 @@ mod tests {
             skips_by_category: SkipsByCategory::default(),
             excluded_inline_test_items: 0,
             user_exclusions: UserExclusionSummary::default(),
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
             unviable_outcomes: vec![OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
                 mutant_id: Some(MutantId::try_from(9).unwrap()),
@@ -2768,6 +3253,8 @@ mod tests {
                 status_reason: None,
                 source_snippet: Some("x + 1".to_owned()),
                 enclosing_item_path: Some("f".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             }],
             equivalent_outcomes: vec![OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -2789,6 +3276,8 @@ mod tests {
                 status_reason: Some("algebraic".to_owned()),
                 source_snippet: Some("x + 1".to_owned()),
                 enclosing_item_path: Some("f".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             }],
             viable_mutants: vec![m1.clone()],
         };
@@ -2802,6 +3291,7 @@ mod tests {
         let capture = WarmCaptureSubscriber::default();
         let dir_str = dir.path().to_string_lossy().into_owned();
 
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
         let probe = WarmProbeRequest {
             workspace: &nested_ws,
             cache_dir: &cache_dir,
@@ -2815,6 +3305,7 @@ mod tests {
             all_features: false,
             no_default_features: false,
             encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
             skip_rule_version: 1,
             report_schema_version: REPORT_SCHEMA_VERSION,
             metrics: Some(&metrics),
@@ -3001,5 +3492,794 @@ mod tests {
                 "expected invalid_field for WarmViableMutant.{field}"
             );
         }
+    }
+
+    #[test]
+    fn operator_family_warm_cache_v6_isolation_v5_fallback_and_codec_validation() {
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+
+        let default_scope = sample_scope();
+        let mut ops_scope = default_scope.clone();
+        ops_scope.operators = vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison];
+        let mut ops_reordered = default_scope.clone();
+        ops_reordered.operators = vec![
+            OperatorFamily::Comparison,
+            OperatorFamily::Arithmetic,
+            OperatorFamily::Arithmetic,
+        ];
+        let mut excl_scope = default_scope.clone();
+        excl_scope.exclude_operators = vec![OperatorFamily::Logical];
+        let mut excl_reordered = default_scope.clone();
+        excl_reordered.exclude_operators = vec![OperatorFamily::Logical, OperatorFamily::Logical];
+
+        assert_eq!(ops_scope.scope_key(), ops_reordered.scope_key());
+        assert_eq!(excl_scope.scope_key(), excl_reordered.scope_key());
+        let unique: BTreeSet<CacheKey> = [
+            default_scope.scope_key(),
+            ops_scope.scope_key(),
+            excl_scope.scope_key(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(unique.len(), 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+
+        let (snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &ops_scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        let encoded = snapshot.to_json_bytes().unwrap();
+        let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.schema_version, 7);
+        assert_eq!(
+            decoded.operators,
+            vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison]
+        );
+        assert!(decoded.exclude_operators.is_empty());
+
+        // Legacy v5 snapshot rejected fail-closed by codec and triggers cold fallback on disk.
+        let mut v5_obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&encoded).unwrap();
+        v5_obj.insert("schema_version".to_owned(), serde_json::Value::from(5_u32));
+        let v5_bytes = serde_json::to_vec(&v5_obj).unwrap();
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&v5_bytes),
+            Err("unsupported_schema_version")
+        );
+
+        let snap_abs = ws
+            .root
+            .join(".turtles/cache")
+            .join(ops_scope.snapshot_rel_path().as_str());
+        fs::create_dir_all(snap_abs.parent().unwrap()).unwrap();
+        fs::write(&snap_abs, &v5_bytes).unwrap();
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe_ops = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &ops_reordered,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_ops).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Persisting v6 snapshot resolves warm hit for reordered/duplicate equivalent operator list,
+        // while differing operator filters fall back cleanly.
+        persist_warm_snapshot(&ws.root, &cache_dir, &ops_scope, &snapshot, None).unwrap();
+        let WarmProbeOutcome::Hit(res) = resolve_warm_cache_prebuild(&probe_ops).unwrap() else {
+            panic!("expected v6 warm hit for equivalent operator filter");
+        };
+        assert_eq!(res.cache_hits, 1);
+
+        let probe_default = WarmProbeRequest {
+            scope: &default_scope,
+            ..probe_ops
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_default).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        let probe_excl = WarmProbeRequest {
+            scope: &excl_scope,
+            ..probe_ops
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_excl).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Exercise exclude_operators serialization + round-trip.
+        let m2 = sample_mutant(2, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+        let (excl_snap, _) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &excl_scope,
+            vec![m2],
+            &[Verdict::Caught],
+        );
+        let excl_bytes = excl_snap.to_json_bytes().unwrap();
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&excl_bytes).unwrap(),
+            excl_snap
+        );
+
+        // Exercise every manual JSON codec rejection branch for operators / exclude_operators.
+        let base_obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&encoded).unwrap();
+        for (label, mutate) in [
+            (
+                "missing operators",
+                Box::new(|o: &mut serde_json::Map<String, serde_json::Value>| {
+                    o.remove("operators");
+                })
+                    as Box<dyn FnOnce(&mut serde_json::Map<String, serde_json::Value>)>,
+            ),
+            (
+                "missing exclude_operators",
+                Box::new(|o| {
+                    o.remove("exclude_operators");
+                }),
+            ),
+            (
+                "non-array operators",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!("arithmetic"));
+                }),
+            ),
+            (
+                "non-string operator item",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!([42]));
+                }),
+            ),
+            (
+                "unknown operator name",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!(["bogus_family"]));
+                }),
+            ),
+            (
+                "unknown exclude_operators name",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!([]));
+                    o.insert(
+                        "exclude_operators".to_owned(),
+                        serde_json::json!(["bogus_family"]),
+                    );
+                }),
+            ),
+            (
+                "conflicting operators and exclude_operators",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!(["arithmetic"]));
+                    o.insert(
+                        "exclude_operators".to_owned(),
+                        serde_json::json!(["logical"]),
+                    );
+                }),
+            ),
+            (
+                "all 13 excluded",
+                Box::new(|o| {
+                    o.insert("operators".to_owned(), serde_json::json!([]));
+                    o.insert(
+                        "exclude_operators".to_owned(),
+                        serde_json::json!(
+                            OperatorFamily::ALL
+                                .iter()
+                                .map(|f| f.as_str())
+                                .collect::<Vec<_>>()
+                        ),
+                    );
+                }),
+            ),
+        ] {
+            let mut obj = base_obj.clone();
+            mutate(&mut obj);
+            assert_eq!(
+                WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&obj).unwrap()),
+                Err("invalid_field"),
+                "expected invalid_field for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_cache_v6_isolates_all_13_operator_families_and_rejects_030_upgrade() {
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.2");
+        assert_eq!(OperatorFamily::ALL.len(), 13);
+
+        // Every single-family include and exclude scope must produce a pairwise distinct v6 scope_key.
+        let default_scope = sample_scope();
+        let mut scope_keys = BTreeSet::from([default_scope.scope_key()]);
+        for family in OperatorFamily::ALL {
+            let mut inc_scope = default_scope.clone();
+            inc_scope.operators = vec![family];
+            assert!(
+                scope_keys.insert(inc_scope.scope_key()),
+                "warm scope_key collision for operators=[{family:?}]"
+            );
+
+            let mut excl_scope = default_scope.clone();
+            excl_scope.exclude_operators = vec![family];
+            assert!(
+                scope_keys.insert(excl_scope.scope_key()),
+                "warm scope_key collision for exclude_operators=[{family:?}]"
+            );
+        }
+        assert_eq!(scope_keys.len(), 1 + OperatorFamily::ALL.len() * 2);
+
+        // Seed a valid 0.4.0 v6 warm snapshot (skip_rule_version = 6) for a 0.4.0 family.
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let mut fn_scope = default_scope;
+        fn_scope.operators = vec![OperatorFamily::FnValue];
+        let m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+
+        let (mut snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &fn_scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        snapshot.skip_rule_version = 6;
+        persist_warm_snapshot(&ws.root, &cache_dir, &fn_scope, &snapshot, None).unwrap();
+
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe_v6 = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &fn_scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 6,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_v6).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+
+        // 1. Simulated 0.3.0 turtles_version snapshot falls back fail-closed on 0.4.0 binary.
+        let mut stale_version_snap = snapshot.clone();
+        stale_version_snap.turtles_version = "0.3.0".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &fn_scope, &stale_version_snap, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_v6).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 2. Simulated 0.3.0 skip_rule_version = 5 snapshot falls back fail-closed on skip_rule_version = 6.
+        let mut stale_skip_snap = snapshot;
+        stale_skip_snap.skip_rule_version = 5;
+        persist_warm_snapshot(&ws.root, &cache_dir, &fn_scope, &stale_skip_snap, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_v6).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+    }
+
+    #[test]
+    fn v050_upgrade_cache_invalidation_warm_fallback() {
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.2");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let scope = sample_scope();
+        let m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+
+        let (mut snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        snapshot.skip_rule_version = 8;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe_050 = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 8,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+
+        // 1. Simulated 0.4.1 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        let mut stale_041_version = snapshot.clone();
+        stale_041_version.turtles_version = "0.4.1".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_041_version, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 2. Simulated 0.5.0 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        let mut stale_050_version = snapshot.clone();
+        stale_050_version.turtles_version = "0.5.0".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_050_version, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 3. Simulated 0.5.1 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        let mut stale_051_version = snapshot.clone();
+        stale_051_version.turtles_version = "0.5.1".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_051_version, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 4. Simulated 0.4.1 skip_rule_version = 7 snapshot falls back fail-closed on skip_rule_version = 8.
+        let mut stale_skip_v7 = snapshot;
+        stale_skip_v7.skip_rule_version = 7;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_skip_v7, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+    }
+
+    #[test]
+    fn v5_warm_cache_v7_roundtrip_strict_codec_v6_fallback_and_scope_isolation() {
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+
+        let base = sample_scope();
+        let mut with_mode = base.clone();
+        with_mode.execution_mode = ExecutionMode::TwoStageHybrid;
+        let mut with_wm_off = base.clone();
+        with_wm_off.weak_mutation_enabled = false;
+        let mut with_targets = base.clone();
+        with_targets.test_targets = vec!["int_a".to_owned(), "int_b".to_owned()];
+        let mut with_targets_reordered = base.clone();
+        with_targets_reordered.test_targets =
+            vec!["int_b".to_owned(), "int_a".to_owned(), "int_a".to_owned()];
+        let mut with_manifest = base.clone();
+        with_manifest.manifest_path = Some(WorkspaceRelPath::try_from("sub/Cargo.toml").unwrap());
+        let mut with_assets = base.clone();
+        with_assets.extra_sibling_assets = vec!["../shared/a".to_owned(), "../shared/b".to_owned()];
+        let mut with_assets_reordered = base.clone();
+        with_assets_reordered.extra_sibling_assets = vec![
+            "../shared/b".to_owned(),
+            "../shared/a".to_owned(),
+            "../shared/a".to_owned(),
+        ];
+
+        assert_eq!(with_targets.scope_key(), with_targets_reordered.scope_key());
+        assert_eq!(with_assets.scope_key(), with_assets_reordered.scope_key());
+        let distinct: BTreeSet<CacheKey> = [
+            base.scope_key(),
+            with_mode.scope_key(),
+            with_wm_off.scope_key(),
+            with_targets.scope_key(),
+            with_manifest.scope_key(),
+            with_assets.scope_key(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct.len(), 6);
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+        let mut custom_scope = base.clone();
+        custom_scope.test_targets = vec!["int_alpha".to_owned()];
+        custom_scope.manifest_path = Some(WorkspaceRelPath::try_from("Cargo.toml").unwrap());
+        custom_scope.extra_sibling_assets = vec!["../fixtures".to_owned()];
+
+        let mut m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::t1"]);
+        m1.not_infected = true;
+        let (mut snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &custom_scope,
+            vec![m1.clone()],
+            &[Verdict::Missed],
+        );
+        snapshot.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 3,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 2,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        };
+        snapshot.weak_mutation = WeakMutationSummary {
+            enabled: true,
+            probed_sites: 5,
+            infected_sites: 3,
+            uninfected_short_circuited: 1,
+            ipc_fallback_full_exec: 1,
+        };
+
+        let encoded = snapshot.to_json_bytes().unwrap();
+        let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
+        assert_eq!(decoded, snapshot);
+        assert_eq!(decoded.schema_version, 7);
+        assert!(decoded.viable_mutants[0].not_infected);
+        assert_eq!(decoded.const_fallback, snapshot.const_fallback);
+        assert_eq!(decoded.weak_mutation, snapshot.weak_mutation);
+
+        // v6 snapshot rejected fail-closed with unsupported_schema_version and falls back on disk.
+        let mut v6_obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&encoded).unwrap();
+        v6_obj.insert("schema_version".to_owned(), serde_json::Value::from(6_u32));
+        let v6_bytes = serde_json::to_vec(&v6_obj).unwrap();
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&v6_bytes),
+            Err("unsupported_schema_version")
+        );
+
+        let snap_abs = ws
+            .root
+            .join(".turtles/cache")
+            .join(custom_scope.snapshot_rel_path().as_str());
+        fs::create_dir_all(snap_abs.parent().unwrap()).unwrap();
+        fs::write(&snap_abs, &v6_bytes).unwrap();
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &custom_scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Persisting valid v7 resolves warm hit preserving execution_mode, not_infected, const_fallback, weak_mutation.
+        persist_warm_snapshot(&ws.root, &cache_dir, &custom_scope, &snapshot, None).unwrap();
+        let WarmProbeOutcome::Hit(res) = resolve_warm_cache_prebuild(&probe).unwrap() else {
+            panic!("expected v7 warm hit");
+        };
+        assert_eq!(res.execution_mode, ExecutionMode::SingleBuildSchemata);
+        assert_eq!(res.const_fallback, snapshot.const_fallback);
+        assert_eq!(res.weak_mutation, snapshot.weak_mutation);
+        assert!(res.viable_outcomes[0].not_infected);
+
+        // Mirrored sibling asset digest mismatch falls back cleanly.
+        let other_assets =
+            hash_mirrored_sibling_assets(&[("../fixtures/a".to_owned(), b"x".to_vec())]);
+        let probe_other_assets = WarmProbeRequest {
+            mirrored_sibling_assets_blake3: &other_assets,
+            ..probe
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_other_assets).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // not_infected = true on a Caught cached verdict falls back fail-closed.
+        let (mut bad_hit_snap, _) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &custom_scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        bad_hit_snap.viable_mutants[0].not_infected = true;
+        persist_warm_snapshot(&ws.root, &cache_dir, &custom_scope, &bad_hit_snap, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Strict unknown-field and invalid-field rejection on nested summary objects & new fields.
+        let base_json: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let mut extra_cf = base_json.clone();
+        extra_cf["const_fallback"]
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue".to_owned(), serde_json::json!(1));
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&extra_cf).unwrap()),
+            Err("unknown_field")
+        );
+
+        let mut extra_wm = base_json.clone();
+        extra_wm["weak_mutation"]
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue".to_owned(), serde_json::json!(1));
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&extra_wm).unwrap()),
+            Err("unknown_field")
+        );
+
+        for (label, mutate) in [
+            (
+                "bad execution_mode",
+                Box::new(|o: &mut serde_json::Value| {
+                    o["execution_mode"] = serde_json::json!("unknown_mode");
+                }) as Box<dyn FnOnce(&mut serde_json::Value)>,
+            ),
+            (
+                "bad manifest_path type",
+                Box::new(|o| {
+                    o["manifest_path"] = serde_json::json!(42);
+                }),
+            ),
+            (
+                "invalid manifest_path escape",
+                Box::new(|o| {
+                    o["manifest_path"] = serde_json::json!("../escape/Cargo.toml");
+                }),
+            ),
+            (
+                "non-object const_fallback",
+                Box::new(|o| {
+                    o["const_fallback"] = serde_json::json!(1);
+                }),
+            ),
+            (
+                "non-object weak_mutation",
+                Box::new(|o| {
+                    o["weak_mutation"] = serde_json::json!(1);
+                }),
+            ),
+            (
+                "weak_mutation enabled mismatch",
+                Box::new(|o| {
+                    o["weak_mutation_enabled"] = serde_json::json!(false);
+                }),
+            ),
+            (
+                "weak_mutation invalid counts",
+                Box::new(|o| {
+                    o["weak_mutation"]["probed_sites"] = serde_json::json!(1);
+                }),
+            ),
+            (
+                "mutant not_infected on const_fn_fallback",
+                Box::new(|o| {
+                    o["viable_mutants"][0]["execution_mode"] =
+                        serde_json::json!("const_fn_fallback");
+                    o["viable_mutants"][0]["not_infected"] = serde_json::json!(true);
+                }),
+            ),
+        ] {
+            let mut copy = base_json.clone();
+            mutate(&mut copy);
+            assert_eq!(
+                WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&copy).unwrap()),
+                Err("invalid_field"),
+                "expected invalid_field for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage2_const_fn_per_mutant_mode_isolation_and_e0080_warm_reason_reconstruction() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles-out").unwrap();
+        let mut scope = sample_scope();
+        scope.execution_mode = ExecutionMode::TwoStageHybrid;
+
+        let reach = vec!["warm_demo::lib::warm_demo::tests::t1"];
+        let m1_stage1_caught = sample_mutant(1, reach.clone());
+        let mut m2_stage2_e0080 = sample_mutant(2, reach.clone());
+        m2_stage2_e0080.execution_mode = ExecutionMode::ConstFnFallback;
+        let mut m3_stage2_test_caught = sample_mutant(3, reach.clone());
+        m3_stage2_test_caught.execution_mode = ExecutionMode::ConstFnFallback;
+        let mut m4_stage2_missed = sample_mutant(4, reach);
+        m4_stage2_missed.execution_mode = ExecutionMode::ConstFnFallback;
+
+        let mutants = vec![
+            m1_stage1_caught.clone(),
+            m2_stage2_e0080.clone(),
+            m3_stage2_test_caught.clone(),
+            m4_stage2_missed.clone(),
+        ];
+
+        // Build snapshot via helper, then replace mutant 2's cache entry with an E0080
+        // (killing_test = None) entry and verify per-mutant execution_mode domain separation.
+        let (snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            mutants,
+            &[
+                Verdict::Caught,
+                Verdict::Caught,
+                Verdict::Caught,
+                Verdict::Missed,
+            ],
+        );
+
+        let store = VerdictCacheStore::open(&ws.root, &cache_dir, None).unwrap();
+        let source_snap =
+            hash_workspace_and_sibling_sources(&ws, &cache_dir, &output_dir, None).unwrap();
+        let cargo_lock_blake3 = hash_normalized_cargo_lock(&ws, None).unwrap();
+        let mut prefixes = BTreeMap::new();
+        for member in &ws.members {
+            let prefix = member
+                .manifest_rel
+                .parent()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_default();
+            prefixes.insert(member.name.clone(), prefix);
+        }
+        let hybrid_env = CacheKeyEnvironment {
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: env!("CARGO_PKG_VERSION").to_owned(),
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            cargo_profile: "test".to_owned(),
+            sorted_cargo_features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: rustflags.clone(),
+            cargo_lock_blake3,
+            source_snapshot: source_snap,
+            member_dir_prefixes: prefixes,
+            build_packages: Vec::new(),
+            test_packages: Vec::new(),
+            test_workspace: false,
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::TwoStageHybrid,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
+        };
+
+        // Per-mutant execution_mode must isolate Stage-1 and Stage-2 keys inside TwoStageHybrid.
+        let mut m2_as_stage1 = m2_stage2_e0080.clone();
+        m2_as_stage1.execution_mode = ExecutionMode::SingleBuildSchemata;
+        let k_stage2 = compute_warm_mutant_key(&hybrid_env, &m2_stage2_e0080);
+        let k_stage1 = compute_warm_mutant_key(&hybrid_env, &m2_as_stage1);
+        assert_ne!(k_stage2, k_stage1);
+
+        // Overwrite m2's cache entry with killing_test = None (representing E0080 trap).
+        let shard = shard_for_workspace_file(&ws, &m2_stage2_e0080.package, &m2_stage2_e0080.file);
+        let e0080_entry = CacheEntry {
+            schema_version: CACHE_ENTRY_SCHEMA_VERSION,
+            cache_key: k_stage2,
+            fingerprint: m2_stage2_e0080.fingerprint.clone(),
+            verdict: Verdict::Caught,
+            duration_ms: 12,
+            recorded_at: Rfc3339Utc::now_utc(),
+            killing_test: None,
+        };
+        store
+            .append_and_maybe_compact(&shard, &e0080_entry)
+            .unwrap();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        let WarmProbeOutcome::Hit(hit) = resolve_warm_cache_prebuild(&probe).unwrap() else {
+            panic!("expected warm hit for TwoStageHybrid snapshot");
+        };
+        assert_eq!(hit.execution_mode, ExecutionMode::TwoStageHybrid);
+        assert_eq!(hit.viable_outcomes.len(), 4);
+
+        let by_id: BTreeMap<u32, &OutcomeRecord> = hit
+            .viable_outcomes
+            .iter()
+            .map(|r| (r.mutant_id.unwrap().get(), r))
+            .collect();
+        // Stage-1 Caught -> no E0080 status_reason.
+        assert_eq!(by_id[&1].execution_mode, ExecutionMode::SingleBuildSchemata);
+        assert_eq!(by_id[&1].status_reason, None);
+        // Stage-2 Caught with killing_test = None -> reconstructed const_eval_e0080.
+        assert_eq!(by_id[&2].execution_mode, ExecutionMode::ConstFnFallback);
+        assert_eq!(by_id[&2].killing_test, None);
+        assert_eq!(
+            by_id[&2].status_reason.as_deref(),
+            Some(crate::const_fn_fallback::CONST_EVAL_E0080_STATUS_REASON)
+        );
+        // Stage-2 Caught with killing_test = Some(...) -> no E0080 status_reason.
+        assert_eq!(by_id[&3].execution_mode, ExecutionMode::ConstFnFallback);
+        assert!(by_id[&3].killing_test.is_some());
+        assert_eq!(by_id[&3].status_reason, None);
+        // Stage-2 Missed -> no E0080 status_reason.
+        assert_eq!(by_id[&4].execution_mode, ExecutionMode::ConstFnFallback);
+        assert_eq!(by_id[&4].verdict, Verdict::Missed);
+        assert_eq!(by_id[&4].status_reason, None);
     }
 }

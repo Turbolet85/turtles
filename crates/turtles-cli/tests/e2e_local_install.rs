@@ -6,9 +6,44 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 use common::{try_create_escape_symlink, workspace_root};
+
+static PWSH_MUTEX: Mutex<()> = Mutex::new(());
+
+fn prepare_pwsh_runtime_dirs(runtime_dir: &Path) {
+    for subdir in ["home", "cache", "data", "config", "dotnet"] {
+        fs::create_dir_all(runtime_dir.join(subdir)).expect("create isolated pwsh runtime subdir");
+    }
+}
+
+fn apply_isolated_pwsh_runtime_env(cmd: &mut Command, runtime_dir: &Path, isolate_home: bool) {
+    prepare_pwsh_runtime_dirs(runtime_dir);
+    if isolate_home {
+        let isolated_home = runtime_dir.join("home");
+        cmd.env("HOME", &isolated_home)
+            .env("USERPROFILE", &isolated_home);
+    }
+    cmd.env("XDG_CACHE_HOME", runtime_dir.join("cache"))
+        .env("XDG_DATA_HOME", runtime_dir.join("data"))
+        .env("XDG_CONFIG_HOME", runtime_dir.join("config"))
+        .env("DOTNET_CLI_HOME", runtime_dir.join("dotnet"))
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("POWERSHELL_UPDATECHECK", "Off");
+}
+
+fn run_command_output(script: InstallScript, cmd: &mut Command) -> Output {
+    match script {
+        #[cfg(unix)]
+        InstallScript::Posix => cmd.output().expect("run posix install script"),
+        InstallScript::PowerShell => {
+            let _guard = PWSH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.output().expect("run pwsh install script")
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum InstallScript {
@@ -51,15 +86,20 @@ impl InstallScript {
 }
 
 fn pwsh_available() -> bool {
-    Command::new("pwsh")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$PSVersionTable.PSVersion.Major",
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success())
+    let _guard = PWSH_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(temp) = tempfile::tempdir() else {
+        return false;
+    };
+    let mut cmd = Command::new("pwsh");
+    apply_isolated_pwsh_runtime_env(&mut cmd, temp.path(), true);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$PSVersionTable.PSVersion.Major",
+    ])
+    .output()
+    .is_ok_and(|out| out.status.success())
 }
 
 fn active_scripts() -> Vec<InstallScript> {
@@ -219,13 +259,8 @@ fn apply_isolated_install_env(
     }
     cmd.env("HOME", fake_home)
         .env("USERPROFILE", fake_home)
-        .env("CARGO_TARGET_DIR", root.join("target"))
-        .env("XDG_CACHE_HOME", runtime_dir.join("cache"))
-        .env("XDG_DATA_HOME", runtime_dir.join("data"))
-        .env("XDG_CONFIG_HOME", runtime_dir.join("config"))
-        .env("DOTNET_CLI_HOME", runtime_dir.join("dotnet"))
-        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
-        .env("POWERSHELL_UPDATECHECK", "Off");
+        .env("CARGO_TARGET_DIR", root.join("target"));
+    apply_isolated_pwsh_runtime_env(cmd, runtime_dir, false);
     for key in [
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
@@ -382,6 +417,7 @@ fn verify_installed_prefix(prefix: &Path, expected_version_line: &str) {
 }
 
 #[test]
+#[serial_test::file_serial]
 fn local_install_scripts_enforce_parity_hygiene_and_leave_five_verb_harness_unchanged() {
     let root = workspace_root();
     let sh_path = root.join("scripts/install-local.sh");
@@ -481,22 +517,27 @@ fn local_install_scripts_enforce_parity_hygiene_and_leave_five_verb_harness_unch
     }
 
     if cfg!(windows) || pwsh_available() {
+        let pwsh_temp = tempfile::tempdir().expect("tempdir for isolated pwsh parser check");
         let ps_cmd = "$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile(\"scripts/install-local.ps1\", [ref]$null, [ref]$errs); Write-Output \"pwsh_parse_errors=$($errs.Count)\"; if ($errs.Count -ne 0) { exit 1 }";
-        let pwsh_check = Command::new("pwsh")
+        let mut pwsh_cmd = Command::new("pwsh");
+        pwsh_cmd
             .current_dir(&root)
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd])
-            .output()
-            .expect("parse scripts/install-local.ps1 via PowerShell Parser");
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_cmd]);
+        apply_isolated_pwsh_runtime_env(&mut pwsh_cmd, pwsh_temp.path(), true);
+        let pwsh_check = run_command_output(InstallScript::PowerShell, &mut pwsh_cmd);
         assert!(
             pwsh_check.status.success(),
-            "PowerShell AST parse failed: {}",
+            "PowerShell AST parse failed (exit {:?}):\nstdout: {}\nstderr: {}",
+            pwsh_check.status.code(),
+            String::from_utf8_lossy(&pwsh_check.stdout),
             String::from_utf8_lossy(&pwsh_check.stderr)
         );
         let stdout = String::from_utf8_lossy(&pwsh_check.stdout);
+        let stderr = String::from_utf8_lossy(&pwsh_check.stderr);
         assert_eq!(
             stdout.lines().last().map(str::trim),
             Some("pwsh_parse_errors=0"),
-            "unexpected PowerShell parse output: {stdout}"
+            "unexpected PowerShell parse output: stdout={stdout:?}, stderr={stderr:?}"
         );
     }
 
@@ -559,6 +600,7 @@ fn local_install_scripts_enforce_parity_hygiene_and_leave_five_verb_harness_unch
 }
 
 #[test]
+#[serial_test::file_serial]
 fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_prefixes() {
     let root = workspace_root();
     let scripts = active_scripts();
@@ -569,14 +611,20 @@ fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_p
 
     for script in scripts {
         let temp = tempfile::tempdir().expect("tempdir for fail-closed checks");
+        let pwsh_runtime = temp.path().join("pwsh-runtime");
         let label = script.label();
+        let make_cmd = || {
+            let mut cmd = script.command(&root);
+            if matches!(script, InstallScript::PowerShell) {
+                apply_isolated_pwsh_runtime_env(&mut cmd, &pwsh_runtime, true);
+            }
+            cmd
+        };
 
         // --help exits 0 with clean stdout and empty stderr.
-        let help_out = script
-            .command(&root)
-            .arg("--help")
-            .output()
-            .expect("run --help");
+        let mut help_cmd = make_cmd();
+        help_cmd.arg("--help");
+        let help_out = run_command_output(script, &mut help_cmd);
         assert!(
             help_out.status.success(),
             "{label} --help failed: {}",
@@ -595,36 +643,28 @@ fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_p
         );
 
         // Unknown flag -> exit 2, empty stdout, zero writes.
-        let unknown_out = script
-            .command(&root)
-            .arg("--not-a-real-flag")
-            .output()
-            .expect("run unknown flag");
+        let mut unknown_cmd = make_cmd();
+        unknown_cmd.arg("--not-a-real-flag");
+        let unknown_out = run_command_output(script, &mut unknown_cmd);
         assert_usage_failure(&format!("{label} unknown flag"), &unknown_out);
 
         // Unexpected positional argument -> exit 2.
-        let pos_out = script
-            .command(&root)
-            .arg("unexpected-positional")
-            .output()
-            .expect("run unexpected positional");
+        let mut pos_cmd = make_cmd();
+        pos_cmd.arg("unexpected-positional");
+        let pos_out = run_command_output(script, &mut pos_cmd);
         assert_usage_failure(&format!("{label} positional arg"), &pos_out);
 
         // Missing --root value -> exit 2.
-        let missing_val = script
-            .command(&root)
-            .arg("--root")
-            .output()
-            .expect("run missing --root value");
+        let mut missing_cmd = make_cmd();
+        missing_cmd.arg("--root");
+        let missing_val = run_command_output(script, &mut missing_cmd);
         assert_usage_failure(&format!("{label} missing --root value"), &missing_val);
 
         // Parent traversal segment (..) -> exit 2 and nothing created.
         let traversal = temp.path().join("nested").join("..").join("escaped");
-        let traversal_out = script
-            .command(&root)
-            .args(["--root", traversal.to_str().expect("UTF-8 path")])
-            .output()
-            .expect("run traversal prefix");
+        let mut traversal_cmd = make_cmd();
+        traversal_cmd.args(["--root", traversal.to_str().expect("UTF-8 path")]);
+        let traversal_out = run_command_output(script, &mut traversal_cmd);
         assert_usage_failure(&format!("{label} traversal prefix"), &traversal_out);
         assert!(
             !temp.path().join("escaped").exists(),
@@ -634,11 +674,9 @@ fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_p
         // Regular-file prefix -> exit 2 and file untouched.
         let file_prefix = temp.path().join("regular-file-prefix");
         fs::write(&file_prefix, b"sentinel").expect("write sentinel file");
-        let file_out = script
-            .command(&root)
-            .args(["--root", file_prefix.to_str().expect("UTF-8 path")])
-            .output()
-            .expect("run regular-file prefix");
+        let mut file_cmd = make_cmd();
+        file_cmd.args(["--root", file_prefix.to_str().expect("UTF-8 path")]);
+        let file_out = run_command_output(script, &mut file_cmd);
         assert_usage_failure(&format!("{label} regular-file prefix"), &file_out);
         assert_eq!(
             fs::read(&file_prefix).expect("read sentinel file"),
@@ -651,11 +689,9 @@ fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_p
         fs::create_dir_all(&escape_root).expect("create escape root target");
         let symlink_root = temp.path().join("symlink-root");
         if try_create_escape_symlink(&escape_root, &symlink_root) {
-            let sym_root_out = script
-                .command(&root)
-                .args(["--root", symlink_root.to_str().expect("UTF-8 path")])
-                .output()
-                .expect("run symlinked --root");
+            let mut sym_root_cmd = make_cmd();
+            sym_root_cmd.args(["--root", symlink_root.to_str().expect("UTF-8 path")]);
+            let sym_root_out = run_command_output(script, &mut sym_root_cmd);
             assert_usage_failure(&format!("{label} symlink --root"), &sym_root_out);
             assert_eq!(
                 fs::read_dir(&escape_root)
@@ -673,11 +709,9 @@ fn local_install_script_fails_closed_on_invalid_flags_missing_args_and_symlink_p
         fs::create_dir_all(&escape_bin).expect("create escape bin target");
         let symlink_bin = prefix_with_sym_bin.join("bin");
         if try_create_escape_symlink(&escape_bin, &symlink_bin) {
-            let sym_bin_out = script
-                .command(&root)
-                .args(["--root", prefix_with_sym_bin.to_str().expect("UTF-8 path")])
-                .output()
-                .expect("run symlinked bin dir");
+            let mut sym_bin_cmd = make_cmd();
+            sym_bin_cmd.args(["--root", prefix_with_sym_bin.to_str().expect("UTF-8 path")]);
+            let sym_bin_out = run_command_output(script, &mut sym_bin_cmd);
             assert_usage_failure(&format!("{label} symlink bin dir"), &sym_bin_out);
             assert_eq!(
                 fs::read_dir(&escape_bin).expect("read escape_bin").count(),
@@ -814,7 +848,7 @@ fn v1_12_single_command_local_install_builds_locked_default_release_binaries_int
             real_rustup_home.as_deref(),
         );
         pwsh_cmd.args(["--root", pwsh_root.to_str().expect("UTF-8 pwsh prefix")]);
-        let pwsh_out = pwsh_cmd.output().expect("run install-local.ps1 via pwsh");
+        let pwsh_out = run_command_output(InstallScript::PowerShell, &mut pwsh_cmd);
         assert!(
             pwsh_out.status.success(),
             "scripts/install-local.ps1 via pwsh failed (exit {:?}):\nstdout: {}\nstderr: {}",

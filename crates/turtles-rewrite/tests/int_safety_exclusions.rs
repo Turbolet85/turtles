@@ -50,6 +50,30 @@ fn runtime_source_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../turtles-runtime/src/lib.rs")
 }
 
+fn rustc_supports_if_let_guards() -> bool {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = Command::new(rustc)
+        .arg("--version")
+        .output()
+        .expect("query rustc --version");
+    assert!(out.status.success(), "rustc --version failed");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = stdout
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("unexpected rustc --version output: {stdout}"));
+    let mut parts = version.split('.');
+    let major: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid rustc major version in {stdout}"));
+    let minor: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid rustc minor version in {stdout}"));
+    (major, minor) >= (1, 95)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn run_bounded(mut cmd: Command, work_dir: &Path, tag: &str, timeout: Duration) -> RunOutcome {
     let stdout_path = work_dir.join(format!("{tag}.stdout.txt"));
@@ -112,7 +136,23 @@ impl TestToolchain {
             let stub_rs = stub_dir.join("outer_runtime_stub.rs");
             fs::write(
                 &stub_rs,
-                "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+                "#![forbid(unsafe_code)]\n\
+pub fn active_mutant() -> u32 { 0 }\n\
+pub fn record_reach(_id: u32) {}\n\
+pub fn record_and_is_not_active(_id: u32) -> bool { true }\n\
+pub fn should_probe_divergence() -> bool { false }\n\
+pub fn record_divergence(_id: u32) {}\n\
+pub struct DivergenceUnwindGuard<const N: usize>;\n\
+impl<const N: usize> DivergenceUnwindGuard<N> {\n\
+    pub const fn new(_ids: [u32; N]) -> Self { Self }\n\
+    pub fn disarm(self) {}\n\
+}\n\
+pub struct CompareProbe<'a, L: ?Sized, R: ?Sized>(pub &'a L, pub &'a R);\n\
+pub trait PrimitiveCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+pub trait FallbackCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+impl<L: ?Sized, R: ?Sized> FallbackCompareProbe for CompareProbe<'_, L, R> {\n\
+    fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8) {}\n\
+}\n",
             )
             .expect("write outer runtime stub");
             let stub_rlib = stub_dir.join("lib__turtles_runtime.rlib");
@@ -336,6 +376,7 @@ fn exercise_all_skips(x: i32, flag: bool, opt: Option<i32>) -> i32 {
         (-1, true) => 10,
         (1..=3, false) => 20,
         (n, _) if n > 10 => n,
+        (n, _) if let Some(v) = opt && v > 100 => n + v,
         (id_pat!(_), _) => 0,
     };
 
@@ -380,6 +421,30 @@ fn active_non_test_fn(v: i32) -> i32 {
 #[cfg(target_os = "__nonexistent_os__")]
 fn inactive_target_os_fn(v: i32) -> i32 {
     v + 99
+}
+
+#[allow(dead_code)]
+fn opaque_sig_fn() -> impl core::fmt::Debug {
+    1i32
+}
+
+#[allow(dead_code)]
+fn stub_body_fn() -> i32 {
+    todo!()
+}
+
+#[allow(dead_code)]
+fn trivial_zero_fn() -> i32 {
+    0
+}
+
+#[allow(dead_code)]
+#[derive(Default)]
+struct DefaultHolder(u8);
+
+#[allow(dead_code)]
+fn tuple_cartesian_capped_fn(flag: bool, v: u8) -> (bool, DefaultHolder) {
+    (flag, DefaultHolder(v))
 }
 
 #[cfg(test)]
@@ -438,18 +503,24 @@ fn main() {
 
     let source = SourceFile::from_text(rel("src/main.rs"), code.to_owned()).expect("valid source");
 
-    // Default (`allow_unsafe = false`): zero mutants, 1 const_fn skip (`const unsafe fn`),
-    // and 4 unsafe skips (`unsafe fn unsafe_add` + 3 `unsafe { ... }` blocks).
+    // Default (`allow_unsafe = false`): zero expression mutants (only `main` + capped tuple `compute` FnValue),
+    // 0 const_fn skips, and 5 unsafe skips (`const unsafe fn const_unsafe_mul` + `unsafe fn unsafe_add` + 3 `unsafe { ... }` blocks).
     let default_cfg = RewriteConfig::new("unsafe_pkg");
     assert!(!default_cfg.allow_unsafe);
     let mut default_id = 1;
     let default_out = rewrite_file(&source, &default_cfg, &mut default_id, None).unwrap();
-    assert!(default_out.active_sites.is_empty());
-    assert_eq!(default_out.rewritten_source, code);
-    assert_eq!(default_out.skip_breakdown().const_fns, 1);
-    assert_eq!(default_out.skip_breakdown().unsafe_sites, 4);
-    assert_eq!(default_out.skips().const_context, 1);
-    assert_eq!(default_out.skips().unsafe_block, 4);
+    assert!(default_out.active_sites.iter().all(|s| {
+        s.operator == OperatorKind::FnValue
+            && matches!(s.enclosing_item_path.as_str(), "main" | "compute")
+    }));
+    assert_eq!(
+        default_out.active_sites.len(),
+        1 + turtles_rewrite::MAX_FN_VALUE_CANDIDATES_PER_FN
+    );
+    assert_eq!(default_out.skip_breakdown().const_fns, 0);
+    assert_eq!(default_out.skip_breakdown().unsafe_sites, 5);
+    assert_eq!(default_out.skips().const_context, 0);
+    assert_eq!(default_out.skips().unsafe_block, 5);
 
     let default_bin = tc.compile("unsafe_default", &default_out.rewritten_source);
     assert_eq!(
@@ -457,22 +528,34 @@ fn main() {
         "(12, 12, 15)"
     );
 
-    // Opt-in (`allow_unsafe = true`): `unsafe fn unsafe_add` (`a + b`) and `*p + 5` are mutated,
-    // while `const unsafe fn const_unsafe_mul` stays unconditionally skipped as `const_fn`.
+    // Opt-in (`allow_unsafe = true`): `const unsafe fn const_unsafe_mul` (const-stripped),
+    // `unsafe fn unsafe_add`, and `*p + 5` are all mutated.
     let opt_in_cfg = RewriteConfig::new("unsafe_pkg").with_allow_unsafe(true);
     let mut opt_in_id = 1;
     let opt_in_out = rewrite_file(&source, &opt_in_cfg, &mut opt_in_id, None).unwrap();
-    assert_eq!(opt_in_out.skip_breakdown().const_fns, 1);
+    assert_eq!(opt_in_out.skip_breakdown().const_fns, 0);
     assert_eq!(opt_in_out.skip_breakdown().unsafe_sites, 0);
-    assert_eq!(opt_in_out.skips().const_context, 1);
+    assert_eq!(opt_in_out.skips().const_context, 0);
     assert_eq!(opt_in_out.skips().unsafe_block, 0);
-    assert_eq!(opt_in_out.active_sites.len(), 4);
+    assert_eq!(opt_in_out.stripped_const_fns.len(), 1);
+    assert_eq!(
+        opt_in_out.active_sites.len(),
+        13 + turtles_rewrite::MAX_FN_VALUE_CANDIDATES_PER_FN
+    );
+    assert_eq!(
+        opt_in_out
+            .active_sites
+            .iter()
+            .filter(|s| s.operator != OperatorKind::FnValue)
+            .count(),
+        6
+    );
     assert!(
-        !opt_in_out
+        opt_in_out
             .active_sites
             .iter()
             .any(|s| s.enclosing_item_path == "const_unsafe_mul"),
-        "const unsafe fn must remain skipped even when allow_unsafe = true"
+        "const unsafe fn must be stripped and mutated when allow_unsafe = true"
     );
 
     let opt_in_bin = tc.compile("unsafe_opt_in", &opt_in_out.rewritten_source);
@@ -535,33 +618,43 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     assert_eq!(bd.const_items, 5);
     // Static items: STATIC_ITEM = 1
     assert_eq!(bd.static_items, 1);
-    // Const fns: const_add (1) + const_unsafe_add (1) = 2
-    assert_eq!(bd.const_fns, 2);
+    // Const fns: Stage-1 strips `const_add` (never skipped as ConstFn); `const_unsafe_add` is gated by Unsafe.
+    assert_eq!(bd.const_fns, 0);
     // Array lens: [u8; 1 + 1] type (1) + [0u8; 1 + 1] repeat (1) = 2 (plain [u8; 4] / [0u8; 4] = 0)
     assert_eq!(bd.array_len, 2);
     // Patterns: -1 (Pat::Lit neg int) + true (Pat::Lit bool) + 1..=3 (Pat::Range)
     //         + false (Pat::Lit bool) = 4
     assert_eq!(bd.pattern, 4);
-    // Match guards: (n, _) if n > 10 = 1
+    // Match guards: (n, _) if let Some(v) = opt && v > 100 = 1
     assert_eq!(bd.match_guard, 1);
-    // Unsafe: unsafe fn unsafe_add (1) + unsafe { ... } block (1) = 2
-    assert_eq!(bd.unsafe_sites, 2);
+    // Unsafe: const unsafe fn const_unsafe_add (1) + unsafe fn unsafe_add (1) + unsafe { ... } block (1) = 3
+    assert_eq!(bd.unsafe_sites, 3);
     // Macros: 3 macro_rules! Item::Macro + u8_ty!() Type::Macro + id_pat!(_) Pat::Macro
-    //       + make_zero!() Expr::Macro + println!(...) Expr::Macro = 7
-    assert_eq!(bd.macro_sites, 7);
+    //       + make_zero!() Expr::Macro + todo!() Expr::Macro + println!(...) Expr::Macro = 8
+    assert_eq!(bd.macro_sites, 8);
     // Non-switchable ops: 0..3 (Expr::Range) + let-chain `&&` + -128i8 (signed-min)
-    //                   + &raw const x (Expr::RawAddr) = 4
-    assert_eq!(bd.non_switchable, 4);
+    //                   + &raw const x (Expr::RawAddr) + non-catch-all `match (x, flag)` = 5
+    assert_eq!(bd.non_switchable, 5);
     // Disjoint bitflag: `0x01i32 | 0x02i32` suppresses `| -> ^` = 1
     assert_eq!(bd.disjoint_bitflag, 1);
     // Inactive host cfg: `#[cfg(target_os = "__nonexistent_os__")] fn inactive_target_os_fn` = 1
     assert_eq!(bd.inactive_cfg, 1);
+    // FnValue anti-noise exclusions: opaque_sig_fn (1), stub_body_fn (1),
+    // trivial_zero_fn (1), tuple_cartesian_capped_fn (1)
+    assert_eq!(bd.fn_signature, 1);
+    assert_eq!(bd.fn_stub_body, 1);
+    assert_eq!(bd.fn_trivial_body, 1);
+    assert_eq!(bd.fn_tuple_cartesian_cap, 1);
 
     for cat in SkipMetricCategory::ALL {
-        assert!(
-            bd.get(cat) >= 1,
-            "unified fixture must exercise every SkipMetricCategory label: missing {cat:?}"
-        );
+        if cat == SkipMetricCategory::ConstFn {
+            assert_eq!(bd.get(cat), 0);
+        } else {
+            assert!(
+                bd.get(cat) >= 1,
+                "unified fixture must exercise every active SkipMetricCategory label: missing {cat:?}"
+            );
+        }
     }
     for cat in SkipCategory::ALL {
         assert!(
@@ -570,23 +663,39 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
         );
     }
 
-    assert_eq!(skips.const_context, 8);
+    assert_eq!(skips.const_context, 6);
     assert_eq!(skips.array_length, 2);
     assert_eq!(skips.pattern, 4);
     assert_eq!(skips.match_guard, 1);
-    assert_eq!(skips.unsafe_block, 2);
-    assert_eq!(skips.macro_invocation, 7);
-    assert_eq!(skips.non_switchable_operator, 4);
+    assert_eq!(skips.unsafe_block, 3);
+    assert_eq!(skips.macro_invocation, 8);
+    assert_eq!(skips.non_switchable_operator, 5);
     assert_eq!(skips.disjoint_bitflag, 1);
     assert_eq!(skips.inactive_cfg, 1);
+    assert_eq!(skips.fn_value_excluded, 4);
     assert_eq!(bd.total(), skips.total());
-    assert_eq!(skips.total(), 30);
+    assert_eq!(skips.total(), 35);
 
-    let bin = tc.compile("unified_exclusions", &out.rewritten_source);
+    let msrv_rewritten;
+    let compile_out = if rustc_supports_if_let_guards() {
+        &out
+    } else {
+        const IF_LET_GUARD_LINE: &str =
+            "        (n, _) if let Some(v) = opt && v > 100 => n + v,\n";
+        assert!(UNIFIED_EXCLUSIONS_FIXTURE.contains(IF_LET_GUARD_LINE));
+        let msrv_fixture = UNIFIED_EXCLUSIONS_FIXTURE.replacen(IF_LET_GUARD_LINE, "", 1);
+        let msrv_source =
+            SourceFile::from_text(rel("src/main.rs"), msrv_fixture).expect("valid MSRV fixture");
+        let mut msrv_next_id = 1;
+        msrv_rewritten = rewrite_file(&msrv_source, &cfg, &mut msrv_next_id, None).unwrap();
+        &msrv_rewritten
+    };
+
+    let bin = tc.compile("unified_exclusions", &compile_out.rewritten_source);
     let baseline = tc.run_ok(&bin, 0, "unified_base");
     assert_eq!(baseline.trim(), "-74|15");
 
-    let non_test_sub = out
+    let non_test_sub = compile_out
         .active_sites
         .iter()
         .find(|s| s.enclosing_item_path == "active_non_test_fn" && s.replacement.label == "-")
@@ -605,7 +714,12 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     .expect("valid syn Pat::Const syntax");
     let mut const_pat_id = 1;
     let const_pat_out = rewrite_file(&const_pat_src, &cfg, &mut const_pat_id, None).unwrap();
-    assert!(const_pat_out.active_sites.is_empty());
+    assert!(
+        const_pat_out
+            .active_sites
+            .iter()
+            .all(|s| { matches!(s.operator, OperatorKind::FnValue | OperatorKind::MatchArm) })
+    );
     assert_eq!(const_pat_out.skip_breakdown().pattern, 1);
     assert_eq!(const_pat_out.skips().pattern, 1);
 }
@@ -662,11 +776,12 @@ fn manual_reader_records_all_9_skip_labels_and_all_4_score_series_break_reasons(
 
     let skip_counts =
         collect_u64_counter_by_attr(&reader, "turtles.rewrite.skips_total", "category");
-    assert_eq!(skip_counts.len(), SkipMetricCategory::ALL.len());
+    assert_eq!(skip_counts.len(), SkipMetricCategory::ALL.len() - 1);
     for (cat, expected) in out.skip_breakdown().entries() {
+        let expected_opt = (expected > 0).then_some(expected);
         assert_eq!(
             skip_counts.get(cat.as_str()).copied(),
-            Some(expected),
+            expected_opt,
             "mismatch for OTel skip label {}",
             cat.as_str()
         );

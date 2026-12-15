@@ -7,30 +7,53 @@ use super::PlannedNodeKind;
 use super::attrs::{
     const_expr_has_skip_candidate, is_let_chain_operand, is_signed_min_int_literal,
 };
-use super::collect::{PlanCollector, WorkItem};
+use super::collect::{ExprCtx, PlanCollector, WorkItem};
+use super::purity::{
+    PrimitiveScopeFrame, ProbeCandidate, is_weak_mutation_probe_eligible,
+    record_pat_primitive_bindings,
+};
 use crate::RewriteError;
+use crate::bitflag::BitOrChainDecision;
 use crate::operators::OperatorKind;
 use crate::source::SourceSpan;
 
-impl<'a> PlanCollector<'a> {
-    pub(super) fn visit_expr(&mut self, expr: &'a syn::Expr) -> Result<(), RewriteError> {
+impl<'a, 'src> PlanCollector<'a, 'src> {
+    pub(super) fn visit_expr(
+        &mut self,
+        expr: &'a syn::Expr,
+        ctx: ExprCtx,
+    ) -> Result<(), RewriteError> {
+        let stays_in_bitor_chain = matches!(
+            expr,
+            syn::Expr::Binary(bin) if matches!(bin.op, syn::BinOp::BitOr(_))
+        ) || matches!(expr, syn::Expr::Paren(_) | syn::Expr::Group(_));
+        if !stays_in_bitor_chain && self.bitor_chain_stack.last().is_some_and(Option::is_some) {
+            self.bitor_chain_stack.push(None);
+            self.worklist.push(WorkItem::PopBitOrChain);
+        }
+
         match expr {
             syn::Expr::Const(e) => self.record_skip(SkipMetricCategory::Const, e.span()),
             syn::Expr::Unsafe(e) => {
                 if self.config.allow_unsafe {
+                    self.unsafe_depth = self.unsafe_depth.saturating_add(1);
+                    self.worklist.push(WorkItem::PopUnsafeScope);
                     self.worklist.push(WorkItem::Block(&e.block));
                 } else {
                     self.record_skip(SkipMetricCategory::Unsafe, e.span());
                 }
             }
-            syn::Expr::Macro(e) => self.record_skip(SkipMetricCategory::Macro, e.span()),
+            syn::Expr::Macro(e) => self.visit_select_macro(&e.mac, e.span())?,
             syn::Expr::RawAddr(e) => self.record_skip(SkipMetricCategory::NonSwitchable, e.span()),
             syn::Expr::Path(e) => self.push_qself_and_path(e.qself.as_ref(), &e.path),
             syn::Expr::Verbatim(_) | syn::Expr::Infer(_) | syn::Expr::Continue(_) => {}
-            syn::Expr::Binary(bin) => self.visit_binary_expr(bin)?,
-            syn::Expr::Unary(un) => self.visit_unary_expr(un)?,
-            syn::Expr::Lit(expr_lit) => self.visit_bool_lit_expr(expr_lit)?,
-            syn::Expr::Match(e) => self.visit_match_expr(e),
+            syn::Expr::Binary(bin) => self.visit_binary_expr(bin, ctx)?,
+            syn::Expr::Unary(un) => self.visit_unary_expr(un, ctx)?,
+            syn::Expr::Lit(expr_lit) => self.visit_bool_lit_expr(expr_lit, ctx)?,
+            syn::Expr::Match(e) => self.visit_match_expr(e)?,
+            syn::Expr::MethodCall(call) => self.visit_method_call_expr(call, ctx)?,
+            syn::Expr::If(expr_if) => self.visit_if_expr(expr_if)?,
+            syn::Expr::While(expr_while) => self.visit_while_expr(expr_while)?,
             syn::Expr::Struct(e) => self.visit_struct_expr(e),
             syn::Expr::Array(_)
             | syn::Expr::Assign(_)
@@ -38,25 +61,33 @@ impl<'a> PlanCollector<'a> {
             | syn::Expr::Cast(_)
             | syn::Expr::Closure(_)
             | syn::Expr::Index(_)
-            | syn::Expr::MethodCall(_)
             | syn::Expr::Repeat(_)
-            | syn::Expr::Tuple(_) => self.visit_compound_expr(expr),
-            _ => self.visit_control_flow_expr(expr),
+            | syn::Expr::Tuple(_) => self.visit_compound_expr(expr, ctx),
+            _ => self.visit_control_flow_expr(expr, ctx),
         }
         Ok(())
     }
 
-    fn push_exprs_rev(&mut self, exprs: impl DoubleEndedIterator<Item = &'a syn::Expr>) {
-        self.worklist.extend(exprs.rev().map(WorkItem::Expr));
+    pub(super) fn push_exprs_rev(&mut self, exprs: impl DoubleEndedIterator<Item = &'a syn::Expr>) {
+        self.worklist
+            .extend(exprs.rev().map(|expr| WorkItem::Expr(expr, ExprCtx::NONE)));
     }
 
     fn push_opt_expr(&mut self, expr: Option<&'a syn::Expr>) {
+        self.push_opt_expr_ctx(expr, ExprCtx::NONE);
+    }
+
+    fn push_opt_expr_ctx(&mut self, expr: Option<&'a syn::Expr>, ctx: ExprCtx) {
         if let Some(expr) = expr {
-            self.worklist.push(WorkItem::Expr(expr));
+            self.worklist.push(WorkItem::Expr(expr, ctx));
         }
     }
 
-    fn visit_binary_expr(&mut self, bin: &'a syn::ExprBinary) -> Result<(), RewriteError> {
+    fn visit_binary_expr(
+        &mut self,
+        bin: &'a syn::ExprBinary,
+        ctx: ExprCtx,
+    ) -> Result<(), RewriteError> {
         let is_let_chain_and = matches!(bin.op, syn::BinOp::And(_))
             && (is_let_chain_operand(&bin.left) || is_let_chain_operand(&bin.right));
 
@@ -67,6 +98,8 @@ impl<'a> PlanCollector<'a> {
             OperatorKind::from_syn_bin_op(&bin.op)
                 .filter(|&kind| !self.config.registry.replacements(kind).is_empty())
         };
+
+        let mut new_bitor_chain: Option<BitOrChainDecision> = None;
 
         if let Some(kind) = maybe_kind {
             let op_span = self.line_index.span_from_proc_macro2(bin.op.span())?;
@@ -81,31 +114,98 @@ impl<'a> PlanCollector<'a> {
                 start: lhs_span.start,
                 end: rhs_span.end,
             };
-            let suppress_replacement = if matches!(bin.op, syn::BinOp::BitOr(_))
-                && crate::bitflag::is_disjoint_constant_bitor(&bin.left, &bin.right)
-            {
-                Some("^")
+            let suppress_replacement = if matches!(bin.op, syn::BinOp::BitOr(_)) {
+                let decision = match self.bitor_chain_stack.last().copied().flatten() {
+                    Some(existing) => existing,
+                    None => {
+                        let classified = crate::bitflag::classify_bitor_chain(
+                            &bin.left,
+                            &bin.right,
+                            &self.const_env,
+                        );
+                        new_bitor_chain = Some(classified);
+                        classified
+                    }
+                };
+                match decision {
+                    BitOrChainDecision::SuppressAllXor => Some("^"),
+                    BitOrChainDecision::RejectTypedPathChain => {
+                        if matches!(
+                            (
+                                crate::bitflag::eval_const_bitmask_in_env(
+                                    &bin.left,
+                                    &self.const_env,
+                                ),
+                                crate::bitflag::eval_const_bitmask_in_env(
+                                    &bin.right,
+                                    &self.const_env,
+                                ),
+                            ),
+                            (Some(l), Some(r)) if (l & r) == 0
+                        ) {
+                            Some("^")
+                        } else {
+                            None
+                        }
+                    }
+                    BitOrChainDecision::FallbackPerNode => {
+                        if crate::bitflag::is_disjoint_constant_bitor_in_env(
+                            &bin.left,
+                            &bin.right,
+                            &self.const_env,
+                        ) {
+                            Some("^")
+                        } else {
+                            None
+                        }
+                    }
+                }
             } else {
                 None
             };
-            if let Some(node_idx) = self.register_planned_node(
+            let replacements = self.config.registry.replacements(kind);
+            let weak_mutation_probed = is_weak_mutation_probe_eligible(
+                self.config.weak_mutation_enabled,
+                self.unsafe_depth > 0,
+                &self.primitive_scopes,
+                ProbeCandidate::Binary {
+                    operator: kind,
+                    lhs: &bin.left,
+                    rhs: &bin.right,
+                    replacements,
+                },
+            );
+            if let Some(node_idx) = self.register_planned_node_with_probe(
                 kind,
                 node_span,
                 op_span,
                 suppress_replacement,
                 PlannedNodeKind::Binary { lhs_span, rhs_span },
+                weak_mutation_probed,
+                ctx.needs_parens(),
             )? {
                 self.parent_stack.push(node_idx);
                 self.worklist.push(WorkItem::PopParentNode);
             }
         }
 
-        self.worklist.push(WorkItem::Expr(&bin.right));
-        self.worklist.push(WorkItem::Expr(&bin.left));
+        if let Some(decision) = new_bitor_chain {
+            self.bitor_chain_stack.push(Some(decision));
+            self.worklist.push(WorkItem::PopBitOrChain);
+        }
+
+        self.worklist
+            .push(WorkItem::Expr(&bin.right, ctx.right_edge()));
+        self.worklist
+            .push(WorkItem::Expr(&bin.left, ctx.left_continuation()));
         Ok(())
     }
 
-    fn visit_unary_expr(&mut self, un: &'a syn::ExprUnary) -> Result<(), RewriteError> {
+    fn visit_unary_expr(
+        &mut self,
+        un: &'a syn::ExprUnary,
+        ctx: ExprCtx,
+    ) -> Result<(), RewriteError> {
         let guarded_signed_min =
             matches!(un.op, syn::UnOp::Neg(_)) && is_signed_min_int_literal(&un.expr);
         let maybe_kind = if guarded_signed_min {
@@ -134,17 +234,23 @@ impl<'a> PlanCollector<'a> {
                 op_span,
                 None,
                 PlannedNodeKind::Unary { operand_span },
+                ctx.needs_parens(),
             )? {
                 self.parent_stack.push(node_idx);
                 self.worklist.push(WorkItem::PopParentNode);
             }
         }
 
-        self.worklist.push(WorkItem::Expr(&un.expr));
+        self.worklist
+            .push(WorkItem::Expr(&un.expr, ctx.right_edge()));
         Ok(())
     }
 
-    fn visit_bool_lit_expr(&mut self, expr_lit: &'a syn::ExprLit) -> Result<(), RewriteError> {
+    fn visit_bool_lit_expr(
+        &mut self,
+        expr_lit: &'a syn::ExprLit,
+        ctx: ExprCtx,
+    ) -> Result<(), RewriteError> {
         if let syn::Lit::Bool(lit_bool) = &expr_lit.lit {
             let kind = OperatorKind::from_bool_lit(lit_bool.value());
             if !self.config.registry.replacements(kind).is_empty() {
@@ -155,23 +261,11 @@ impl<'a> PlanCollector<'a> {
                     node_span,
                     None,
                     PlannedNodeKind::BoolLit,
+                    ctx.needs_parens(),
                 )?;
             }
         }
         Ok(())
-    }
-
-    // In `syn 3.0`, match arm guards are wrapped inside `arm.pat` as `Pat::Guard`.
-    fn visit_match_expr(&mut self, expr_match: &'a syn::ExprMatch) {
-        for arm in expr_match.arms.iter().rev() {
-            if !self.record_test_exclusion(&arm.attrs)
-                && !self.record_inactive_cfg_exclusion(&arm.attrs, arm.span())
-            {
-                self.worklist.push(WorkItem::Expr(&arm.body));
-                self.worklist.push(WorkItem::Pat(&arm.pat));
-            }
-        }
-        self.worklist.push(WorkItem::Expr(&expr_match.expr));
     }
 
     fn visit_struct_expr(&mut self, expr_struct: &'a syn::ExprStruct) {
@@ -181,28 +275,41 @@ impl<'a> PlanCollector<'a> {
             if !self.record_test_exclusion(&field.attrs)
                 && !self.record_inactive_cfg_exclusion(&field.attrs, field.span())
             {
-                self.worklist.push(WorkItem::Expr(&field.expr));
+                self.worklist
+                    .push(WorkItem::Expr(&field.expr, ExprCtx::NONE));
             }
         }
     }
 
-    fn visit_compound_expr(&mut self, expr: &'a syn::Expr) {
+    fn visit_compound_expr(&mut self, expr: &'a syn::Expr, ctx: ExprCtx) {
         match expr {
             syn::Expr::Array(e) => self.push_exprs_rev(e.elems.iter()),
             syn::Expr::Assign(e) => {
-                self.worklist.push(WorkItem::Expr(&e.right));
-                self.worklist.push(WorkItem::Expr(&e.left));
+                self.worklist.push(WorkItem::Expr(&e.right, ExprCtx::NONE));
+                self.worklist
+                    .push(WorkItem::Expr(&e.left, ctx.left_continuation()));
             }
             syn::Expr::Call(e) => {
                 self.push_exprs_rev(e.args.iter());
-                self.worklist.push(WorkItem::Expr(&e.func));
+                self.worklist
+                    .push(WorkItem::Expr(&e.func, ctx.left_continuation()));
             }
             syn::Expr::Cast(e) => {
                 self.worklist.push(WorkItem::Type(&e.ty));
-                self.worklist.push(WorkItem::Expr(&e.expr));
+                self.worklist
+                    .push(WorkItem::Expr(&e.expr, ctx.left_continuation()));
             }
             syn::Expr::Closure(e) => {
-                self.worklist.push(WorkItem::Expr(&e.body));
+                self.const_env.push_block_scope();
+                let mut prim_frame = PrimitiveScopeFrame::block();
+                for pat in &e.inputs {
+                    self.const_env.poison_pat_bindings(pat);
+                    record_pat_primitive_bindings(pat, &mut prim_frame);
+                }
+                self.primitive_scopes.push(prim_frame);
+                self.worklist.push(WorkItem::PopPrimitiveScope);
+                self.worklist.push(WorkItem::PopConstScope);
+                self.worklist.push(WorkItem::Expr(&e.body, ExprCtx::NONE));
                 if let syn::ReturnType::Type(_, out_ty) = &e.output {
                     self.worklist.push(WorkItem::Type(out_ty));
                 }
@@ -210,66 +317,56 @@ impl<'a> PlanCollector<'a> {
                     .extend(e.inputs.iter().rev().map(WorkItem::Pat));
             }
             syn::Expr::Index(e) => {
-                self.worklist.push(WorkItem::Expr(&e.index));
-                self.worklist.push(WorkItem::Expr(&e.expr));
-            }
-            syn::Expr::MethodCall(e) => {
-                if let Some(turbofish) = &e.turbofish {
-                    self.worklist.push(WorkItem::AngleArgs(turbofish));
-                }
-                self.push_exprs_rev(e.args.iter());
-                self.worklist.push(WorkItem::Expr(&e.receiver));
+                self.worklist.push(WorkItem::Expr(&e.index, ExprCtx::NONE));
+                self.worklist
+                    .push(WorkItem::Expr(&e.expr, ctx.left_continuation()));
             }
             syn::Expr::Repeat(e) => {
                 if const_expr_has_skip_candidate(&e.len) {
                     self.record_skip(SkipMetricCategory::ArrayLen, e.len.span());
                 }
-                self.worklist.push(WorkItem::Expr(&e.expr));
+                self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE));
             }
             syn::Expr::Tuple(e) => self.push_exprs_rev(e.elems.iter()),
             _ => {}
         }
     }
 
-    fn visit_control_flow_expr(&mut self, expr: &'a syn::Expr) {
+    fn visit_control_flow_expr(&mut self, expr: &'a syn::Expr, ctx: ExprCtx) {
         match expr {
             syn::Expr::Async(e) => self.worklist.push(WorkItem::Block(&e.block)),
-            syn::Expr::Await(e) => self.worklist.push(WorkItem::Expr(&e.base)),
+            syn::Expr::Await(e) => self.worklist.push(WorkItem::Expr(&e.base, ExprCtx::NONE)),
             syn::Expr::Block(e) => self.worklist.push(WorkItem::Block(&e.block)),
             syn::Expr::Break(e) => self.push_opt_expr(e.expr.as_deref()),
-            syn::Expr::Field(e) => self.worklist.push(WorkItem::Expr(&e.base)),
+            syn::Expr::Field(e) => self.worklist.push(WorkItem::Expr(&e.base, ExprCtx::NONE)),
             syn::Expr::ForLoop(e) => {
+                self.worklist.push(WorkItem::PopPrimitiveScope);
+                self.worklist.push(WorkItem::PopConstScope);
                 self.worklist.push(WorkItem::Block(&e.body));
-                self.worklist.push(WorkItem::Expr(&e.expr));
+                self.worklist
+                    .push(WorkItem::PushBlockScopeAndPoisonPat(&e.pat));
+                self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE));
                 self.worklist.push(WorkItem::Pat(&e.pat));
             }
-            syn::Expr::Group(e) => self.worklist.push(WorkItem::Expr(&e.expr)),
-            syn::Expr::If(e) => {
-                if let Some((_, else_branch)) = &e.else_branch {
-                    self.worklist.push(WorkItem::Expr(else_branch));
-                }
-                self.worklist.push(WorkItem::Block(&e.then_branch));
-                self.worklist.push(WorkItem::Expr(&e.cond));
-            }
+            syn::Expr::Group(e) => self.worklist.push(WorkItem::Expr(&e.expr, ctx)),
             syn::Expr::Let(e) => {
-                self.worklist.push(WorkItem::Expr(&e.expr));
+                self.worklist.push(WorkItem::PoisonPat(&e.pat));
+                self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE));
                 self.worklist.push(WorkItem::Pat(&e.pat));
             }
             syn::Expr::Loop(e) => self.worklist.push(WorkItem::Block(&e.body)),
-            syn::Expr::Paren(e) => self.worklist.push(WorkItem::Expr(&e.expr)),
+            syn::Expr::Paren(e) => self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE)),
             syn::Expr::Range(e) => {
                 self.record_skip(SkipMetricCategory::NonSwitchable, e.span());
-                self.push_opt_expr(e.end.as_deref());
-                self.push_opt_expr(e.start.as_deref());
+                self.push_opt_expr_ctx(e.end.as_deref(), ctx.right_edge());
+                self.push_opt_expr_ctx(e.start.as_deref(), ctx.left_continuation());
             }
-            syn::Expr::Reference(e) => self.worklist.push(WorkItem::Expr(&e.expr)),
+            syn::Expr::Reference(e) => self
+                .worklist
+                .push(WorkItem::Expr(&e.expr, ctx.right_edge())),
             syn::Expr::Return(e) => self.push_opt_expr(e.expr.as_deref()),
-            syn::Expr::Try(e) => self.worklist.push(WorkItem::Expr(&e.expr)),
+            syn::Expr::Try(e) => self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE)),
             syn::Expr::TryBlock(e) => self.worklist.push(WorkItem::Block(&e.block)),
-            syn::Expr::While(e) => {
-                self.worklist.push(WorkItem::Block(&e.body));
-                self.worklist.push(WorkItem::Expr(&e.cond));
-            }
             syn::Expr::Yield(e) => self.push_opt_expr(e.expr.as_deref()),
             _ => {}
         }

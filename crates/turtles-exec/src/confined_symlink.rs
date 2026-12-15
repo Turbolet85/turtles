@@ -149,13 +149,14 @@ pub(crate) fn resolve_confined_workspace_file_symlink(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::io::Read;
 
     use turtles_model::{PathContainmentError, WorkspaceRelPath};
 
-    use super::{
-        MAX_SYMLINK_HOPS, resolve_confined_workspace_file_symlink, validate_relative_symlink_target,
-    };
+    #[cfg(unix)]
+    use super::MAX_SYMLINK_HOPS;
+    use super::{resolve_confined_workspace_file_symlink, validate_relative_symlink_target};
 
     #[test]
     fn relative_target_validator_rejects_empty_control_and_absolute_targets() {

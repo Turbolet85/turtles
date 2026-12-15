@@ -190,7 +190,7 @@ mod tests {
     // Verify exact 1-based Unicode scalar operator spans and bounded scrubbed snippets.
     let lines: Vec<&str> = lib_src.lines().collect();
     for rec in &outcomes {
-        assert_eq!(rec.schema_version, 2);
+        assert_eq!(rec.schema_version, turtles_model::OUTCOME_SCHEMA_VERSION);
         let snippet = rec
             .source_snippet
             .as_deref()
@@ -443,14 +443,17 @@ mod tests {
         report.verdicts.caught_over_tested_score()
     );
     assert!(report.verdicts.caught >= 2);
-    assert_eq!(report.verdicts.timeout, 1);
+    assert_eq!(report.verdicts.timeout, 2);
     assert_eq!(report.total, report.verdicts.total());
 
     let outcomes = read_outcomes_jsonl(
         fs::File::open(ws.path().join("target/turtles/batch/outcomes.jsonl")).unwrap(),
     )
     .unwrap();
-    for caught in outcomes.iter().filter(|o| o.verdict == Verdict::Caught) {
+    for caught in outcomes
+        .iter()
+        .filter(|o| o.verdict == Verdict::Caught && o.operator == "+")
+    {
         assert_eq!(
             caught.killing_test.as_ref().map(|k| k.as_str()),
             Some("v2_batch_exec::lib::v2_batch_exec::tests::t04_exact_killer"),
@@ -1048,7 +1051,7 @@ mod tests {
     assert!(
         cold_outcomes
             .iter()
-            .filter(|o| o.enclosing_item_path.as_deref() == Some("open_flags"))
+            .filter(|o| o.enclosing_item_path.as_deref() == Some("open_flags") && o.operator == "|")
             .all(|o| o.replacement == "&"),
         "open_flags typed const bitflag chain must suppress | -> ^ while keeping | -> &"
     );

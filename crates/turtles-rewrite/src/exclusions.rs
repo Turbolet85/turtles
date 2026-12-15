@@ -10,9 +10,9 @@ use turtles_model::{
 use crate::operators::{OperatorRegistry, operator_pairs_digest};
 
 /// Version of the AST exclusion ruleset contributing to the score-series identity.
-pub const SKIP_RULE_VERSION: u32 = 4;
+pub const SKIP_RULE_VERSION: u32 = 8;
 
-/// Fine-grained per-file or aggregated skip counts keyed by the 11 closed OTel metric labels.
+/// Fine-grained per-file or aggregated skip counts keyed by the 15 closed OTel metric labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SkipBreakdown {
     pub const_items: u64,
@@ -26,6 +26,10 @@ pub struct SkipBreakdown {
     pub non_switchable: u64,
     pub disjoint_bitflag: u64,
     pub inactive_cfg: u64,
+    pub fn_signature: u64,
+    pub fn_stub_body: u64,
+    pub fn_trivial_body: u64,
+    pub fn_tuple_cartesian_cap: u64,
 }
 
 impl SkipBreakdown {
@@ -46,6 +50,10 @@ impl SkipBreakdown {
             SkipMetricCategory::NonSwitchable => &mut self.non_switchable,
             SkipMetricCategory::DisjointBitflag => &mut self.disjoint_bitflag,
             SkipMetricCategory::InactiveCfg => &mut self.inactive_cfg,
+            SkipMetricCategory::FnSignature => &mut self.fn_signature,
+            SkipMetricCategory::FnStubBody => &mut self.fn_stub_body,
+            SkipMetricCategory::FnTrivialBody => &mut self.fn_trivial_body,
+            SkipMetricCategory::FnTupleCartesianCap => &mut self.fn_tuple_cartesian_cap,
         };
         *slot = slot.saturating_add(delta);
     }
@@ -62,6 +70,12 @@ impl SkipBreakdown {
         self.non_switchable = self.non_switchable.saturating_add(other.non_switchable);
         self.disjoint_bitflag = self.disjoint_bitflag.saturating_add(other.disjoint_bitflag);
         self.inactive_cfg = self.inactive_cfg.saturating_add(other.inactive_cfg);
+        self.fn_signature = self.fn_signature.saturating_add(other.fn_signature);
+        self.fn_stub_body = self.fn_stub_body.saturating_add(other.fn_stub_body);
+        self.fn_trivial_body = self.fn_trivial_body.saturating_add(other.fn_trivial_body);
+        self.fn_tuple_cartesian_cap = self
+            .fn_tuple_cartesian_cap
+            .saturating_add(other.fn_tuple_cartesian_cap);
     }
 
     pub const fn get(&self, category: SkipMetricCategory) -> u64 {
@@ -77,6 +91,10 @@ impl SkipBreakdown {
             SkipMetricCategory::NonSwitchable => self.non_switchable,
             SkipMetricCategory::DisjointBitflag => self.disjoint_bitflag,
             SkipMetricCategory::InactiveCfg => self.inactive_cfg,
+            SkipMetricCategory::FnSignature => self.fn_signature,
+            SkipMetricCategory::FnStubBody => self.fn_stub_body,
+            SkipMetricCategory::FnTrivialBody => self.fn_trivial_body,
+            SkipMetricCategory::FnTupleCartesianCap => self.fn_tuple_cartesian_cap,
         }
     }
 
@@ -92,13 +110,17 @@ impl SkipBreakdown {
             .saturating_add(self.non_switchable)
             .saturating_add(self.disjoint_bitflag)
             .saturating_add(self.inactive_cfg)
+            .saturating_add(self.fn_signature)
+            .saturating_add(self.fn_stub_body)
+            .saturating_add(self.fn_trivial_body)
+            .saturating_add(self.fn_tuple_cartesian_cap)
     }
 
     pub const fn is_empty(&self) -> bool {
         self.total() == 0
     }
 
-    pub const fn entries(&self) -> [(SkipMetricCategory, u64); 11] {
+    pub const fn entries(&self) -> [(SkipMetricCategory, u64); 15] {
         [
             (SkipMetricCategory::Const, self.const_items),
             (SkipMetricCategory::Static, self.static_items),
@@ -111,6 +133,13 @@ impl SkipBreakdown {
             (SkipMetricCategory::NonSwitchable, self.non_switchable),
             (SkipMetricCategory::DisjointBitflag, self.disjoint_bitflag),
             (SkipMetricCategory::InactiveCfg, self.inactive_cfg),
+            (SkipMetricCategory::FnSignature, self.fn_signature),
+            (SkipMetricCategory::FnStubBody, self.fn_stub_body),
+            (SkipMetricCategory::FnTrivialBody, self.fn_trivial_body),
+            (
+                SkipMetricCategory::FnTupleCartesianCap,
+                self.fn_tuple_cartesian_cap,
+            ),
         ]
     }
 
@@ -128,6 +157,11 @@ impl SkipBreakdown {
             non_switchable_operator: self.non_switchable,
             disjoint_bitflag: self.disjoint_bitflag,
             inactive_cfg: self.inactive_cfg,
+            fn_value_excluded: self
+                .fn_signature
+                .saturating_add(self.fn_stub_body)
+                .saturating_add(self.fn_trivial_body)
+                .saturating_add(self.fn_tuple_cartesian_cap),
         }
     }
 }
@@ -310,6 +344,13 @@ mod tests {
     #[case::non_switchable(SkipMetricCategory::NonSwitchable, SkipCategory::NonSwitchableOperator)]
     #[case::disjoint_bitflag(SkipMetricCategory::DisjointBitflag, SkipCategory::DisjointBitflag)]
     #[case::inactive_cfg(SkipMetricCategory::InactiveCfg, SkipCategory::InactiveCfg)]
+    #[case::fn_signature(SkipMetricCategory::FnSignature, SkipCategory::FnValueExcluded)]
+    #[case::fn_stub_body(SkipMetricCategory::FnStubBody, SkipCategory::FnValueExcluded)]
+    #[case::fn_trivial_body(SkipMetricCategory::FnTrivialBody, SkipCategory::FnValueExcluded)]
+    #[case::fn_tuple_cartesian_cap(
+        SkipMetricCategory::FnTupleCartesianCap,
+        SkipCategory::FnValueExcluded
+    )]
     fn skip_breakdown_maps_every_metric_label_losslessly_to_skip_category(
         #[case] metric_cat: SkipMetricCategory,
         #[case] report_cat: SkipCategory,
@@ -346,6 +387,9 @@ mod tests {
         right.add_count(SkipMetricCategory::NonSwitchable, 7);
         right.add_count(SkipMetricCategory::DisjointBitflag, 3);
         right.add_count(SkipMetricCategory::InactiveCfg, 2);
+        right.add_count(SkipMetricCategory::FnSignature, 1);
+        right.add_count(SkipMetricCategory::FnStubBody, 2);
+        right.add_count(SkipMetricCategory::FnTrivialBody, 3);
 
         let mut expected_skips = left.to_skips_by_category();
         expected_skips.merge(&right.to_skips_by_category());
@@ -354,7 +398,8 @@ mod tests {
         merged.merge(&right);
         assert_eq!(merged.to_skips_by_category(), expected_skips);
         assert_eq!(merged.total(), expected_skips.total());
-        assert_eq!(merged.total(), 36);
+        assert_eq!(merged.total(), 42);
+        assert_eq!(expected_skips.fn_value_excluded, 6);
         assert_eq!(
             merged
                 .entries()
@@ -484,5 +529,161 @@ mod tests {
         detected
             .validate()
             .expect("detected break must satisfy model validation invariants");
+    }
+
+    #[test]
+    fn operator_family_filtered_registry_updates_score_series_descriptor_including_empty_pairs() {
+        use turtles_model::{OperatorFamily, SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesSnapshot};
+
+        let full = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::default_v1(),
+        );
+        let arith_only = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::default_v1()
+                .with_enabled_families([OperatorFamily::Arithmetic].into_iter().collect()),
+        );
+        let fn_value_only = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::default_v1()
+                .with_enabled_families([OperatorFamily::FnValue].into_iter().collect()),
+        );
+        assert!(!fn_value_only.operator_pairs().is_empty());
+
+        let match_arm_only = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::default_v1()
+                .with_enabled_families([OperatorFamily::MatchArm].into_iter().collect()),
+        );
+        assert!(!match_arm_only.operator_pairs().is_empty());
+
+        let match_guard_only = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::default_v1()
+                .with_enabled_families([OperatorFamily::MatchArmGuard].into_iter().collect()),
+        );
+        assert!(!match_guard_only.operator_pairs().is_empty());
+        assert_ne!(
+            match_arm_only.operator_set_digest(),
+            match_guard_only.operator_set_digest()
+        );
+
+        for family in OperatorFamily::ALL {
+            let single = ScoreSeriesDescriptor::new(
+                REPORT_SCHEMA_VERSION,
+                SKIP_RULE_VERSION,
+                false,
+                &OperatorRegistry::default_v1()
+                    .with_enabled_families([family].into_iter().collect()),
+            );
+            assert!(
+                !single.operator_pairs().is_empty(),
+                "family {family:?} must produce non-empty canonical operator pairs"
+            );
+            let brk_single =
+                detect_score_series_breaks(&full, &single).expect("break on single-family subset");
+            assert_eq!(
+                brk_single.reasons,
+                vec![ScoreSeriesBreakReason::OperatorRemoved]
+            );
+        }
+
+        let empty_desc = ScoreSeriesDescriptor::new(
+            REPORT_SCHEMA_VERSION,
+            SKIP_RULE_VERSION,
+            false,
+            &OperatorRegistry::empty(),
+        );
+
+        assert!(empty_desc.operator_pairs().is_empty());
+        let snapshot = ScoreSeriesSnapshot {
+            schema_version: SCORE_SERIES_SCHEMA_VERSION,
+            report_schema_version: empty_desc.schema_version(),
+            skip_rule_version: empty_desc.skip_rule_version(),
+            allow_unsafe: empty_desc.allow_unsafe(),
+            operator_pairs: empty_desc.operator_pairs().clone(),
+            series_id: empty_desc.series_id().clone(),
+        };
+        snapshot.validate().unwrap();
+
+        let brk = detect_score_series_breaks(&full, &arith_only).expect("break on subset");
+        assert_eq!(brk.reasons, vec![ScoreSeriesBreakReason::OperatorRemoved]);
+        let brk_fn_value =
+            detect_score_series_breaks(&full, &fn_value_only).expect("break on fn_value subset");
+        assert_eq!(
+            brk_fn_value.reasons,
+            vec![ScoreSeriesBreakReason::OperatorRemoved]
+        );
+        let brk_match_arm =
+            detect_score_series_breaks(&full, &match_arm_only).expect("break on match_arm subset");
+        assert_eq!(
+            brk_match_arm.reasons,
+            vec![ScoreSeriesBreakReason::OperatorRemoved]
+        );
+        let brk_match_guard = detect_score_series_breaks(&full, &match_guard_only)
+            .expect("break on match_guard subset");
+        assert_eq!(
+            brk_match_guard.reasons,
+            vec![ScoreSeriesBreakReason::OperatorRemoved]
+        );
+        let brk_empty =
+            detect_score_series_breaks(&full, &empty_desc).expect("break on empty pairs");
+        assert_eq!(
+            brk_empty.reasons,
+            vec![ScoreSeriesBreakReason::OperatorRemoved]
+        );
+    }
+
+    #[test]
+    fn v5_skip_rule_version_tuple_cap_folding_and_upgrade_score_series_break() {
+        assert_eq!(SKIP_RULE_VERSION, 8);
+
+        let mut left = SkipBreakdown::default();
+        left.record(SkipMetricCategory::FnTupleCartesianCap);
+        let mut right = SkipBreakdown::default();
+        right.add_count(SkipMetricCategory::FnTupleCartesianCap, 4);
+        right.add_count(SkipMetricCategory::FnSignature, 2);
+
+        left.merge(&right);
+        assert_eq!(left.get(SkipMetricCategory::FnTupleCartesianCap), 5);
+        assert_eq!(left.fn_tuple_cartesian_cap, 5);
+        assert_eq!(left.total(), 7);
+        assert_eq!(left.entries().len(), 15);
+        assert_eq!(
+            left.entries()
+                .iter()
+                .find(|(cat, _)| *cat == SkipMetricCategory::FnTupleCartesianCap)
+                .map(|(_, count)| *count),
+            Some(5)
+        );
+        let folded = left.to_skips_by_category();
+        assert_eq!(folded.fn_value_excluded, 7);
+        assert_eq!(folded.total(), 7);
+
+        let registry = OperatorRegistry::default_v1();
+        let prev_041 = ScoreSeriesDescriptor::new(3, 7, false, &registry);
+        let curr_050 =
+            ScoreSeriesDescriptor::new(REPORT_SCHEMA_VERSION, SKIP_RULE_VERSION, false, &registry);
+        let detected =
+            detect_score_series_breaks(&prev_041, &curr_050).expect("0.4.1 -> 0.5.0 break");
+        assert_eq!(
+            detected.reasons,
+            vec![
+                ScoreSeriesBreakReason::SkipRuleChanged,
+                ScoreSeriesBreakReason::SchemaVersionChanged,
+            ]
+        );
+        detected.validate().unwrap();
     }
 }

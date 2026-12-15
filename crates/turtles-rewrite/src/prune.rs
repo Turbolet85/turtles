@@ -11,9 +11,10 @@ use tracing::info_span;
 use turtles_model::{
     EquivalentsLedger, ExcludeFilePattern, ExcludeRegexPattern, Fingerprint, HostCfg,
     MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError, PreviewExclusionReason,
-    PruneResplicer, RespliceResult, SkipsByCategory, TurtlesError, UnviableBuildError,
-    UserExclusionKind, UserExclusionSummary, WorkspaceAttributionMap, WorkspaceRelPath,
-    is_symlink_or_reparse, validate_no_symlink_components,
+    PruneResplicer, RespliceResult, SkipsByCategory, Stage2MutantPatch, StrippedConstFnKey,
+    TurtlesError, UnviableBuildError, UserExclusionKind, UserExclusionSummary,
+    WorkspaceAttributionMap, WorkspaceRelPath, is_symlink_or_reparse,
+    validate_no_symlink_components,
 };
 
 use crate::RewriteError;
@@ -22,7 +23,8 @@ use crate::exclusions::SKIP_RULE_VERSION;
 use crate::operators::OperatorRegistry;
 use crate::schemata::{
     MutantSite, OutOfLineModDecl, RewriteConfig, RewriteMetrics, RewritePlan, plan_file_mutations,
-    rewrite_file_with_disabled,
+    rewrite_file_with_disabled, rewrite_file_with_disabled_and_restored,
+    rewrite_single_mutant_const_safe,
 };
 use crate::source::SourceFile;
 
@@ -38,6 +40,7 @@ pub struct RewriteTargetRoot {
 pub struct WorkspaceRewriteConfig {
     pub registry: OperatorRegistry,
     pub allow_unsafe: bool,
+    pub weak_mutation_enabled: bool,
     pub max_workspace_sites: u32,
     pub skip_rule_version: u32,
     pub host_cfg: Option<HostCfg>,
@@ -48,6 +51,7 @@ impl Default for WorkspaceRewriteConfig {
         Self {
             registry: OperatorRegistry::default_v1(),
             allow_unsafe: false,
+            weak_mutation_enabled: true,
             max_workspace_sites: MAX_WORKSPACE_MUTANT_SITES,
             skip_rule_version: SKIP_RULE_VERSION,
             host_cfg: None,
@@ -99,6 +103,7 @@ pub struct WorkspacePreviewSummary {
 #[derive(Debug, Clone)]
 pub struct WorkspaceRewriteSummary {
     pub sites: Vec<MutantSite>,
+    pub probed_mutant_ids: BTreeSet<MutantId>,
     pub max_mutant_id: u32,
     pub rewritten_files: Vec<WorkspaceRelPath>,
     pub skips_by_category: SkipsByCategory,
@@ -107,11 +112,13 @@ pub struct WorkspaceRewriteSummary {
     pub attribution_map: WorkspaceAttributionMap,
     pub equivalent_matches: Vec<EquivalentSiteMatch>,
     pub out_of_diff_count: u64,
+    pub const_fns_stripped: u64,
 }
 
 /// Result of a filtered workspace rewrite pass, distinguishing normal splicing from
 /// pre-splice `max_mutants` declining.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum WorkspaceRewriteOutcome {
     Ready {
         resplicer: WorkspaceResplicer,
@@ -141,12 +148,15 @@ pub struct WorkspaceScanSummary {
 
 #[derive(Debug, Clone)]
 struct PlannedFileEntry {
+    package_name: String,
     source: SourceFile,
     plan: RewritePlan,
     active_ids: Vec<MutantId>,
+    stripped_const_fn_keys: BTreeSet<StrippedConstFnKey>,
 }
 
 struct PlannedWorkspaceFile {
+    package_name: String,
     source: SourceFile,
     plan: RewritePlan,
     plan_elapsed_ms: f64,
@@ -157,9 +167,14 @@ fn plan_workspace_files(
     targets: &[RewriteTargetRoot],
     config: &WorkspaceRewriteConfig,
 ) -> Result<(Vec<PlannedWorkspaceFile>, SkipsByCategory, u64), RewriteError> {
-    let mut queue: VecDeque<(String, WorkspaceRelPath, bool)> = VecDeque::new();
+    let mut queue: VecDeque<(String, WorkspaceRelPath, bool, Vec<String>)> = VecDeque::new();
     for target in targets {
-        queue.push_back((target.package_name.clone(), target.root_file.clone(), true));
+        queue.push_back((
+            target.package_name.clone(),
+            target.root_file.clone(),
+            true,
+            Vec::new(),
+        ));
     }
 
     let mut visited: BTreeSet<WorkspaceRelPath> = BTreeSet::new();
@@ -168,7 +183,7 @@ fn plan_workspace_files(
     let mut excluded_inline_test_items = 0u64;
     let mut planned_files: Vec<PlannedWorkspaceFile> = Vec::new();
 
-    while let Some((package_name, rel_path, is_crate_root)) = queue.pop_front() {
+    while let Some((package_name, rel_path, is_crate_root, file_module_path)) = queue.pop_front() {
         if !visited.insert(rel_path.clone()) {
             continue;
         }
@@ -180,8 +195,10 @@ fn plan_workspace_files(
             registry: config.registry.clone(),
             max_workspace_sites: config.max_workspace_sites,
             allow_unsafe: config.allow_unsafe,
+            weak_mutation_enabled: config.weak_mutation_enabled,
             skip_rule_version: config.skip_rule_version,
             host_cfg: config.host_cfg.clone(),
+            file_module_path: file_module_path.clone(),
         };
 
         let plan = plan_file_mutations(&source, &file_cfg, &mut next_id)?;
@@ -192,7 +209,10 @@ fn plan_workspace_files(
                 resolve_out_of_line_mod(workspace_root, &rel_path, is_crate_root, decl)?
                 && !visited.contains(&child_rel)
             {
-                queue.push_back((package_name.clone(), child_rel, false));
+                let mut child_mod_path = file_module_path.clone();
+                child_mod_path.extend(decl.inline_mod_path.iter().cloned());
+                child_mod_path.push(decl.ident.clone());
+                queue.push_back((package_name.clone(), child_rel, false, child_mod_path));
             }
         }
 
@@ -201,6 +221,7 @@ fn plan_workspace_files(
             excluded_inline_test_items.saturating_add(plan.excluded_test_items());
 
         planned_files.push(PlannedWorkspaceFile {
+            package_name,
             source,
             plan,
             plan_elapsed_ms,
@@ -561,6 +582,7 @@ pub struct WorkspaceResplicer {
     scratch_workspace_root: PathBuf,
     entries: Vec<PlannedFileEntry>,
     disabled_ids: BTreeSet<MutantId>,
+    restored_const_fns: BTreeSet<StrippedConstFnKey>,
     attribution_map: WorkspaceAttributionMap,
 }
 
@@ -623,6 +645,7 @@ impl WorkspaceResplicer {
         let out_of_diff_count = filtered.out_of_diff_count;
 
         let mut sites: Vec<MutantSite> = Vec::new();
+        let mut probed_mutant_ids: BTreeSet<MutantId> = BTreeSet::new();
         let mut rewritten_files: Vec<WorkspaceRelPath> = Vec::new();
         let mut attribution_map = WorkspaceAttributionMap::new();
         let mut entries: Vec<PlannedFileEntry> = Vec::with_capacity(planned_files.len());
@@ -656,20 +679,35 @@ impl WorkspaceResplicer {
                 rewritten_files.push(rel_path.clone());
             }
 
-            attribution_map.insert(rel_path, output.attribution_spans);
+            attribution_map.insert_with_fn_contexts(
+                rel_path.clone(),
+                output.attribution_spans,
+                output.fn_value_contexts,
+            );
+            let stripped_const_fn_keys: BTreeSet<StrippedConstFnKey> = output
+                .stripped_const_fns
+                .iter()
+                .map(|ctx| ctx.key.clone())
+                .collect();
+            attribution_map.insert_stripped_const_fns(rel_path, output.stripped_const_fns);
             let active_ids: Vec<MutantId> = output.active_sites.iter().map(|s| s.id).collect();
+            probed_mutant_ids.extend(output.probed_mutant_ids);
             sites.extend(output.active_sites);
 
             entries.push(PlannedFileEntry {
+                package_name: planned.package_name,
                 source: planned.source,
                 plan: output.plan,
                 active_ids,
+                stripped_const_fn_keys,
             });
         }
 
         let max_mutant_id = sites.iter().map(|s| s.id.get()).max().unwrap_or(0);
+        let const_fns_stripped = attribution_map.stripped_const_fn_count() as u64;
         let summary = WorkspaceRewriteSummary {
             sites,
+            probed_mutant_ids,
             max_mutant_id,
             rewritten_files,
             skips_by_category,
@@ -678,14 +716,131 @@ impl WorkspaceResplicer {
             attribution_map: attribution_map.clone(),
             equivalent_matches,
             out_of_diff_count,
+            const_fns_stripped,
         };
         let resplicer = Self {
             scratch_workspace_root: scratch_workspace_root.to_path_buf(),
             entries,
             disabled_ids,
+            restored_const_fns: BTreeSet::new(),
             attribution_map,
         };
         Ok(WorkspaceRewriteOutcome::Ready { resplicer, summary })
+    }
+
+    /// Renders runtime-free, const-safe single-mutant Stage-2 patches for every routed
+    /// `MutantId` in `stage2_ids` alongside the converged Stage-1 clean source for each
+    /// touched file so Stage-2 can restore files atomically via RAII after each build.
+    #[allow(clippy::type_complexity)]
+    pub fn render_stage2_mutant_patches(
+        &self,
+        stage2_ids: &BTreeSet<MutantId>,
+    ) -> Result<
+        (
+            BTreeMap<MutantId, Stage2MutantPatch>,
+            BTreeMap<WorkspaceRelPath, String>,
+        ),
+        RewriteError,
+    > {
+        let mut patches: BTreeMap<MutantId, Stage2MutantPatch> = BTreeMap::new();
+        let mut clean_files: BTreeMap<WorkspaceRelPath, String> = BTreeMap::new();
+        if stage2_ids.is_empty() {
+            return Ok((patches, clean_files));
+        }
+
+        for entry in &self.entries {
+            let owned_ids: Vec<MutantId> = entry
+                .plan
+                .sites()
+                .iter()
+                .map(|site| site.id)
+                .filter(|id| stage2_ids.contains(id))
+                .collect();
+            if owned_ids.is_empty() {
+                continue;
+            }
+
+            let rel_path = entry.source.rel_path().clone();
+            let converged = rewrite_file_with_disabled_and_restored(
+                &entry.source,
+                &entry.plan,
+                &self.disabled_ids,
+                &self.restored_const_fns,
+            )?;
+            clean_files.insert(rel_path.clone(), converged.rewritten_source);
+
+            for mutant_id in owned_ids {
+                let mutated_source =
+                    rewrite_single_mutant_const_safe(&entry.source, &entry.plan, mutant_id)?;
+                patches.insert(
+                    mutant_id,
+                    Stage2MutantPatch {
+                        mutant_id,
+                        file: rel_path.clone(),
+                        mutated_source,
+                    },
+                );
+            }
+        }
+
+        if let Some(missing) = stage2_ids.iter().find(|id| !patches.contains_key(id)) {
+            return Err(RewriteError::InvalidSpan {
+                detail: format!(
+                    "Stage-2 mutant id {} not found in any planned workspace file",
+                    missing.get()
+                ),
+            });
+        }
+
+        Ok((patches, clean_files))
+    }
+
+    /// Renders `(uninstrumented_original_source, converged_stage1_source)` pairs strictly
+    /// for files belonging to package(s) that own at least one mutant in `stage2_ids`.
+    ///
+    /// Scoping strictly to Stage-2-owning packages avoids dirtying or triggering Cargo
+    /// recompiles of unrelated crates in multi-crate workspaces.
+    pub fn render_stage2_uninstrumented_files(
+        &self,
+        stage2_ids: &BTreeSet<MutantId>,
+    ) -> Result<BTreeMap<WorkspaceRelPath, (String, String)>, RewriteError> {
+        let mut out: BTreeMap<WorkspaceRelPath, (String, String)> = BTreeMap::new();
+        if stage2_ids.is_empty() {
+            return Ok(out);
+        }
+
+        let mut stage2_packages: BTreeSet<&str> = BTreeSet::new();
+        for entry in &self.entries {
+            if entry
+                .plan
+                .sites()
+                .iter()
+                .any(|site| stage2_ids.contains(&site.id))
+            {
+                stage2_packages.insert(entry.package_name.as_str());
+            }
+        }
+        if stage2_packages.is_empty() {
+            return Ok(out);
+        }
+
+        for entry in &self.entries {
+            if !stage2_packages.contains(entry.package_name.as_str()) {
+                continue;
+            }
+            let converged = rewrite_file_with_disabled_and_restored(
+                &entry.source,
+                &entry.plan,
+                &self.disabled_ids,
+                &self.restored_const_fns,
+            )?;
+            out.insert(
+                entry.source.rel_path().clone(),
+                (entry.source.text().to_owned(), converged.rewritten_source),
+            );
+        }
+
+        Ok(out)
     }
 }
 
@@ -693,6 +848,15 @@ impl PruneResplicer for WorkspaceResplicer {
     fn resplice_disabled(
         &mut self,
         disabled_ids: &BTreeSet<MutantId>,
+    ) -> Result<RespliceResult, TurtlesError> {
+        let empty_restored = BTreeSet::new();
+        self.resplice_with_restored_const_fns(disabled_ids, &empty_restored)
+    }
+
+    fn resplice_with_restored_const_fns(
+        &mut self,
+        disabled_ids: &BTreeSet<MutantId>,
+        restored_const_fns: &BTreeSet<StrippedConstFnKey>,
     ) -> Result<RespliceResult, TurtlesError> {
         let span = info_span!(
             "rewrite.resplice_prune",
@@ -702,28 +866,50 @@ impl PruneResplicer for WorkspaceResplicer {
         let _entered = span.enter();
 
         self.disabled_ids.extend(disabled_ids.iter().copied());
+        self.restored_const_fns
+            .extend(restored_const_fns.iter().cloned());
 
         let mut updated_files = Vec::new();
         for entry in &mut self.entries {
-            let needs_update = entry
+            let has_newly_disabled = entry
                 .active_ids
                 .iter()
                 .any(|id| self.disabled_ids.contains(id));
-            if !needs_update {
+            let has_newly_restored = entry
+                .stripped_const_fn_keys
+                .iter()
+                .any(|key| self.restored_const_fns.contains(key));
+            if !has_newly_disabled && !has_newly_restored {
                 continue;
             }
 
-            let output = rewrite_file_with_disabled(&entry.source, &entry.plan, &self.disabled_ids)
-                .map_err(map_rewrite_error)?;
+            let output = rewrite_file_with_disabled_and_restored(
+                &entry.source,
+                &entry.plan,
+                &self.disabled_ids,
+                &self.restored_const_fns,
+            )
+            .map_err(map_rewrite_error)?;
             entry
                 .source
                 .write_spliced_confined(&self.scratch_workspace_root, &output.edits, None)
                 .map_err(map_rewrite_error)?;
 
             entry.active_ids = output.active_sites.iter().map(|s| s.id).collect();
+            entry.stripped_const_fn_keys = output
+                .stripped_const_fns
+                .iter()
+                .map(|ctx| ctx.key.clone())
+                .collect();
+            let rel_path = entry.source.rel_path().clone();
+            self.attribution_map.insert_with_fn_contexts(
+                rel_path.clone(),
+                output.attribution_spans,
+                output.fn_value_contexts,
+            );
             self.attribution_map
-                .insert(entry.source.rel_path().clone(), output.attribution_spans);
-            updated_files.push(entry.source.rel_path().clone());
+                .insert_stripped_const_fns(rel_path.clone(), output.stripped_const_fns);
+            updated_files.push(rel_path);
         }
 
         let active_mutant_ids: Vec<MutantId> = self
@@ -1124,7 +1310,7 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
     a - b
 }
 ";
-        let nomut_src = "pub fn identity(x: i32) -> i32 { x }\n";
+        let nomut_src = "pub const ZERO: i32 = 0;\n";
         fs::write(src_dir.join("lib.rs"), lib_src).unwrap();
         fs::write(src_dir.join("nomut.rs"), nomut_src).unwrap();
 
@@ -1146,8 +1332,16 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
             scan.scanned_files,
             vec![rel("src/lib.rs"), rel("src/nomut.rs")]
         );
-        let in_diff_sites: Vec<_> = scan.sites.iter().filter(|s| s.location.line == 3).collect();
-        let out_diff_sites: Vec<_> = scan.sites.iter().filter(|s| s.location.line == 6).collect();
+        let in_diff_sites: Vec<_> = scan
+            .sites
+            .iter()
+            .filter(|s| s.enclosing_item_path == "in_diff")
+            .collect();
+        let out_diff_sites: Vec<_> = scan
+            .sites
+            .iter()
+            .filter(|s| s.enclosing_item_path == "out_of_diff")
+            .collect();
         assert!(in_diff_sites.len() >= 2);
         assert!(!out_diff_sites.is_empty());
 
@@ -1352,5 +1546,410 @@ pub fn out_of_diff(a: i32, b: i32) -> i32 {
                 PathContainmentError::InvalidRelativePath { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn operator_family_filtered_registry_propagates_through_preview_and_rewrite() {
+        use turtles_model::OperatorFamily;
+
+        use crate::operators::OperatorRegistry;
+        use crate::prune::preview_workspace_mutations;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let src_dir = scratch.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            src_dir.join("lib.rs"),
+            "pub fn f(a: i32, b: i32, flag: bool) -> bool {\n    let s = a + b;\n    (s > 0) && !flag || true\n}\n",
+        )
+        .unwrap();
+
+        let targets = vec![RewriteTargetRoot {
+            package_name: "demo".to_owned(),
+            root_file: rel("src/lib.rs"),
+        }];
+        let cfg = WorkspaceRewriteConfig {
+            registry: OperatorRegistry::default_v1()
+                .with_enabled_families([OperatorFamily::Arithmetic].into_iter().collect()),
+            ..WorkspaceRewriteConfig::default()
+        };
+
+        let preview = preview_workspace_mutations(
+            scratch.path(),
+            &targets,
+            &cfg,
+            &WorkspaceFilter::default(),
+        )
+        .unwrap();
+        assert!(!preview.candidate_sites.is_empty());
+        assert!(
+            preview
+                .candidate_sites
+                .iter()
+                .all(|site| site.operator.family() == OperatorFamily::Arithmetic)
+        );
+
+        let (_, summary) =
+            WorkspaceResplicer::rewrite_workspace(scratch.path(), &targets, &cfg, None).unwrap();
+        assert_eq!(summary.sites.len(), preview.candidate_sites.len());
+        assert!(
+            summary
+                .sites
+                .iter()
+                .all(|site| site.operator.family() == OperatorFamily::Arithmetic)
+        );
+    }
+
+    #[test]
+    fn workspace_site_cap_and_nested_trait_resplice() {
+        use turtles_model::{ExitCode, MutantSpanKind};
+
+        use crate::prune::preview_workspace_mutations;
+
+        // 1. Multi-file global workspace mutant-site cap enforcement fails closed before splicing.
+        {
+            let scratch = tempfile::tempdir().unwrap();
+            let src_dir = scratch.path().join("src");
+            fs::create_dir_all(&src_dir).unwrap();
+
+            let lib_orig = "pub mod extra;\npub fn first(a: i32, b: i32) -> i32 { a + b }\n";
+            let extra_orig = "pub fn second(x: i32, y: i32) -> i32 { x + y + 1 }\n";
+            fs::write(src_dir.join("lib.rs"), lib_orig).unwrap();
+            fs::write(src_dir.join("extra.rs"), extra_orig).unwrap();
+
+            let targets = vec![RewriteTargetRoot {
+                package_name: "cap_demo".to_owned(),
+                root_file: rel("src/lib.rs"),
+            }];
+            let capped_cfg = WorkspaceRewriteConfig {
+                max_workspace_sites: 4,
+                ..WorkspaceRewriteConfig::default()
+            };
+
+            let rewrite_err =
+                WorkspaceResplicer::rewrite_workspace(scratch.path(), &targets, &capped_cfg, None)
+                    .unwrap_err();
+            assert!(matches!(
+                rewrite_err,
+                RewriteError::SiteLimitExceeded { max_sites: 4 }
+            ));
+            assert_eq!(rewrite_err.exit_code(), ExitCode::InternalOrUsageError);
+
+            let scan_err =
+                scan_workspace_active_sites(scratch.path(), &targets, &capped_cfg).unwrap_err();
+            assert!(matches!(
+                scan_err,
+                RewriteError::SiteLimitExceeded { max_sites: 4 }
+            ));
+
+            let preview_err = preview_workspace_mutations(
+                scratch.path(),
+                &targets,
+                &capped_cfg,
+                &WorkspaceFilter::default(),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                preview_err,
+                RewriteError::SiteLimitExceeded { max_sites: 4 }
+            ));
+
+            // Scratch files must remain byte-for-byte untouched when cap aborts during planning.
+            assert_eq!(
+                fs::read_to_string(src_dir.join("lib.rs")).unwrap(),
+                lib_orig
+            );
+            assert_eq!(
+                fs::read_to_string(src_dir.join("extra.rs")).unwrap(),
+                extra_orig
+            );
+        }
+
+        // 2. Partial resplicing on nested binary operations inside a generic trait default method.
+        {
+            let scratch = tempfile::tempdir().unwrap();
+            let src_dir = scratch.path().join("src");
+            fs::create_dir_all(&src_dir).unwrap();
+
+            let trait_orig = r#"use std::ops::Add;
+
+pub trait Acc: Sized + Copy + Add<Output = Self> {
+    fn double_add(self, rhs: Self) -> Self {
+        (self + rhs) + self
+    }
+}
+"#;
+            fs::write(src_dir.join("lib.rs"), trait_orig).unwrap();
+
+            let targets = vec![RewriteTargetRoot {
+                package_name: "trait_demo".to_owned(),
+                root_file: rel("src/lib.rs"),
+            }];
+            let (mut resplicer, summary) = WorkspaceResplicer::rewrite_workspace(
+                scratch.path(),
+                &targets,
+                &WorkspaceRewriteConfig::default(),
+                None,
+            )
+            .unwrap();
+
+            // `(self + rhs) + self` has two nested `+` nodes, each producing multiple arms (`-`, `*`, ...).
+            assert!(
+                summary.sites.len() >= 4,
+                "expected nested binary sites in trait default method, got {}",
+                summary.sites.len()
+            );
+
+            let fn_value_ids: BTreeSet<MutantId> = summary
+                .sites
+                .iter()
+                .filter(|s| s.operator == crate::OperatorKind::FnValue)
+                .map(|s| s.id)
+                .collect();
+            assert!(
+                fn_value_ids.is_empty(),
+                "unbounded trait `Self` without `Default` must suppress Default::default() FnValue site"
+            );
+            assert_eq!(summary.skips_by_category.fn_value_excluded, 1);
+
+            let initial_spans = summary
+                .attribution_map
+                .spans_for(&rel("src/lib.rs"))
+                .expect("src/lib.rs spans");
+            let initial_wrappers: Vec<_> = initial_spans
+                .iter()
+                .filter(|s| matches!(s.kind, MutantSpanKind::NodeWrapper(_)))
+                .collect();
+            assert_eq!(
+                initial_wrappers.len(),
+                2,
+                "expected outer and inner NodeWrapper spans for `(self + rhs) + self`"
+            );
+            let expr_wrappers: Vec<_> = initial_wrappers
+                .into_iter()
+                .filter(|s| match &s.kind {
+                    MutantSpanKind::NodeWrapper(ids) => {
+                        ids.iter().all(|id| !fn_value_ids.contains(id))
+                    }
+                    MutantSpanKind::Arm(_) => false,
+                })
+                .collect();
+            assert_eq!(
+                expr_wrappers.len(),
+                2,
+                "expected outer and inner binary NodeWrapper spans for `(self + rhs) + self`"
+            );
+            let outer_wrapper = expr_wrappers.iter().max_by_key(|s| s.byte_len()).unwrap();
+            let inner_wrapper = expr_wrappers.iter().min_by_key(|s| s.byte_len()).unwrap();
+            assert!(
+                outer_wrapper.strictly_encloses(inner_wrapper),
+                "outer NodeWrapper must strictly enclose inner NodeWrapper"
+            );
+
+            // Disable only the `-` arm inside the inner expression; keep all other arms alive.
+            let inner_ids: BTreeSet<MutantId> = match &inner_wrapper.kind {
+                MutantSpanKind::NodeWrapper(ids) => ids.iter().copied().collect(),
+                MutantSpanKind::Arm(_) => unreachable!(),
+            };
+            let disabled_inner_minus = summary
+                .sites
+                .iter()
+                .find(|s| inner_ids.contains(&s.id) && s.replacement.label == "-")
+                .expect("inner `-` arm")
+                .id;
+            let surviving_inner_sibling = summary
+                .sites
+                .iter()
+                .find(|s| inner_ids.contains(&s.id) && s.id != disabled_inner_minus)
+                .expect("surviving inner sibling")
+                .id;
+
+            let respliced = resplicer
+                .resplice_disabled(&BTreeSet::from([disabled_inner_minus]))
+                .unwrap();
+            assert_eq!(respliced.updated_files, vec![rel("src/lib.rs")]);
+            assert!(!respliced.active_mutant_ids.contains(&disabled_inner_minus));
+            assert!(
+                respliced
+                    .active_mutant_ids
+                    .contains(&surviving_inner_sibling)
+            );
+            assert_eq!(respliced.active_mutant_ids.len(), summary.sites.len() - 1);
+
+            let updated_text = fs::read_to_string(src_dir.join("lib.rs")).unwrap();
+            let updated_spans = respliced
+                .attribution_map
+                .spans_for(&rel("src/lib.rs"))
+                .expect("updated src/lib.rs spans");
+
+            // Every updated AttributionSpan must point to accurate byte offsets in the respliced text.
+            for span in updated_spans {
+                assert!(
+                    span.start_byte < span.end_byte && span.end_byte <= updated_text.len(),
+                    "span out of bounds: {span:?} vs len {}",
+                    updated_text.len()
+                );
+                let slice = &updated_text[span.start_byte..span.end_byte];
+                match &span.kind {
+                    MutantSpanKind::Arm(id) => {
+                        assert_ne!(*id, disabled_inner_minus);
+                        assert!(
+                            slice.starts_with(&format!("{} =>", id.get())),
+                            "arm span for {} misaligned: {slice:?}",
+                            id.get()
+                        );
+                    }
+                    MutantSpanKind::NodeWrapper(ids) => {
+                        assert!(!ids.contains(&disabled_inner_minus));
+                        assert!(
+                            slice.contains("__turtles_runtime"),
+                            "wrapper span misaligned: {slice:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_stage2_mutant_patches_emits_const_safe_patches_and_converged_stage1_clean_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let src_dir = scratch.path().join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let lib_orig = r#"pub const fn runtime_only(x: i32) -> i32 {
+    x + 1
+}
+
+pub const fn compile_time(x: i32) -> i32 {
+    x * 2
+}
+
+pub const TABLE: i32 = compile_time(4);
+"#;
+        fs::write(src_dir.join("lib.rs"), lib_orig).unwrap();
+
+        let targets = vec![RewriteTargetRoot {
+            package_name: "stage2_demo".to_owned(),
+            root_file: rel("src/lib.rs"),
+        }];
+        let (mut resplicer, summary) = WorkspaceResplicer::rewrite_workspace(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        // Empty stage2_ids yields empty maps.
+        let (empty_patches, empty_clean) = resplicer
+            .render_stage2_mutant_patches(&BTreeSet::new())
+            .unwrap();
+        assert!(empty_patches.is_empty());
+        assert!(empty_clean.is_empty());
+
+        // Restore `compile_time` as if Stage-1 hit E0015, keeping `runtime_only` in Stage-1.
+        let compile_time_ctx = summary
+            .attribution_map
+            .all_stripped_const_fns()
+            .find(|ctx| ctx.fn_name == "compile_time")
+            .expect("compile_time stripped const fn")
+            .clone();
+        let stage2_ids: BTreeSet<MutantId> = compile_time_ctx.mutant_ids.iter().copied().collect();
+        let restored = BTreeSet::from([compile_time_ctx.key.clone()]);
+        resplicer
+            .resplice_with_restored_const_fns(&stage2_ids, &restored)
+            .unwrap();
+
+        let (patches, clean_files) = resplicer.render_stage2_mutant_patches(&stage2_ids).unwrap();
+        assert_eq!(patches.len(), stage2_ids.len());
+        assert_eq!(clean_files.len(), 1);
+
+        let clean_lib = clean_files
+            .get(&rel("src/lib.rs"))
+            .expect("clean src/lib.rs");
+        assert!(clean_lib.contains("pub const fn compile_time"));
+        assert!(clean_lib.contains("pub       fn runtime_only"));
+        assert!(clean_lib.contains("__turtles_runtime"));
+
+        for (&id, patch) in &patches {
+            assert_eq!(patch.mutant_id, id);
+            assert_eq!(patch.file, rel("src/lib.rs"));
+            assert!(patch.mutated_source.contains("pub const fn compile_time"));
+            assert!(patch.mutated_source.contains("pub const fn runtime_only"));
+            assert!(!patch.mutated_source.contains("__turtles_runtime"));
+            syn::parse_file(&patch.mutated_source).expect("stage2 patch must parse");
+        }
+
+        // Unknown mutant ID fails closed.
+        let unknown = BTreeSet::from([MutantId::try_from(9999).unwrap()]);
+        let err = resplicer
+            .render_stage2_mutant_patches(&unknown)
+            .unwrap_err();
+        assert!(matches!(err, RewriteError::InvalidSpan { .. }));
+    }
+
+    #[test]
+    fn render_stage2_uninstrumented_files_scopes_strictly_to_stage2_owning_packages() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pkg_a_lib = scratch.path().join("crates/pkg_a/src/lib.rs");
+        let pkg_a_sib = scratch.path().join("crates/pkg_a/src/helper.rs");
+        let pkg_b_lib = scratch.path().join("crates/pkg_b/src/lib.rs");
+        fs::create_dir_all(pkg_a_lib.parent().unwrap()).unwrap();
+        fs::create_dir_all(pkg_b_lib.parent().unwrap()).unwrap();
+
+        let orig_a_lib = "pub mod helper;\npub const fn cval(x: i32) -> i32 { x + 1 }\npub const K: i32 = cval(2);\n";
+        let orig_a_sib = "pub fn sib_add(a: i32, b: i32) -> i32 { a + b }\n";
+        let orig_b_lib = "pub fn unrelated(a: i32, b: i32) -> i32 { a * b }\n";
+        fs::write(&pkg_a_lib, orig_a_lib).unwrap();
+        fs::write(&pkg_a_sib, orig_a_sib).unwrap();
+        fs::write(&pkg_b_lib, orig_b_lib).unwrap();
+
+        let targets = vec![
+            RewriteTargetRoot {
+                package_name: "pkg_a".to_owned(),
+                root_file: rel("crates/pkg_a/src/lib.rs"),
+            },
+            RewriteTargetRoot {
+                package_name: "pkg_b".to_owned(),
+                root_file: rel("crates/pkg_b/src/lib.rs"),
+            },
+        ];
+        let (mut resplicer, summary) = WorkspaceResplicer::rewrite_workspace(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            None,
+        )
+        .unwrap();
+
+        let cval_ctx = summary
+            .attribution_map
+            .all_stripped_const_fns()
+            .find(|ctx| ctx.fn_name == "cval")
+            .expect("cval stripped const fn")
+            .clone();
+        let stage2_ids: BTreeSet<MutantId> = cval_ctx.mutant_ids.iter().copied().collect();
+        let restored = BTreeSet::from([cval_ctx.key.clone()]);
+        resplicer
+            .resplice_with_restored_const_fns(&stage2_ids, &restored)
+            .unwrap();
+
+        let uninstrumented = resplicer
+            .render_stage2_uninstrumented_files(&stage2_ids)
+            .unwrap();
+        assert!(uninstrumented.contains_key(&rel("crates/pkg_a/src/lib.rs")));
+        assert!(uninstrumented.contains_key(&rel("crates/pkg_a/src/helper.rs")));
+        assert!(
+            !uninstrumented.contains_key(&rel("crates/pkg_b/src/lib.rs")),
+            "unrelated package pkg_b must be omitted from Stage-2 uninstrumented map"
+        );
+
+        let (orig_sib_out, stage1_sib_out) = uninstrumented
+            .get(&rel("crates/pkg_a/src/helper.rs"))
+            .unwrap();
+        assert_eq!(orig_sib_out, orig_a_sib);
+        assert!(stage1_sib_out.contains("__turtles_runtime"));
+        assert!(!orig_sib_out.contains("__turtles_runtime"));
     }
 }

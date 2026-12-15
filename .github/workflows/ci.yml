@@ -4,6 +4,15 @@ on:
   push:
     branches:
       - main
+    paths:
+      - "crates/**"
+      - "tests/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - "supply-chain/**"
+      - ".github/workflows/**"
   pull_request:
     branches:
       - main
@@ -47,7 +56,7 @@ jobs:
       - name: Install Cargo static and security tools
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,zizmor@1.33.1
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,cargo-vet@0.10.4,zizmor@1.33.1
 
       - name: Install SHA-256-verified gitleaks 8.30.1 and jq 1.8.2 and run static gates
         shell: bash
@@ -115,10 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-24.04
-          - macos-15
-          - windows-2025
+        os: ${{ fromJSON((!github.event.repository.private || github.event_name == 'workflow_dispatch') && '["ubuntu-24.04", "macos-15", "windows-2025"]' || '["ubuntu-24.04"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,6 +135,13 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
         with:
           toolchain: 1.100.1
+
+      - name: Reclaim hosted runner disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -286,6 +299,13 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # zizmor: ignore[superfluous-actions] (portable cross-OS minimal toolchain setup)
         with:
           toolchain: 1.100.1
+
+      - name: Reclaim hosted runner disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

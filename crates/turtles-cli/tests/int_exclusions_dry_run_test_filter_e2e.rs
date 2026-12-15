@@ -8,7 +8,9 @@ use common::{
     cargo_turtles_bin, parse_diagnostics_jsonl, snapshot_tree_blake3, turtles_bin, write_file,
 };
 use serde_json::Value as JsonValue;
-use turtles_model::{DryRunPreview, PreviewExclusionReason, RunReport, WorkspaceRelPath};
+use turtles_model::{
+    DryRunPreview, OperatorFamily, PreviewExclusionReason, RunReport, WorkspaceRelPath,
+};
 use turtles_report::{read_outcomes_jsonl, read_report_json};
 
 fn read_report(path: &Path) -> RunReport {
@@ -285,9 +287,16 @@ fn dual_cli_negative_exclusions_config_cache_and_merge_e2e() {
         .output()
         .unwrap();
     assert_eq!(preview_out.status.code(), Some(0));
+    assert!(preview_out.stderr.is_empty());
     let preview: DryRunPreview =
         DryRunPreview::from_json_reader(preview_out.stdout.as_slice()).unwrap();
     assert!(preview.candidate_mutants.len() >= 2);
+    assert!(
+        preview
+            .candidate_mutants
+            .iter()
+            .any(|c| c.operator == "+" && c.operator_family == OperatorFamily::Arithmetic)
+    );
     assert!(preview.candidate_mutants.iter().all(|c| {
         !c.source_snippet.trim().is_empty()
             && c.source_snippet.len() <= turtles_model::MAX_SOURCE_SNIPPET_BYTES
@@ -606,9 +615,16 @@ pub fn broken_add(a: i32, b: i32) -> String {
         "stderr={}",
         String::from_utf8_lossy(&json_list.stderr)
     );
+    assert!(json_list.stderr.is_empty());
     let json_text = String::from_utf8(json_list.stdout).unwrap();
     assert_no_ansi_or_osc(&json_text);
     let preview = DryRunPreview::from_json_reader(json_text.as_bytes()).unwrap();
+    assert!(
+        preview
+            .candidate_mutants
+            .iter()
+            .any(|c| c.operator == "+" && c.operator_family == OperatorFamily::Arithmetic)
+    );
     assert_eq!(
         preview.in_scope_files,
         vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()]

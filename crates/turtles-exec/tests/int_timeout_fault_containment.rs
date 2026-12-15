@@ -267,9 +267,20 @@ mod tests {
     assert_eq!(res.outcomes[0].mutant_id, Some(mid(1)));
     assert_eq!(res.outcomes[0].verdict, Verdict::Timeout);
     assert!(!res.outcomes[0].cached);
+    let timeout_reason = res.outcomes[0]
+        .status_reason
+        .as_deref()
+        .expect("timeout outcome must carry non-opaque status_reason");
+    assert!(timeout_reason.starts_with("timeout_budget_exceeded:"));
+    assert!(timeout_reason.contains("baseline_ms="));
+    assert!(timeout_reason.contains("timeout_limit_ms=500"));
+    assert!(timeout_reason.contains(&format!("mechanism={}", termination_mechanism_label())));
+    assert!(timeout_reason.contains("cached=false"));
+    assert!(timeout_reason.contains("a_fast_floor"));
     assert_eq!(res.outcomes[1].mutant_id, Some(mid(2)));
     assert_eq!(res.outcomes[1].verdict, Verdict::Caught);
     assert_eq!(res.outcomes[1].killing_test, Some(slow_key));
+    assert_eq!(res.outcomes[1].status_reason, None);
     assert_eq!(res.exit_code, ExitCode::Timeout);
 }
 
@@ -912,6 +923,13 @@ mod tests {{
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: turtles_model::ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: turtles_exec::empty_mirrored_sibling_assets_blake3(),
         };
         let shards = (1..=6)
             .map(|id| {
@@ -984,16 +1002,7 @@ mod tests {{
         cold_elapsed < Duration::from_millis(3_500),
         "cold parallel 4-timeout run exceeded single-timeout scale (serial=4s, legacy=4.5s): took {cold_elapsed:?}"
     );
-    if lock_path.exists() {
-        let probe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open grandchild lock after cold run");
-        probe
-            .try_lock()
-            .expect("grandchild process tree must be reaped after cold timeout");
-    }
+    assert_grandchild_lock_released(&lock_path, "cold timeout");
 
     // 2. Warm-cache re-run: caught & missed hit cache (2 hits); only the 4 uncached timeout
     //    mutants remain and execute concurrently across 4 parallel workers.
@@ -1031,14 +1040,305 @@ mod tests {{
         warm_elapsed < Duration::from_millis(3_500),
         "warm parallel 4-timeout run exceeded single-timeout scale (serial=4s, legacy=4.5s): took {warm_elapsed:?}"
     );
-    if lock_path.exists() {
-        let probe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open grandchild lock after warm run");
-        probe
-            .try_lock()
-            .expect("grandchild process tree must be reaped after warm timeout");
+    assert_grandchild_lock_released(&lock_path, "warm timeout");
+}
+
+#[test]
+fn index_advancing_helper_zero_fn_value_dispatches_single_test_fail_fast_and_single_timeout() {
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws");
+    let state_dir = tempfile::tempdir().unwrap();
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "index_helper_timeout_ctrl"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn advance_cursor(n: usize) -> usize {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => 0,
+        _ => n + 1,
+    }
+}
+
+pub fn skip_token(n: usize) -> Option<usize> {
+    __turtles_runtime::record_reach(2);
+    match __turtles_runtime::active_mutant() {
+        2 => ::core::option::Option::Some(0),
+        _ => Some(n + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_fast_direct_unit() {
+        assert_eq!(super::advance_cursor(0), 1);
+    }
+
+    #[test]
+    fn b_caller_loop_advance() {
+        let (_tx, rx) = mpsc::channel::<()>();
+        let _ = rx.recv_timeout(Duration::from_millis(20));
+        let mut i = 0usize;
+        while i < 4 {
+            i += super::advance_cursor(0);
+        }
+        assert_eq!(i, 4);
+    }
+
+    #[test]
+    fn c_skip_fast_pass() {
+        let _ = super::skip_token(0);
+    }
+
+    #[test]
+    fn d_skip_loop_hang() {
+        let (_tx, rx) = mpsc::channel::<()>();
+        let _ = rx.recv_timeout(Duration::from_millis(20));
+        let mut i = 0usize;
+        while i < 4 {
+            i += super::skip_token(0).unwrap_or(4);
+        }
+        assert_eq!(i, 4);
+    }
+}
+"#,
+    );
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![
+            AttributionSpan {
+                start_byte: 10,
+                end_byte: 50,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+            },
+            AttributionSpan {
+                start_byte: 60,
+                end_byte: 100,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(2)]),
+            },
+        ],
+    );
+
+    let (workspace, scratch, prune) =
+        build_fixture_workspace(&ws_root, 2, vec![mid(1), mid(2)], attr_map);
+
+    let clock = SystemClock::new();
+    let baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        2,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            timeout_multiplier: TimeoutMultiplier::try_from(2.0).unwrap(),
+            min_timeout_ms: 500,
+            jobs: 1,
+            ..BaselineRunConfig::default()
+        },
+        &CancellationToken::new(),
+    )
+    .expect("baseline must pass");
+
+    let mut advance_desc = desc(1, 1);
+    advance_desc.operator = "fn".to_owned();
+    advance_desc.replacement = "0".to_owned();
+    advance_desc.enclosing_item_path = "advance_cursor".to_owned();
+
+    let mut skip_desc = desc(2, 9);
+    skip_desc.operator = "fn".to_owned();
+    skip_desc.replacement = "::core::option::Option::Some(0)".to_owned();
+    skip_desc.enclosing_item_path = "skip_token".to_owned();
+
+    let make_cache_session = || {
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let store = VerdictCacheStore::open(state_dir.path(), &cache_rel, None).unwrap();
+        let dummy = CacheKey::try_from("3".repeat(64)).unwrap();
+        let mut file_hashes = BTreeMap::new();
+        file_hashes.insert("src/lib.rs".to_owned(), dummy.clone());
+        let env = CacheKeyEnvironment {
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: "0.5.0".to_owned(),
+            rustc_version_verbose: "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            cargo_profile: "test".to_owned(),
+            sorted_cargo_features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: hash_effective_rustflags_values(
+                "x86_64-unknown-linux-gnu",
+                None,
+                None,
+                None,
+                None,
+            ),
+            cargo_lock_blake3: dummy.clone(),
+            source_snapshot: WorkspaceSourceSnapshot {
+                combined_sources_blake3: dummy,
+                workspace_file_hashes: file_hashes,
+                sibling_file_hashes: BTreeMap::new(),
+                category_digests: SourceCategoryDigests::default(),
+            },
+            member_dir_prefixes: BTreeMap::from([(
+                "index_helper_timeout_ctrl".to_owned(),
+                String::new(),
+            )]),
+            build_packages: Vec::new(),
+            test_packages: Vec::new(),
+            test_workspace: false,
+            exclude_files: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: turtles_model::ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: Vec::new(),
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: turtles_exec::empty_mirrored_sibling_assets_blake3(),
+        };
+        let shards = (1..=2)
+            .map(|id| {
+                (
+                    mid(id),
+                    CacheShardDescriptor::new(
+                        "index_helper_timeout_ctrl",
+                        "lib",
+                        "index_helper_timeout_ctrl",
+                    ),
+                )
+            })
+            .collect();
+        VerdictCacheSession::from_parts(store, env, shards)
+    };
+
+    let run_cfg = MutantRunConfig {
+        jobs: 1,
+        timeout_multiplier: TimeoutMultiplier::try_from(2.0).unwrap(),
+        run_id: "int-index-helper-timeout".to_owned(),
+        ..MutantRunConfig::default()
+    };
+
+    // Cold run:
+    // - mutant 1 (`advance_cursor -> 0`): caught in 1 single-test spawn by `a_fast_direct_unit` with zero batch timeout stall.
+    // - mutant 2 (`skip_token -> Some(0)`): runs `c_skip_fast_pass` (pass) + `d_skip_loop_hang` (1x timeout) = 2 spawns (not 3).
+    let mut cold_session = make_cache_session();
+    let cold_started = Instant::now();
+    let cold = execute_mutants_with_cache(
+        &[advance_desc.clone(), skip_desc.clone()],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &run_cfg,
+        &CancellationToken::new(),
+        None,
+        Some(&mut cold_session),
+    )
+    .expect("cold execution must succeed");
+    let cold_elapsed = cold_started.elapsed();
+
+    assert_eq!(
+        cold.total_test_invocations, 3,
+        "1 spawn for advance_cursor + 2 single-test spawns for skip_token (no batch+fallback)"
+    );
+    assert_eq!(cold.outcomes[0].verdict, Verdict::Caught);
+    assert!(
+        cold.outcomes[0]
+            .killing_test
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .ends_with("a_fast_direct_unit")
+    );
+    assert_eq!(cold.outcomes[0].status_reason, None);
+
+    assert_eq!(cold.outcomes[1].verdict, Verdict::Timeout);
+    assert!(!cold.outcomes[1].cached);
+    let skip_reason = cold.outcomes[1]
+        .status_reason
+        .as_deref()
+        .expect("index helper timeout must emit non-opaque status_reason");
+    assert!(skip_reason.starts_with("index_helper_fn_value_zero:"));
+    assert!(skip_reason.contains("baseline_ms="));
+    assert!(skip_reason.contains("timeout_limit_ms=500"));
+    assert!(skip_reason.contains(&format!("mechanism={}", termination_mechanism_label())));
+    assert!(skip_reason.contains("cached=false"));
+    assert!(skip_reason.contains("d_skip_loop_hang"));
+    assert!(
+        cold_elapsed < Duration::from_millis(2_000),
+        "single-test fail-fast + 1x timeout must finish well under 2x+2x batch-fallback cost, took {cold_elapsed:?}"
+    );
+
+    // Warm rerun: mutant 1 hits cache; mutant 2 remains uncached and re-executes with non-opaque status_reason.
+    let mut warm_session = make_cache_session();
+    let warm = execute_mutants_with_cache(
+        &[advance_desc, skip_desc],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &run_cfg,
+        &CancellationToken::new(),
+        None,
+        Some(&mut warm_session),
+    )
+    .expect("warm execution must succeed");
+    assert_eq!(warm.cache_hits, 1);
+    assert_eq!(warm.cache_misses, 1);
+    assert!(warm.outcomes[0].cached);
+    assert!(!warm.outcomes[1].cached);
+    assert_eq!(warm.outcomes[1].verdict, Verdict::Timeout);
+    assert!(
+        warm.outcomes[1]
+            .status_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("index_helper_fn_value_zero:"))
+    );
+}
+
+fn assert_grandchild_lock_released(lock_path: &std::path::Path, label: &str) {
+    if !lock_path.exists() {
+        return;
+    }
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .unwrap_or_else(|e| panic!("open grandchild lock after {label}: {e}"));
+    // Process-group SIGKILL is delivered asynchronously to reparented grandchildren, so allow a
+    // brief kernel fd-teardown window under heavy instrumentation load; an unkilled grandchild
+    // blocks forever on its channel and never releases the lock.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match probe.try_lock() {
+            Ok(()) => return,
+            Err(err) if Instant::now() < deadline => {
+                let _ = err;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                panic!("grandchild process tree must be reaped after {label}: {err:?}");
+            }
+        }
     }
 }

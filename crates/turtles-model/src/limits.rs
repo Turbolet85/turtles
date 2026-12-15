@@ -32,6 +32,14 @@ pub const MAX_BASELINE_STDERR_BYTES: usize = 2048;
 pub const MAX_SOURCE_SNIPPET_BYTES: usize = 160;
 pub const MAX_ENCLOSING_ITEM_PATH_BYTES: usize = 512;
 
+pub const MAX_TEST_TARGETS: usize = 256;
+pub const MAX_TEST_TARGET_NAME_BYTES: usize = 256;
+pub const MAX_EXTRA_SIBLING_ASSETS: usize = 128;
+pub const MAX_SIBLING_ASSET_PATH_BYTES: usize = 256;
+pub const MAX_SIBLING_ASSET_DEPTH: usize = 32;
+pub const MAX_SIBLING_ASSET_FILES: usize = 4096;
+pub const MAX_SIBLING_ASSET_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ReadBoundedError {
     #[error("input exceeded maximum allowed size of {limit_bytes} bytes")]

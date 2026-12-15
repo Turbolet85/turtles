@@ -310,7 +310,7 @@ fn dual_cli_package_file_diff_and_disjoint_scoping_isolate_untargeted_sibling_an
     assert!(
         combined_outcomes
             .iter()
-            .all(|o| o.file.as_str() == "crates/alpha/src/math.rs" && o.line == 2)
+            .all(|o| o.file.as_str() == "crates/alpha/src/math.rs" && matches!(o.line, 1 | 2))
     );
 
     // 4. Disjoint `-p alpha -f crates/beta/src/lib.rs` completes cleanly with 0 mutants, exit 0,

@@ -69,6 +69,10 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "compacted",
     "completed_mutants",
     "conflict_detected",
+    "const_fn_fallback_count",
+    "const_fn_restored_count",
+    "const_fn_stripped_count",
+    "const_fn_trap_caught_count",
     "count",
     "declined_reason",
     "dedup_count",
@@ -86,10 +90,16 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "execution_mode",
     "exit_code",
     "exporter",
+    "fallback_stage",
     "false_caught_count",
     "fault",
     "file",
     "fingerprint",
+    "flake_suspect_kill_ratio",
+    "flake_suspect_test_key",
+    "gate.actual_score",
+    "gate.min_score",
+    "gate.status",
     "input_rejected_reason",
     "invalidation_reason",
     "jobs",
@@ -100,7 +110,9 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "max_mutants",
     "max_prune_iterations",
     "min_timeout_ms",
+    "mirrored_sibling_assets_count",
     "mutant_id",
+    "not_infected",
     "operator",
     "os.type",
     "otel.kind",
@@ -124,15 +136,23 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "reason",
     "run_id",
     "schema_version",
+    "scope.active_operators",
     "scope.all_features",
+    "scope.exclude_operators",
+    "scope.extra_sibling_assets",
     "scope.features",
     "scope.files",
     "scope.locked",
+    "scope.manifest_path",
+    "scope.min_score",
     "scope.no_default_features",
+    "scope.operators",
     "scope.packages",
     "scope.shard",
     "scope.test_packages",
+    "scope.test_targets",
     "scope.test_workspace",
+    "scope.weak_mutation_enabled",
     "score_series_break",
     "score_series_break_reason",
     "scratch_reused",
@@ -145,6 +165,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "stage",
     "status",
     "subcommand",
+    "tail_parallel_slots",
     "termination_mechanism",
     "test_key",
     "timeout_limit_ms",
@@ -154,7 +175,13 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "unattributable_error",
     "unviable_count",
     "warm_fast_path",
+    "weak_mutation.enabled",
+    "weak_mutation.infected_count",
+    "weak_mutation.ipc_fallback_count",
+    "weak_mutation.probed_count",
+    "weak_mutation.short_circuited_count",
     "worker_id",
+    "worker_tmp_confined",
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -207,6 +234,15 @@ pub fn build_resource(deployment_env: DeploymentEnvironment) -> Resource {
 
 pub fn is_allowed_telemetry_key(key: &str) -> bool {
     ALLOWED_TELEMETRY_KEYS.binary_search(&key).is_ok()
+}
+
+pub fn record_pre_init_input_rejected(reason: &'static str) {
+    let meter = opentelemetry::global::meter(env!("CARGO_PKG_NAME"));
+    let counter = meter
+        .u64_counter("cli.input.rejected_total")
+        .with_description("Total CLI inputs rejected during execution")
+        .build();
+    counter.add(1, &[KeyValue::new("reason", reason)]);
 }
 
 fn scrub_text(raw: &str, workspace_root: Option<&Path>) -> String {
@@ -941,6 +977,8 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_cli", base)
         .with_target("turtles_exec::baseline", LevelFilter::OFF)
         .with_target("turtles_exec::confined_symlink", LevelFilter::OFF)
+        .with_target("turtles_exec::const_fn_attr", LevelFilter::OFF)
+        .with_target("turtles_exec::const_fn_fallback", LevelFilter::OFF)
         .with_target("turtles_exec::execute", LevelFilter::OFF)
         .with_target("turtles_exec::heartbeat", LevelFilter::OFF)
         .with_target("turtles_exec::host_cfg", LevelFilter::OFF)
@@ -948,6 +986,7 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec::scope", LevelFilter::OFF)
         .with_target("turtles_exec::shard", LevelFilter::OFF)
+        .with_target("turtles_exec::sibling_assets", LevelFilter::OFF)
         .with_target("turtles_exec::sibling_inherit", LevelFilter::OFF)
         .with_target("turtles_exec", other_crates)
         .with_target("turtles_rewrite", other_crates)
@@ -1321,6 +1360,9 @@ mod tests {
         );
         assert!(is_allowed_telemetry_key("baseline.failed_tests"));
         assert!(is_allowed_telemetry_key("baseline.failure_summary"));
+        assert!(is_allowed_telemetry_key("scope.active_operators"));
+        assert!(is_allowed_telemetry_key("scope.exclude_operators"));
+        assert!(is_allowed_telemetry_key("scope.operators"));
         assert!(is_allowed_telemetry_key("scope.test_packages"));
         assert!(is_allowed_telemetry_key("scope.test_workspace"));
         assert!(is_allowed_telemetry_key("command"));
@@ -1898,6 +1940,12 @@ mod tests {
             assert!(stderr_quiet.would_enable(target, &tracing::Level::ERROR));
         }
 
+        // turtles_exec::sibling_assets is silenced on CLI stderr while captured in diagnostics.jsonl.
+        assert!(is_admitted_workspace_target("turtles_exec::sibling_assets"));
+        assert!(diag_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::WARN));
+        assert!(!stderr_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::WARN));
+        assert!(!stderr_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::ERROR));
+
         let merge_submodules = [
             "turtles_report::merge",
             "turtles_report::merge::validate",
@@ -1985,5 +2033,161 @@ mod tests {
         assert!(records.iter().any(|r| {
             r.get("module").and_then(JsonValue::as_str) == Some("turtles_report::merge::persist")
         }));
+    }
+
+    #[test]
+    fn v5_telemetry_allowlist_is_strictly_ascii_sorted_unique_and_contains_all_24_v5_keys() {
+        for pair in ALLOWED_TELEMETRY_KEYS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "ALLOWED_TELEMETRY_KEYS must be strictly ascending ASCII without duplicates: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        let v5_keys = [
+            "const_fn_fallback_count",
+            "const_fn_restored_count",
+            "const_fn_stripped_count",
+            "const_fn_trap_caught_count",
+            "fallback_stage",
+            "flake_suspect_kill_ratio",
+            "flake_suspect_test_key",
+            "gate.actual_score",
+            "gate.min_score",
+            "gate.status",
+            "mirrored_sibling_assets_count",
+            "not_infected",
+            "scope.extra_sibling_assets",
+            "scope.manifest_path",
+            "scope.min_score",
+            "scope.test_targets",
+            "scope.weak_mutation_enabled",
+            "tail_parallel_slots",
+            "weak_mutation.enabled",
+            "weak_mutation.infected_count",
+            "weak_mutation.ipc_fallback_count",
+            "weak_mutation.probed_count",
+            "weak_mutation.short_circuited_count",
+            "worker_tmp_confined",
+        ];
+        assert_eq!(v5_keys.len(), 24);
+        for key in v5_keys {
+            assert!(
+                is_allowed_telemetry_key(key),
+                "expected 0.5.0 telemetry key {key:?} in ALLOWED_TELEMETRY_KEYS"
+            );
+        }
+        assert!(!is_allowed_telemetry_key("unregistered_v5_key"));
+    }
+
+    #[test]
+    fn v5_16_worker_tmp_and_flake_diag_targets_respect_stderr_quiet_and_json_contract() {
+        use super::is_admitted_workspace_target;
+
+        let default_v = Verbosity::<InfoLevel>::new(0, 0);
+        let quiet_v = Verbosity::<InfoLevel>::new(0, 1);
+
+        let diag_default = diagnostics_targets(&default_v);
+        let diag_quiet = diagnostics_targets(&quiet_v);
+        let stderr_default = stderr_targets(&default_v);
+        let stderr_quiet = stderr_targets(&quiet_v);
+
+        for target in ["turtles_exec::worker_tmp", "turtles_exec::flake_diag"] {
+            assert!(is_admitted_workspace_target(target));
+            // Default stderr emits WARN while silencing INFO.
+            assert!(stderr_default.would_enable(target, &tracing::Level::WARN));
+            assert!(!stderr_default.would_enable(target, &tracing::Level::INFO));
+            // Quiet (-q) suppresses WARN on stderr while keeping WARN in diagnostics.jsonl.
+            assert!(!stderr_quiet.would_enable(target, &tracing::Level::WARN));
+            assert!(diag_default.would_enable(target, &tracing::Level::WARN));
+            assert!(diag_quiet.would_enable(target, &tracing::Level::WARN));
+        }
+
+        // Verify end-to-end JSON log emission preserves allowlisted keys, strips unknown keys,
+        // emits trace_id under default verbosity, and preserves WARN records under -q.
+        let ws = tempfile::tempdir().unwrap();
+        for (out_dir, verbosity, expect_trace_id) in [
+            ("out/v5_16_default", default_v, true),
+            ("out/v5_16_quiet", quiet_v, false),
+        ] {
+            let cfg = TelemetryConfig {
+                workspace_root: ws.path().to_path_buf(),
+                output_dir: WorkspaceRelPath::try_from(out_dir).unwrap(),
+                deployment_env: DeploymentEnvironment::Local,
+                verbosity,
+                enable_stderr: false,
+            };
+            let scoped = init_stage1_scoped(&cfg).unwrap();
+            let diag_path = scoped.diagnostics_path().to_path_buf();
+            {
+                let span = tracing::info_span!(
+                    target: "turtles_cli::commands::run",
+                    "cli.run",
+                    "otel.kind" = "server",
+                    command = "run"
+                );
+                let _entered = span.enter();
+                tracing::warn!(
+                    target: "turtles_exec::worker_tmp",
+                    worker_tmp_confined = false,
+                    "os.type" = os_type_label(),
+                    reason = "symlink_or_reparse",
+                    path = "worker-tmp/worker-1",
+                    forbidden_raw_path = "/tmp/should-be-dropped",
+                    "worker temporary directory failed confinement check"
+                );
+                tracing::warn!(
+                    target: "turtles_exec::flake_diag",
+                    run_id = "run-1",
+                    "os.type" = os_type_label(),
+                    stage = "flake_diagnostic",
+                    reason = "cross_file_single_test_collision",
+                    jobs = 2_u64,
+                    total_mutants = 6_u64,
+                    count = 4_u64,
+                    worker_tmp_confined = true,
+                    flake_suspect_test_key = "demo::lib::demo::tests::collider",
+                    flake_suspect_kill_ratio = 0.75_f64,
+                    forbidden_secret = "drop-me",
+                    "possible concurrency flake detected"
+                );
+            }
+            scoped.shutdown();
+
+            let records = parse_jsonl(&diag_path);
+            let wt_rec = records
+                .iter()
+                .find(|r| {
+                    r.get("module").and_then(JsonValue::as_str) == Some("turtles_exec::worker_tmp")
+                })
+                .expect("worker_tmp WARN record in diagnostics.jsonl");
+            assert_eq!(wt_rec["level"], "WARN");
+            if expect_trace_id {
+                assert!(wt_rec["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
+            }
+            assert_eq!(wt_rec["fields"]["worker_tmp_confined"], false);
+            assert_eq!(wt_rec["fields"]["path"], "worker-tmp/worker-1");
+            assert!(wt_rec["fields"].get("forbidden_raw_path").is_none());
+
+            let fd_rec = records
+                .iter()
+                .find(|r| {
+                    r.get("module").and_then(JsonValue::as_str) == Some("turtles_exec::flake_diag")
+                })
+                .expect("flake_diag WARN record in diagnostics.jsonl");
+            assert_eq!(fd_rec["level"], "WARN");
+            if expect_trace_id {
+                assert!(fd_rec["trace_id"].as_str().is_some_and(|s| !s.is_empty()));
+            }
+            assert_eq!(fd_rec["fields"]["worker_tmp_confined"], true);
+            assert_eq!(
+                fd_rec["fields"]["flake_suspect_test_key"],
+                "demo::lib::demo::tests::collider"
+            );
+            assert_eq!(fd_rec["fields"]["flake_suspect_kill_ratio"], 0.75);
+            assert!(fd_rec["fields"].get("forbidden_secret").is_none());
+        }
     }
 }

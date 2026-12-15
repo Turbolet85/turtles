@@ -15,9 +15,7 @@ fn sanitize(raw: &str) -> String {
 }
 
 const fn execution_mode_str(mode: ExecutionMode) -> &'static str {
-    match mode {
-        ExecutionMode::SingleBuildSchemata => "single_build_schemata",
-    }
+    mode.as_str()
 }
 
 const fn verdict_str(verdict: Verdict) -> &'static str {
@@ -170,6 +168,46 @@ pub fn render_human_report_with_summary(
             .collect();
         let _ = write!(out, " exclude_tests=[{}]", vals.join(", "));
     }
+    if !report.scope.operators.is_empty() {
+        let vals: Vec<&str> = report.scope.operators.iter().map(|f| f.as_str()).collect();
+        let _ = write!(out, " operators=[{}]", vals.join(", "));
+    }
+    if !report.scope.exclude_operators.is_empty() {
+        let vals: Vec<&str> = report
+            .scope
+            .exclude_operators
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        let _ = write!(out, " exclude_operators=[{}]", vals.join(", "));
+    }
+    if !report.scope.test_targets.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .test_targets
+            .iter()
+            .map(|t| sanitize(t))
+            .collect();
+        let _ = write!(out, " test_targets=[{}]", vals.join(", "));
+    }
+    if !report.scope.weak_mutation_enabled {
+        let _ = write!(out, " weak_mutation=false");
+    }
+    if let Some(min_score) = report.scope.min_score {
+        let _ = write!(out, " min_score={min_score}");
+    }
+    if let Some(manifest_path) = &report.scope.manifest_path {
+        let _ = write!(out, " manifest_path={}", sanitize(manifest_path.as_str()));
+    }
+    if !report.scope.extra_sibling_assets.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .extra_sibling_assets
+            .iter()
+            .map(|p| sanitize(p))
+            .collect();
+        let _ = write!(out, " extra_sibling_assets=[{}]", vals.join(", "));
+    }
     if let Some(shard) = report.scope.shard {
         let _ = write!(out, " shard={shard}");
     }
@@ -213,7 +251,7 @@ pub fn render_human_report_with_summary(
     let s = &report.skips_by_category;
     let _ = writeln!(
         out,
-        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={})",
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={})",
         s.total(),
         s.const_context,
         s.array_length,
@@ -223,7 +261,8 @@ pub fn render_human_report_with_summary(
         s.macro_invocation,
         s.non_switchable_operator,
         s.disjoint_bitflag,
-        s.inactive_cfg
+        s.inactive_cfg,
+        s.fn_value_excluded
     );
 
     let e = &report.excluded_targets;
@@ -245,6 +284,52 @@ pub fn render_human_report_with_summary(
             out,
             "user_exclusions: files={} file_sites={} regex_sites={}",
             ux.files_excluded, ux.file_sites_excluded, ux.regex_sites_excluded
+        );
+    }
+
+    let cf = &report.const_fallback;
+    if cf.const_fns_stripped > 0
+        || cf.const_fns_restored_e0015 > 0
+        || cf.fallback_mutants_executed > 0
+        || cf.fallback_e0080_caught > 0
+        || cf.fallback_unviable > 0
+        || cf.fallback_timeouts > 0
+    {
+        let _ = writeln!(
+            out,
+            "const_fallback: stripped={} restored_e0015={} executed={} e0080_caught={} unviable={} timeouts={}",
+            cf.const_fns_stripped,
+            cf.const_fns_restored_e0015,
+            cf.fallback_mutants_executed,
+            cf.fallback_e0080_caught,
+            cf.fallback_unviable,
+            cf.fallback_timeouts
+        );
+    }
+
+    let wm = &report.weak_mutation;
+    if !wm.enabled || wm.probed_sites > 0 {
+        let _ = writeln!(
+            out,
+            "weak_mutation: enabled={} probed={} infected={} short_circuited={} ipc_fallback={}",
+            wm.enabled,
+            wm.probed_sites,
+            wm.infected_sites,
+            wm.uninfected_short_circuited,
+            wm.ipc_fallback_full_exec
+        );
+    }
+
+    if let Some(gate) = &report.verification_gate {
+        let actual = match gate.actual_score {
+            Some(pct) => format!("{pct:.1}%"),
+            None => "n/a".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "verification_gate: status={} min_score={:.1}% actual_score={actual}",
+            gate.status,
+            gate.min_score.get()
         );
     }
 
@@ -402,6 +487,46 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
             .collect();
         let _ = write!(out, " exclude_tests=[{}]", vals.join(", "));
     }
+    if !preview.scope.operators.is_empty() {
+        let vals: Vec<&str> = preview.scope.operators.iter().map(|f| f.as_str()).collect();
+        let _ = write!(out, " operators=[{}]", vals.join(", "));
+    }
+    if !preview.scope.exclude_operators.is_empty() {
+        let vals: Vec<&str> = preview
+            .scope
+            .exclude_operators
+            .iter()
+            .map(|f| f.as_str())
+            .collect();
+        let _ = write!(out, " exclude_operators=[{}]", vals.join(", "));
+    }
+    if !preview.scope.test_targets.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .test_targets
+            .iter()
+            .map(|t| sanitize(t))
+            .collect();
+        let _ = write!(out, " test_targets=[{}]", vals.join(", "));
+    }
+    if !preview.scope.weak_mutation_enabled {
+        let _ = write!(out, " weak_mutation=false");
+    }
+    if let Some(min_score) = preview.scope.min_score {
+        let _ = write!(out, " min_score={min_score}");
+    }
+    if let Some(manifest_path) = &preview.scope.manifest_path {
+        let _ = write!(out, " manifest_path={}", sanitize(manifest_path.as_str()));
+    }
+    if !preview.scope.extra_sibling_assets.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .extra_sibling_assets
+            .iter()
+            .map(|p| sanitize(p))
+            .collect();
+        let _ = write!(out, " extra_sibling_assets=[{}]", vals.join(", "));
+    }
     if let Some(shard) = preview.scope.shard {
         let _ = write!(out, " shard={shard}");
     }
@@ -429,7 +554,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
     let s = &preview.skips_by_category;
     let _ = writeln!(
         out,
-        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={})",
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={})",
         s.total(),
         s.const_context,
         s.array_length,
@@ -439,7 +564,8 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
         s.macro_invocation,
         s.non_switchable_operator,
         s.disjoint_bitflag,
-        s.inactive_cfg
+        s.inactive_cfg,
+        s.fn_value_excluded
     );
 
     let e = &preview.excluded_targets;
@@ -474,7 +600,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
         for (file, fs) in &preview.skips_by_file {
             let _ = writeln!(
                 out,
-                "  {}: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={})",
+                "  {}: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={})",
                 sanitize(file.as_str()),
                 fs.total(),
                 fs.const_context,
@@ -486,6 +612,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
                 fs.non_switchable_operator,
                 fs.disjoint_bitflag,
                 fs.inactive_cfg,
+                fs.fn_value_excluded,
             );
         }
     }
@@ -544,10 +671,11 @@ pub fn render_json_preview(preview: &DryRunPreview) -> Result<String, ReportErro
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use turtles_model::{
-        BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExcludedTargetsSummary,
-        ExecutionMode, ExitCode, Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-        REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, ScoreSeriesBreak,
-        ScoreSeriesBreakReason, ShardSpec, SkipsByCategory, Verdict, VerdictSummary,
+        BaselineSummary, CanonicalTestKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA,
+        ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint, GateStatus, MutantId,
+        OUTCOME_SCHEMA_VERSION, OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport,
+        RunScope, ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreThreshold, ShardSpec,
+        SkipsByCategory, Verdict, VerdictSummary, VerificationGate, WeakMutationSummary,
         WorkspaceRelPath,
     };
 
@@ -589,7 +717,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: true,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts: VerdictSummary {
                 caught: 2,
@@ -608,6 +743,7 @@ mod tests {
             skips_by_category: SkipsByCategory {
                 disjoint_bitflag: 2,
                 inactive_cfg: 3,
+                fn_value_excluded: 4,
                 ..SkipsByCategory::default()
             },
             excluded_targets: ExcludedTargetsSummary::default(),
@@ -619,6 +755,11 @@ mod tests {
             }),
             declined_reason: Some("budget exceeded".to_owned()),
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         }
     }
 
@@ -646,6 +787,8 @@ mod tests {
                 status_reason: None,
                 source_snippet: Some("a + b".to_owned()),
                 enclosing_item_path: Some("add".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -667,6 +810,8 @@ mod tests {
                 status_reason: None,
                 source_snippet: Some("a == b".to_owned()),
                 enclosing_item_path: Some("eq".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -688,6 +833,8 @@ mod tests {
                 status_reason: Some("cap hit".to_owned()),
                 source_snippet: Some("a * b".to_owned()),
                 enclosing_item_path: Some("mul".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             },
         ];
 
@@ -696,7 +843,7 @@ mod tests {
         assert!(!human.contains('\x07'));
         assert!(
             human.contains(
-                "turtles mutation report (schema v3, mode: single_build_schemata, exit: 2)"
+                "turtles mutation report (schema v4, mode: single_build_schemata, exit: 2)"
             )
         );
         assert!(human.contains("failed=1 excluded_flaky=1"));
@@ -706,7 +853,7 @@ mod tests {
         assert!(
             human.contains("score_parity: killed_including_timeout=60.0% caught_over_tested=66.7%")
         );
-        assert!(human.contains("disjoint_bitflag=2, inactive_cfg=3"));
+        assert!(human.contains("disjoint_bitflag=2, inactive_cfg=3, fn_value_excluded=4"));
         assert!(human.contains("score_series_break:"));
         assert!(human.contains("declined_reason: budget exceeded"));
         assert!(human.contains("[missed] src/lib.rs:8 == -> != (col 4)"));
@@ -748,7 +895,7 @@ mod tests {
         // JSON rendering + invalid schema rejection.
         let json = render_json_report(&minimal).unwrap();
         assert!(json.ends_with('\n'));
-        assert!(json.contains("\"schema_version\": 3"));
+        assert!(json.contains("\"schema_version\": 4"));
 
         let mut invalid = minimal;
         invalid.schema_version = 99;
@@ -804,5 +951,60 @@ mod tests {
         );
         assert_eq!(lines[baseline_idx + 2], "cache: hits=3 misses=5");
         assert!(lines[baseline_idx + 3].starts_with("scope:"));
+    }
+
+    #[test]
+    fn v5_render_export_human_report_renders_schema_v4_modes_fallback_weak_and_gate() {
+        let mut report = sample_report();
+        report.execution_mode = ExecutionMode::TwoStageHybrid;
+        report.scope.mode = ExecutionMode::TwoStageHybrid;
+        report.scope.test_targets = vec!["int_alpha".to_owned()];
+        report.scope.weak_mutation_enabled = true;
+        report.scope.min_score = Some(ScoreThreshold::try_from(80.0).unwrap());
+        report.scope.manifest_path =
+            Some(WorkspaceRelPath::try_from("crates/a/Cargo.toml").unwrap());
+        report.scope.extra_sibling_assets = vec!["../shared/fixtures".to_owned()];
+        report.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 2,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 3,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        };
+        report.weak_mutation = WeakMutationSummary {
+            enabled: true,
+            probed_sites: 5,
+            infected_sites: 3,
+            uninfected_short_circuited: 1,
+            ipc_fallback_full_exec: 1,
+        };
+        report.verification_gate = Some(VerificationGate {
+            min_score: ScoreThreshold::try_from(80.0).unwrap(),
+            actual_score: Some(40.0),
+            status: GateStatus::Failed,
+        });
+
+        let rendered = render_human_report(&report, &[]);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert!(
+            rendered
+                .contains("turtles mutation report (schema v4, mode: two_stage_hybrid, exit: 2)")
+        );
+        assert!(rendered.contains("test_targets=[int_alpha]"));
+        assert!(rendered.contains("min_score=80"));
+        assert!(rendered.contains("manifest_path=crates/a/Cargo.toml"));
+        assert!(rendered.contains("extra_sibling_assets=[../shared/fixtures]"));
+        assert!(rendered.contains(
+            "const_fallback: stripped=2 restored_e0015=1 executed=3 e0080_caught=1 unviable=0 timeouts=0"
+        ));
+        assert!(rendered.contains(
+            "weak_mutation: enabled=true probed=5 infected=3 short_circuited=1 ipc_fallback=1"
+        ));
+        assert!(
+            rendered
+                .contains("verification_gate: status=failed min_score=80.0% actual_score=40.0%")
+        );
     }
 }

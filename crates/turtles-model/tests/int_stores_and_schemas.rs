@@ -11,18 +11,20 @@ use turtles_model::{
     ExecutionMode, ExitCode, Fingerprint, FramedHasher, MAX_CARGO_FEATURES, MAX_CONFIG_BYTES,
     MAX_ENCLOSING_ITEM_PATH_BYTES, MAX_EQUIVALENT_META_BYTES, MAX_EQUIVALENT_REASON_BYTES,
     MAX_EQUIVALENTS_BYTES, MAX_EXCLUDE_PATTERNS, MAX_FEATURE_NAME_BYTES, MAX_JSON_NESTING_DEPTH,
-    MAX_NDJSON_LINE_BYTES, MAX_PACKAGE_NAME_BYTES, MAX_PREVIEW_JSON_BYTES,
-    MAX_SOURCE_SNIPPET_BYTES, MAX_TEST_PACKAGES, MAX_WORKSPACE_MUTANT_SITES, MutantId,
-    OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError, PreviewCandidateMutant,
-    PreviewExcludedSite, PreviewExclusionReason, ProjectConfig, REPORT_SCHEMA_VERSION,
-    ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, SchemaError,
-    ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput,
-    SkipCategory, SkipsByCategory, TestFilterPattern, TimeoutMultiplier, TurtlesError,
-    UserExclusionSummary, Verdict, VerdictSummary, WorkspaceRelPath, compute_site_fingerprint,
-    compute_viable_set_digest, create_confined_dir_all, exceeds_json_depth_limit,
-    open_confined_append, open_confined_lock_file, open_confined_truncate_writable,
-    parse_feature_list_arg, validate_feature_list, validate_feature_name, validate_package_name,
-    validate_test_package_list, validate_test_package_name,
+    MAX_NDJSON_LINE_BYTES, MAX_OPERATOR_FAMILIES, MAX_OPERATOR_FAMILY_NAME_BYTES,
+    MAX_PACKAGE_NAME_BYTES, MAX_PREVIEW_JSON_BYTES, MAX_SOURCE_SNIPPET_BYTES, MAX_TEST_PACKAGES,
+    MAX_WORKSPACE_MUTANT_SITES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily, OutcomeRecord,
+    PathContainmentError, PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason,
+    ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreSeriesBreak, ScoreSeriesBreakReason,
+    ScoreSeriesSnapshot, ShardSpec, SiteFingerprintInput, SkipCategory, SkipsByCategory,
+    TestFilterPattern, TimeoutMultiplier, TurtlesError, UserExclusionSummary, Verdict,
+    VerdictSummary, WorkspaceRelPath, compute_site_fingerprint, compute_viable_set_digest,
+    create_confined_dir_all, exceeds_json_depth_limit, open_confined_append,
+    open_confined_lock_file, open_confined_truncate_writable, parse_feature_list_arg,
+    parse_operator_family_list_arg, resolve_active_operator_families, validate_feature_list,
+    validate_feature_name, validate_operator_family_list, validate_operator_family_name,
+    validate_package_name, validate_test_package_list, validate_test_package_name,
 };
 #[cfg(unix)]
 use turtles_model::{open_confined_dir, open_confined_readonly, validate_no_symlink_components};
@@ -202,7 +204,14 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: true,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary::default(),
         total: 0,
@@ -216,6 +225,11 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
 
     let json = report.to_json_pretty().unwrap();
@@ -234,6 +248,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(json.contains("\"non_switchable_operator\": 0"));
     assert!(json.contains("\"disjoint_bitflag\": 0"));
     assert!(json.contains("\"inactive_cfg\": 0"));
+    assert!(json.contains("\"fn_value_excluded\": 0"));
     assert!(json.contains("\"inline_test_items\": 4"));
     let roundtripped = RunReport::from_json_reader(json.as_bytes()).unwrap();
     assert_eq!(roundtripped, report);
@@ -371,6 +386,8 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
         status_reason: None,
         source_snippet: Some("a + b".to_owned()),
         enclosing_item_path: Some("add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"cache_key\":null"));
@@ -388,7 +405,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
 
     // Optional fields (`column`, `end_line`, `end_column`, `reaching_tests`, `source_snippet`) default cleanly.
     let minimal_outcome_json = format!(
-        r#"{{"schema_version":2,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
+        r#"{{"schema_version":3,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
         fp.as_str()
     );
     let minimal_parsed = OutcomeRecord::from_json_line(minimal_outcome_json.as_bytes()).unwrap();
@@ -1044,6 +1061,8 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         status_reason: None,
         source_snippet: None,
         enclosing_item_path: None,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     };
     assert!(matches!(
         bad_line_outcome.to_json_line(),
@@ -1098,7 +1117,14 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts,
         total: verdicts.total(),
@@ -1112,6 +1138,11 @@ fn verdict_summary_cache_entry_outcome_and_equivalents_file_edge_paths() {
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     assert!(matches!(
         bad_report.to_json_pretty(),
@@ -1526,6 +1557,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         "non_switchable_operator",
         "disjoint_bitflag",
         "inactive_cfg",
+        "fn_value_excluded",
         "proc_macro",
         "custom_build",
         "inline_test_items",
@@ -1655,7 +1687,14 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary::default(),
         total: 0,
@@ -1669,6 +1708,11 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
     assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
@@ -1693,6 +1737,8 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         status_reason: None,
         source_snippet: Some("a + b".to_owned()),
         enclosing_item_path: Some("add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     };
     let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
     assert!(outcome_validator.is_valid(&serde_json::to_value(&sample_outcome).unwrap()));
@@ -1853,9 +1899,9 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
     assert!(validate_package_name("bad\x1b").is_err());
     assert!(validate_package_name(&"x".repeat(MAX_PACKAGE_NAME_BYTES + 1)).is_err());
 
-    // Minimal v3 RunReport deserializes cleanly when defaulted optional fields are omitted.
+    // Minimal v4 RunReport deserializes cleanly when defaulted optional fields are omitted.
     let minimal_v3_report_json = r#"{
-        "schema_version": 3,
+        "schema_version": 4,
         "generated_at": "2026-12-04T08:00:00Z",
         "execution_mode": "single_build_schemata",
         "exit_code": 0,
@@ -1905,6 +1951,7 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
     assert!(parsed_minimal.user_exclusions.is_empty());
     assert_eq!(parsed_minimal.skips_by_category.disjoint_bitflag, 0);
     assert_eq!(parsed_minimal.skips_by_category.inactive_cfg, 0);
+    assert_eq!(parsed_minimal.skips_by_category.fn_value_excluded, 0);
     assert_eq!(parsed_minimal.total, 0);
     assert_eq!(parsed_minimal.score_formula, DEFAULT_SCORE_FORMULA);
     assert_eq!(parsed_minimal.mutation_score, None);
@@ -2032,7 +2079,14 @@ exclude_tests = ["slow_"]
             exclude_re: resolved.exclude_re.clone(),
             test_filters: resolved.test_filters.clone(),
             exclude_tests: resolved.exclude_tests.clone(),
+            operators: resolved.operators.clone(),
+            exclude_operators: resolved.exclude_operators.clone(),
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         in_scope_files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
         excluded_files: vec![WorkspaceRelPath::try_from("src/only.rs").unwrap()],
@@ -2055,6 +2109,7 @@ exclude_tests = ["slow_"]
             end_line: 4,
             end_column: 14,
             enclosing_item_path: "add".to_owned(),
+            operator_family: OperatorFamily::Arithmetic,
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
@@ -2220,6 +2275,11 @@ exclude_tests = ["slow_"]
             score_series_break: None,
             declined_reason: None,
             equivalent_ids: vec![],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: turtles_model::ConstFallbackSummary::default(),
+            weak_mutation: turtles_model::WeakMutationSummary::default(),
+            verification_gate: None,
         };
         let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
         assert!(report_validator.is_valid(&serde_json::to_value(&sample_report).unwrap()));
@@ -2277,7 +2337,14 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts: non_scorable,
         total: non_scorable.total(),
@@ -2288,6 +2355,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         skips_by_category: SkipsByCategory {
             disjoint_bitflag: 4,
             inactive_cfg: 2,
+            fn_value_excluded: 3,
             ..SkipsByCategory::default()
         },
         excluded_targets: ExcludedTargetsSummary::default(),
@@ -2295,9 +2363,14 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         score_series_break: None,
         declined_reason: Some("limit exceeded".to_owned()),
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     let zero_json = zero_score_report.to_json_pretty().unwrap();
-    assert!(zero_json.contains("\"schema_version\": 3"));
+    assert!(zero_json.contains("\"schema_version\": 4"));
     assert!(zero_json.contains("\"total\": 6"));
     assert!(zero_json.contains("\"score_formula\": \"caught / viable\""));
     assert!(zero_json.contains("\"mutation_score\": null"));
@@ -2305,6 +2378,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
     assert!(zero_json.contains("\"caught_over_tested\": null"));
     assert!(zero_json.contains("\"disjoint_bitflag\": 4"));
     assert!(zero_json.contains("\"inactive_cfg\": 2"));
+    assert!(zero_json.contains("\"fn_value_excluded\": 3"));
     assert_eq!(
         RunReport::from_json_reader(zero_json.as_bytes()).unwrap(),
         zero_score_report
@@ -2397,7 +2471,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         Err(SchemaError::UnsupportedSchemaVersion {
             artifact: "report.json",
             found: 2,
-            expected: 3,
+            expected: REPORT_SCHEMA_VERSION,
         })
     ));
 
@@ -2510,6 +2584,8 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
         status_reason: None,
         source_snippet: Some("let mask = FLAG_A | FLAG_B;".to_owned()),
         enclosing_item_path: Some("compute_mask".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     };
     let outcome_line = valid_outcome.to_json_line().unwrap();
     assert_eq!(
@@ -2586,7 +2662,14 @@ fn preview_source_snippet_and_outcome_enclosing_item_path_schema_symmetry() {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         in_scope_files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
         excluded_files: vec![],
@@ -2599,6 +2682,7 @@ fn preview_source_snippet_and_outcome_enclosing_item_path_schema_symmetry() {
             end_line: 4,
             end_column: 14,
             enclosing_item_path: "math::Calculator::add".to_owned(),
+            operator_family: OperatorFamily::Arithmetic,
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
@@ -2668,6 +2752,8 @@ fn preview_source_snippet_and_outcome_enclosing_item_path_schema_symmetry() {
         status_reason: None,
         source_snippet: Some("a + b".to_owned()),
         enclosing_item_path: Some("math::Calculator::add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     };
     let line = outcome.to_json_line().unwrap();
     assert!(line.contains("\"enclosing_item_path\":\"math::Calculator::add\""));
@@ -2957,7 +3043,14 @@ fn feature_config_validation_precedence_and_run_scope_schema() {
         exclude_re: vec![],
         test_filters: vec![],
         exclude_tests: vec![],
+        operators: vec![],
+        exclude_operators: vec![],
         diff_scoped: false,
+        test_targets: vec![],
+        manifest_path: None,
+        weak_mutation_enabled: true,
+        min_score: None,
+        extra_sibling_assets: vec![],
     };
     let report = RunReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -2985,6 +3078,11 @@ fn feature_config_validation_precedence_and_run_scope_schema() {
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     let report_json = report.to_json_pretty().unwrap();
     assert_eq!(
@@ -3243,7 +3341,14 @@ fn test_scope_config_report_and_bounded_preview_schema() {
         exclude_re: vec![],
         test_filters: vec![],
         exclude_tests: vec![],
+        operators: vec![],
+        exclude_operators: vec![],
         diff_scoped: true,
+        test_targets: vec![],
+        manifest_path: None,
+        weak_mutation_enabled: true,
+        min_score: None,
+        extra_sibling_assets: vec![],
     };
     let report = RunReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -3271,6 +3376,11 @@ fn test_scope_config_report_and_bounded_preview_schema() {
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     let report_json = report.to_json_pretty().unwrap();
     assert_eq!(
@@ -3402,6 +3512,7 @@ fn test_scope_config_report_and_bounded_preview_schema() {
             end_line: idx + 1,
             end_column: 8,
             enclosing_item_path: format!("module_alpha::sub_module::fn_{idx:05}"),
+            operator_family: OperatorFamily::Arithmetic,
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b + c + d + e + f + g + h + i + j".to_owned(),
@@ -3494,5 +3605,1144 @@ fn project_config_locked_parses_resolves_precedence_and_rejects_unknown_fields()
         assert!(cfg_props.contains_key("locked"));
         let validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
         assert!(validator.is_valid(&serde_json::to_value(&cfg_locked).unwrap()));
+    }
+}
+
+#[test]
+fn operator_family_config_precedence_bounds_scope_validation_and_schemas() {
+    assert_eq!(MAX_OPERATOR_FAMILY_NAME_BYTES, 64);
+    assert_eq!(MAX_OPERATOR_FAMILIES, 64);
+
+    // Default resolves to empty filter lists and all 13 active families.
+    let minimal = ProjectConfig::from_toml_reader("schema_version = 1\n".as_bytes()).unwrap();
+    assert_eq!(minimal.operators, None);
+    assert_eq!(minimal.exclude_operators, None);
+    let default_resolved =
+        ResolvedRunConfig::resolve(Some(&minimal), &CliConfigOverrides::default()).unwrap();
+    assert!(default_resolved.operators.is_empty());
+    assert!(default_resolved.exclude_operators.is_empty());
+    assert_eq!(
+        default_resolved.active_operator_families(),
+        OperatorFamily::ALL.into_iter().collect::<BTreeSet<_>>()
+    );
+
+    // TOML `operators` canonicalizes and deduplicates.
+    let cfg_ops = ProjectConfig::from_toml_reader(
+        "schema_version = 1\noperators = [\"logical\", \"arithmetic\", \"logical\"]\n".as_bytes(),
+    )
+    .unwrap();
+    let res_ops =
+        ResolvedRunConfig::resolve(Some(&cfg_ops), &CliConfigOverrides::default()).unwrap();
+    assert_eq!(
+        res_ops.operators,
+        vec![OperatorFamily::Arithmetic, OperatorFamily::Logical]
+    );
+    assert!(res_ops.exclude_operators.is_empty());
+    assert_eq!(
+        res_ops.active_operator_families(),
+        [OperatorFamily::Arithmetic, OperatorFamily::Logical]
+            .into_iter()
+            .collect()
+    );
+
+    // TOML `exclude_operators` excludes selected families from full 13-family catalog.
+    let cfg_excl = ProjectConfig::from_toml_reader(
+        "schema_version = 1\nexclude_operators = [\"select_arm\", \"bitwise\"]\n".as_bytes(),
+    )
+    .unwrap();
+    let res_excl =
+        ResolvedRunConfig::resolve(Some(&cfg_excl), &CliConfigOverrides::default()).unwrap();
+    assert!(res_excl.operators.is_empty());
+    assert_eq!(
+        res_excl.exclude_operators,
+        vec![OperatorFamily::Bitwise, OperatorFamily::SelectArm]
+    );
+    let active_excl = res_excl.active_operator_families();
+    assert_eq!(active_excl.len(), 11);
+    assert!(!active_excl.contains(&OperatorFamily::Bitwise));
+    assert!(!active_excl.contains(&OperatorFamily::SelectArm));
+
+    // CLI `--operators` overrides BOTH TOML `operators` and `exclude_operators`.
+    let cli_ops_over_excl = ResolvedRunConfig::resolve(
+        Some(&cfg_excl),
+        &CliConfigOverrides {
+            operators: Some(vec![OperatorFamily::Comparison]),
+            ..CliConfigOverrides::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        cli_ops_over_excl.operators,
+        vec![OperatorFamily::Comparison]
+    );
+    assert!(cli_ops_over_excl.exclude_operators.is_empty());
+    assert_eq!(
+        cli_ops_over_excl.active_operator_families(),
+        [OperatorFamily::Comparison].into_iter().collect()
+    );
+
+    // CLI `--exclude-operators` overrides BOTH TOML `operators` and `exclude_operators`.
+    let cli_excl_over_ops = ResolvedRunConfig::resolve(
+        Some(&cfg_ops),
+        &CliConfigOverrides {
+            exclude_operators: Some(vec![OperatorFamily::Arithmetic]),
+            ..CliConfigOverrides::default()
+        },
+    )
+    .unwrap();
+    assert!(cli_excl_over_ops.operators.is_empty());
+    assert_eq!(
+        cli_excl_over_ops.exclude_operators,
+        vec![OperatorFamily::Arithmetic]
+    );
+    assert_eq!(cli_excl_over_ops.active_operator_families().len(), 12);
+    assert!(
+        !cli_excl_over_ops
+            .active_operator_families()
+            .contains(&OperatorFamily::Arithmetic)
+    );
+
+    // Conflict in CLI or TOML fails closed.
+    let cli_conflict = ResolvedRunConfig::resolve(
+        None,
+        &CliConfigOverrides {
+            operators: Some(vec![OperatorFamily::Arithmetic]),
+            exclude_operators: Some(vec![OperatorFamily::Logical]),
+            ..CliConfigOverrides::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        cli_conflict,
+        ConfigError::InvalidField {
+            field: "operators",
+            ..
+        }
+    ));
+
+    let toml_conflict = ProjectConfig::from_toml_reader(
+        "schema_version = 1\noperators = [\"arithmetic\"]\nexclude_operators = [\"logical\"]\n"
+            .as_bytes(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        toml_conflict,
+        ConfigError::InvalidField {
+            field: "operators",
+            ..
+        }
+    ));
+
+    // Empty TOML arrays fail closed.
+    assert!(matches!(
+        ProjectConfig::from_toml_reader("schema_version = 1\noperators = []\n".as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "operators",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ProjectConfig::from_toml_reader("schema_version = 1\nexclude_operators = []\n".as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "exclude_operators",
+            ..
+        })
+    ));
+
+    // Excluding all 13 families fails closed in TOML and CLI.
+    let all_names: Vec<String> = OperatorFamily::ALL
+        .iter()
+        .map(|f| format!("\"{}\"", f.as_str()))
+        .collect();
+    let all_excl_toml = format!(
+        "schema_version = 1\nexclude_operators = [{}]\n",
+        all_names.join(", ")
+    );
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(all_excl_toml.as_bytes()),
+        Err(ConfigError::InvalidField {
+            field: "exclude_operators",
+            ..
+        })
+    ));
+    assert!(matches!(
+        ResolvedRunConfig::resolve(
+            None,
+            &CliConfigOverrides {
+                exclude_operators: Some(OperatorFamily::ALL.to_vec()),
+                ..CliConfigOverrides::default()
+            }
+        ),
+        Err(ConfigError::InvalidField {
+            field: "exclude_operators",
+            ..
+        })
+    ));
+
+    // Unknown TOML keys and unknown family strings fail closed.
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(
+            "schema_version = 1\noperators = [\"not_a_family\"]\n".as_bytes()
+        ),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(
+            "schema_version = 1\noperators = [\"arithmetic\"]\nextra_op_key = true\n".as_bytes()
+        ),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+
+    // Direct validators and CLI parser enforce bounds, ASCII, trimming, and control chars.
+    assert_eq!(
+        validate_operator_family_name("operators", "fn_value").unwrap(),
+        OperatorFamily::FnValue
+    );
+    assert_eq!(
+        parse_operator_family_list_arg("operators", "arithmetic,match_arm_guard,select_arm")
+            .unwrap(),
+        vec![
+            OperatorFamily::Arithmetic,
+            OperatorFamily::MatchArmGuard,
+            OperatorFamily::SelectArm,
+        ]
+    );
+    for bad in [
+        "",
+        " ",
+        " arithmetic",
+        "arithmetic ",
+        "arithmetic,",
+        ",arithmetic",
+        "arithmetic,,logical",
+        "ARITHMETIC",
+        "arithmetic\x1b[31m",
+        "arithmetic\n",
+        "arithmétic",
+        "unknown",
+    ] {
+        assert!(
+            parse_operator_family_list_arg("operators", bad).is_err(),
+            "expected rejection for {bad:?}"
+        );
+    }
+    let over_name_cap = "a".repeat(MAX_OPERATOR_FAMILY_NAME_BYTES + 1);
+    assert!(validate_operator_family_name("operators", &over_name_cap).is_err());
+    let over_count_cap = vec![OperatorFamily::Arithmetic; MAX_OPERATOR_FAMILIES + 1];
+    assert!(validate_operator_family_list("operators", &over_count_cap).is_err());
+    let over_count_raw = vec!["arithmetic"; MAX_OPERATOR_FAMILIES + 1].join(",");
+    assert!(parse_operator_family_list_arg("operators", &over_count_raw).is_err());
+    assert!(
+        resolve_active_operator_families(&[OperatorFamily::Unary], &[OperatorFamily::Logical])
+            .is_err()
+    );
+
+    // RunScope operator-filter invariants enforced in both RunReport and DryRunPreview.
+    let ts = Rfc3339Utc::try_from("2026-12-08T12:00:00Z").unwrap();
+    let base_scope = RunScope {
+        mode: ExecutionMode::SingleBuildSchemata,
+        shard: None,
+        shard_viable_total: None,
+        shard_set_digest: None,
+        packages: vec!["demo".to_owned()],
+        test_packages: vec![],
+        test_workspace: false,
+        features: vec![],
+        all_features: false,
+        no_default_features: false,
+        files: vec![],
+        exclude_files: vec![],
+        exclude_re: vec![],
+        test_filters: vec![],
+        exclude_tests: vec![],
+        operators: vec![OperatorFamily::Arithmetic, OperatorFamily::FnValue],
+        exclude_operators: vec![],
+        diff_scoped: false,
+        test_targets: vec![],
+        manifest_path: None,
+        weak_mutation_enabled: true,
+        min_score: None,
+        extra_sibling_assets: vec![],
+    };
+    let report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: ts,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 1,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 10,
+        },
+        scope: base_scope.clone(),
+        verdicts: VerdictSummary::default(),
+        total: 0,
+        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        mutation_score: None,
+        killed_including_timeout: None,
+        caught_over_tested: None,
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
+    };
+    let report_json = report.to_json_pretty().unwrap();
+    assert_eq!(
+        RunReport::from_json_reader(report_json.as_bytes()).unwrap(),
+        report
+    );
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: base_scope.clone(),
+        in_scope_files: vec![],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: vec![],
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let preview_json = preview.to_json_pretty().unwrap();
+    assert_eq!(
+        DryRunPreview::from_json_reader(preview_json.as_bytes()).unwrap(),
+        preview
+    );
+
+    // Invalid scope operator configurations fail closed in both RunReport and DryRunPreview.
+    let invalid_scopes = [
+        // Both non-empty
+        RunScope {
+            operators: vec![OperatorFamily::Arithmetic],
+            exclude_operators: vec![OperatorFamily::Logical],
+            ..base_scope.clone()
+        },
+        // Unsorted operators
+        RunScope {
+            operators: vec![OperatorFamily::Logical, OperatorFamily::Arithmetic],
+            exclude_operators: vec![],
+            ..base_scope.clone()
+        },
+        // Duplicate operators
+        RunScope {
+            operators: vec![OperatorFamily::Arithmetic, OperatorFamily::Arithmetic],
+            exclude_operators: vec![],
+            ..base_scope.clone()
+        },
+        // Unsorted exclude_operators
+        RunScope {
+            operators: vec![],
+            exclude_operators: vec![OperatorFamily::Unary, OperatorFamily::Bitwise],
+            ..base_scope.clone()
+        },
+        // All 13 excluded
+        RunScope {
+            operators: vec![],
+            exclude_operators: OperatorFamily::ALL.to_vec(),
+            ..base_scope.clone()
+        },
+        // Over cap operators
+        RunScope {
+            operators: vec![OperatorFamily::Arithmetic; MAX_OPERATOR_FAMILIES + 1],
+            exclude_operators: vec![],
+            ..base_scope.clone()
+        },
+        // Over cap exclude_operators
+        RunScope {
+            operators: vec![],
+            exclude_operators: vec![OperatorFamily::Arithmetic; MAX_OPERATOR_FAMILIES + 1],
+            ..base_scope
+        },
+    ];
+    for bad_scope in invalid_scopes {
+        let bad_report = RunReport {
+            scope: bad_scope.clone(),
+            ..report.clone()
+        };
+        assert!(matches!(
+            bad_report.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+        let bad_preview = DryRunPreview {
+            scope: bad_scope,
+            ..preview.clone()
+        };
+        assert!(matches!(
+            bad_preview.validate(),
+            Err(SchemaError::InvariantViolation { .. })
+        ));
+    }
+
+    #[cfg(feature = "schema")]
+    {
+        let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+        let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+        let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+        let cfg_props = cfg_schema["properties"].as_object().unwrap();
+        assert!(cfg_props.contains_key("operators"));
+        assert!(cfg_props.contains_key("exclude_operators"));
+
+        let cfg_validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
+        assert!(cfg_validator.is_valid(&serde_json::to_value(&cfg_ops).unwrap()));
+        assert!(cfg_validator.is_valid(&serde_json::to_value(&cfg_excl).unwrap()));
+
+        let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+        assert!(report_validator.is_valid(&serde_json::to_value(&report).unwrap()));
+
+        let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+        assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn draft_2020_12_schemas_validate_all_13_families_10_skips_and_series_break() {
+    assert_eq!(OperatorFamily::ALL.len(), 13);
+    assert_eq!(SkipCategory::ALL.len(), 10);
+
+    let fp_prev = Fingerprint::try_from("1".repeat(64)).unwrap();
+    let fp_curr = Fingerprint::try_from("2".repeat(64)).unwrap();
+    let ck = CacheKey::try_from("3".repeat(64)).unwrap();
+    let ts = Rfc3339Utc::try_from("2026-12-09T05:00:00Z").unwrap();
+    let file_rel = WorkspaceRelPath::try_from("src/lib.rs").unwrap();
+
+    let mut skips = SkipsByCategory::default();
+    for (idx, cat) in SkipCategory::ALL.into_iter().enumerate() {
+        skips.add_count(cat, (idx as u64) + 1);
+    }
+    assert_eq!(skips.total(), 55);
+
+    let series_break = ScoreSeriesBreak {
+        previous_series_id: fp_prev.clone(),
+        current_series_id: fp_curr.clone(),
+        reasons: vec![
+            ScoreSeriesBreakReason::OperatorAdded,
+            ScoreSeriesBreakReason::SkipRuleChanged,
+        ],
+    };
+
+    let scope = RunScope {
+        mode: ExecutionMode::SingleBuildSchemata,
+        shard: None,
+        shard_viable_total: None,
+        shard_set_digest: None,
+        packages: vec!["demo".to_owned()],
+        test_packages: vec![],
+        test_workspace: false,
+        features: vec![],
+        all_features: false,
+        no_default_features: false,
+        files: vec![file_rel.clone()],
+        exclude_files: vec![],
+        exclude_re: vec![],
+        test_filters: vec![],
+        exclude_tests: vec![],
+        operators: OperatorFamily::ALL.to_vec(),
+        exclude_operators: vec![],
+        diff_scoped: false,
+        test_targets: vec![],
+        manifest_path: None,
+        weak_mutation_enabled: true,
+        min_score: None,
+        extra_sibling_assets: vec![],
+    };
+
+    let report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: ts,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 2,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 12,
+        },
+        scope: scope.clone(),
+        verdicts: VerdictSummary {
+            caught: 13,
+            missed: 0,
+            no_coverage: 0,
+            timeout: 0,
+            unviable: 0,
+            equivalent: 0,
+            declined: 0,
+        },
+        total: 13,
+        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        mutation_score: Some(100.0),
+        killed_including_timeout: Some(100.0),
+        caught_over_tested: Some(100.0),
+        skips_by_category: skips,
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        score_series_break: Some(series_break),
+        declined_reason: None,
+        equivalent_ids: vec![],
+        operator_set_digest: Some(fp_curr.clone()),
+        skip_rule_version: Some(7),
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
+    };
+    report.validate().expect("RunReport is valid");
+
+    let outcome = OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp_curr.clone(),
+        cache_key: Some(ck),
+        file: file_rel.clone(),
+        line: 10,
+        column: Some(5),
+        end_line: Some(10),
+        end_column: Some(14),
+        operator: "fn".to_owned(),
+        replacement: "::core::option::Option::Some(0)".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 9,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::catches_fn_value").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::catches_fn_value").unwrap()],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("pub fn compute() -> Option<i32>".to_owned()),
+        enclosing_item_path: Some("compute".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
+    };
+    outcome.validate().expect("OutcomeRecord is valid");
+
+    let mut skips_by_file = BTreeMap::new();
+    skips_by_file.insert(file_rel.clone(), skips);
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope,
+        in_scope_files: vec![file_rel.clone()],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: vec![PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: file_rel,
+            line: 10,
+            column: 5,
+            end_line: 10,
+            end_column: 14,
+            enclosing_item_path: "compute".to_owned(),
+            operator_family: OperatorFamily::MatchArm,
+            operator: "=>".to_owned(),
+            replacement: "delete_arm".to_owned(),
+            source_snippet: "1 => 42,".to_owned(),
+            fingerprint: fp_curr.clone(),
+        }],
+        skips_by_category: skips,
+        skips_by_file,
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    preview.validate().expect("DryRunPreview is valid");
+
+    let series_snapshot = ScoreSeriesSnapshot {
+        schema_version: SCORE_SERIES_SCHEMA_VERSION,
+        report_schema_version: REPORT_SCHEMA_VERSION,
+        skip_rule_version: 6,
+        allow_unsafe: false,
+        operator_pairs: BTreeSet::from([
+            ("+".to_owned(), "-".to_owned()),
+            ("<".to_owned(), "<=".to_owned()),
+            ("&&".to_owned(), "||".to_owned()),
+            ("|".to_owned(), "&".to_owned()),
+            ("+=".to_owned(), "-=".to_owned()),
+            ("!".to_owned(), "delete_not".to_owned()),
+            ("true".to_owned(), "false".to_owned()),
+            (
+                "fn".to_owned(),
+                "::core::option::Option::Some(_)".to_owned(),
+            ),
+            ("=>".to_owned(), "delete_arm".to_owned()),
+            ("if".to_owned(), "false".to_owned()),
+            ("cond".to_owned(), "!cond".to_owned()),
+            ("saturating_add".to_owned(), "saturating_sub".to_owned()),
+            ("select!".to_owned(), "select_arm".to_owned()),
+        ]),
+        series_id: fp_curr,
+    };
+    series_snapshot
+        .validate()
+        .expect("ScoreSeriesSnapshot is valid");
+
+    let cfg_all_ops = ProjectConfig::from_toml_reader(
+        format!(
+            "schema_version = 1\noperators = [{}]\n",
+            OperatorFamily::ALL
+                .iter()
+                .map(|f| format!("\"{}\"", f.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .as_bytes(),
+    )
+    .expect("ProjectConfig with all 13 operators parses");
+
+    let cfg_excl_12 = ProjectConfig::from_toml_reader(
+        format!(
+            "schema_version = 1\nexclude_operators = [{}]\n",
+            OperatorFamily::ALL[..12]
+                .iter()
+                .map(|f| format!("\"{}\"", f.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .as_bytes(),
+    )
+    .expect("ProjectConfig with 12 excluded operators parses");
+
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+    let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+    let snapshot_schema = serde_json::to_value(schemars::schema_for!(ScoreSeriesSnapshot)).unwrap();
+    let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+
+    for (name, schema_val, instance_val) in [
+        (
+            "RunReport",
+            &report_schema,
+            serde_json::to_value(&report).unwrap(),
+        ),
+        (
+            "OutcomeRecord",
+            &outcome_schema,
+            serde_json::to_value(&outcome).unwrap(),
+        ),
+        (
+            "DryRunPreview",
+            &preview_schema,
+            serde_json::to_value(&preview).unwrap(),
+        ),
+        (
+            "ScoreSeriesSnapshot",
+            &snapshot_schema,
+            serde_json::to_value(&series_snapshot).unwrap(),
+        ),
+        (
+            "ProjectConfig(all operators)",
+            &cfg_schema,
+            serde_json::to_value(&cfg_all_ops).unwrap(),
+        ),
+        (
+            "ProjectConfig(exclude 12)",
+            &cfg_schema,
+            serde_json::to_value(&cfg_excl_12).unwrap(),
+        ),
+    ] {
+        let validator = jsonschema::draft202012::new(schema_val)
+            .unwrap_or_else(|e| panic!("failed to compile Draft 2020-12 schema for {name}: {e}"));
+        if let Err(err) = validator.validate(&instance_val) {
+            panic!("Draft 2020-12 schema validation failed for {name}: {err}");
+        }
+    }
+}
+
+#[test]
+fn v041_preview_operator_family_and_report_catalog_identity_validation_and_schemas() {
+    let ts = Rfc3339Utc::try_from("2026-12-13T12:00:00Z").unwrap();
+    let digest = Fingerprint::try_from("a".repeat(64)).unwrap();
+    let file_rel = WorkspaceRelPath::try_from("src/lib.rs").unwrap();
+
+    // 1. DryRunPreview candidate_mutants carries closed-enum operator_family across all 13 families.
+    let candidates: Vec<PreviewCandidateMutant> = OperatorFamily::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &family)| PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: file_rel.clone(),
+            line: (idx as u32) + 1,
+            column: 1,
+            end_line: (idx as u32) + 1,
+            end_column: 8,
+            enclosing_item_path: format!("demo::fn_{idx}"),
+            operator_family: family,
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            fingerprint: Fingerprint::try_from(format!("{:064x}", idx + 1)).unwrap(),
+        })
+        .collect();
+    let scope = RunScope {
+        mode: ExecutionMode::SingleBuildSchemata,
+        shard: None,
+        shard_viable_total: None,
+        shard_set_digest: None,
+        packages: vec!["demo".to_owned()],
+        test_packages: vec![],
+        test_workspace: false,
+        features: vec![],
+        all_features: false,
+        no_default_features: false,
+        files: vec![file_rel.clone()],
+        exclude_files: vec![],
+        exclude_re: vec![],
+        test_filters: vec![],
+        exclude_tests: vec![],
+        operators: vec![],
+        exclude_operators: vec![],
+        diff_scoped: false,
+        test_targets: vec![],
+        manifest_path: None,
+        weak_mutation_enabled: true,
+        min_score: None,
+        extra_sibling_assets: vec![],
+    };
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: scope.clone(),
+        in_scope_files: vec![file_rel],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: candidates,
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let preview_json = preview.to_json_pretty().unwrap();
+    for family in OperatorFamily::ALL {
+        assert!(
+            preview_json.contains(&format!("\"operator_family\": \"{}\"", family.as_str())),
+            "preview JSON missing operator_family {}",
+            family.as_str()
+        );
+    }
+    assert_eq!(
+        DryRunPreview::from_json_reader(preview_json.as_bytes()).unwrap(),
+        preview
+    );
+
+    // Unknown operator_family, unknown field, and >128 nesting depth fail closed on DryRunPreview.
+    let bad_family_json = preview_json.replacen(
+        "\"operator_family\": \"arithmetic\"",
+        "\"operator_family\": \"not_a_family\"",
+        1,
+    );
+    assert!(matches!(
+        DryRunPreview::from_json_reader(bad_family_json.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    let unknown_candidate_field = preview_json.replacen(
+        "\"operator_family\": \"arithmetic\"",
+        "\"operator_family\": \"arithmetic\", \"extra_field\": 1",
+        1,
+    );
+    assert!(matches!(
+        DryRunPreview::from_json_reader(unknown_candidate_field.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    let deep_json = format!(
+        "{}{}",
+        "[".repeat(MAX_JSON_NESTING_DEPTH + 1),
+        "]".repeat(MAX_JSON_NESTING_DEPTH + 1)
+    );
+    assert!(matches!(
+        DryRunPreview::from_json_reader(deep_json.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    // 2. RunReport paired catalog identity: (Some(digest), Some(>=1)) and legacy 0.4.0 (None, None).
+    let populated_report = RunReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        generated_at: ts,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        exit_code: ExitCode::Success,
+        baseline: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 1,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 5,
+        },
+        scope,
+        verdicts: VerdictSummary::default(),
+        total: 0,
+        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        mutation_score: None,
+        killed_including_timeout: None,
+        caught_over_tested: None,
+        skips_by_category: SkipsByCategory::default(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        score_series_break: None,
+        declined_reason: None,
+        equivalent_ids: vec![],
+        operator_set_digest: Some(digest.clone()),
+        skip_rule_version: Some(7),
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
+    };
+    let report_json = populated_report.to_json_pretty().unwrap();
+    assert!(report_json.contains(&format!("\"operator_set_digest\": \"{}\"", digest.as_str())));
+    assert!(report_json.contains("\"skip_rule_version\": 7"));
+    assert!(report_json.contains("\"score_series_break\": null"));
+    assert_eq!(
+        RunReport::from_json_reader(report_json.as_bytes()).unwrap(),
+        populated_report
+    );
+
+    // Legacy 0.4.0 v3 JSON omitting operator_set_digest and skip_rule_version deserializes cleanly to (None, None).
+    let mut legacy_val = serde_json::to_value(&populated_report).unwrap();
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("operator_set_digest");
+    legacy_val
+        .as_object_mut()
+        .unwrap()
+        .remove("skip_rule_version");
+    let legacy_bytes = serde_json::to_vec(&legacy_val).unwrap();
+    let legacy_parsed = RunReport::from_json_reader(legacy_bytes.as_slice()).unwrap();
+    assert_eq!(legacy_parsed.operator_set_digest, None);
+    assert_eq!(legacy_parsed.skip_rule_version, None);
+
+    // Fail-closed rejections: half-populated pairs, skip_rule_version == 0, malformed digest, unknown field, >128 depth.
+    let digest_only = RunReport {
+        operator_set_digest: Some(digest.clone()),
+        skip_rule_version: None,
+        ..populated_report.clone()
+    };
+    assert!(matches!(
+        digest_only.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let digest_only_json = serde_json::to_vec(&digest_only).unwrap();
+    assert!(matches!(
+        RunReport::from_json_reader(digest_only_json.as_slice()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let skip_only = RunReport {
+        operator_set_digest: None,
+        skip_rule_version: Some(7),
+        ..populated_report.clone()
+    };
+    assert!(matches!(
+        skip_only.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let skip_only_json = serde_json::to_vec(&skip_only).unwrap();
+    assert!(matches!(
+        RunReport::from_json_reader(skip_only_json.as_slice()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let zero_skip = RunReport {
+        operator_set_digest: Some(digest.clone()),
+        skip_rule_version: Some(0),
+        ..populated_report.clone()
+    };
+    assert!(matches!(
+        zero_skip.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let zero_skip_json = serde_json::to_vec(&zero_skip).unwrap();
+    assert!(matches!(
+        RunReport::from_json_reader(zero_skip_json.as_slice()),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    for bad_digest in [
+        "short".to_owned(),
+        "A".repeat(64),
+        "g".repeat(64),
+        "a".repeat(63),
+        "a".repeat(65),
+    ] {
+        let mut bad_val = serde_json::to_value(&populated_report).unwrap();
+        bad_val["operator_set_digest"] = serde_json::Value::String(bad_digest);
+        let bad_bytes = serde_json::to_vec(&bad_val).unwrap();
+        assert!(matches!(
+            RunReport::from_json_reader(bad_bytes.as_slice()),
+            Err(SchemaError::ParseFailed { .. })
+        ));
+    }
+
+    let unknown_report_field = report_json.replacen(
+        "\"skip_rule_version\": 7",
+        "\"skip_rule_version\": 7, \"unexpected_catalog_key\": true",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(unknown_report_field.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+    assert!(matches!(
+        RunReport::from_json_reader(deep_json.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
+
+    #[cfg(feature = "schema")]
+    {
+        let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+        let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+        assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+        let mut missing_family = serde_json::to_value(&preview).unwrap();
+        missing_family["candidate_mutants"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("operator_family");
+        assert!(
+            !preview_validator.is_valid(&missing_family),
+            "DryRunPreview Draft 2020-12 schema must require operator_family"
+        );
+        let mut invalid_family = serde_json::to_value(&preview).unwrap();
+        invalid_family["candidate_mutants"][0]["operator_family"] =
+            serde_json::Value::String("bogus_family".to_owned());
+        assert!(
+            !preview_validator.is_valid(&invalid_family),
+            "DryRunPreview Draft 2020-12 schema must reject unknown operator_family"
+        );
+
+        let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+        let report_props = report_schema["properties"].as_object().unwrap();
+        assert!(report_props.contains_key("operator_set_digest"));
+        assert!(report_props.contains_key("skip_rule_version"));
+        let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+        assert!(report_validator.is_valid(&serde_json::to_value(&populated_report).unwrap()));
+        assert!(report_validator.is_valid(&serde_json::to_value(&legacy_parsed).unwrap()));
+        let mut bad_type_report = serde_json::to_value(&populated_report).unwrap();
+        bad_type_report["skip_rule_version"] = serde_json::Value::String("seven".to_owned());
+        assert!(!report_validator.is_valid(&bad_type_report));
+    }
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn v5_15_ci_schema_gate_validates_v4_report_gate_states_and_v3_outcome_purity() {
+    use turtles_model::{
+        ConstFallbackSummary, GateStatus, ScoreThreshold, WeakMutationSummary,
+        evaluate_run_exit_code,
+    };
+
+    fn assert_no_remote_refs(val: &serde_json::Value) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(r) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                    assert!(
+                        !r.contains("http://") && !r.contains("https://"),
+                        "schema must not reference remote URL: {r}"
+                    );
+                }
+                for child in map.values() {
+                    assert_no_remote_refs(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    assert_no_remote_refs(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
+    assert_no_remote_refs(&report_schema);
+    assert_no_remote_refs(&outcome_schema);
+
+    let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+    let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
+
+    let threshold = ScoreThreshold::try_from(80.0).unwrap();
+    let digest = Fingerprint::try_from("a".repeat(64)).unwrap();
+
+    let gate_cases = [
+        (
+            VerdictSummary {
+                caught: 4,
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            false,
+            false,
+            Some(threshold),
+            Some(GateStatus::Passed),
+        ),
+        (
+            VerdictSummary {
+                caught: 2,
+                missed: 2,
+                ..VerdictSummary::default()
+            },
+            false,
+            false,
+            Some(threshold),
+            Some(GateStatus::Failed),
+        ),
+        (
+            VerdictSummary {
+                unviable: 1,
+                ..VerdictSummary::default()
+            },
+            false,
+            false,
+            Some(threshold),
+            Some(GateStatus::Vacuous),
+        ),
+        (
+            VerdictSummary::default(),
+            true,
+            false,
+            Some(threshold),
+            Some(GateStatus::NotEvaluated),
+        ),
+        (
+            VerdictSummary {
+                caught: 3,
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            false,
+            false,
+            None,
+            None,
+        ),
+    ];
+
+    for (verdicts, baseline_failed, declined, min_score, expected_status) in gate_cases {
+        let (exit_code, verification_gate) =
+            evaluate_run_exit_code(baseline_failed, declined, &verdicts, min_score);
+        assert_eq!(verification_gate.map(|g| g.status), expected_status);
+        let report = RunReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            generated_at: Rfc3339Utc::try_from("2026-12-14T00:00:00Z").unwrap(),
+            execution_mode: ExecutionMode::TwoStageHybrid,
+            exit_code,
+            baseline: BaselineSummary {
+                ready: true,
+                passed: !baseline_failed,
+                tests_total: 2,
+                failed_tests: if baseline_failed {
+                    vec![CanonicalTestKey::try_from("demo::tests::fail").unwrap()]
+                } else {
+                    Vec::new()
+                },
+                excluded_flaky_tests: Vec::new(),
+                duration_ms: 10,
+            },
+            scope: RunScope {
+                mode: ExecutionMode::TwoStageHybrid,
+                shard: None,
+                shard_viable_total: None,
+                shard_set_digest: None,
+                packages: vec!["demo".to_owned()],
+                test_packages: Vec::new(),
+                test_workspace: false,
+                features: Vec::new(),
+                all_features: false,
+                no_default_features: false,
+                files: Vec::new(),
+                exclude_files: Vec::new(),
+                exclude_re: Vec::new(),
+                test_filters: Vec::new(),
+                exclude_tests: Vec::new(),
+                operators: Vec::new(),
+                exclude_operators: Vec::new(),
+                diff_scoped: false,
+                test_targets: Vec::new(),
+                manifest_path: None,
+                weak_mutation_enabled: true,
+                min_score,
+                extra_sibling_assets: Vec::new(),
+            },
+            verdicts,
+            total: verdicts.total(),
+            score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+            mutation_score: verdicts.mutation_score(),
+            killed_including_timeout: verdicts.killed_including_timeout_score(),
+            caught_over_tested: verdicts.caught_over_tested_score(),
+            skips_by_category: SkipsByCategory::default(),
+            excluded_targets: ExcludedTargetsSummary::default(),
+            user_exclusions: UserExclusionSummary::default(),
+            score_series_break: None,
+            declined_reason: None,
+            equivalent_ids: Vec::new(),
+            operator_set_digest: Some(digest.clone()),
+            skip_rule_version: Some(8),
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate,
+        };
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["schema_version"], REPORT_SCHEMA_VERSION);
+        assert_eq!(val["score_formula"], "caught / viable");
+        if let Err(err) = report_validator.validate(&val) {
+            panic!("CI Draft 2020-12 schema failed for status={expected_status:?}: {err}");
+        }
+    }
+
+    let outcome = OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: digest,
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 5,
+        column: Some(1),
+        end_line: Some(5),
+        end_column: Some(6),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 4,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("demo::add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
+    };
+    let outcome_val = serde_json::to_value(&outcome).unwrap();
+    assert!(outcome_validator.is_valid(&outcome_val));
+
+    for obs_field in [
+        "trace_id",
+        "span_id",
+        "run_id",
+        "worker_id",
+        "level",
+        "target",
+    ] {
+        let mut polluted = outcome_val.clone();
+        polluted
+            .as_object_mut()
+            .unwrap()
+            .insert(obs_field.to_owned(), serde_json::json!("obs"));
+        assert!(!outcome_validator.is_valid(&polluted));
+        assert!(matches!(
+            OutcomeRecord::from_json_line(serde_json::to_vec(&polluted).unwrap().as_slice()),
+            Err(SchemaError::ParseFailed { .. })
+        ));
     }
 }

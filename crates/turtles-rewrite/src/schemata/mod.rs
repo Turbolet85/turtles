@@ -3,9 +3,21 @@
 
 mod attrs;
 mod collect;
+mod cond_and_method;
+mod fn_value;
+mod fn_value_generics;
+mod fn_value_trivial;
+mod fn_value_tuple;
+mod match_arm;
+mod purity;
 mod render;
+mod select_arm;
 mod visit_expr;
 mod visit_types;
+
+pub use fn_value::{MAX_FN_VALUE_CANDIDATES_PER_FN, MAX_FN_VALUE_TYPE_DEPTH};
+pub use fn_value_tuple::MAX_FN_VALUE_TUPLE_DEFAULT_CANDIDATES;
+pub use purity::{MAX_PURITY_AST_DEPTH, is_pure_expr, is_pure_skippable_bool_expr};
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -14,9 +26,9 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use tracing::info_span;
 use turtles_model::{
-    AttributionSpan, Fingerprint, HostCfg, MAX_WORKSPACE_MUTANT_SITES, MutantId, ScoreSeriesBreak,
-    ScoreSeriesBreakReason, SkipMetricCategory, SkipsByCategory, UserExclusionKind,
-    WorkspaceRelPath,
+    AttributionSpan, Fingerprint, FnValuePrologueContext, HostCfg, MAX_WORKSPACE_MUTANT_SITES,
+    MutantId, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipMetricCategory, SkipsByCategory,
+    StrippedConstFnContext, StrippedConstFnKey, UserExclusionKind, WorkspaceRelPath,
 };
 
 use crate::RewriteError;
@@ -41,8 +53,10 @@ pub struct RewriteConfig {
     pub registry: OperatorRegistry,
     pub max_workspace_sites: u32,
     pub allow_unsafe: bool,
+    pub weak_mutation_enabled: bool,
     pub skip_rule_version: u32,
     pub host_cfg: Option<HostCfg>,
+    pub file_module_path: Vec<String>,
 }
 
 impl RewriteConfig {
@@ -52,8 +66,10 @@ impl RewriteConfig {
             registry: OperatorRegistry::default_v1(),
             max_workspace_sites: MAX_WORKSPACE_MUTANT_SITES,
             allow_unsafe: false,
+            weak_mutation_enabled: true,
             skip_rule_version: SKIP_RULE_VERSION,
             host_cfg: None,
+            file_module_path: Vec::new(),
         }
     }
 
@@ -62,8 +78,18 @@ impl RewriteConfig {
         self
     }
 
+    pub fn with_weak_mutation_enabled(mut self, enabled: bool) -> Self {
+        self.weak_mutation_enabled = enabled;
+        self
+    }
+
     pub fn with_host_cfg(mut self, host_cfg: HostCfg) -> Self {
         self.host_cfg = Some(host_cfg);
+        self
+    }
+
+    pub fn with_file_module_path(mut self, path: Vec<String>) -> Self {
+        self.file_module_path = path;
         self
     }
 
@@ -174,12 +200,27 @@ pub struct MutantSite {
     pub site_occurrence_index: u32,
     pub normalized_ast_context: String,
     pub source_snippet: String,
+    pub weak_mutation_probed: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PlannedArm {
     id: MutantId,
     replacement: OperatorReplacement,
+}
+
+/// Metadata for a candidate `const fn` declaration planned for Stage-1 tentative
+/// `const` stripping and selective `E0015` restoration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedConstFn {
+    pub key: StrippedConstFnKey,
+    pub const_span: SourceSpan,
+    pub sig_span: SourceSpan,
+    pub package_name: String,
+    pub canonical_path: String,
+    pub fn_name: String,
+    pub is_associated: bool,
+    pub mutant_ids: Vec<MutantId>,
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +233,22 @@ enum PlannedNodeKind {
         operand_span: SourceSpan,
     },
     BoolLit,
+    FnValuePrologue {
+        sig_span: SourceSpan,
+        body_span: SourceSpan,
+    },
+    ConstStrip {
+        const_fn_idx: usize,
+    },
+    MatchArmInsert,
+    MatchArmGuardBypass,
+    MatchArmGuard,
+    ConditionNegation,
+    MethodSwap {
+        recv_span: SourceSpan,
+        arg_span: Option<SourceSpan>,
+        borrow_recv: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +256,8 @@ struct PlannedNode {
     span: SourceSpan,
     operator: OperatorKind,
     kind: PlannedNodeKind,
+    weak_mutation_probed: bool,
+    needs_parens: bool,
     arms: Vec<PlannedArm>,
     children: Vec<usize>,
 }
@@ -226,6 +285,7 @@ pub struct RewritePlan {
     sites: Vec<MutantSite>,
     nodes: Vec<PlannedNode>,
     root_nodes: Vec<usize>,
+    const_fns: Vec<PlannedConstFn>,
     out_of_line_mods: Vec<OutOfLineModDecl>,
     recorded_skips: Vec<RecordedSkip>,
     skip_breakdown: SkipBreakdown,
@@ -244,6 +304,10 @@ impl RewritePlan {
 
     pub fn site_count(&self) -> usize {
         self.sites.len()
+    }
+
+    pub fn const_fns(&self) -> &[PlannedConstFn] {
+        &self.const_fns
     }
 
     pub fn out_of_line_mods(&self) -> &[OutOfLineModDecl] {
@@ -282,8 +346,11 @@ impl RewritePlan {
 pub struct RewriteOutput {
     pub plan: RewritePlan,
     pub active_sites: Vec<MutantSite>,
+    pub probed_mutant_ids: BTreeSet<MutantId>,
     pub edits: Vec<TextEdit>,
     pub attribution_spans: Vec<AttributionSpan>,
+    pub fn_value_contexts: Vec<FnValuePrologueContext>,
+    pub stripped_const_fns: Vec<StrippedConstFnContext>,
     pub rewritten_source: String,
 }
 
@@ -396,7 +463,7 @@ pub fn rewrite_file(
 
 fn format_skips_by_category(skips: &SkipsByCategory) -> String {
     format!(
-        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={},disjoint_bitflag={},inactive_cfg={}",
+        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={},disjoint_bitflag={},inactive_cfg={},fn_value_excluded={}",
         skips.const_context,
         skips.array_length,
         skips.pattern,
@@ -406,6 +473,7 @@ fn format_skips_by_category(skips: &SkipsByCategory) -> String {
         skips.non_switchable_operator,
         skips.disjoint_bitflag,
         skips.inactive_cfg,
+        skips.fn_value_excluded,
     )
 }
 
@@ -417,7 +485,30 @@ pub fn rewrite_file_with_disabled(
     plan: &RewritePlan,
     disabled_ids: &BTreeSet<MutantId>,
 ) -> Result<RewriteOutput, RewriteError> {
-    render::render_plan_with_disabled(source, plan, disabled_ids)
+    let empty_restored = BTreeSet::new();
+    rewrite_file_with_disabled_and_restored(source, plan, disabled_ids, &empty_restored)
+}
+
+/// Re-renders `source` from an existing `RewritePlan` while omitting every mutant arm in
+/// `disabled_ids` and keeping or restoring the `const` keyword on every `const fn` whose
+/// key appears in `restored_const_fns` (or that has no remaining active mutants).
+pub fn rewrite_file_with_disabled_and_restored(
+    source: &SourceFile,
+    plan: &RewritePlan,
+    disabled_ids: &BTreeSet<MutantId>,
+    restored_const_fns: &BTreeSet<StrippedConstFnKey>,
+) -> Result<RewriteOutput, RewriteError> {
+    render::render_plan_with_disabled_and_restored(source, plan, disabled_ids, restored_const_fns)
+}
+
+/// Renders a single runtime-free, const-safe, line-preserving Stage-2 mutated source
+/// for `mutant_id` directly from a cached `RewritePlan` with all `const fn` keywords intact.
+pub fn rewrite_single_mutant_const_safe(
+    source: &SourceFile,
+    plan: &RewritePlan,
+    mutant_id: MutantId,
+) -> Result<String, RewriteError> {
+    render::render_single_mutant_const_safe(source, plan, mutant_id)
 }
 
 #[cfg(test)]
@@ -535,7 +626,7 @@ mod tests {
         let cfg = RewriteConfig::new("demo");
         let mut next_id = 1;
         let out = rewrite_file(&source, &cfg, &mut next_id, Some(&metrics)).unwrap();
-        assert_eq!(out.active_sites.len(), 2);
+        assert_eq!(out.active_sites.len(), 5);
         assert_eq!(collect_per_kloc_histogram_count(&reader), 1);
     }
 }

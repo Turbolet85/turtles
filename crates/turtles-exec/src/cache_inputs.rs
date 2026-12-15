@@ -919,7 +919,9 @@ fn scan_rs_static_refs(source: &str, is_build: bool) -> Vec<(bool, String, bool)
 mod tests {
     use std::fs;
     use std::path::Path;
-    use turtles_model::{PathContainmentError, TurtlesError, WorkspaceRelPath};
+    use turtles_model::WorkspaceRelPath;
+    #[cfg(unix)]
+    use turtles_model::{PathContainmentError, TurtlesError};
 
     use super::{
         SourceCategoryDigests, collect_workspace_source_snapshot, scan_rs_static_refs,

@@ -1,6 +1,6 @@
 [package]
 name = "turtles-rewrite"
-description = "Line-preserving AST mutant-schemata rewriter and skip accounting for turtles mutation testing (internal API unstable in 0.3.x)."
+description = "Line-preserving AST mutant-schemata rewriter and skip accounting for turtles mutation testing (internal API unstable in 0.5.x)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

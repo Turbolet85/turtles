@@ -18,6 +18,7 @@ pub const MAX_MUTANT_ID: u32 = config::MAX_MUTANT_ID;
 pub const REACH_BITSET_WORDS: usize = config::WORDS;
 pub const MUTANT_ID_ENV: &str = "TURTLES_MUTANT_ID";
 pub const REACH_OUT_ENV: &str = "TURTLES_REACH_OUT";
+pub const DIVERGENCE_OUT_ENV: &str = "TURTLES_DIVERGENCE_OUT";
 pub const REACH_RUNNER_PID_ENV: &str = "TURTLES_REACH_RUNNER_PID";
 pub const REACH_TEST_EXE_ENV: &str = "TURTLES_REACH_TEST_EXE";
 #[cfg(unix)]
@@ -28,6 +29,8 @@ const _: () = {
     assert!(config::WORDS == (config::MAX_MUTANT_ID as usize / 64) + 1);
     #[cfg(not(loom))]
     assert!(config::WORDS * std::mem::size_of::<AtomicU64>() <= 125 * 1024);
+    #[cfg(not(loom))]
+    assert!(config::WORDS * std::mem::size_of::<AtomicU64>() * 2 <= 250 * 1024);
 };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -60,8 +63,50 @@ static ACTIVE_MUTANT: OnceLock<u32> = OnceLock::new();
 static REACH_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
 static REACH_PATH: OnceLock<Option<String>> = OnceLock::new();
 static REACH_WRITE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(not(loom))]
+static DIVERGENCE_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
+#[cfg(not(loom))]
+static DIVERGENCE_PATH: OnceLock<Option<String>> = OnceLock::new();
+#[cfg(not(loom))]
+static DIVERGENCE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(all(test, not(loom)))]
 static FORK_CHECK_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(all(test, loom))]
+struct LoomDivergenceSink {
+    bitset: loom::sync::Arc<ReachBitset<2>>,
+    winners_id_7: loom::sync::Arc<loom::sync::atomic::AtomicUsize>,
+    winners_id_8: loom::sync::Arc<loom::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(all(test, loom))]
+std::thread_local! {
+    static LOOM_DIVERGENCE_SINK: std::cell::RefCell<Option<LoomDivergenceSink>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, loom))]
+fn loom_record_divergence_hook(id: u32) {
+    let sink = LOOM_DIVERGENCE_SINK.with(|slot| {
+        slot.borrow().as_ref().map(|s| {
+            (
+                loom::sync::Arc::clone(&s.bitset),
+                loom::sync::Arc::clone(&s.winners_id_7),
+                loom::sync::Arc::clone(&s.winners_id_8),
+            )
+        })
+    });
+    if let Some((bitset, winners_id_7, winners_id_8)) = sink
+        && !bitset.is_reached(id)
+        && bitset.mark_reached(id)
+    {
+        if id == 7 {
+            winners_id_7.fetch_add(1, loom::sync::atomic::Ordering::AcqRel);
+        } else if id == 8 {
+            winners_id_8.fetch_add(1, loom::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
 
 pub struct ReachBitset<const N: usize> {
     words: [AtomicU64; N],
@@ -236,6 +281,16 @@ pub fn active_mutant() -> u32 {
     })
 }
 
+#[inline]
+pub fn record_and_is_not_active(id: u32) -> bool {
+    let active = active_mutant();
+    if active == 0 {
+        record_reach(id);
+        return true;
+    }
+    active != id
+}
+
 pub fn record_reach(id: u32) {
     if active_mutant() != 0 {
         return;
@@ -295,6 +350,204 @@ pub fn record_reach(id: u32) {
     drop(file);
 }
 
+#[cfg(not(loom))]
+fn init_divergence_path() -> Option<&'static str> {
+    DIVERGENCE_PATH
+        .get_or_init(|| match std::env::var(DIVERGENCE_OUT_ENV) {
+            Ok(raw) => {
+                let _guard = match DIVERGENCE_WRITE_LOCK.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => fail_closed("divergence sink mutex poisoned"),
+                };
+                let mut file = match open_confined_ipc_sink(&raw, IpcSinkKind::Divergence) {
+                    Ok(file) => file,
+                    Err(msg) => fail_closed(msg),
+                };
+                if file.write_all(b"0\n").is_err() || file.flush().is_err() {
+                    fail_closed("failed to flush divergence sink");
+                }
+                drop(file);
+                Some(raw)
+            }
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(_)) => {
+                fail_closed("invalid TURTLES_DIVERGENCE_OUT: non-UTF-8 environment value")
+            }
+        })
+        .as_deref()
+}
+
+pub fn should_probe_divergence() -> bool {
+    if active_mutant() != 0 {
+        return false;
+    }
+
+    #[cfg(all(test, loom))]
+    {
+        return true;
+    }
+
+    #[cfg(not(loom))]
+    {
+        if let Some(opt) = DIVERGENCE_PATH.get() {
+            return opt.is_some();
+        }
+
+        if is_forked_child_process() {
+            return false;
+        }
+
+        init_divergence_path().is_some()
+    }
+
+    #[cfg(all(not(test), loom))]
+    {
+        false
+    }
+}
+
+pub fn record_divergence(id: u32) {
+    if active_mutant() != 0 {
+        return;
+    }
+
+    if id == 0 || id > config::MAX_MUTANT_ID {
+        return;
+    }
+
+    #[cfg(all(test, loom))]
+    {
+        loom_record_divergence_hook(id);
+        return;
+    }
+
+    #[cfg(not(loom))]
+    {
+        if DIVERGENCE_BITSET.is_reached(id) {
+            return;
+        }
+
+        if matches!(DIVERGENCE_PATH.get(), Some(None)) {
+            return;
+        }
+
+        if is_forked_child_process() {
+            return;
+        }
+
+        let Some(path) = init_divergence_path() else {
+            return;
+        };
+
+        if !DIVERGENCE_BITSET.mark_reached(id) {
+            return;
+        }
+
+        let mut buf = [0u8; 16];
+        let line = format_u32_line(id, &mut buf);
+        let _guard = match DIVERGENCE_WRITE_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(_) => fail_closed("divergence sink mutex poisoned"),
+        };
+        let mut file = match open_confined_ipc_sink(path, IpcSinkKind::Divergence) {
+            Ok(file) => file,
+            Err(msg) => fail_closed(msg),
+        };
+        if file.write_all(line).is_err() || file.flush().is_err() {
+            fail_closed("failed to flush divergence sink");
+        }
+        drop(file);
+    }
+}
+
+pub struct DivergenceUnwindGuard<const N: usize> {
+    ids: [u32; N],
+    armed: bool,
+}
+
+impl<const N: usize> DivergenceUnwindGuard<N> {
+    #[inline]
+    pub const fn new(ids: [u32; N]) -> Self {
+        Self { ids, armed: true }
+    }
+
+    #[inline]
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl<const N: usize> Drop for DivergenceUnwindGuard<N> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.armed {
+            for id in self.ids {
+                record_divergence(id);
+            }
+        }
+    }
+}
+
+pub trait PurePrimitiveOrd: Copy {}
+
+impl PurePrimitiveOrd for i8 {}
+impl PurePrimitiveOrd for i16 {}
+impl PurePrimitiveOrd for i32 {}
+impl PurePrimitiveOrd for i64 {}
+impl PurePrimitiveOrd for i128 {}
+impl PurePrimitiveOrd for isize {}
+impl PurePrimitiveOrd for u8 {}
+impl PurePrimitiveOrd for u16 {}
+impl PurePrimitiveOrd for u32 {}
+impl PurePrimitiveOrd for u64 {}
+impl PurePrimitiveOrd for u128 {}
+impl PurePrimitiveOrd for usize {}
+impl PurePrimitiveOrd for f32 {}
+impl PurePrimitiveOrd for f64 {}
+impl PurePrimitiveOrd for char {}
+impl PurePrimitiveOrd for bool {}
+impl<T: PurePrimitiveOrd> PurePrimitiveOrd for &T {}
+
+#[derive(Clone, Copy)]
+pub struct CompareProbe<'a, L: ?Sized, R: ?Sized>(pub &'a L, pub &'a R);
+
+pub trait PrimitiveCompareProbe {
+    fn probe_ord_arm(&self, id: u32, orig: bool, op: u8);
+}
+
+impl<L: PurePrimitiveOrd + PartialOrd<R>, R: PurePrimitiveOrd> PrimitiveCompareProbe
+    for &CompareProbe<'_, L, R>
+{
+    #[inline]
+    fn probe_ord_arm(&self, id: u32, orig: bool, op: u8) {
+        let l = *self.0;
+        let r = *self.1;
+        let diverged = match op {
+            0 => (l == r) != orig,
+            1 => (l != r) != orig,
+            2 => (l < r) != orig,
+            3 => (l <= r) != orig,
+            4 => (l > r) != orig,
+            5 => (l >= r) != orig,
+            _ => true,
+        };
+        if diverged {
+            record_divergence(id);
+        }
+    }
+}
+
+pub trait FallbackCompareProbe {
+    fn probe_ord_arm(&self, id: u32, orig: bool, op: u8);
+}
+
+impl<L: ?Sized, R: ?Sized> FallbackCompareProbe for CompareProbe<'_, L, R> {
+    #[inline]
+    fn probe_ord_arm(&self, id: u32, _orig: bool, _op: u8) {
+        record_divergence(id);
+    }
+}
+
 fn format_u32_line(id: u32, buf: &mut [u8; 16]) -> &[u8] {
     let mut pos = buf.len();
     pos -= 1;
@@ -313,52 +566,99 @@ fn format_u32_line(id: u32, buf: &mut [u8; 16]) -> &[u8] {
     &buf[pos..]
 }
 
-fn validate_reach_path_str(raw: &str) -> Result<&Path, &'static str> {
+#[derive(Clone, Copy)]
+enum IpcSinkKind {
+    Reach,
+    Divergence,
+}
+
+impl IpcSinkKind {
+    const fn err(self, reach_msg: &'static str, div_msg: &'static str) -> &'static str {
+        match self {
+            Self::Reach => reach_msg,
+            Self::Divergence => div_msg,
+        }
+    }
+}
+
+fn validate_ipc_path_str(raw: &str, kind: IpcSinkKind) -> Result<&Path, &'static str> {
     if raw.is_empty() {
-        return Err("invalid TURTLES_REACH_OUT: empty path");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: empty path",
+            "invalid TURTLES_DIVERGENCE_OUT: empty path",
+        ));
     }
 
     if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
         || raw.chars().any(|c| (0x80..=0x9f).contains(&u32::from(c)))
     {
-        return Err("invalid TURTLES_REACH_OUT: control character in path");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: control character in path",
+            "invalid TURTLES_DIVERGENCE_OUT: control character in path",
+        ));
     }
 
     if raw.ends_with('/') || raw.ends_with('\\') {
-        return Err("invalid TURTLES_REACH_OUT: path must name a regular file");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: path must name a regular file",
+            "invalid TURTLES_DIVERGENCE_OUT: path must name a regular file",
+        ));
     }
 
     for seg in raw.split(['/', '\\']) {
         if seg == ".." {
-            return Err("invalid TURTLES_REACH_OUT: parent traversal forbidden");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: parent traversal forbidden",
+                "invalid TURTLES_DIVERGENCE_OUT: parent traversal forbidden",
+            ));
         }
         if seg == "." {
-            return Err("invalid TURTLES_REACH_OUT: current-dir segment forbidden");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: current-dir segment forbidden",
+                "invalid TURTLES_DIVERGENCE_OUT: current-dir segment forbidden",
+            ));
         }
     }
 
     let path = Path::new(raw);
     if !path.is_absolute() {
-        return Err("invalid TURTLES_REACH_OUT: path must be absolute");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: path must be absolute",
+            "invalid TURTLES_DIVERGENCE_OUT: path must be absolute",
+        ));
     }
 
     for component in path.components() {
         match component {
             Component::ParentDir => {
-                return Err("invalid TURTLES_REACH_OUT: parent traversal forbidden");
+                return Err(kind.err(
+                    "invalid TURTLES_REACH_OUT: parent traversal forbidden",
+                    "invalid TURTLES_DIVERGENCE_OUT: parent traversal forbidden",
+                ));
             }
             Component::CurDir => {
-                return Err("invalid TURTLES_REACH_OUT: current-dir segment forbidden");
+                return Err(kind.err(
+                    "invalid TURTLES_REACH_OUT: current-dir segment forbidden",
+                    "invalid TURTLES_DIVERGENCE_OUT: current-dir segment forbidden",
+                ));
             }
             Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
         }
     }
 
     if path.parent().is_none() || path.file_name().is_none() {
-        return Err("invalid TURTLES_REACH_OUT: path must include parent directory and file name");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: path must include parent directory and file name",
+            "invalid TURTLES_DIVERGENCE_OUT: path must include parent directory and file name",
+        ));
     }
 
     Ok(path)
+}
+
+#[cfg(all(test, not(loom)))]
+fn validate_reach_path_str(raw: &str) -> Result<&Path, &'static str> {
+    validate_ipc_path_str(raw, IpcSinkKind::Reach)
 }
 
 #[cfg(windows)]
@@ -372,21 +672,33 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
-    let path = validate_reach_path_str(raw)?;
+fn open_confined_ipc_sink(raw: &str, kind: IpcSinkKind) -> Result<File, &'static str> {
+    let path = validate_ipc_path_str(raw, kind)?;
     let Some(parent) = path.parent() else {
-        return Err("invalid TURTLES_REACH_OUT: missing parent directory");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: missing parent directory",
+            "invalid TURTLES_DIVERGENCE_OUT: missing parent directory",
+        ));
     };
 
     // Check immediate parent directory only (never walk OS ancestor symlinks like /var -> /private/var).
     let Ok(parent_meta) = fs::symlink_metadata(parent) else {
-        return Err("invalid TURTLES_REACH_OUT: parent directory unavailable");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: parent directory unavailable",
+            "invalid TURTLES_DIVERGENCE_OUT: parent directory unavailable",
+        ));
     };
     if is_symlink_or_reparse(&parent_meta) {
-        return Err("invalid TURTLES_REACH_OUT: parent directory is a symlink or reparse point");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: parent directory is a symlink or reparse point",
+            "invalid TURTLES_DIVERGENCE_OUT: parent directory is a symlink or reparse point",
+        ));
     }
     if !parent_meta.file_type().is_dir() {
-        return Err("invalid TURTLES_REACH_OUT: parent path is not a directory");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: parent path is not a directory",
+            "invalid TURTLES_DIVERGENCE_OUT: parent path is not a directory",
+        ));
     }
 
     #[cfg(unix)]
@@ -397,34 +709,58 @@ fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
             .custom_flags(O_NOFOLLOW)
             .open(parent)
         else {
-            return Err("invalid TURTLES_REACH_OUT: parent directory open rejected");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory open rejected",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory open rejected",
+            ));
         };
         let Ok(handle_meta) = parent_handle.metadata() else {
-            return Err("invalid TURTLES_REACH_OUT: parent directory metadata unavailable");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory metadata unavailable",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory metadata unavailable",
+            ));
         };
         if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_dir() {
-            return Err("invalid TURTLES_REACH_OUT: parent directory failed confinement check");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory failed confinement check",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory failed confinement check",
+            ));
         }
         if (handle_meta.permissions().mode() & 0o777) != 0o700 {
-            return Err("invalid TURTLES_REACH_OUT: parent directory permissions must be 0700");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory permissions must be 0700",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory permissions must be 0700",
+            ));
         }
     }
 
     let Ok(file_meta) = fs::symlink_metadata(path) else {
-        return Err("invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible",
+            "invalid TURTLES_DIVERGENCE_OUT: divergence file does not exist or is inaccessible",
+        ));
     };
     if is_symlink_or_reparse(&file_meta) {
-        return Err("invalid TURTLES_REACH_OUT: reach file is a symlink or reparse point");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: reach file is a symlink or reparse point",
+            "invalid TURTLES_DIVERGENCE_OUT: divergence file is a symlink or reparse point",
+        ));
     }
     if !file_meta.file_type().is_file() {
-        return Err("invalid TURTLES_REACH_OUT: reach path is not a regular file");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: reach path is not a regular file",
+            "invalid TURTLES_DIVERGENCE_OUT: divergence path is not a regular file",
+        ));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if (file_meta.permissions().mode() & 0o777) != 0o600 {
-            return Err("invalid TURTLES_REACH_OUT: reach file permissions must be 0600");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: reach file permissions must be 0600",
+                "invalid TURTLES_DIVERGENCE_OUT: divergence file permissions must be 0600",
+            ));
         }
     }
 
@@ -444,24 +780,40 @@ fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
     }
 
     let Ok(file) = opts.open(path) else {
-        return Err("invalid TURTLES_REACH_OUT: confined append open failed");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: confined append open failed",
+            "invalid TURTLES_DIVERGENCE_OUT: confined append open failed",
+        ));
     };
     let Ok(handle_meta) = file.metadata() else {
-        return Err("invalid TURTLES_REACH_OUT: reach file handle metadata unavailable");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: reach file handle metadata unavailable",
+            "invalid TURTLES_DIVERGENCE_OUT: divergence file handle metadata unavailable",
+        ));
     };
     if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
-        return Err("invalid TURTLES_REACH_OUT: reach file failed handle confinement check");
+        return Err(kind.err(
+            "invalid TURTLES_REACH_OUT: reach file failed handle confinement check",
+            "invalid TURTLES_DIVERGENCE_OUT: divergence file failed handle confinement check",
+        ));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if (handle_meta.permissions().mode() & 0o777) != 0o600 {
-            return Err("invalid TURTLES_REACH_OUT: reach file handle permissions must be 0600");
+            return Err(kind.err(
+                "invalid TURTLES_REACH_OUT: reach file handle permissions must be 0600",
+                "invalid TURTLES_DIVERGENCE_OUT: divergence file handle permissions must be 0600",
+            ));
         }
     }
 
     Ok(file)
+}
+
+fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
+    open_confined_ipc_sink(raw, IpcSinkKind::Reach)
 }
 
 fn fail_closed(msg: &'static str) -> ! {
@@ -487,11 +839,14 @@ mod tests {
     #[cfg(unix)]
     use super::FORKED_CHILD_SENTINEL_PID;
     use super::{
-        FORK_CHECK_CALLS, MAX_MUTANT_ID, MAX_WORKSPACE_MUTANT_SITES, MUTANT_ID_ENV, REACH_OUT_ENV,
+        CompareProbe, DIVERGENCE_OUT_ENV, DIVERGENCE_PATH, DIVERGENCE_WRITE_LOCK,
+        DivergenceUnwindGuard, FORK_CHECK_CALLS, FallbackCompareProbe, IpcSinkKind, MAX_MUTANT_ID,
+        MAX_WORKSPACE_MUTANT_SITES, MUTANT_ID_ENV, PrimitiveCompareProbe, REACH_OUT_ENV,
         REACH_PATH, REACH_RUNNER_PID_ENV, REACH_TEST_EXE_ENV, REACH_WRITE_LOCK, ROOT_PID,
         ReachBitset, active_mutant, ensure_root_pid_in, format_u32_line, is_forked_child_process,
-        is_symlink_or_reparse, open_confined_reach_sink, parse_mutant_id, parse_runner_pid,
-        record_reach, validate_reach_path_str,
+        is_symlink_or_reparse, open_confined_ipc_sink, open_confined_reach_sink, parse_mutant_id,
+        parse_runner_pid, record_and_is_not_active, record_divergence, record_reach,
+        should_probe_divergence, validate_ipc_path_str, validate_reach_path_str,
     };
 
     struct TempDirGuard {
@@ -1315,14 +1670,789 @@ mod tests {
             "warm forked child must never record unreached site {max_line}, got {warm_raw:?}"
         );
     }
+
+    #[test]
+    fn record_and_is_not_active_covers_baseline_mutant_boundaries_hot_path_and_forks() {
+        const MODE_ENV: &str = "TURTLES_RUNTIME_TEST_RECORD_NOT_ACTIVE_MODE";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            let boundary_ids = [0, 1, 63, 64, 65, MAX_MUTANT_ID, MAX_MUTANT_ID + 1];
+            match mode.as_str() {
+                "baseline_unset" => {
+                    for id in boundary_ids {
+                        assert!(record_and_is_not_active(id));
+                    }
+                    return;
+                }
+                "baseline_reach" => {
+                    for id in boundary_ids {
+                        assert!(record_and_is_not_active(id));
+                    }
+                    let calls_after_init = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..1_000 {
+                        for id in [1, 63, 64, 65, MAX_MUTANT_ID] {
+                            assert!(record_and_is_not_active(id));
+                        }
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_after_init,
+                        "repeated record_and_is_not_active on reached sites must not invoke fork check"
+                    );
+                    return;
+                }
+                "mutant" => {
+                    assert!(!record_and_is_not_active(42));
+                    for id in [0, 1, 41, 43, 63, 64, 65, MAX_MUTANT_ID, MAX_MUTANT_ID + 1] {
+                        assert!(record_and_is_not_active(id));
+                    }
+                    for _ in 0..1_000 {
+                        assert!(!record_and_is_not_active(42));
+                        assert!(record_and_is_not_active(1));
+                        assert!(record_and_is_not_active(MAX_MUTANT_ID));
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        1,
+                        "mutant mode must invoke fork check exactly once during ACTIVE_MUTANT init"
+                    );
+                    assert!(
+                        REACH_PATH.get().is_none(),
+                        "mutant mode must not initialize REACH_PATH"
+                    );
+                    return;
+                }
+                "warm_fork" => {
+                    assert!(record_and_is_not_active(1));
+                    let current_pid = std::process::id();
+                    let parent_pid = if current_pid == 1 { 2 } else { 1 };
+                    ROOT_PID.store(parent_pid, Ordering::Release);
+
+                    let lock_acquired = Arc::new(Barrier::new(2));
+                    let release_lock = Arc::new(Barrier::new(2));
+                    let lock_acquired_bg = Arc::clone(&lock_acquired);
+                    let release_lock_bg = Arc::clone(&release_lock);
+                    let holder = thread::spawn(move || {
+                        let _guard = REACH_WRITE_LOCK.lock().expect("lock REACH_WRITE_LOCK");
+                        lock_acquired_bg.wait();
+                        release_lock_bg.wait();
+                    });
+
+                    lock_acquired.wait();
+                    let calls_before_reached = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..100 {
+                        assert!(record_and_is_not_active(1));
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_before_reached,
+                        "warm forked child hitting already-reached site must skip fork check and lock"
+                    );
+                    assert!(record_and_is_not_active(MAX_MUTANT_ID));
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_before_reached + 1,
+                        "warm forked child hitting unreached site must invoke fork check once and skip lock/FS"
+                    );
+
+                    release_lock.wait();
+                    holder.join().expect("join lock holder");
+                    return;
+                }
+                #[cfg(unix)]
+                "cold_fork" => {
+                    assert_eq!(ROOT_PID.load(Ordering::Acquire), 0);
+                    assert!(record_and_is_not_active(7));
+                    assert_eq!(ROOT_PID.load(Ordering::Acquire), FORKED_CHILD_SENTINEL_PID);
+                    assert!(record_and_is_not_active(8));
+                    assert!(
+                        REACH_PATH.get().is_none(),
+                        "cold forked child must never initialize REACH_PATH"
+                    );
+                    return;
+                }
+                other => panic!("unexpected record_and_is_not_active test mode: {other}"),
+            }
+        }
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let under_self_host = std::env::var_os(MUTANT_ID_ENV).is_some()
+            || std::env::var_os(REACH_RUNNER_PID_ENV).is_some();
+        let test_name =
+            "tests::record_and_is_not_active_covers_baseline_mutant_boundaries_hot_path_and_forks";
+
+        // 1. Baseline with unset TURTLES_MUTANT_ID and TURTLES_REACH_OUT.
+        let unset_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "baseline_unset")
+            .env_remove(MUTANT_ID_ENV)
+            .env_remove(REACH_OUT_ENV)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run baseline_unset subprocess");
+        assert!(
+            unset_out.status.success(),
+            "baseline_unset failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&unset_out.stdout),
+            String::from_utf8_lossy(&unset_out.stderr),
+        );
+        assert!(unset_out.stderr.is_empty());
+
+        // 2. Baseline with TURTLES_MUTANT_ID=0 and confined reach file.
+        let base_dir = TempDirGuard::new("rna-baseline");
+        let base_reach = base_dir.path.join("baseline.reach");
+        fs::write(&base_reach, b"").expect("create baseline reach file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&base_reach, fs::Permissions::from_mode(0o600))
+                .expect("set baseline reach mode 0600");
+        }
+        let base_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "baseline_reach")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &base_reach)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run baseline_reach subprocess");
+        assert!(
+            base_out.status.success(),
+            "baseline_reach failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&base_out.stdout),
+            String::from_utf8_lossy(&base_out.stderr),
+        );
+        assert!(base_out.stderr.is_empty());
+        let base_raw = fs::read_to_string(&base_reach).expect("read baseline reach");
+        let max_line = MAX_MUTANT_ID.to_string();
+        let over_max_line = (MAX_MUTANT_ID + 1).to_string();
+        assert_eq!(
+            base_raw.lines().filter(|l| *l == max_line).count(),
+            1,
+            "expected deduplicated reach line {max_line:?}, got {base_raw:?}"
+        );
+        if !under_self_host {
+            let lines: Vec<&str> = base_raw.lines().collect();
+            assert_eq!(lines, vec!["1", "63", "64", "65", max_line.as_str()]);
+        } else {
+            for expected_id in ["1", "63", "64", "65", max_line.as_str()] {
+                assert!(
+                    base_raw.lines().any(|l| l == expected_id),
+                    "expected reach line {expected_id:?}, got {base_raw:?}"
+                );
+            }
+        }
+        assert!(
+            !base_raw
+                .lines()
+                .any(|l| l == "0" || l == over_max_line.as_str()),
+            "out-of-range IDs must never be written to reach sink: {base_raw:?}"
+        );
+
+        // 3. Mutant mode (TURTLES_MUTANT_ID=42) ignores invalid TURTLES_REACH_OUT.
+        if !under_self_host {
+            let mut_out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, "mutant")
+                .env(MUTANT_ID_ENV, "42")
+                .env(REACH_OUT_ENV, "relative/unconfined-ignored.reach")
+                .env_remove(REACH_RUNNER_PID_ENV)
+                .env_remove(REACH_TEST_EXE_ENV)
+                .output()
+                .expect("run mutant subprocess");
+            assert!(
+                mut_out.status.success(),
+                "mutant mode failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&mut_out.stdout),
+                String::from_utf8_lossy(&mut_out.stderr),
+            );
+            assert!(mut_out.stderr.is_empty());
+        }
+
+        // 4. Warm fork skip safety while REACH_WRITE_LOCK is held.
+        let warm_dir = TempDirGuard::new("rna-warm-fork");
+        let warm_reach = warm_dir.path.join("warm.reach");
+        fs::write(&warm_reach, b"").expect("create warm reach file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&warm_reach, fs::Permissions::from_mode(0o600))
+                .expect("set warm reach mode 0600");
+        }
+        let warm_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "warm_fork")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &warm_reach)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run warm_fork subprocess");
+        assert!(
+            warm_out.status.success(),
+            "warm_fork failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&warm_out.stdout),
+            String::from_utf8_lossy(&warm_out.stderr),
+        );
+        assert!(warm_out.stderr.is_empty());
+        let warm_raw = fs::read_to_string(&warm_reach).expect("read warm reach");
+        assert!(warm_raw.lines().any(|l| l == "1"));
+        assert!(!warm_raw.lines().any(|l| l == max_line));
+
+        // 5. Cold fork skip safety on Unix without touching invalid TURTLES_REACH_OUT.
+        #[cfg(unix)]
+        {
+            let fake_runner_pid = if std::process::id() == 1 { 2 } else { 1 };
+            let cold_out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, "cold_fork")
+                .env(MUTANT_ID_ENV, "0")
+                .env(REACH_OUT_ENV, "relative-invalid-cold-fork.reach")
+                .env(REACH_RUNNER_PID_ENV, fake_runner_pid.to_string())
+                .env(REACH_TEST_EXE_ENV, &exe)
+                .output()
+                .expect("run cold_fork subprocess");
+            assert!(
+                cold_out.status.success(),
+                "cold_fork failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&cold_out.stdout),
+                String::from_utf8_lossy(&cold_out.stderr),
+            );
+            assert!(cold_out.stderr.is_empty());
+        }
+    }
+
+    #[test]
+    fn divergence_validate_and_open_confined_sink_checks_errors() {
+        #[cfg(unix)]
+        assert!(
+            validate_ipc_path_str(
+                "/tmp/turtles-scratch/div/worker-0.div",
+                IpcSinkKind::Divergence
+            )
+            .is_ok()
+        );
+
+        let rejected = [
+            "",
+            "relative/div.txt",
+            "./div.txt",
+            "../div.txt",
+            "/tmp/../div.txt",
+            "/tmp/./div.txt",
+            "/tmp/div\0.txt",
+            "/tmp/\x1b[31mdiv.txt",
+            "/tmp/div\u{0085}.txt",
+            "/tmp/div\x7f.txt",
+            "/tmp/div/",
+            "/",
+        ];
+        for raw in rejected {
+            let err = validate_ipc_path_str(raw, IpcSinkKind::Divergence)
+                .expect_err("expected invalid divergence path rejection");
+            assert!(
+                err.contains("TURTLES_DIVERGENCE_OUT"),
+                "expected TURTLES_DIVERGENCE_OUT error, got {err:?}"
+            );
+        }
+
+        let dir = TempDirGuard::new("div-sink");
+        let div_file = dir.path.join("worker-0.divergence");
+        fs::write(&div_file, b"").expect("create divergence file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&div_file, fs::Permissions::from_mode(0o600))
+                .expect("set divergence file mode 0600");
+        }
+        let mut sink = open_confined_ipc_sink(
+            div_file.to_str().expect("utf8 path"),
+            IpcSinkKind::Divergence,
+        )
+        .expect("valid divergence sink");
+        sink.write_all(b"0\n42\n")
+            .expect("append to divergence sink");
+        sink.flush().expect("flush divergence sink");
+        drop(sink);
+        assert_eq!(
+            fs::read_to_string(&div_file).expect("read divergence"),
+            "0\n42\n"
+        );
+    }
+
+    #[test]
+    fn divergence_compare_probe_specializes_primitives_and_falls_back_for_custom_and_generic() {
+        const MODE_ENV: &str = "TURTLES_RUNTIME_TEST_DIV_COMPARE_MODE";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            match mode.as_str() {
+                "primitives" => {
+                    assert!(should_probe_divergence());
+                    // 1i32 < 5i32 => orig = true
+                    let a = 1i32;
+                    let b = 5i32;
+                    let p = CompareProbe(&a, &b);
+                    (&&p).probe_ord_arm(1, true, 0); // == is false -> diverges
+                    (&&p).probe_ord_arm(2, true, 1); // != is true -> uninfected
+                    (&&p).probe_ord_arm(3, true, 2); // < is true -> uninfected
+                    (&&p).probe_ord_arm(4, true, 3); // <= is true -> uninfected
+                    (&&p).probe_ord_arm(5, true, 4); // > is false -> diverges
+                    (&&p).probe_ord_arm(6, true, 5); // >= is false -> diverges
+                    (&&p).probe_ord_arm(7, true, 99); // unknown op -> fail-closed diverges
+
+                    // Unsuffixed literal inference check: x < 5 for i32, u64, i8, f32, f64, &i32.
+                    fn probe_i32_lit(x: i32) -> bool {
+                        let (l, r) = (&x, &5);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(10, orig, 3); // <= uninfected for 1 < 5
+                        (&&p).probe_ord_arm(11, orig, 0); // == diverges for 1 < 5
+                        orig
+                    }
+                    fn probe_u64_lit(x: u64) -> bool {
+                        let (l, r) = (&x, &5);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(12, orig, 3); // <= uninfected for 1u64 < 5
+                        (&&p).probe_ord_arm(13, orig, 0); // == diverges for 1u64 < 5
+                        orig
+                    }
+                    fn probe_i8_lit(x: i8) -> bool {
+                        let (l, r) = (&x, &5);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(14, orig, 3); // <= uninfected for 1i8 < 5
+                        (&&p).probe_ord_arm(15, orig, 0); // == diverges for 1i8 < 5
+                        orig
+                    }
+                    fn probe_f32_lit(x: f32) -> bool {
+                        let (l, r) = (&x, &5.0);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(16, orig, 3); // <= uninfected for 1.0f32 < 5.0
+                        (&&p).probe_ord_arm(17, orig, 0); // == diverges for 1.0f32 < 5.0
+                        orig
+                    }
+                    fn probe_f64_lit(x: f64) -> bool {
+                        let (l, r) = (&x, &5.0);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(18, orig, 3); // <= uninfected for 1.0f64 < 5.0
+                        (&&p).probe_ord_arm(19, orig, 0); // == diverges for 1.0f64 < 5.0
+                        orig
+                    }
+                    #[allow(clippy::needless_lifetimes)]
+                    fn probe_ref_i32<'a, 'b>(x: &'a i32, y: &'b i32) -> bool {
+                        let (l, r) = (&x, &y);
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        (&&p).probe_ord_arm(20, orig, 3); // <= uninfected for &1 < &5
+                        (&&p).probe_ord_arm(21, orig, 0); // == diverges for &1 < &5
+                        orig
+                    }
+                    assert!(probe_i32_lit(1));
+                    assert!(probe_u64_lit(1));
+                    assert!(probe_i8_lit(1));
+                    assert!(probe_f32_lit(1.0));
+                    assert!(probe_f64_lit(1.0));
+                    let r1 = 1i32;
+                    let r5 = 5i32;
+                    assert!(probe_ref_i32(&r1, &r5));
+                    return;
+                }
+                "custom_and_generic" => {
+                    use std::cell::Cell;
+                    use std::cmp::Ordering as CmpOrdering;
+
+                    #[derive(Clone)]
+                    struct Spy<'a>(i32, &'a Cell<usize>);
+                    impl PartialEq for Spy<'_> {
+                        fn eq(&self, other: &Self) -> bool {
+                            self.1.set(self.1.get() + 1);
+                            self.0 == other.0
+                        }
+                    }
+                    impl PartialOrd for Spy<'_> {
+                        fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+                            self.1.set(self.1.get() + 1);
+                            self.0.partial_cmp(&other.0)
+                        }
+                    }
+
+                    fn probe_generic<T: PartialOrd>(l: &T, r: &T, id: u32) -> bool {
+                        let orig = l < r;
+                        let p = CompareProbe(l, r);
+                        #[allow(clippy::needless_borrow)]
+                        (&&p).probe_ord_arm(id, orig, 3);
+                        orig
+                    }
+
+                    assert!(should_probe_divergence());
+                    let calls = Cell::new(0usize);
+                    let s1 = Spy(1, &calls);
+                    let s2 = Spy(5, &calls);
+                    let orig = s1 < s2;
+                    assert!(orig);
+                    assert_eq!(calls.get(), 1);
+                    let p = CompareProbe(&s1, &s2);
+                    #[allow(clippy::needless_borrow)]
+                    (&&p).probe_ord_arm(31, orig, 3);
+                    assert_eq!(
+                        calls.get(),
+                        1,
+                        "FallbackCompareProbe must invoke zero extra PartialOrd/PartialEq calls"
+                    );
+
+                    // Even with primitive concrete type passed through generic T: PartialOrd,
+                    // static dispatch must take FallbackCompareProbe conservatively.
+                    assert!(probe_generic(&1i32, &5i32, 32));
+                    return;
+                }
+                "unwind_guard" => {
+                    assert!(should_probe_divergence());
+                    {
+                        let guard = DivergenceUnwindGuard::new([41, 42]);
+                        guard.disarm();
+                    }
+                    let res = std::panic::catch_unwind(|| {
+                        let _guard = DivergenceUnwindGuard::new([43, 44]);
+                        panic!("simulated test panic");
+                    });
+                    assert!(res.is_err());
+                    return;
+                }
+                "sentinel_only" => {
+                    assert!(should_probe_divergence());
+                    assert!(should_probe_divergence());
+                    return;
+                }
+                other => panic!("unexpected divergence compare test mode: {other}"),
+            }
+        }
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let test_name = "tests::divergence_compare_probe_specializes_primitives_and_falls_back_for_custom_and_generic";
+
+        let run_mode = |mode: &str| -> String {
+            let dir = TempDirGuard::new(&format!("div-cmp-{mode}"));
+            let div_file = dir.path.join("probe.divergence");
+            fs::write(&div_file, b"").expect("create divergence file");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&div_file, fs::Permissions::from_mode(0o600))
+                    .expect("set 0600");
+            }
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, mode)
+                .env(MUTANT_ID_ENV, "0")
+                .env(DIVERGENCE_OUT_ENV, &div_file)
+                .env_remove(REACH_OUT_ENV)
+                .env_remove(REACH_RUNNER_PID_ENV)
+                .env_remove(REACH_TEST_EXE_ENV)
+                .output()
+                .expect("run divergence compare mode subprocess");
+            assert!(
+                out.status.success(),
+                "mode {mode} failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            assert!(out.stderr.is_empty(), "mode {mode} emitted stderr");
+            fs::read_to_string(&div_file).expect("read divergence file")
+        };
+
+        let prim_raw = run_mode("primitives");
+        let prim_lines: Vec<&str> = prim_raw.lines().collect();
+        assert_eq!(
+            prim_lines,
+            vec!["0", "1", "5", "6", "7", "11", "13", "15", "17", "19", "21"],
+            "PrimitiveCompareProbe must leave uninfected <= arms silent and record diverged/unknown arms"
+        );
+
+        let custom_raw = run_mode("custom_and_generic");
+        let custom_lines: Vec<&str> = custom_raw.lines().collect();
+        assert_eq!(
+            custom_lines,
+            vec!["0", "31", "32"],
+            "FallbackCompareProbe must conservatively record divergence for custom and generic types"
+        );
+
+        let guard_raw = run_mode("unwind_guard");
+        let guard_lines: Vec<&str> = guard_raw.lines().collect();
+        assert_eq!(
+            guard_lines,
+            vec!["0", "43", "44"],
+            "DivergenceUnwindGuard must record on panic unwind and stay silent after disarm"
+        );
+
+        let sentinel_raw = run_mode("sentinel_only");
+        assert_eq!(
+            sentinel_raw, "0\n",
+            "should_probe_divergence alone must emit 0\\n sentinel with zero extra lines"
+        );
+    }
+
+    #[test]
+    fn divergence_hot_path_modes_zero_fd_and_post_fork_safety() {
+        const MODE_ENV: &str = "TURTLES_RUNTIME_TEST_DIV_HOT_PATH_MODE";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            match mode.as_str() {
+                "baseline_hot_path" => {
+                    assert!(should_probe_divergence());
+                    record_divergence(0);
+                    record_divergence(MAX_MUTANT_ID + 1);
+                    record_divergence(1);
+                    record_divergence(MAX_MUTANT_ID);
+
+                    let calls_after_init = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..1_000 {
+                        assert!(should_probe_divergence());
+                        record_divergence(1);
+                        record_divergence(MAX_MUTANT_ID);
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_after_init,
+                        "repeated should_probe_divergence and already-diverged record_divergence must not invoke fork check"
+                    );
+
+                    let div_out =
+                        std::env::var(DIVERGENCE_OUT_ENV).expect("TURTLES_DIVERGENCE_OUT set");
+                    #[cfg(target_os = "linux")]
+                    {
+                        let target_name = std::path::Path::new(&div_out)
+                            .file_name()
+                            .expect("div filename");
+                        for entry in fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+                            if let Ok(entry) = entry
+                                && let Ok(link) = fs::read_link(entry.path())
+                            {
+                                assert_ne!(
+                                    link.file_name(),
+                                    Some(target_name),
+                                    "divergence sink must not retain open fd"
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = div_out;
+                    }
+                    return;
+                }
+                "baseline_unset" => {
+                    assert!(!should_probe_divergence());
+                    let calls_after_init = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..1_000 {
+                        assert!(!should_probe_divergence());
+                        record_divergence(1);
+                        record_divergence(MAX_MUTANT_ID);
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_after_init,
+                        "unset divergence path must take zero-syscall hot path after init"
+                    );
+                    return;
+                }
+                "mutant" => {
+                    for id in 1..=64 {
+                        assert!(!should_probe_divergence());
+                        record_divergence(id);
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        1,
+                        "mutant mode must invoke fork check only once during ACTIVE_MUTANT init"
+                    );
+                    assert!(
+                        DIVERGENCE_PATH.get().is_none(),
+                        "mutant mode must never initialize DIVERGENCE_PATH"
+                    );
+                    return;
+                }
+                "warm_fork" => {
+                    assert!(should_probe_divergence());
+                    record_divergence(1);
+
+                    let current_pid = std::process::id();
+                    let parent_pid = if current_pid == 1 { 2 } else { 1 };
+                    ROOT_PID.store(parent_pid, Ordering::Release);
+
+                    let lock_acquired = Arc::new(Barrier::new(2));
+                    let release_lock = Arc::new(Barrier::new(2));
+                    let lock_acquired_bg = Arc::clone(&lock_acquired);
+                    let release_lock_bg = Arc::clone(&release_lock);
+                    let holder = thread::spawn(move || {
+                        let _guard = DIVERGENCE_WRITE_LOCK
+                            .lock()
+                            .expect("lock DIVERGENCE_WRITE_LOCK");
+                        lock_acquired_bg.wait();
+                        release_lock_bg.wait();
+                    });
+
+                    lock_acquired.wait();
+                    let calls_before = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..100 {
+                        record_divergence(1);
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_before,
+                        "already-diverged site in warm fork must skip fork check and lock"
+                    );
+                    record_divergence(MAX_MUTANT_ID);
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_before + 1,
+                        "new site in warm fork must invoke fork check once and skip lock/FS"
+                    );
+
+                    release_lock.wait();
+                    holder.join().expect("join lock holder");
+                    return;
+                }
+                #[cfg(unix)]
+                "cold_fork" => {
+                    assert_eq!(ROOT_PID.load(Ordering::Acquire), 0);
+                    assert!(!should_probe_divergence());
+                    assert_eq!(ROOT_PID.load(Ordering::Acquire), FORKED_CHILD_SENTINEL_PID);
+                    record_divergence(7);
+                    assert!(
+                        DIVERGENCE_PATH.get().is_none(),
+                        "cold forked child must never initialize DIVERGENCE_PATH"
+                    );
+                    return;
+                }
+                other => panic!("unexpected divergence hot-path mode: {other}"),
+            }
+        }
+
+        let exe = std::env::current_exe().expect("locate current test executable");
+        let under_self_host = std::env::var_os(MUTANT_ID_ENV).is_some()
+            || std::env::var_os(REACH_RUNNER_PID_ENV).is_some();
+        let test_name = "tests::divergence_hot_path_modes_zero_fd_and_post_fork_safety";
+        let max_line = MAX_MUTANT_ID.to_string();
+
+        // 1. Baseline hot path with confined file
+        let base_dir = TempDirGuard::new("div-hot-baseline");
+        let base_div = base_dir.path.join("baseline.divergence");
+        fs::write(&base_div, b"").expect("create divergence file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&base_div, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        }
+        let base_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "baseline_hot_path")
+            .env(MUTANT_ID_ENV, "0")
+            .env(DIVERGENCE_OUT_ENV, &base_div)
+            .env_remove(REACH_OUT_ENV)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run baseline_hot_path");
+        assert!(
+            base_out.status.success(),
+            "baseline_hot_path failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&base_out.stdout),
+            String::from_utf8_lossy(&base_out.stderr),
+        );
+        assert!(base_out.stderr.is_empty());
+        let base_raw = fs::read_to_string(&base_div).expect("read base_div");
+        assert_eq!(
+            base_raw.lines().collect::<Vec<_>>(),
+            vec!["0", "1", max_line.as_str()]
+        );
+
+        // 2. Baseline unset
+        let unset_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "baseline_unset")
+            .env(MUTANT_ID_ENV, "0")
+            .env_remove(DIVERGENCE_OUT_ENV)
+            .env_remove(REACH_OUT_ENV)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run baseline_unset");
+        assert!(unset_out.status.success());
+        assert!(unset_out.stderr.is_empty());
+
+        // 3. Mutant mode ignores invalid TURTLES_DIVERGENCE_OUT
+        if !under_self_host {
+            let mut_out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, "mutant")
+                .env(MUTANT_ID_ENV, "42")
+                .env(DIVERGENCE_OUT_ENV, "relative/ignored.divergence")
+                .env_remove(REACH_OUT_ENV)
+                .env_remove(REACH_RUNNER_PID_ENV)
+                .env_remove(REACH_TEST_EXE_ENV)
+                .output()
+                .expect("run mutant");
+            assert!(mut_out.status.success());
+            assert!(mut_out.stderr.is_empty());
+        }
+
+        // 4. Warm fork
+        let warm_dir = TempDirGuard::new("div-hot-warm-fork");
+        let warm_div = warm_dir.path.join("warm.divergence");
+        fs::write(&warm_div, b"").expect("create warm divergence file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&warm_div, fs::Permissions::from_mode(0o600)).expect("set 0600");
+        }
+        let warm_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "warm_fork")
+            .env(MUTANT_ID_ENV, "0")
+            .env(DIVERGENCE_OUT_ENV, &warm_div)
+            .env_remove(REACH_OUT_ENV)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run warm_fork");
+        assert!(warm_out.status.success());
+        assert!(warm_out.stderr.is_empty());
+        let warm_raw = fs::read_to_string(&warm_div).expect("read warm_div");
+        assert_eq!(warm_raw.lines().collect::<Vec<_>>(), vec!["0", "1"]);
+
+        // 5. Cold fork on Unix
+        #[cfg(unix)]
+        {
+            let fake_runner_pid = if std::process::id() == 1 { 2 } else { 1 };
+            let cold_out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, "cold_fork")
+                .env(MUTANT_ID_ENV, "0")
+                .env(DIVERGENCE_OUT_ENV, "relative-invalid-cold.divergence")
+                .env_remove(REACH_OUT_ENV)
+                .env(REACH_RUNNER_PID_ENV, fake_runner_pid.to_string())
+                .env(REACH_TEST_EXE_ENV, &exe)
+                .output()
+                .expect("run cold_fork");
+            assert!(cold_out.status.success());
+            assert!(cold_out.stderr.is_empty());
+        }
+    }
 }
 
 #[cfg(all(test, loom))]
 mod loom_tests {
     use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicUsize, Ordering as LoomOrdering};
     use loom::thread;
 
-    use super::ReachBitset;
+    use super::{
+        DivergenceUnwindGuard, LOOM_DIVERGENCE_SINK, LoomDivergenceSink, ReachBitset,
+        record_divergence, should_probe_divergence,
+    };
 
     #[test]
     fn loom_reach_bitset_single_winner_same_id() {
@@ -1408,6 +2538,82 @@ mod loom_tests {
             }
             assert!(bits.is_reached(7));
             assert!(!bits.is_reached(8));
+        });
+    }
+
+    #[test]
+    fn loom_divergence_bitset_single_winner_and_hot_path() {
+        loom::model(|| {
+            let bits = Arc::new(ReachBitset::<2>::new());
+            let winners_id_7 = Arc::new(AtomicUsize::new(0));
+            let winners_id_8 = Arc::new(AtomicUsize::new(0));
+
+            LOOM_DIVERGENCE_SINK.with(|slot| {
+                *slot.borrow_mut() = Some(LoomDivergenceSink {
+                    bitset: Arc::clone(&bits),
+                    winners_id_7: Arc::clone(&winners_id_7),
+                    winners_id_8: Arc::clone(&winners_id_8),
+                });
+            });
+
+            assert!(should_probe_divergence());
+
+            let b1 = Arc::clone(&bits);
+            let w7_t1 = Arc::clone(&winners_id_7);
+
+            // Thread 1 drops an armed DivergenceUnwindGuard (simulating unwind) and disarms another.
+            let t1 = thread::spawn(move || {
+                {
+                    let disarmed = DivergenceUnwindGuard::new([9]);
+                    disarmed.disarm();
+                }
+                {
+                    let _armed = DivergenceUnwindGuard::new([7, 8]);
+                    // Drops armed at scope exit, invoking record_divergence(7) and record_divergence(8).
+                }
+                if !b1.is_reached(7) && b1.mark_reached(7) {
+                    w7_t1.fetch_add(1, LoomOrdering::AcqRel);
+                }
+            });
+
+            // Thread 2 concurrently races via record_divergence(7) and direct ReachBitset check/mark.
+            let b2 = Arc::clone(&bits);
+            let w7_t2 = Arc::clone(&winners_id_7);
+            let t2 = thread::spawn(move || {
+                record_divergence(7);
+                if !b2.is_reached(7) && b2.mark_reached(7) {
+                    w7_t2.fetch_add(1, LoomOrdering::AcqRel);
+                }
+            });
+
+            t1.join().expect("thread 1");
+            t2.join().expect("thread 2");
+
+            assert!(bits.is_reached(7), "id 7 must be marked diverged");
+            assert!(
+                bits.is_reached(8),
+                "id 8 must be marked diverged by armed guard"
+            );
+            assert!(
+                !bits.is_reached(9),
+                "id 9 must stay unmarked after disarm()"
+            );
+            assert_eq!(
+                winners_id_7.load(LoomOrdering::Acquire),
+                1,
+                "concurrent DivergenceUnwindGuard + record_divergence + hot-path bitset must have exactly one winner for id 7"
+            );
+            assert_eq!(
+                winners_id_8.load(LoomOrdering::Acquire),
+                1,
+                "armed DivergenceUnwindGuard must claim id 8 exactly once"
+            );
+            assert!(!bits.mark_reached(7));
+            assert!(!bits.mark_reached(8));
+
+            LOOM_DIVERGENCE_SINK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
         });
     }
 }

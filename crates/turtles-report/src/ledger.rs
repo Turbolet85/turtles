@@ -90,12 +90,14 @@ pub fn write_declined_run_artifacts_atomic(
 mod tests {
     use std::fs;
 
+    #[cfg(unix)]
+    use turtles_model::PathContainmentError;
     use turtles_model::{
-        BaselineSummary, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, DEFAULT_SCORE_FORMULA,
-        EquivalentEntry, EquivalentsLedger, ExcludedTargetsSummary, ExecutionMode, ExitCode,
-        Fingerprint, OUTCOME_SCHEMA_VERSION, OutcomeRecord, PathContainmentError,
+        BaselineSummary, ConfigError, ConstFallbackSummary, DEFAULT_EQUIVALENTS_REL_PATH,
+        DEFAULT_SCORE_FORMULA, EquivalentEntry, EquivalentsLedger, ExcludedTargetsSummary,
+        ExecutionMode, ExitCode, Fingerprint, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
         REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, SkipsByCategory, Verdict,
-        VerdictSummary, WorkspaceRelPath,
+        VerdictSummary, WeakMutationSummary, WorkspaceRelPath,
     };
 
     use super::{
@@ -268,6 +270,8 @@ mod tests {
                 status_reason: Some("equivalent by symmetry".to_owned()),
                 source_snippet: Some("a + b".to_owned()),
                 enclosing_item_path: Some("add".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             },
             OutcomeRecord {
                 schema_version: OUTCOME_SCHEMA_VERSION,
@@ -289,6 +293,8 @@ mod tests {
                 status_reason: Some(reason.clone()),
                 source_snippet: Some("a * b".to_owned()),
                 enclosing_item_path: Some("mul".to_owned()),
+                execution_mode: ExecutionMode::SingleBuildSchemata,
+                not_infected: false,
             },
         ];
 
@@ -325,7 +331,14 @@ mod tests {
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
+                operators: vec![],
+                exclude_operators: vec![],
                 diff_scoped: true,
+                test_targets: vec![],
+                weak_mutation_enabled: true,
+                min_score: None,
+                manifest_path: None,
+                extra_sibling_assets: vec![],
             },
             verdicts,
             total: verdicts.total(),
@@ -339,6 +352,11 @@ mod tests {
             score_series_break: None,
             declined_reason: Some(reason),
             equivalent_ids: vec![eq_fp],
+            operator_set_digest: None,
+            skip_rule_version: None,
+            const_fallback: ConstFallbackSummary::default(),
+            weak_mutation: WeakMutationSummary::default(),
+            verification_gate: None,
         };
 
         write_declined_run_artifacts_atomic(ws.path(), &out_dir, &report, &outcomes).unwrap();

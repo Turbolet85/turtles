@@ -201,9 +201,9 @@ mod tests {
     use std::fs;
 
     use turtles_model::{
-        CanonicalTestKey, ConfigError, Fingerprint, MutantId, OUTCOME_SCHEMA_VERSION,
-        OutcomeRecord, OutcomeSink, PathContainmentError, SchemaError, TurtlesError, Verdict,
-        WorkspaceRelPath,
+        CanonicalTestKey, ConfigError, ExecutionMode, Fingerprint, MutantId,
+        OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, PathContainmentError, SchemaError,
+        TurtlesError, Verdict, WorkspaceRelPath,
     };
 
     use super::{StreamingOutcomesWriter, map_report_err_to_turtles, verdict_label};
@@ -240,6 +240,8 @@ mod tests {
             status_reason: reason.map(str::to_owned),
             source_snippet: Some("a + b".to_owned()),
             enclosing_item_path: Some(format!("fn_{}", id.unwrap_or(1))),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
         }
     }
 

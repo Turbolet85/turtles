@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tracing::info_span;
 use turtles_model::{
-    BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, ExitCode, Fingerprint,
-    MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId, OutcomeRecord, REPORT_SCHEMA_VERSION,
-    Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary, compute_viable_set_digest,
+    BaselineSummary, CanonicalTestKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA, ExecutionMode,
+    ExitCode, Fingerprint, GateStatus, MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId,
+    OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
+    VerificationGate, WeakMutationSummary, compute_viable_set_digest, evaluate_run_exit_code,
 };
 
 use super::{ReportMetrics, ShardInputData};
@@ -15,7 +16,18 @@ const fn is_workspace_wide_outcome(record: &OutcomeRecord) -> bool {
         || (matches!(record.verdict, Verdict::Declined) && record.mutant_id.is_none())
 }
 
-const fn is_spliced_viable_outcome(record: &OutcomeRecord) -> bool {
+const fn is_stage2_unviable(record: &OutcomeRecord) -> bool {
+    matches!(record.verdict, Verdict::Unviable)
+        && matches!(record.execution_mode, ExecutionMode::ConstFnFallback)
+}
+
+fn is_spliced_viable_outcome(
+    record: &OutcomeRecord,
+    deduped_stage2_unviable: &HashSet<Fingerprint>,
+) -> bool {
+    if is_stage2_unviable(record) {
+        return !deduped_stage2_unviable.contains(&record.fingerprint);
+    }
     !is_workspace_wide_outcome(record)
 }
 
@@ -215,10 +227,69 @@ pub(super) fn validate_and_order_shards(
                 detail: format!("mismatched scope.exclude_tests in shard {spec}"),
             });
         }
+        if rep.scope.operators != first_report.scope.operators {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.operators in shard {spec}"),
+            });
+        }
+        if rep.scope.exclude_operators != first_report.scope.exclude_operators {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.exclude_operators in shard {spec}"),
+            });
+        }
         if rep.scope.diff_scoped != first_report.scope.diff_scoped {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
                 detail: format!("mismatched scope.diff_scoped in shard {spec}"),
+            });
+        }
+        if rep.scope.test_targets != first_report.scope.test_targets {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.test_targets in shard {spec}"),
+            });
+        }
+        if rep.scope.weak_mutation_enabled != first_report.scope.weak_mutation_enabled {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.weak_mutation_enabled in shard {spec}"),
+            });
+        }
+        if rep.scope.min_score != first_report.scope.min_score {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.min_score in shard {spec}"),
+            });
+        }
+        if rep.scope.manifest_path != first_report.scope.manifest_path {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.manifest_path in shard {spec}"),
+            });
+        }
+        if rep.scope.extra_sibling_assets != first_report.scope.extra_sibling_assets {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.extra_sibling_assets in shard {spec}"),
+            });
+        }
+        if rep.const_fallback.const_fns_stripped != first_report.const_fallback.const_fns_stripped
+            || rep.const_fallback.const_fns_restored_e0015
+                != first_report.const_fallback.const_fns_restored_e0015
+        {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched const_fallback workspace counters in shard {spec}"),
+            });
+        }
+        if rep.weak_mutation.enabled != first_report.weak_mutation.enabled
+            || rep.weak_mutation.probed_sites != first_report.weak_mutation.probed_sites
+        {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched weak_mutation workspace counters in shard {spec}"),
             });
         }
         if viable_total != expected_viable_total {
@@ -257,6 +328,18 @@ pub(super) fn validate_and_order_shards(
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
                 detail: format!("mismatched score_series_break in shard {spec}"),
+            });
+        }
+        if rep.operator_set_digest != first_report.operator_set_digest {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched operator_set_digest in shard {spec}"),
+            });
+        }
+        if rep.skip_rule_version != first_report.skip_rule_version {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched skip_rule_version in shard {spec}"),
             });
         }
         if shard.outcomes.len() as u64 != rep.verdicts.total() {
@@ -322,6 +405,7 @@ pub(super) fn deduplicate_and_verify_outcomes(
 
     let mut merged_by_fp: BTreeMap<Fingerprint, OutcomeRecord> = BTreeMap::new();
     let mut mutant_id_to_fp: HashMap<MutantId, Fingerprint> = HashMap::new();
+    let mut deduped_stage2_unviable: HashSet<Fingerprint> = HashSet::new();
     let mut dedup_count: u64 = 0;
 
     for shard in shards {
@@ -381,11 +465,16 @@ pub(super) fn deduplicate_and_verify_outcomes(
                     && existing.reaching_tests == outcome.reaching_tests
                     && existing.status_reason == outcome.status_reason
                     && existing.source_snippet == outcome.source_snippet
-                    && existing.enclosing_item_path == outcome.enclosing_item_path;
+                    && existing.enclosing_item_path == outcome.enclosing_item_path
+                    && existing.execution_mode == outcome.execution_mode
+                    && existing.not_infected == outcome.not_infected;
 
                 if compatible_workspace_wide {
                     // Retain the earlier (lower shard index) record deterministically.
                     dedup_count = dedup_count.saturating_add(1);
+                    if is_stage2_unviable(outcome) {
+                        deduped_stage2_unviable.insert(outcome.fingerprint.clone());
+                    }
                 } else {
                     span.record("conflict_detected", true);
                     metrics.record_abort("outcome_conflict");
@@ -416,7 +505,7 @@ pub(super) fn deduplicate_and_verify_outcomes(
     if !any_baseline_failure {
         let spliced_viable: Vec<(MutantId, &Fingerprint)> = merged_by_fp
             .values()
-            .filter(|r| is_spliced_viable_outcome(r))
+            .filter(|r| is_spliced_viable_outcome(r, &deduped_stage2_unviable))
             .filter_map(|r| r.mutant_id.map(|id| (id, &r.fingerprint)))
             .collect();
         let merged_viable_count = spliced_viable.len() as u64;
@@ -541,24 +630,78 @@ pub(super) fn recompute_merged_report(
     }
     let equivalent_ids: Vec<Fingerprint> = equivalent_id_set.into_iter().collect();
 
-    let mut exit_code = ExitCode::Success;
-    for shard in shards {
-        if matches!(
-            shard.report.exit_code,
-            ExitCode::InternalOrUsageError | ExitCode::BaselineFailure | ExitCode::Declined
-        ) {
-            exit_code = exit_code.combine(shard.report.exit_code);
+    let any_internal = shards
+        .iter()
+        .any(|s| matches!(s.report.exit_code, ExitCode::InternalOrUsageError));
+    let any_baseline_failure = shards
+        .iter()
+        .any(|s| matches!(s.report.exit_code, ExitCode::BaselineFailure));
+    let any_declined = verdicts.declined > 0
+        || declined_reason.is_some()
+        || shards
+            .iter()
+            .any(|s| matches!(s.report.exit_code, ExitCode::Declined));
+
+    let (exit_code, verification_gate) = if any_internal {
+        (
+            ExitCode::InternalOrUsageError,
+            first.scope.min_score.map(|min_score| VerificationGate {
+                min_score,
+                actual_score: verdicts.mutation_score(),
+                status: GateStatus::NotEvaluated,
+            }),
+        )
+    } else {
+        evaluate_run_exit_code(
+            any_baseline_failure,
+            any_declined,
+            &verdicts,
+            first.scope.min_score,
+        )
+    };
+
+    let mut fallback_mutants_executed = 0u64;
+    let mut fallback_unviable = 0u64;
+    let mut fallback_timeouts = 0u64;
+    let mut uninfected_short_circuited = 0u64;
+    for record in merged_by_fp.values() {
+        if record.execution_mode == ExecutionMode::ConstFnFallback {
+            fallback_mutants_executed = fallback_mutants_executed.saturating_add(1);
+            if record.verdict == Verdict::Unviable {
+                fallback_unviable = fallback_unviable.saturating_add(1);
+            } else if record.verdict == Verdict::Timeout {
+                fallback_timeouts = fallback_timeouts.saturating_add(1);
+            }
+        }
+        if record.not_infected {
+            uninfected_short_circuited = uninfected_short_circuited.saturating_add(1);
         }
     }
-    if verdicts.declined > 0 || declined_reason.is_some() {
-        exit_code = exit_code.combine(ExitCode::Declined);
-    }
-    if verdicts.missed > 0 || verdicts.no_coverage > 0 {
-        exit_code = exit_code.combine(ExitCode::MissedMutant);
-    }
-    if verdicts.timeout > 0 {
-        exit_code = exit_code.combine(ExitCode::Timeout);
-    }
+    let fallback_e0080_caught = shards.iter().fold(0u64, |acc, s| {
+        acc.saturating_add(s.report.const_fallback.fallback_e0080_caught)
+    });
+    let const_fallback = ConstFallbackSummary {
+        const_fns_stripped: first.const_fallback.const_fns_stripped,
+        const_fns_restored_e0015: first.const_fallback.const_fns_restored_e0015,
+        fallback_mutants_executed,
+        fallback_e0080_caught,
+        fallback_unviable,
+        fallback_timeouts,
+    };
+
+    let infected_sites = shards.iter().fold(0u64, |acc, s| {
+        acc.saturating_add(s.report.weak_mutation.infected_sites)
+    });
+    let ipc_fallback_full_exec = shards.iter().fold(0u64, |acc, s| {
+        acc.saturating_add(s.report.weak_mutation.ipc_fallback_full_exec)
+    });
+    let weak_mutation = WeakMutationSummary {
+        enabled: first.weak_mutation.enabled,
+        probed_sites: first.weak_mutation.probed_sites,
+        infected_sites,
+        uninfected_short_circuited,
+        ipc_fallback_full_exec,
+    };
 
     span.record("exit_code", i64::from(exit_code.as_i32()));
 
@@ -584,7 +727,14 @@ pub(super) fn recompute_merged_report(
             exclude_re: first.scope.exclude_re.clone(),
             test_filters: first.scope.test_filters.clone(),
             exclude_tests: first.scope.exclude_tests.clone(),
+            operators: first.scope.operators.clone(),
+            exclude_operators: first.scope.exclude_operators.clone(),
             diff_scoped: first.scope.diff_scoped,
+            test_targets: first.scope.test_targets.clone(),
+            weak_mutation_enabled: first.scope.weak_mutation_enabled,
+            min_score: first.scope.min_score,
+            manifest_path: first.scope.manifest_path.clone(),
+            extra_sibling_assets: first.scope.extra_sibling_assets.clone(),
         },
         verdicts,
         total: verdicts.total(),
@@ -598,6 +748,11 @@ pub(super) fn recompute_merged_report(
         score_series_break: first.score_series_break.clone(),
         declined_reason,
         equivalent_ids,
+        operator_set_digest: first.operator_set_digest.clone(),
+        skip_rule_version: first.skip_rule_version,
+        const_fallback,
+        weak_mutation,
+        verification_gate,
     };
     merged_report.validate()?;
     Ok(merged_report)
@@ -607,8 +762,8 @@ pub(super) fn recompute_merged_report(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use turtles_model::{
-        CanonicalTestKey, ExitCode, MAX_EQUIVALENT_REASON_BYTES, MutantId, Verdict,
-        compute_viable_set_digest,
+        CanonicalTestKey, ConstFallbackSummary, ExecutionMode, ExitCode,
+        MAX_EQUIVALENT_REASON_BYTES, MutantId, Verdict, compute_viable_set_digest,
     };
 
     use super::join_declined_reasons;
@@ -746,5 +901,63 @@ mod tests {
         let truncated = join_declined_reasons(&[long_s1, long_s2]).unwrap();
         assert_eq!(truncated.len(), MAX_EQUIVALENT_REASON_BYTES - 1);
         assert!(truncated.is_char_boundary(truncated.len()));
+    }
+
+    #[test]
+    fn stage2_unviable_outcome_is_shard_owned_and_preserves_viable_set_digest() {
+        let (_provider, metrics) = test_metrics();
+
+        // Shard 1 owns Stage-1 Caught (id 1) and Stage-2 E0080 Caught (id 2).
+        let o1 = outcome(Some(1), 1, Verdict::Caught);
+        let mut o2 = outcome(Some(2), 2, Verdict::Caught);
+        o2.execution_mode = ExecutionMode::ConstFnFallback;
+        o2.killing_test = None;
+        o2.status_reason = Some("const_eval_e0080".to_owned());
+
+        // Shard 2 owns Stage-2 Unviable (id 3) and Stage-1 Missed (id 4).
+        let mut o3 = outcome(Some(3), 3, Verdict::Unviable);
+        o3.execution_mode = ExecutionMode::ConstFnFallback;
+        o3.status_reason = Some("stage2_unviable_compile_error".to_owned());
+        let o4 = outcome(Some(4), 4, Verdict::Missed);
+
+        let digest = compute_viable_set_digest([
+            (o1.mutant_id.unwrap(), &o1.fingerprint),
+            (o2.mutant_id.unwrap(), &o2.fingerprint),
+            (o3.mutant_id.unwrap(), &o3.fingerprint),
+            (o4.mutant_id.unwrap(), &o4.fingerprint),
+        ]);
+
+        let mut s1 = make_shard(1, 2, 4, digest.clone(), vec![o1, o2], ExitCode::Success);
+        s1.report.execution_mode = ExecutionMode::TwoStageHybrid;
+        s1.report.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 1,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 1,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        };
+
+        let mut s2 = make_shard(2, 2, 4, digest, vec![o3, o4], ExitCode::MissedMutant);
+        s2.report.execution_mode = ExecutionMode::TwoStageHybrid;
+        s2.report.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 1,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 1,
+            fallback_e0080_caught: 0,
+            fallback_unviable: 1,
+            fallback_timeouts: 0,
+        };
+
+        let merged = merge_shards_in_memory(vec![s1, s2], &metrics).unwrap();
+        assert_eq!(merged.report.execution_mode, ExecutionMode::TwoStageHybrid);
+        assert_eq!(merged.outcomes.len(), 4);
+        assert_eq!(merged.report.verdicts.caught, 2);
+        assert_eq!(merged.report.verdicts.missed, 1);
+        assert_eq!(merged.report.verdicts.unviable, 1);
+        assert_eq!(merged.report.const_fallback.fallback_mutants_executed, 2);
+        assert_eq!(merged.report.const_fallback.fallback_e0080_caught, 1);
+        assert_eq!(merged.report.const_fallback.fallback_unviable, 1);
+        assert_eq!(merged.report.exit_code, ExitCode::MissedMutant);
     }
 }

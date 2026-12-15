@@ -1,4 +1,6 @@
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +22,8 @@ pub enum IdValidationError {
     InvalidShardSpec,
     #[error("timeout multiplier must be finite and in (0.0, {max}]")]
     InvalidTimeoutMultiplier { max: f64 },
+    #[error("score threshold must be finite and in 0.0..=100.0")]
+    InvalidScoreThreshold,
     #[error("expected 64 lowercase hexadecimal characters for {kind}")]
     InvalidHexDigest { kind: &'static str },
     #[error(
@@ -210,6 +214,85 @@ impl FromStr for TimeoutMultiplier {
 }
 
 impl fmt::Display for TimeoutMultiplier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScoreThreshold(f64);
+
+impl ScoreThreshold {
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    pub const fn to_bits(self) -> u64 {
+        self.0.to_bits()
+    }
+}
+
+impl PartialEq for ScoreThreshold {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_bits() == other.to_bits()
+    }
+}
+
+impl Eq for ScoreThreshold {}
+
+impl PartialOrd for ScoreThreshold {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScoreThreshold {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl Hash for ScoreThreshold {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_bits().hash(state);
+    }
+}
+
+impl TryFrom<f64> for ScoreThreshold {
+    type Error = IdValidationError;
+
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+            return Err(IdValidationError::InvalidScoreThreshold);
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Ok(Self(normalized))
+    }
+}
+
+impl From<ScoreThreshold> for f64 {
+    fn from(value: ScoreThreshold) -> Self {
+        value.0
+    }
+}
+
+impl FromStr for ScoreThreshold {
+    type Err = IdValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() || s.trim() != s {
+            return Err(IdValidationError::InvalidScoreThreshold);
+        }
+        let parsed = s
+            .parse::<f64>()
+            .map_err(|_| IdValidationError::InvalidScoreThreshold)?;
+        Self::try_from(parsed)
+    }
+}
+
+impl fmt::Display for ScoreThreshold {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
@@ -586,8 +669,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        CacheKey, CanonicalTestKey, Fingerprint, MAX_SHARDS, MutantId, Rfc3339Utc, ShardSpec,
-        TimeoutMultiplier,
+        CacheKey, CanonicalTestKey, Fingerprint, MAX_SHARDS, MutantId, Rfc3339Utc, ScoreThreshold,
+        ShardSpec, TimeoutMultiplier,
     };
     use crate::limits::{MAX_TIMEOUT_MULTIPLIER, MAX_WORKSPACE_MUTANT_SITES};
 
@@ -637,6 +720,53 @@ mod tests {
     #[case(MAX_TIMEOUT_MULTIPLIER + 0.1, false)]
     fn timeout_multiplier_validation(#[case] raw: f64, #[case] ok: bool) {
         assert_eq!(TimeoutMultiplier::try_from(raw).is_ok(), ok);
+    }
+
+    #[rstest]
+    #[case(0.0, true)]
+    #[case(-0.0, true)]
+    #[case(80.5, true)]
+    #[case(100.0, true)]
+    #[case(-0.0001, false)]
+    #[case(100.0001, false)]
+    #[case(f64::NAN, false)]
+    #[case(f64::INFINITY, false)]
+    #[case(f64::NEG_INFINITY, false)]
+    fn score_threshold_validation(#[case] raw: f64, #[case] ok: bool) {
+        assert_eq!(ScoreThreshold::try_from(raw).is_ok(), ok);
+    }
+
+    #[test]
+    fn score_threshold_normalizes_neg_zero_orders_hashes_and_parses_strictly() {
+        use std::collections::HashSet;
+
+        let pos_zero = ScoreThreshold::try_from(0.0).unwrap();
+        let neg_zero = ScoreThreshold::try_from(-0.0).unwrap();
+        assert_eq!(pos_zero, neg_zero);
+        assert_eq!(pos_zero.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(neg_zero.to_bits(), 0.0_f64.to_bits());
+        assert_eq!(neg_zero.get(), 0.0);
+        assert_eq!(f64::from(neg_zero), 0.0);
+        assert_eq!(neg_zero.to_string(), "0");
+
+        let mid = ScoreThreshold::from_str("85.25").unwrap();
+        let high = ScoreThreshold::from_str("100").unwrap();
+        assert!(pos_zero < mid);
+        assert!(mid < high);
+        assert_eq!(mid.partial_cmp(&high), Some(std::cmp::Ordering::Less));
+
+        let mut set = HashSet::new();
+        set.insert(pos_zero);
+        assert!(set.contains(&neg_zero));
+        set.insert(mid);
+        assert_eq!(set.len(), 2);
+
+        for bad in ["", " ", " 80", "80 ", "-1", "100.1", "NaN", "inf", "abc"] {
+            assert!(
+                ScoreThreshold::from_str(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
     }
 
     #[rstest]

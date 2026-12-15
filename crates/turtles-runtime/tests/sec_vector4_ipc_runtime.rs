@@ -58,7 +58,23 @@ fn compile_harness(dir: &Path, main_src: &str) -> PathBuf {
         let stub_rs = dir.join("outer_runtime_stub.rs");
         fs::write(
             &stub_rs,
-            "#![forbid(unsafe_code)]\npub fn active_mutant() -> u32 { 0 }\npub fn record_reach(_id: u32) {}\n",
+            "#![forbid(unsafe_code)]\n\
+pub fn active_mutant() -> u32 { 0 }\n\
+pub fn record_reach(_id: u32) {}\n\
+pub fn record_and_is_not_active(_id: u32) -> bool { true }\n\
+pub fn should_probe_divergence() -> bool { false }\n\
+pub fn record_divergence(_id: u32) {}\n\
+pub struct DivergenceUnwindGuard<const N: usize>;\n\
+impl<const N: usize> DivergenceUnwindGuard<N> {\n\
+    pub const fn new(_ids: [u32; N]) -> Self { Self }\n\
+    pub fn disarm(self) {}\n\
+}\n\
+pub struct CompareProbe<'a, L: ?Sized, R: ?Sized>(pub &'a L, pub &'a R);\n\
+pub trait PrimitiveCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+pub trait FallbackCompareProbe { fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8); }\n\
+impl<L: ?Sized, R: ?Sized> FallbackCompareProbe for CompareProbe<'_, L, R> {\n\
+    fn probe_ord_arm(&self, _id: u32, _orig: bool, _op: u8) {}\n\
+}\n",
         )
         .expect("write outer runtime stub");
         let stub_rlib = dir.join("lib__turtles_runtime.rlib");
@@ -233,6 +249,7 @@ fn main() {
         let out = Command::new(&bin)
             .env("TURTLES_MUTANT_ID", raw)
             .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_DIVERGENCE_OUT")
             .output()
             .expect("spawn child");
         assert_fail_closed_exit_101(&out, &[leak_probe, "UNEXPECTED"]);
@@ -258,6 +275,7 @@ fn main() {
         let out = Command::new(&bin)
             .env("TURTLES_MUTANT_ID", &bad_utf8)
             .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_DIVERGENCE_OUT")
             .output()
             .expect("spawn child with non-UTF-8 TURTLES_MUTANT_ID");
         assert_fail_closed_exit_101(&out, &["UNEXPECTED"]);
@@ -553,6 +571,265 @@ fn main() {
             fs::read_to_string(&chmod_reach).expect("read chmod reach"),
             "1\n",
             "only the pre-tamper hit 1 may be present in the reach file"
+        );
+    }
+}
+
+#[test]
+fn invalid_divergence_out_paths_and_mid_run_tamper_fail_closed_exit_101() {
+    let tmp = TestTempDir::new("divergence-sec4");
+    let div_dir = tmp.path().join("div_0700");
+    fs::create_dir_all(&div_dir).expect("create div_0700");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&div_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    }
+
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+use std::path::PathBuf;
+
+fn main() {
+    let mode = std::env::args().nth(1).expect("mode arg");
+    match mode.as_str() {
+        "probe" => {
+            let _ = std::panic::catch_unwind(|| {
+                let _ = __turtles_runtime::should_probe_divergence();
+                __turtles_runtime::record_divergence(1);
+                println!("UNEXPECTED_AFTER_DIVERGENCE");
+            });
+            println!("UNEXPECTED_CAUGHT");
+        }
+        "tamper_remove" | "tamper_symlink" | "tamper_chmod" => {
+            let div_path =
+                PathBuf::from(std::env::var("TURTLES_DIVERGENCE_OUT").expect("TURTLES_DIVERGENCE_OUT"));
+            assert!(__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+
+            match mode.as_str() {
+                "tamper_remove" => {
+                    std::fs::remove_file(&div_path).expect("remove divergence file");
+                }
+                #[cfg(unix)]
+                "tamper_symlink" => {
+                    let decoy = PathBuf::from(std::env::args().nth(2).expect("decoy arg"));
+                    std::fs::remove_file(&div_path).expect("remove original divergence file");
+                    std::os::unix::fs::symlink(&decoy, &div_path).expect("swap symlink");
+                }
+                #[cfg(unix)]
+                "tamper_chmod" => {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&div_path, std::fs::Permissions::from_mode(0o644))
+                        .expect("chmod 0644");
+                }
+                _ => {}
+            }
+
+            let _ = std::panic::catch_unwind(|| {
+                __turtles_runtime::record_divergence(2);
+                println!("UNEXPECTED_CONTINUE");
+            });
+            println!("UNEXPECTED_CAUGHT");
+        }
+        other => panic!("unexpected mode: {other}"),
+    }
+}
+"#,
+    );
+
+    let tmp_marker = tmp
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp dir name");
+
+    let missing_file = div_dir.join("missing-secret.divergence");
+    let invalid_paths = [
+        String::new(),
+        "relative-secret.divergence".to_owned(),
+        "./relative-secret.divergence".to_owned(),
+        format!("{}/../escape-secret.divergence", div_dir.display()),
+        format!("{}/./dot-secret.divergence", div_dir.display()),
+        format!("{}/\x1b[31mctrl-secret.divergence", div_dir.display()),
+        format!("{}/", div_dir.display()),
+        missing_file.display().to_string(),
+        div_dir.display().to_string(),
+    ];
+
+    for raw in &invalid_paths {
+        let out = Command::new(&bin)
+            .arg("probe")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", raw)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("spawn child with invalid TURTLES_DIVERGENCE_OUT");
+        assert_fail_closed_exit_101(&out, &["secret", tmp_marker, "UNEXPECTED"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("TURTLES_DIVERGENCE_OUT"),
+            "expected TURTLES_DIVERGENCE_OUT diagnostic, got {stderr:?}"
+        );
+    }
+
+    let create_div_file = |name: &str| -> PathBuf {
+        let p = div_dir.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&p).expect("create confined divergence file");
+        drop(f);
+        p
+    };
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+        // Non-UTF-8 TURTLES_DIVERGENCE_OUT
+        let bad_utf8 = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+        let out = Command::new(&bin)
+            .arg("probe")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &bad_utf8)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("spawn non-UTF-8 divergence");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "UNEXPECTED"]);
+
+        // Symlink file & symlink parent & wrong modes
+        let target_file = create_div_file("real_target.divergence");
+        let file_link = div_dir.join("linked.divergence");
+        symlink(&target_file, &file_link).expect("symlink divergence file");
+        let out = Command::new(&bin)
+            .arg("probe")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &file_link)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("run symlink divergence file");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "linked", "UNEXPECTED"]);
+        assert_eq!(fs::read(&target_file).expect("read target").len(), 0);
+
+        let dir_link = tmp.path().join("linked_div_parent");
+        symlink(&div_dir, &dir_link).expect("symlink parent dir");
+        let via_dir_link = dir_link.join("real_target.divergence");
+        let out = Command::new(&bin)
+            .arg("probe")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &via_dir_link)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("run symlink parent dir");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "linked_div_parent", "UNEXPECTED"]);
+        assert_eq!(fs::read(&target_file).expect("read target").len(), 0);
+
+        for bad_mode in [0o644, 0o640, 0o666] {
+            let bad_file = div_dir.join(format!("bad_mode_{bad_mode:o}.divergence"));
+            fs::write(&bad_file, b"").expect("create bad-mode file");
+            fs::set_permissions(&bad_file, fs::Permissions::from_mode(bad_mode)).expect("chmod");
+            let out = Command::new(&bin)
+                .arg("probe")
+                .env("TURTLES_MUTANT_ID", "0")
+                .env("TURTLES_DIVERGENCE_OUT", &bad_file)
+                .env_remove("TURTLES_REACH_OUT")
+                .env_remove("TURTLES_REACH_RUNNER_PID")
+                .env_remove("TURTLES_REACH_TEST_EXE")
+                .output()
+                .expect("run bad-mode divergence file");
+            assert_fail_closed_exit_101(&out, &[tmp_marker, "bad_mode", "UNEXPECTED"]);
+            assert_eq!(fs::read(&bad_file).expect("read bad-mode").len(), 0);
+        }
+
+        let bad_dir = tmp.path().join("bad_div_dir_755");
+        fs::create_dir_all(&bad_dir).expect("create bad dir");
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        let file_in_bad_dir = bad_dir.join("ok.divergence");
+        {
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&file_in_bad_dir)
+                .expect("create 0600 file");
+            drop(f);
+        }
+        let out = Command::new(&bin)
+            .arg("probe")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &file_in_bad_dir)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("run bad parent dir");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "bad_div_dir_755", "UNEXPECTED"]);
+        assert_eq!(fs::read(&file_in_bad_dir).expect("read file").len(), 0);
+    }
+
+    // Mid-run remove tamper
+    let removed_div = create_div_file("mid_remove.divergence");
+    let remove_out = Command::new(&bin)
+        .arg("tamper_remove")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_DIVERGENCE_OUT", &removed_div)
+        .env_remove("TURTLES_REACH_OUT")
+        .env_remove("TURTLES_REACH_RUNNER_PID")
+        .env_remove("TURTLES_REACH_TEST_EXE")
+        .output()
+        .expect("run mid-run remove tamper");
+    assert_fail_closed_exit_101(&remove_out, &[tmp_marker, "mid_remove", "UNEXPECTED"]);
+
+    #[cfg(unix)]
+    {
+        let swap_div = create_div_file("mid_symlink.divergence");
+        let decoy = div_dir.join("decoy.divergence");
+        fs::write(&decoy, b"").expect("create decoy");
+        let swap_out = Command::new(&bin)
+            .args(["tamper_symlink", decoy.to_str().expect("utf8 decoy")])
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &swap_div)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("run mid-run symlink tamper");
+        assert_fail_closed_exit_101(
+            &swap_out,
+            &[tmp_marker, "mid_symlink", "decoy", "UNEXPECTED"],
+        );
+        assert_eq!(fs::read(&decoy).expect("read decoy").len(), 0);
+
+        let chmod_div = create_div_file("mid_chmod.divergence");
+        let chmod_out = Command::new(&bin)
+            .arg("tamper_chmod")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_DIVERGENCE_OUT", &chmod_div)
+            .env_remove("TURTLES_REACH_OUT")
+            .env_remove("TURTLES_REACH_RUNNER_PID")
+            .env_remove("TURTLES_REACH_TEST_EXE")
+            .output()
+            .expect("run mid-run chmod tamper");
+        assert_fail_closed_exit_101(&chmod_out, &[tmp_marker, "mid_chmod", "UNEXPECTED"]);
+        assert_eq!(
+            fs::read_to_string(&chmod_div).expect("read chmod_div"),
+            "0\n1\n"
         );
     }
 }

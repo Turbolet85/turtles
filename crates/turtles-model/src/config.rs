@@ -1,14 +1,18 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::enums::OperatorFamily;
 use crate::error::{ConfigError, TurtlesError};
-use crate::ids::{Fingerprint, Rfc3339Utc, ShardSpec, TimeoutMultiplier};
+use crate::ids::{Fingerprint, Rfc3339Utc, ScoreThreshold, ShardSpec, TimeoutMultiplier};
 use crate::limits::{
     DEFAULT_MAX_PRUNE_ITERATIONS, DEFAULT_MIN_TIMEOUT_MS, MAX_CONFIG_BYTES, MAX_EQUIVALENTS_BYTES,
-    MAX_MIN_TIMEOUT_MS, MAX_PRUNE_ITERATIONS, MAX_WORKSPACE_MUTANT_SITES, read_bounded_utf8,
+    MAX_EXTRA_SIBLING_ASSETS, MAX_MIN_TIMEOUT_MS, MAX_PRUNE_ITERATIONS,
+    MAX_SIBLING_ASSET_PATH_BYTES, MAX_TEST_TARGET_NAME_BYTES, MAX_TEST_TARGETS,
+    MAX_WORKSPACE_MUTANT_SITES, read_bounded_utf8,
 };
 use crate::path::{WorkspaceRelPath, open_confined_readonly};
 use crate::patterns::{
@@ -24,6 +28,8 @@ pub const MAX_PACKAGE_NAME_BYTES: usize = 256;
 pub const MAX_TEST_PACKAGES: usize = 256;
 pub const MAX_FEATURE_NAME_BYTES: usize = 256;
 pub const MAX_CARGO_FEATURES: usize = 256;
+pub const MAX_OPERATOR_FAMILY_NAME_BYTES: usize = 64;
+pub const MAX_OPERATOR_FAMILIES: usize = 64;
 pub const DEFAULT_CACHE_DIR: &str = ".turtles/cache";
 pub const DEFAULT_OUTPUT_DIR: &str = "target/turtles";
 pub const DEFAULT_EQUIVALENTS_REL_PATH: &str = ".turtles/equivalents.toml";
@@ -77,6 +83,18 @@ pub struct ProjectConfig {
     pub tests: Option<Vec<TestFilterPattern>>,
     #[serde(default)]
     pub exclude_tests: Option<Vec<TestFilterPattern>>,
+    #[serde(default)]
+    pub operators: Option<Vec<OperatorFamily>>,
+    #[serde(default)]
+    pub exclude_operators: Option<Vec<OperatorFamily>>,
+    #[serde(default)]
+    pub test_targets: Option<Vec<String>>,
+    #[serde(default)]
+    pub weak_mutation: Option<bool>,
+    #[serde(default)]
+    pub min_score: Option<ScoreThreshold>,
+    #[serde(default)]
+    pub extra_sibling_assets: Option<Vec<String>>,
 }
 
 fn map_toml_parse_err(err: toml::de::Error) -> ConfigError {
@@ -156,6 +174,25 @@ impl ProjectConfig {
         if let Some(exclude_tests) = &self.exclude_tests {
             validate_pattern_list("exclude_tests", exclude_tests)?;
         }
+        if self.operators.is_some() && self.exclude_operators.is_some() {
+            return Err(ConfigError::InvalidField {
+                field: "operators",
+                detail: "operators cannot be combined with exclude_operators".to_owned(),
+            });
+        }
+        if let Some(operators) = &self.operators {
+            validate_operator_family_list("operators", operators)?;
+        }
+        if let Some(exclude_operators) = &self.exclude_operators {
+            validate_operator_family_list("exclude_operators", exclude_operators)?;
+            resolve_active_operator_families(&[], exclude_operators)?;
+        }
+        if let Some(test_targets) = &self.test_targets {
+            validate_test_target_list(test_targets)?;
+        }
+        if let Some(extra_sibling_assets) = &self.extra_sibling_assets {
+            validate_extra_sibling_asset_list(extra_sibling_assets)?;
+        }
         Ok(())
     }
 }
@@ -184,6 +221,12 @@ pub struct CliConfigOverrides {
     pub exclude_re: Option<Vec<ExcludeRegexPattern>>,
     pub tests: Option<Vec<TestFilterPattern>>,
     pub exclude_tests: Option<Vec<TestFilterPattern>>,
+    pub operators: Option<Vec<OperatorFamily>>,
+    pub exclude_operators: Option<Vec<OperatorFamily>>,
+    pub test_targets: Option<Vec<String>>,
+    pub weak_mutation: Option<bool>,
+    pub min_score: Option<ScoreThreshold>,
+    pub extra_sibling_assets: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +253,12 @@ pub struct ResolvedRunConfig {
     pub exclude_re: Vec<ExcludeRegexPattern>,
     pub test_filters: Vec<TestFilterPattern>,
     pub exclude_tests: Vec<TestFilterPattern>,
+    pub operators: Vec<OperatorFamily>,
+    pub exclude_operators: Vec<OperatorFamily>,
+    pub test_targets: Vec<String>,
+    pub weak_mutation_enabled: bool,
+    pub min_score: Option<ScoreThreshold>,
+    pub extra_sibling_assets: Vec<String>,
 }
 
 impl ResolvedRunConfig {
@@ -408,6 +457,77 @@ impl ResolvedRunConfig {
             file_cfg.and_then(|c| c.exclude_tests.as_deref()),
         )?;
 
+        if cli.operators.is_some() && cli.exclude_operators.is_some() {
+            return Err(ConfigError::InvalidField {
+                field: "operators",
+                detail: "operators cannot be combined with exclude_operators".to_owned(),
+            });
+        }
+
+        let (operators_raw, exclude_operators_raw) = if let Some(ops) = cli.operators.as_deref() {
+            (Some(ops), None)
+        } else if let Some(excl) = cli.exclude_operators.as_deref() {
+            (None, Some(excl))
+        } else {
+            (
+                file_cfg.and_then(|c| c.operators.as_deref()),
+                file_cfg.and_then(|c| c.exclude_operators.as_deref()),
+            )
+        };
+
+        let operators = match operators_raw {
+            Some(list) => {
+                validate_operator_family_list("operators", list)?;
+                let canonical: BTreeSet<OperatorFamily> = list.iter().copied().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
+        let exclude_operators = match exclude_operators_raw {
+            Some(list) => {
+                validate_operator_family_list("exclude_operators", list)?;
+                let canonical: BTreeSet<OperatorFamily> = list.iter().copied().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
+        resolve_active_operator_families(&operators, &exclude_operators)?;
+
+        let test_targets = match cli
+            .test_targets
+            .as_deref()
+            .or_else(|| file_cfg.and_then(|c| c.test_targets.as_deref()))
+        {
+            Some(list) => {
+                validate_test_target_list(list)?;
+                let canonical: BTreeSet<String> = list.iter().cloned().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
+        let weak_mutation_enabled = cli
+            .weak_mutation
+            .or_else(|| file_cfg.and_then(|c| c.weak_mutation))
+            .unwrap_or(true);
+
+        let min_score = cli.min_score.or_else(|| file_cfg.and_then(|c| c.min_score));
+
+        let extra_sibling_assets = match cli
+            .extra_sibling_assets
+            .as_deref()
+            .or_else(|| file_cfg.and_then(|c| c.extra_sibling_assets.as_deref()))
+        {
+            Some(list) => {
+                validate_extra_sibling_asset_list(list)?;
+                let canonical: BTreeSet<String> = list.iter().cloned().collect();
+                canonical.into_iter().collect()
+            }
+            None => Vec::new(),
+        };
+
         Ok(Self {
             exclude_flaky,
             allow_unsafe,
@@ -431,7 +551,18 @@ impl ResolvedRunConfig {
             exclude_re,
             test_filters,
             exclude_tests,
+            operators,
+            exclude_operators,
+            test_targets,
+            weak_mutation_enabled,
+            min_score,
+            extra_sibling_assets,
         })
+    }
+
+    pub fn active_operator_families(&self) -> BTreeSet<OperatorFamily> {
+        resolve_active_operator_families(&self.operators, &self.exclude_operators)
+            .expect("resolved run config always holds valid operator family filters")
     }
 }
 
@@ -705,6 +836,116 @@ pub fn validate_test_package_list(packages: &[String]) -> Result<(), ConfigError
     Ok(())
 }
 
+pub fn validate_test_target_name(raw: &str) -> Result<(), ConfigError> {
+    if raw.is_empty()
+        || raw.len() > MAX_TEST_TARGET_NAME_BYTES
+        || raw.trim() != raw
+        || !raw.is_ascii()
+        || has_control_chars(raw)
+        || !is_feature_package_ident(raw)
+    {
+        return Err(ConfigError::InvalidField {
+            field: "test_targets",
+            detail: format!(
+                "test target name must be non-empty ASCII matching [A-Za-z0-9_][A-Za-z0-9_-]* and <= {MAX_TEST_TARGET_NAME_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_test_target_list(targets: &[String]) -> Result<(), ConfigError> {
+    if targets.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "test_targets",
+            detail: "test_targets must not be empty".to_owned(),
+        });
+    }
+    if targets.len() > MAX_TEST_TARGETS {
+        return Err(ConfigError::InvalidField {
+            field: "test_targets",
+            detail: format!("test_targets exceeds maximum of {MAX_TEST_TARGETS} entries"),
+        });
+    }
+    for target in targets {
+        validate_test_target_name(target)?;
+    }
+    Ok(())
+}
+
+pub fn validate_extra_sibling_asset_path(raw: &str) -> Result<(), ConfigError> {
+    if raw.is_empty()
+        || raw.len() > MAX_SIBLING_ASSET_PATH_BYTES
+        || raw.trim() != raw
+        || has_control_chars(raw)
+        || raw.starts_with('-')
+        || raw.starts_with('/')
+        || raw.contains('\\')
+    {
+        return Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            detail: format!(
+                "sibling asset path must be a non-empty relative POSIX path <= {MAX_SIBLING_ASSET_PATH_BYTES} bytes without control chars, backslashes, or leading '-'/'/'"
+            ),
+        });
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            detail: "sibling asset path must not use a Windows drive prefix".to_owned(),
+        });
+    }
+    let mut has_named_segment = false;
+    for segment in raw.split('/') {
+        if segment.is_empty() || segment == "." {
+            return Err(ConfigError::InvalidField {
+                field: "extra_sibling_assets",
+                detail: "sibling asset path must not contain empty or '.' segments".to_owned(),
+            });
+        }
+        if segment == ".." {
+            if has_named_segment {
+                return Err(ConfigError::InvalidField {
+                    field: "extra_sibling_assets",
+                    detail: "sibling asset path must not contain '..' after a named segment"
+                        .to_owned(),
+                });
+            }
+        } else {
+            has_named_segment = true;
+        }
+    }
+    if !has_named_segment {
+        return Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            detail: "sibling asset path must name a target path segment".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub fn validate_extra_sibling_asset_list(paths: &[String]) -> Result<(), ConfigError> {
+    if paths.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            detail: "extra_sibling_assets must not be empty".to_owned(),
+        });
+    }
+    if paths.len() > MAX_EXTRA_SIBLING_ASSETS {
+        return Err(ConfigError::InvalidField {
+            field: "extra_sibling_assets",
+            detail: format!(
+                "extra_sibling_assets exceeds maximum of {MAX_EXTRA_SIBLING_ASSETS} entries"
+            ),
+        });
+    }
+    for path in paths {
+        validate_extra_sibling_asset_path(path)?;
+    }
+    Ok(())
+}
+
 fn is_plain_feature_ident(segment: &str) -> bool {
     let mut bytes = segment.bytes();
     let Some(first) = bytes.next() else {
@@ -804,6 +1045,98 @@ pub fn parse_feature_list_arg(raw: &str) -> Result<Vec<String>, ConfigError> {
     Ok(parsed)
 }
 
+pub fn validate_operator_family_name(
+    field: &'static str,
+    raw: &str,
+) -> Result<OperatorFamily, ConfigError> {
+    if raw.is_empty()
+        || raw.len() > MAX_OPERATOR_FAMILY_NAME_BYTES
+        || raw.trim() != raw
+        || !raw.is_ascii()
+        || has_control_chars(raw)
+    {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!(
+                "operator family name must be non-empty ASCII, trimmed, <= {MAX_OPERATOR_FAMILY_NAME_BYTES} bytes, and free of control characters"
+            ),
+        });
+    }
+    OperatorFamily::from_str(raw).map_err(|_| ConfigError::InvalidField {
+        field,
+        detail: format!("unknown operator family '{raw}'"),
+    })
+}
+
+pub fn validate_operator_family_list(
+    field: &'static str,
+    list: &[OperatorFamily],
+) -> Result<(), ConfigError> {
+    if list.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!("{field} must not be empty"),
+        });
+    }
+    if list.len() > MAX_OPERATOR_FAMILIES {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!("{field} exceeds maximum of {MAX_OPERATOR_FAMILIES} entries"),
+        });
+    }
+    Ok(())
+}
+
+pub fn parse_operator_family_list_arg(
+    field: &'static str,
+    raw: &str,
+) -> Result<Vec<OperatorFamily>, ConfigError> {
+    if raw.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field,
+            detail: format!("{field} argument must not be empty"),
+        });
+    }
+    let mut parsed = Vec::new();
+    for segment in raw.split(',') {
+        if parsed.len() >= MAX_OPERATOR_FAMILIES {
+            return Err(ConfigError::InvalidField {
+                field,
+                detail: format!("{field} exceeds maximum of {MAX_OPERATOR_FAMILIES} entries"),
+            });
+        }
+        parsed.push(validate_operator_family_name(field, segment)?);
+    }
+    validate_operator_family_list(field, &parsed)?;
+    Ok(parsed)
+}
+
+pub fn resolve_active_operator_families(
+    operators: &[OperatorFamily],
+    exclude_operators: &[OperatorFamily],
+) -> Result<BTreeSet<OperatorFamily>, ConfigError> {
+    if !operators.is_empty() && !exclude_operators.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "operators",
+            detail: "operators cannot be combined with exclude_operators".to_owned(),
+        });
+    }
+    if !operators.is_empty() {
+        return Ok(operators.iter().copied().collect());
+    }
+    let mut active: BTreeSet<OperatorFamily> = OperatorFamily::ALL.into_iter().collect();
+    for excluded in exclude_operators {
+        active.remove(excluded);
+    }
+    if active.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "exclude_operators",
+            detail: "exclude_operators cannot exclude all operator families".to_owned(),
+        });
+    }
+    Ok(active)
+}
+
 fn validate_file_list(files: &[WorkspaceRelPath]) -> Result<(), ConfigError> {
     if files.is_empty() {
         return Err(ConfigError::InvalidField {
@@ -844,5 +1177,35 @@ fn resolve_pattern_list<T: Ord + Clone>(
             Ok(canonical)
         }
         None => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::validate_extra_sibling_asset_path;
+
+    #[test]
+    fn validate_extra_sibling_asset_path_allows_canonical_leading_parents_and_rejects_mid_path_parent()
+     {
+        assert!(validate_extra_sibling_asset_path("../schemas").is_ok());
+        assert!(validate_extra_sibling_asset_path("../../shared/fixtures/a.json").is_ok());
+        assert!(validate_extra_sibling_asset_path("fixtures/data.json").is_ok());
+
+        for bad in [
+            "../a/../b",
+            "a/../b",
+            "a/b/..",
+            "../..",
+            "..",
+            "../a/./b",
+            "/etc/passwd",
+            "../a\\b",
+        ] {
+            assert!(
+                validate_extra_sibling_asset_path(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

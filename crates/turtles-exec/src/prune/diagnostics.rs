@@ -1,0 +1,510 @@
+//! Diagnostic span resolution, `E0277` `Default`-trait classifiers, and `AttributedHit` builders.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use cargo_metadata::diagnostic::{Diagnostic, DiagnosticSpan};
+use turtles_model::{
+    AttributionSpan, FnValuePrologueContext, MutantId, MutantSpanKind, WorkspaceAttributionMap,
+    WorkspaceRelPath,
+};
+
+use super::{MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH};
+use crate::workspace::lexical_relative;
+
+#[derive(Clone)]
+pub(super) struct ResolvedSpan {
+    pub(super) file: WorkspaceRelPath,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) line_start: usize,
+    pub(super) line_end: usize,
+    pub(super) is_move_origin: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DiagMeta {
+    pub(super) is_e0369: bool,
+    pub(super) is_e0308: bool,
+    pub(super) line_range: Option<(usize, usize)>,
+}
+
+pub(super) struct AttributedHit {
+    pub(super) file: WorkspaceRelPath,
+    pub(super) span: AttributionSpan,
+    pub(super) ids: BTreeSet<MutantId>,
+    pub(super) is_wrapper_fallback: bool,
+    pub(super) is_e0369: bool,
+    pub(super) is_e0308: bool,
+    pub(super) line_range: Option<(usize, usize)>,
+    pub(super) outermost_wrapper: Option<AttributionSpan>,
+}
+
+pub(super) struct ChildResolvedSpan {
+    pub(super) span: ResolvedSpan,
+    pub(super) is_callee_bound: bool,
+}
+
+pub(super) type NarrowedArmHit = (WorkspaceRelPath, AttributionSpan, MutantId, (usize, usize));
+
+pub(super) fn is_tier2b_attributable_code(diag: &Diagnostic) -> bool {
+    let Some(code) = diag.code.as_ref().map(|c| c.code.as_str()) else {
+        return false;
+    };
+    matches!(
+        code,
+        "E0277"
+            | "E0308"
+            | "E0369"
+            | "E0599"
+            | "E0282"
+            | "E0283"
+            | "E0284"
+            | "E0600"
+            | "E0605"
+            | "E0614"
+            | "E0716"
+            | "E0507"
+            | "E0382"
+            | "E0596"
+            | "E0597"
+            | "E0502"
+            | "E0505"
+    )
+}
+
+pub(super) fn is_cascade_tolerable_code(diag: &Diagnostic) -> bool {
+    let Some(code) = diag.code.as_ref().map(|c| c.code.as_str()) else {
+        return false;
+    };
+    matches!(
+        code,
+        "E0277"
+            | "E0308"
+            | "E0369"
+            | "E0599"
+            | "E0282"
+            | "E0283"
+            | "E0284"
+            | "E0600"
+            | "E0605"
+            | "E0614"
+    )
+}
+
+pub(super) fn diag_code_str(diag: &Diagnostic) -> Option<&str> {
+    diag.code.as_ref().map(|c| c.code.as_str())
+}
+
+pub(super) fn is_e0382_move_origin_label(label: Option<&str>) -> bool {
+    let Some(label) = label else {
+        return false;
+    };
+    if label.starts_with("move occurs because") {
+        return false;
+    }
+    label.contains("moved here") || label.contains("moved due to") || label.contains("moved into")
+}
+
+fn text_mentions_default_trait(text: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        ": Default`",
+        "::Default`",
+        "trait `Default`",
+        "trait `core::default::Default`",
+        "trait `std::default::Default`",
+        "implement `Default`",
+        "implement `core::default::Default`",
+        "implement `std::default::Default`",
+    ];
+    PATTERNS.iter().any(|pat| text.contains(pat))
+}
+
+fn diagnostic_text_mentions_default(diag: &Diagnostic) -> bool {
+    text_mentions_default_trait(&diag.message)
+        || diag
+            .spans
+            .iter()
+            .filter_map(|s| s.label.as_deref())
+            .any(text_mentions_default_trait)
+}
+
+pub(super) fn is_default_trait_e0277(diag: &Diagnostic) -> bool {
+    if diag_code_str(diag) != Some("E0277") {
+        return false;
+    }
+    if diagnostic_text_mentions_default(diag) {
+        return true;
+    }
+
+    let mut stack: Vec<(&Diagnostic, usize)> = diag.children.iter().map(|c| (c, 0usize)).collect();
+    while let Some((child, depth)) = stack.pop() {
+        if depth >= MAX_DIAGNOSTIC_CHILD_DEPTH {
+            continue;
+        }
+        if diagnostic_text_mentions_default(child) {
+            return true;
+        }
+        for nested in &child.children {
+            stack.push((nested, depth + 1));
+        }
+    }
+    false
+}
+
+pub(super) fn collect_child_resolved_spans(
+    workspace_root: &Path,
+    children: &[Diagnostic],
+    attribution_map: &WorkspaceAttributionMap,
+    depth: usize,
+    inherited_callee_bound: bool,
+    out: &mut Vec<ChildResolvedSpan>,
+    any_callee_bound_note: &mut bool,
+) {
+    if depth >= MAX_DIAGNOSTIC_CHILD_DEPTH {
+        return;
+    }
+    for child in children {
+        let child_msg_callee_bound =
+            inherited_callee_bound || child.message.starts_with("required by a bound in ");
+        if child_msg_callee_bound {
+            *any_callee_bound_note = true;
+        }
+        for span in &child.spans {
+            let span_callee_bound = child_msg_callee_bound
+                || span
+                    .label
+                    .as_deref()
+                    .is_some_and(|lbl| lbl.starts_with("required by this bound in "));
+            if span_callee_bound {
+                *any_callee_bound_note = true;
+            }
+            if let Some(resolved) = resolve_workspace_span(workspace_root, span, attribution_map) {
+                out.push(ChildResolvedSpan {
+                    span: resolved,
+                    is_callee_bound: span_callee_bound,
+                });
+            }
+        }
+        collect_child_resolved_spans(
+            workspace_root,
+            &child.children,
+            attribution_map,
+            depth + 1,
+            child_msg_callee_bound,
+            out,
+            any_callee_bound_note,
+        );
+    }
+}
+
+pub(super) fn matching_fn_context_for_wrapper<'a>(
+    attribution_map: &'a WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    wrapper: &AttributionSpan,
+) -> Option<&'a FnValuePrologueContext> {
+    attribution_map.fn_contexts_for(file).iter().find(|ctx| {
+        ctx.prologue_start_byte == wrapper.start_byte && ctx.prologue_end_byte == wrapper.end_byte
+    })
+}
+
+pub(super) fn outermost_enclosing_wrapper(
+    attribution_map: &WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    start: usize,
+    end: usize,
+) -> Option<AttributionSpan> {
+    attribution_map
+        .enclosing_wrappers(file, start, end)
+        .into_iter()
+        .rfind(|w| w.contains_range(start, end))
+        .cloned()
+}
+
+pub(super) fn fn_context_default_hit(
+    attribution_map: &WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    ctx: &FnValuePrologueContext,
+    line_range: Option<(usize, usize)>,
+) -> AttributedHit {
+    let outermost_wrapper = outermost_enclosing_wrapper(
+        attribution_map,
+        file,
+        ctx.prologue_start_byte,
+        ctx.prologue_end_byte,
+    );
+    AttributedHit {
+        file: file.clone(),
+        span: AttributionSpan {
+            start_byte: ctx.prologue_start_byte,
+            end_byte: ctx.prologue_end_byte,
+            kind: MutantSpanKind::NodeWrapper(ctx.all_prologue_ids.clone()),
+        },
+        ids: ctx.default_fallback_ids.iter().copied().collect(),
+        is_wrapper_fallback: false,
+        is_e0369: false,
+        is_e0308: false,
+        line_range,
+        outermost_wrapper,
+    }
+}
+
+pub(super) fn arm_hit_for_span(
+    attribution_map: &WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    arm_span: &AttributionSpan,
+    id: MutantId,
+    meta: DiagMeta,
+) -> AttributedHit {
+    let enclosing = attribution_map
+        .enclosing_wrappers(file, arm_span.start_byte, arm_span.end_byte)
+        .into_iter()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| arm_span.clone());
+    let outermost_wrapper = outermost_enclosing_wrapper(
+        attribution_map,
+        file,
+        arm_span.start_byte,
+        arm_span.end_byte,
+    );
+    AttributedHit {
+        file: file.clone(),
+        span: enclosing,
+        ids: BTreeSet::from([id]),
+        is_wrapper_fallback: false,
+        is_e0369: meta.is_e0369,
+        is_e0308: meta.is_e0308,
+        line_range: meta.line_range,
+        outermost_wrapper,
+    }
+}
+
+pub(super) fn wide_arms_fallback_hit(
+    attribution_map: &WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    arms: &[&AttributionSpan],
+    meta: DiagMeta,
+) -> AttributedHit {
+    let mut ids = BTreeSet::new();
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    for arm in arms {
+        if let MutantSpanKind::Arm(id) = arm.kind {
+            ids.insert(id);
+        }
+        let enclosing = attribution_map
+            .enclosing_wrappers(file, arm.start_byte, arm.end_byte)
+            .into_iter()
+            .next()
+            .unwrap_or(arm);
+        min_start = min_start.min(enclosing.start_byte);
+        max_end = max_end.max(enclosing.end_byte);
+    }
+    let wrapper_ids: Vec<MutantId> = ids.iter().copied().collect();
+    let outermost_wrapper = outermost_enclosing_wrapper(attribution_map, file, min_start, max_end);
+    AttributedHit {
+        file: file.clone(),
+        span: AttributionSpan {
+            start_byte: min_start,
+            end_byte: max_end,
+            kind: MutantSpanKind::NodeWrapper(wrapper_ids),
+        },
+        ids,
+        is_wrapper_fallback: true,
+        is_e0369: meta.is_e0369,
+        is_e0308: meta.is_e0308,
+        line_range: meta.line_range,
+        outermost_wrapper,
+    }
+}
+
+pub(super) fn wrapper_fallback_hit(
+    attribution_map: &WorkspaceAttributionMap,
+    file: &WorkspaceRelPath,
+    wrapper: &AttributionSpan,
+    ids: &[MutantId],
+    meta: DiagMeta,
+) -> AttributedHit {
+    let outermost_wrapper =
+        outermost_enclosing_wrapper(attribution_map, file, wrapper.start_byte, wrapper.end_byte);
+    AttributedHit {
+        file: file.clone(),
+        span: wrapper.clone(),
+        ids: ids.iter().copied().collect(),
+        is_wrapper_fallback: true,
+        is_e0369: meta.is_e0369,
+        is_e0308: meta.is_e0308,
+        line_range: meta.line_range,
+        outermost_wrapper,
+    }
+}
+
+pub(super) fn match_e0382_move_origin_wrapper_in_spans(
+    attribution_map: &WorkspaceAttributionMap,
+    spans: &[ResolvedSpan],
+) -> Vec<AttributedHit> {
+    let mut hits = Vec::new();
+    for span in spans {
+        if !span.is_move_origin {
+            continue;
+        }
+        if let Some(wrapper) = attribution_map
+            .enclosing_wrappers(&span.file, span.start, span.end)
+            .into_iter()
+            .next()
+            && let MutantSpanKind::NodeWrapper(ids) = &wrapper.kind
+            && !ids.is_empty()
+        {
+            let meta = DiagMeta {
+                is_e0369: false,
+                is_e0308: false,
+                line_range: Some((span.line_start, span.line_end)),
+            };
+            hits.push(wrapper_fallback_hit(
+                attribution_map,
+                &span.file,
+                wrapper,
+                ids,
+                meta,
+            ));
+        }
+    }
+    hits
+}
+
+pub(super) fn collect_sig_overlap_hits(
+    map: &WorkspaceAttributionMap,
+    spans: &[ResolvedSpan],
+) -> Vec<AttributedHit> {
+    let mut hits = Vec::new();
+    for span in spans {
+        for fn_ctx in map.fn_contexts_for(&span.file) {
+            if !fn_ctx.default_fallback_ids.is_empty() && fn_ctx.overlaps_sig(span.start, span.end)
+            {
+                hits.push(fn_context_default_hit(
+                    map,
+                    &span.file,
+                    fn_ctx,
+                    Some((span.line_start, span.line_end)),
+                ));
+            }
+        }
+    }
+    hits
+}
+
+pub(super) fn collect_subset_arm_hits(
+    attribution_map: &WorkspaceAttributionMap,
+    candidate_spans: &[ResolvedSpan],
+    allowed_ids: &BTreeSet<MutantId>,
+) -> Vec<NarrowedArmHit> {
+    let mut hits = Vec::new();
+    let mut seen = BTreeSet::new();
+    for span in candidate_spans {
+        for arm in attribution_map.overlapping_arms(&span.file, span.start, span.end) {
+            if let MutantSpanKind::Arm(id) = arm.kind
+                && allowed_ids.contains(&id)
+                && seen.insert(id)
+            {
+                hits.push((
+                    span.file.clone(),
+                    arm.clone(),
+                    id,
+                    (span.line_start, span.line_end),
+                ));
+            }
+        }
+    }
+    hits
+}
+
+pub(super) fn is_summary_diagnostic(diag: &Diagnostic) -> bool {
+    diag.code.is_none()
+        && diag.spans.is_empty()
+        && (diag.message.starts_with("aborting due to ")
+            || diag.message.starts_with("could not compile "))
+}
+
+pub(super) fn resolve_workspace_span(
+    workspace_root: &Path,
+    span: &DiagnosticSpan,
+    attribution_map: &WorkspaceAttributionMap,
+) -> Option<ResolvedSpan> {
+    let mut current = span;
+    let mut depth = 0usize;
+    let mut fallback_ws: Option<ResolvedSpan> = None;
+    let orig_move_origin = is_e0382_move_origin_label(span.label.as_deref());
+    loop {
+        if let Some(rel) = normalize_diagnostic_file_path(workspace_root, &current.file_name)
+            && attribution_map.spans_for(&rel).is_some()
+        {
+            let start = current.byte_start as usize;
+            let end = current.byte_end as usize;
+            let resolved = ResolvedSpan {
+                file: rel.clone(),
+                start,
+                end,
+                line_start: current.line_start,
+                line_end: current.line_end,
+                is_move_origin: orig_move_origin
+                    || is_e0382_move_origin_label(current.label.as_deref()),
+            };
+            let hits_mutant = !attribution_map
+                .overlapping_arms(&rel, start, end)
+                .is_empty()
+                || !attribution_map
+                    .enclosing_wrappers(&rel, start, end)
+                    .is_empty();
+            if hits_mutant {
+                return Some(resolved);
+            }
+            fallback_ws = Some(resolved);
+        }
+        if depth >= MAX_MACRO_EXPANSION_DEPTH {
+            return fallback_ws;
+        }
+        let Some(expansion) = &current.expansion else {
+            return fallback_ws;
+        };
+        current = &expansion.span;
+        depth += 1;
+    }
+}
+
+fn normalize_lexical_rel_posix(posix: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in posix.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            normal => stack.push(normal),
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+pub(crate) fn normalize_diagnostic_file_path(
+    workspace_root: &Path,
+    raw_file_name: &str,
+) -> Option<WorkspaceRelPath> {
+    let posix = raw_file_name.replace('\\', "/");
+    if posix.starts_with('/')
+        || (posix.len() >= 2
+            && posix.as_bytes()[0].is_ascii_alphabetic()
+            && posix.as_bytes()[1] == b':')
+    {
+        let rel = match lexical_relative(workspace_root, Path::new(raw_file_name)) {
+            Some(rel) => rel,
+            None => lexical_relative(workspace_root, Path::new(&posix))?,
+        };
+        return WorkspaceRelPath::try_from(rel).ok();
+    }
+    let normalized = normalize_lexical_rel_posix(&posix)?;
+    WorkspaceRelPath::try_from(normalized).ok()
+}

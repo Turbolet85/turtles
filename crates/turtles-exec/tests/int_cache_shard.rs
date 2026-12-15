@@ -91,6 +91,7 @@ fn create_workspace_with_sibling(ws_root: &Path, sib_root: &Path) -> TargetWorks
             extra_target_paths: Vec::new(),
             excluded: ExcludedTargets::default(),
             harness_false_targets: BTreeSet::new(),
+            integration_test_targets: BTreeSet::new(),
         }],
         siblings: vec![SiblingDependency {
             slug: "00-sib".to_owned(),

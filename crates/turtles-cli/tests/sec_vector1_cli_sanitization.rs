@@ -51,27 +51,33 @@ fn assert_clean_sanitized_stderr(stderr_bytes: &[u8]) {
     );
 }
 
+fn normalize_run_help_usage(raw: &str) -> String {
+    raw.replacen("Usage: cargo-turtles.exe run", "Usage: turtles run", 1)
+        .replacen("Usage: cargo-turtles run", "Usage: turtles run", 1)
+        .replacen("Usage: turtles.exe run", "Usage: turtles run", 1)
+}
+
 #[test]
 fn dual_binaries_report_identical_version_and_strip_cargo_subcommand() {
     turtles_bin()
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .args(["turtles", "--version"])
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.3.0\n"))
+        .stdout(predicate::eq("turtles 0.5.2\n"))
         .stderr(predicate::str::is_empty());
 }
 
@@ -585,7 +591,14 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary::default(),
         total: 0,
@@ -599,6 +612,11 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
         score_series_break: None,
         declined_reason: None,
         equivalent_ids: vec![],
+        operator_set_digest: None,
+        skip_rule_version: None,
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     };
     fs::write(
         dir.path().join("shard-1.json"),
@@ -810,6 +828,381 @@ fn rejects_invalid_flag_injecting_and_conflicting_test_scope_inputs_pre_init() {
         assert_clean_sanitized_stderr(&out.stderr);
     }
 
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".turtles").exists());
+}
+
+#[test]
+fn rejects_invalid_conflicting_all_excluded_and_over_cap_operator_filters_pre_init() {
+    use turtles_model::{MAX_OPERATOR_FAMILIES, MAX_OPERATOR_FAMILY_NAME_BYTES, OperatorFamily};
+
+    let dir = tempfile::tempdir().unwrap();
+    let over_name = "a".repeat(MAX_OPERATOR_FAMILY_NAME_BYTES + 1);
+    let over_single_flag = vec!["arithmetic"; MAX_OPERATOR_FAMILIES + 1].join(",");
+    let all_13 = OperatorFamily::ALL
+        .iter()
+        .map(|f| f.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut bad_cli_cases: Vec<Vec<String>> = vec![
+        vec!["run".into(), "--operators".into(), "".into()],
+        vec!["run".into(), "--exclude-operators".into(), "".into()],
+        vec!["run".into(), "--operators".into(), "   ".into()],
+        vec!["run".into(), "--operators".into(), " arithmetic".into()],
+        vec!["run".into(), "--operators".into(), "arithmetic ".into()],
+        vec!["run".into(), "--operators".into(), "arithmetic,".into()],
+        vec!["run".into(), "--operators".into(), ",arithmetic".into()],
+        vec!["run".into(), "--operators".into(), "ARITHMETIC".into()],
+        vec!["run".into(), "--operators".into(), "unknown_op".into()],
+        vec![
+            "run".into(),
+            "--operators".into(),
+            "bad\x1b[31m\x1b]0;title\x07op".into(),
+        ],
+        vec!["run".into(), "--operators".into(), "arithmetic\n".into()],
+        vec!["run".into(), "--operators".into(), over_name],
+        vec!["run".into(), "--operators".into(), over_single_flag],
+        vec![
+            "run".into(),
+            "--operators".into(),
+            "arithmetic".into(),
+            "--exclude-operators".into(),
+            "logical".into(),
+        ],
+    ];
+    // Repeated --operators flags whose merged count exceeds MAX_OPERATOR_FAMILIES.
+    let mut repeated_over_cap = vec!["run".to_owned()];
+    for _ in 0..=MAX_OPERATOR_FAMILIES {
+        repeated_over_cap.push("--operators".to_owned());
+        repeated_over_cap.push("arithmetic".to_owned());
+    }
+    bad_cli_cases.push(repeated_over_cap);
+
+    // Excluding all 13 families via CLI fails closed pre-init.
+    bad_cli_cases.push(vec!["run".into(), "--exclude-operators".into(), all_13]);
+
+    for bad_args in &bad_cli_cases {
+        let out = turtles_bin()
+            .current_dir(dir.path())
+            .args(bad_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {bad_args:?}"
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = std::str::from_utf8(&out.stderr).expect("UTF-8 stderr");
+        assert!(!stderr.trim().is_empty());
+        assert!(!stderr.contains('\x1b'));
+        assert!(!stderr.contains('\x07'));
+    }
+
+    // Invalid .turtles.toml operator configs fail closed pre-init with single-line sanitized stderr and zero writes.
+    let all_13_toml = OperatorFamily::ALL
+        .iter()
+        .map(|f| format!("\"{}\"", f.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let all_13_cfg = format!("schema_version = 1\nexclude_operators = [{all_13_toml}]\n");
+    for bad_toml in [
+        "schema_version = 1\noperators = []\n",
+        "schema_version = 1\nexclude_operators = []\n",
+        "schema_version = 1\noperators = [\"unknown_family\"]\n",
+        "schema_version = 1\noperators = [\"arithmetic\"]\nexclude_operators = [\"logical\"]\n",
+        "schema_version = 1\noperators = [\"arithmetic\"]\nunknown_op_key = true\n",
+        all_13_cfg.as_str(),
+    ] {
+        fs::write(dir.path().join(".turtles.toml"), bad_toml).unwrap();
+        let out = turtles_bin()
+            .current_dir(dir.path())
+            .args(["run", "--dry-run"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {bad_toml}");
+        assert!(out.stdout.is_empty());
+        assert_clean_sanitized_stderr(&out.stderr);
+    }
+
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".turtles").exists());
+}
+
+#[test]
+fn v041_dual_binary_run_help_exit_code_table() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let direct = turtles_bin()
+        .current_dir(dir.path())
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(0));
+    assert!(
+        direct.stderr.is_empty(),
+        "turtles run --help must keep stderr empty: {:?}",
+        String::from_utf8_lossy(&direct.stderr)
+    );
+
+    let cargo = cargo_turtles_bin()
+        .current_dir(dir.path())
+        .args(["turtles", "run", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(cargo.status.code(), Some(0));
+    assert!(
+        cargo.stderr.is_empty(),
+        "cargo turtles run --help must keep stderr empty: {:?}",
+        String::from_utf8_lossy(&cargo.stderr)
+    );
+
+    assert_eq!(
+        normalize_run_help_usage("Usage: cargo-turtles.exe run [OPTIONS]"),
+        normalize_run_help_usage("Usage: turtles.exe run [OPTIONS]")
+    );
+
+    let direct_stdout = std::str::from_utf8(&direct.stdout).expect("UTF-8 help stdout");
+    let cargo_stdout = std::str::from_utf8(&cargo.stdout).expect("UTF-8 help stdout");
+    assert_eq!(
+        normalize_run_help_usage(cargo_stdout),
+        normalize_run_help_usage(direct_stdout)
+    );
+
+    for stdout in [direct_stdout, cargo_stdout] {
+        assert!(!stdout.contains('\x1b'));
+        assert!(!stdout.contains('\x07'));
+        assert!(
+            stdout.contains("1 > 4 > 5 > 2 > 3 > 0"),
+            "run --help missing exit code precedence: {stdout}"
+        );
+        for code in ["  0  ", "  1  ", "  2  ", "  3  ", "  4  ", "  5  "] {
+            assert!(
+                stdout.contains(code),
+                "run --help missing exit code row {code:?}: {stdout}"
+            );
+        }
+    }
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".turtles").exists());
+}
+
+#[test]
+fn rejects_invalid_flag_injecting_and_over_cap_test_target_inputs_pre_init() {
+    use turtles_model::{MAX_TEST_TARGET_NAME_BYTES, MAX_TEST_TARGETS};
+
+    let dir = tempfile::tempdir().unwrap();
+    let over_len = "t".repeat(MAX_TEST_TARGET_NAME_BYTES + 1);
+
+    let clap_bad_cli_cases: Vec<Vec<String>> = vec![
+        vec!["run".into(), "--test-target".into(), "".into()],
+        vec!["run".into(), "--test-target".into(), "   ".into()],
+        vec!["run".into(), "--test-target".into(), " good_it".into()],
+        vec!["run".into(), "--test-target".into(), "good_it ".into()],
+        vec!["run".into(), "--test-target=-p".into()],
+        vec!["run".into(), "--test-target=--all-features".into()],
+        vec!["run".into(), "--test-target".into(), "sub/it".into()],
+        vec!["run".into(), "--test-target".into(), r"..\it".into()],
+        vec!["run".into(), "--test-target".into(), "bad\x1b[31mit".into()],
+        vec!["run".into(), "--test-target".into(), "bad\nit".into()],
+        vec!["run".into(), "--test-target".into(), over_len],
+    ];
+
+    for use_cargo in [false, true] {
+        for bad_args in &clap_bad_cli_cases {
+            let mut cmd = if use_cargo {
+                let mut c = cargo_turtles_bin();
+                c.arg("turtles");
+                c
+            } else {
+                turtles_bin()
+            };
+            let out = cmd
+                .current_dir(dir.path())
+                .args(bad_args)
+                .env("RUST_BACKTRACE", "1")
+                .env("RUST_LIB_BACKTRACE", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected exit 1 for use_cargo={use_cargo} args={bad_args:?}"
+            );
+            assert!(out.stdout.is_empty());
+            assert_clean_clap_stderr(&out.stderr);
+        }
+    }
+
+    // Over-cap repeated `--test-target` flags (> MAX_TEST_TARGETS) fail closed pre-init.
+    let mut repeated_over_cap = vec!["run".to_owned()];
+    for i in 0..=MAX_TEST_TARGETS {
+        repeated_over_cap.push("--test-target".to_owned());
+        repeated_over_cap.push(format!("it_{i}"));
+    }
+    let over_cap_out = turtles_bin()
+        .current_dir(dir.path())
+        .args(&repeated_over_cap)
+        .env("RUST_BACKTRACE", "1")
+        .env("RUST_LIB_BACKTRACE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(over_cap_out.status.code(), Some(1));
+    assert!(over_cap_out.stdout.is_empty());
+    assert_clean_sanitized_stderr(&over_cap_out.stderr);
+
+    // Invalid `.turtles.toml` `test_targets` fail closed pre-init with single-line sanitized stderr and zero writes.
+    let too_many_toml_entries = (0..=MAX_TEST_TARGETS)
+        .map(|i| format!("\"it_{i}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let too_many_toml = format!("schema_version = 1\ntest_targets = [{too_many_toml_entries}]\n");
+    for bad_toml in [
+        "schema_version = 1\ntest_targets = []\n",
+        "schema_version = 1\ntest_targets = [\"--all-features\"]\n",
+        "schema_version = 1\ntest_targets = [\"sub/it\"]\n",
+        "schema_version = 1\ntest_targets = [\"bad\\u001b[31mit\"]\n",
+        too_many_toml.as_str(),
+    ] {
+        fs::write(dir.path().join(".turtles.toml"), bad_toml).unwrap();
+        let out = turtles_bin()
+            .current_dir(dir.path())
+            .args(["run", "--dry-run"])
+            .env("RUST_BACKTRACE", "1")
+            .env("RUST_LIB_BACKTRACE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {bad_toml}");
+        assert!(out.stdout.is_empty());
+        assert_clean_sanitized_stderr(&out.stderr);
+    }
+
+    assert!(!dir.path().join("target").exists());
+    assert!(!dir.path().join(".turtles").exists());
+}
+
+#[test]
+fn v5_14_rejects_invalid_min_score_flags_and_config_pre_init_dual_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = "TURTLES_V514_SECRET_SENTINEL_777";
+    let injection = format!(
+        "\x1b[31mred\x1b[0m\x1b]8;;https://evil.invalid\x07/home/secret-user/creds.pem {}",
+        "X".repeat(400)
+    );
+
+    let bad_cli_cases: Vec<Vec<String>> = vec![
+        vec!["run".into(), "--min-score".into(), "NaN".into()],
+        vec!["run".into(), "--min-score".into(), "inf".into()],
+        vec!["run".into(), "--min-score".into(), "-inf".into()],
+        vec!["run".into(), "--min-score".into(), "-1".into()],
+        vec!["run".into(), "--min-score=-1".into()],
+        vec!["run".into(), "--min-score".into(), "100.1".into()],
+        vec!["run".into(), "--min-score".into(), "abc".into()],
+        vec!["run".into(), "--min-score".into(), "".into()],
+        vec!["run".into(), "--min-score".into(), " 80".into()],
+        vec!["run".into(), "--min-score".into(), injection],
+    ];
+
+    for use_cargo in [false, true] {
+        for bad_args in &bad_cli_cases {
+            let mut cmd = if use_cargo {
+                let mut c = cargo_turtles_bin();
+                c.arg("turtles");
+                c
+            } else {
+                turtles_bin()
+            };
+            let out = cmd
+                .current_dir(dir.path())
+                .args(bad_args)
+                .env("RUST_BACKTRACE", "1")
+                .env("RUST_LIB_BACKTRACE", "1")
+                .env("TURTLES_TEST_SECRET", sentinel)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected exit 1 for use_cargo={use_cargo} args={bad_args:?}"
+            );
+            assert!(out.stdout.is_empty());
+            assert_clean_clap_stderr(&out.stderr);
+            let stderr = std::str::from_utf8(&out.stderr).unwrap();
+            assert!(!stderr.contains(sentinel));
+            assert!(!stderr.contains("secret-user"));
+            assert!(!stderr.contains("creds.pem"));
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                0,
+                "pre-init --min-score rejection must write zero files"
+            );
+        }
+    }
+
+    // Malformed .turtles.toml min_score and unknown keys fail closed pre-init across both binaries.
+    let bad_tomls = [
+        "schema_version = 1\nmin_score = -1.0\n",
+        "schema_version = 1\nmin_score = 100.1\n",
+        "schema_version = 1\nmin_score = \"eighty\"\n",
+        "schema_version = 1\nmin_score = 80.0\nunknown_gate_key = true\n",
+    ];
+    for bad_toml in bad_tomls {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        fs::write(cfg_dir.path().join(".turtles.toml"), bad_toml).unwrap();
+        for use_cargo in [false, true] {
+            let mut cmd = if use_cargo {
+                let mut c = cargo_turtles_bin();
+                c.arg("turtles");
+                c
+            } else {
+                turtles_bin()
+            };
+            let out = cmd
+                .current_dir(cfg_dir.path())
+                .args(["run", "--dry-run"])
+                .env("RUST_BACKTRACE", "1")
+                .env("RUST_LIB_BACKTRACE", "1")
+                .env("TURTLES_TEST_SECRET", sentinel)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected exit 1 for use_cargo={use_cargo} toml={bad_toml:?}"
+            );
+            assert!(out.stdout.is_empty());
+            assert_clean_sanitized_stderr(&out.stderr);
+            let stderr = std::str::from_utf8(&out.stderr).unwrap();
+            assert!(!stderr.contains(sentinel));
+            assert!(!cfg_dir.path().join("target").exists());
+            assert!(!cfg_dir.path().join(".turtles").exists());
+        }
+    }
+
+    // Both binaries document --min-score identically in `run --help`.
+    let direct_help = turtles_bin()
+        .current_dir(dir.path())
+        .args(["run", "--help"])
+        .output()
+        .unwrap();
+    let cargo_help = cargo_turtles_bin()
+        .current_dir(dir.path())
+        .args(["turtles", "run", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(direct_help.status.code(), Some(0));
+    assert_eq!(cargo_help.status.code(), Some(0));
+    assert!(direct_help.stderr.is_empty());
+    assert!(cargo_help.stderr.is_empty());
+    let direct_stdout = std::str::from_utf8(&direct_help.stdout).unwrap();
+    let cargo_stdout = std::str::from_utf8(&cargo_help.stdout).unwrap();
+    assert_eq!(
+        normalize_run_help_usage(cargo_stdout),
+        normalize_run_help_usage(direct_stdout)
+    );
+    assert!(direct_stdout.contains("--min-score <PERCENT>"));
+    assert!(direct_stdout.contains("1 > 4 > 5 > 2 > 3 > 0"));
     assert!(!dir.path().join("target").exists());
     assert!(!dir.path().join(".turtles").exists());
 }

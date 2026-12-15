@@ -21,7 +21,8 @@ use crate::workspace::{TargetKind, TargetWorkspace};
 pub(crate) use keys::hash_reaching_test_inputs_from_packages;
 pub use keys::{
     CacheKeyEnvironment, cargo_target_rustflags_env_name, compute_verdict_cache_key,
-    hash_effective_rustflags, hash_effective_rustflags_values, hash_normalized_cargo_lock,
+    empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
+    hash_effective_rustflags_values, hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
     hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
     parse_rustc_host_triple, query_rustc_version_verbose,
 };
@@ -31,7 +32,7 @@ pub(crate) use store::write_and_persist_bytes;
 pub use store::{AppendResult, CompactionResult, ShardSnapshot, VerdictCacheStore};
 
 /// On-disk verdict cache format version.
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 /// Subdirectory beneath `<cache_dir>` hosting v1 shard files and `.lock` sidecars.
 pub const CACHE_V1_SUBDIR: &str = "v1";
 /// Minimum total NDJSON lines in a shard before automatic compaction may trigger.
@@ -367,6 +368,7 @@ pub(super) mod tests {
                 extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
+                integration_test_targets: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -470,6 +472,7 @@ pub(super) mod tests {
                 extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
+                integration_test_targets: BTreeSet::new(),
             },
             WorkspaceMember {
                 name: "disjoint".to_owned(),
@@ -483,6 +486,7 @@ pub(super) mod tests {
                 extra_target_paths: Vec::new(),
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
+                integration_test_targets: BTreeSet::new(),
             },
         ];
 

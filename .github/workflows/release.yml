@@ -103,7 +103,7 @@ jobs:
       - name: Install Cargo static and security tools
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,zizmor@1.33.1
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.2,cargo-audit@0.23.0,cargo-shear@1.14.1,cargo-vet@0.10.4,zizmor@1.33.1
 
       - name: Run pre-publish static gates, offline package check, dependency check, and dist plan
         shell: bash
@@ -718,13 +718,14 @@ jobs:
             echo "invalid release tag: ${RELEASE_TAG}" >&2
             exit 1
           fi
-          RELEASE_FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "turtles ${RELEASE_TAG}" --generate-notes)
+          RELEASE_FLAGS=(--title "turtles ${RELEASE_TAG}" --generate-notes)
           IS_DRAFT="false"
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRAFT}" = "true" ]; then
             RELEASE_FLAGS+=(--draft)
             IS_DRAFT="true"
           fi
           gh release create "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             release-stage/turtles-cli-*.tar.xz \
             release-stage/turtles-cli-*.zip \
             release-stage/turtles-cli-*.sha256 \

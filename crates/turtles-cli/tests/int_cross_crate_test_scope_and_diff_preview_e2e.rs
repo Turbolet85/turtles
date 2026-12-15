@@ -795,7 +795,7 @@ pub fn beta_fn(a: i32, b: i32) -> i32 {
     let human_text = String::from_utf8(human_out.stdout).unwrap();
     assert!(human_text.contains("in_scope_files:\n  crates/alpha/src/active.rs\n"));
     assert!(human_text.contains("skips_by_file:\n"));
-    assert!(human_text.contains("  crates/alpha/src/active.rs: total=1 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=1, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0)\n"));
+    assert!(human_text.contains("  crates/alpha/src/active.rs: total=1 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=1, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0)\n"));
     assert!(!human_text.contains("excluded_files:"));
     assert!(!human_text.contains("  crates/alpha/src/untouched.rs"));
     assert!(!human_text.contains("crates/beta/src/lib.rs"));

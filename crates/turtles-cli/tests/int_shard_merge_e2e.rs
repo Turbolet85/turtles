@@ -470,6 +470,8 @@ fn shard_edge_cases_n_gt_viable_invalid_specs_exit4_parity_and_zero_output_merge
                 "run",
                 "--jobs",
                 "1",
+                "--operators",
+                "unary",
                 "--shard",
                 &format!("{k}/3"),
                 "--cache-dir",
@@ -671,4 +673,153 @@ fn shard_edge_cases_n_gt_viable_invalid_specs_exit4_parity_and_zero_output_merge
 
     // Ensure target fixture stayed completely untouched across invalid-shard checks too.
     assert_eq!(snapshot_tree_blake3(target.path()), before);
+}
+
+#[test]
+fn v041_shard_merge_catalog_identity_parity() {
+    use turtles_rewrite::{OperatorRegistry, SKIP_RULE_VERSION};
+
+    let target = create_deterministic_fixture(false);
+    let expected_digest = OperatorRegistry::default_v1().operator_set_digest();
+
+    for idx in 1..=2u32 {
+        let out = turtles_bin()
+            .current_dir(target.path())
+            .args([
+                "-q",
+                "run",
+                "--jobs",
+                "2",
+                "--shard",
+                &format!("{idx}/2"),
+                "--cache-dir",
+                &format!(".turtles/cache-cat-{idx}"),
+                "--output-dir",
+                &format!("target/turtles/cat-shard-{idx}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            matches!(out.status.code(), Some(0 | 2)),
+            "shard {idx}/2 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rep = read_report_json(
+            fs::File::open(
+                target
+                    .path()
+                    .join(format!("target/turtles/cat-shard-{idx}/report.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep.operator_set_digest, Some(expected_digest.clone()));
+        assert_eq!(rep.skip_rule_version, Some(SKIP_RULE_VERSION));
+        assert_eq!(rep.skip_rule_version, Some(8));
+    }
+
+    // 1. Matching catalog identity merges cleanly and propagates both fields.
+    let merge_ok = turtles_bin()
+        .current_dir(target.path())
+        .args([
+            "-q",
+            "merge",
+            "--input",
+            "target/turtles/cat-shard-1",
+            "--input",
+            "target/turtles/cat-shard-2",
+            "--output-dir",
+            "target/turtles/cat-merged-ok",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        merge_ok.status.code(),
+        Some(2),
+        "stderr={}",
+        String::from_utf8_lossy(&merge_ok.stderr)
+    );
+    assert!(merge_ok.stdout.is_empty());
+    let merged_rep = read_report_json(
+        fs::File::open(
+            target
+                .path()
+                .join("target/turtles/cat-merged-ok/report.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        merged_rep.operator_set_digest,
+        Some(expected_digest.clone())
+    );
+    assert_eq!(merged_rep.skip_rule_version, Some(8));
+
+    // 2. Tampering shard 2 operator_set_digest aborts fail-closed (exit 1) with zero output.
+    let s2_report_path = target.path().join("target/turtles/cat-shard-2/report.json");
+    let orig_s2_bytes = fs::read(&s2_report_path).unwrap();
+    let mut tampered_digest: JsonValue = serde_json::from_slice(&orig_s2_bytes).unwrap();
+    let alt_hex = if expected_digest.as_str().starts_with('0') {
+        format!("1{}", &expected_digest.as_str()[1..])
+    } else {
+        format!("0{}", &expected_digest.as_str()[1..])
+    };
+    tampered_digest["operator_set_digest"] = JsonValue::String(alt_hex);
+    fs::write(
+        &s2_report_path,
+        serde_json::to_vec_pretty(&tampered_digest).unwrap(),
+    )
+    .unwrap();
+
+    let abort_digest = turtles_bin()
+        .current_dir(target.path())
+        .args([
+            "-q",
+            "merge",
+            "--input",
+            "target/turtles/cat-shard-1",
+            "--input",
+            "target/turtles/cat-shard-2",
+            "--output-dir",
+            "target/turtles/cat-abort-digest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(abort_digest.status.code(), Some(1));
+    assert!(abort_digest.stdout.is_empty());
+    assert_clean_single_line_stderr(&abort_digest.stderr);
+    assert!(
+        !target
+            .path()
+            .join("target/turtles/cat-abort-digest")
+            .exists()
+    );
+
+    // 3. Tampering shard 2 skip_rule_version aborts fail-closed (exit 1) with zero output.
+    let mut tampered_skip: JsonValue = serde_json::from_slice(&orig_s2_bytes).unwrap();
+    tampered_skip["skip_rule_version"] = JsonValue::from(6_u32);
+    fs::write(
+        &s2_report_path,
+        serde_json::to_vec_pretty(&tampered_skip).unwrap(),
+    )
+    .unwrap();
+
+    let abort_skip = turtles_bin()
+        .current_dir(target.path())
+        .args([
+            "-q",
+            "merge",
+            "--input",
+            "target/turtles/cat-shard-1",
+            "--input",
+            "target/turtles/cat-shard-2",
+            "--output-dir",
+            "target/turtles/cat-abort-skip",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(abort_skip.status.code(), Some(1));
+    assert!(abort_skip.stdout.is_empty());
+    assert_clean_single_line_stderr(&abort_skip.stderr);
+    assert!(!target.path().join("target/turtles/cat-abort-skip").exists());
 }

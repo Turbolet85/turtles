@@ -18,11 +18,13 @@ use opentelemetry_sdk::metrics::{
     InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
 };
 use serde_json::Value as JsonValue;
+#[cfg(unix)]
+use turtles_model::PathContainmentError;
 use turtles_model::{
     BaselineSummary, CanonicalTestKey, DEFAULT_SCORE_FORMULA, DryRunPreview, ExcludeFilePattern,
     ExcludeRegexPattern, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
-    MAX_SOURCE_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
-    PathContainmentError, PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason,
+    MAX_SOURCE_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily, OutcomeRecord,
+    OutcomeSink, PreviewCandidateMutant, PreviewExcludedSite, PreviewExclusionReason,
     REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION,
     ScoreSeriesBreak, ScoreSeriesBreakReason, ScoreSeriesSnapshot, ShardSpec, SkipCategory,
     SkipsByCategory, TestFilterPattern, UserExclusionSummary, Verdict, VerdictSummary,
@@ -176,7 +178,14 @@ fn sample_report() -> RunReport {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary {
             caught: 2,
@@ -202,6 +211,11 @@ fn sample_report() -> RunReport {
         }),
         declined_reason: Some("budget limit".to_owned()),
         equivalent_ids: vec![fp(5)],
+        operator_set_digest: Some(fp(2)),
+        skip_rule_version: Some(7),
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        verification_gate: None,
     }
 }
 
@@ -241,6 +255,8 @@ fn outcome(
         status_reason: reason.map(str::to_owned),
         source_snippet: Some(format!("a {op} b")),
         enclosing_item_path: Some(format!("item_{seed}")),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
     }
 }
 
@@ -337,7 +353,7 @@ fn v2_exporter_validates_all_seven_verdicts_against_official_schema_live_and_off
     // 1. Live mode (workspace_root = Some): embeds confined source + validates strictly.
     let live = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
     assert_eq!(live.schema_version, MUTATION_TESTING_SCHEMA_V2_VERSION);
-    assert_eq!(live.config.turtles_report_schema_version, 3);
+    assert_eq!(live.config.turtles_report_schema_version, 4);
     assert_eq!(live.files["src/lib.rs"].source, src_text);
     assert_eq!(live.files["src/lib.rs"].mutants.len(), 7);
     let statuses: Vec<V2MutantStatus> = live.files["src/lib.rs"]
@@ -400,7 +416,7 @@ fn v2_exporter_enforces_source_containment_symlink_and_4mib_cap_traps() {
     let ws = tempfile::tempdir().unwrap();
     fs::create_dir_all(ws.path().join("src")).unwrap();
 
-    let (_provider, reader, metrics) = new_metrics();
+    let (_provider, _reader, metrics) = new_metrics();
     let report = sample_report();
 
     // 1. Oversized source (> 4 MiB) fails closed via InputTooLarge.
@@ -476,7 +492,7 @@ fn v2_exporter_enforces_source_containment_symlink_and_4mib_cap_traps() {
 
         assert_eq!(
             counter_value_for_attr(
-                &reader,
+                &_reader,
                 "storage.confinement.rejected_total",
                 "artifact",
                 "export_v2_source"
@@ -586,6 +602,8 @@ fn cargo_mutants_diff_adapter_synthetic_parity_and_false_caught_metric_recording
         file: "src/lib.rs".to_owned(),
         line: 2,
         column: 5,
+        end_line: None,
+        function_start_line: None,
         replacement: "-".to_owned(),
         genre: Some("BinaryOperator".to_owned()),
         summary: CargoMutantsOutcomeSummary::MissedMutant,
@@ -617,7 +635,7 @@ fn streaming_sink_renderers_and_score_series_metadata_round_trip() {
     assert!(!human.contains('\x07'));
     assert!(human.contains("[missed] src/lib.rs:2 + -> -"));
     let json = render_json_report(&report).unwrap();
-    assert!(json.contains("\"schema_version\": 3"));
+    assert!(json.contains("\"schema_version\": 4"));
     assert!(json.contains("\"total\": 8"));
     assert!(json.contains("\"score_formula\": \"caught / viable\""));
     assert!(json.contains("\"mutation_score\": 40.0"));
@@ -755,7 +773,14 @@ fn preview_renderers_and_report_schema_validate_offline() {
             exclude_re: report.scope.exclude_re.clone(),
             test_filters: report.scope.test_filters.clone(),
             exclude_tests: report.scope.exclude_tests.clone(),
+            operators: report.scope.operators.clone(),
+            exclude_operators: report.scope.exclude_operators.clone(),
             diff_scoped: false,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         in_scope_files: vec![rel("src/lib.rs")],
         excluded_files: vec![rel("src/gen/auto.rs")],
@@ -778,6 +803,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
             end_line: 3,
             end_column: 10,
             enclosing_item_path: "add".to_owned(),
+            operator_family: OperatorFamily::Arithmetic,
             operator: "+".to_owned(),
             replacement: "-".to_owned(),
             source_snippet: "a + b".to_owned(),
@@ -795,7 +821,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
     assert!(!human_preview.contains('\x1b'));
     assert!(!human_preview.contains('\x07'));
     assert!(
-        human_preview.contains("turtles mutation preview (schema v3, mode: single_build_schemata)")
+        human_preview.contains("turtles mutation preview (schema v4, mode: single_build_schemata)")
     );
     assert!(human_preview.contains("features=[alpha, beta]"));
     assert!(human_preview.contains("all_features=true"));
@@ -883,7 +909,14 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
+            operators: vec![],
+            exclude_operators: vec![],
             diff_scoped: true,
+            test_targets: vec![],
+            manifest_path: None,
+            weak_mutation_enabled: true,
+            min_score: None,
+            extra_sibling_assets: vec![],
         },
         in_scope_files: vec![file_a.clone(), file_b.clone()],
         excluded_files: vec![],
@@ -906,8 +939,8 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
             .contains("in_scope_files:\n  crates/core/src/lib.rs\n  crates/core/src/math.rs\n")
     );
     assert!(human_preview.contains("skips_by_file:\n"));
-    assert!(human_preview.contains("  crates/core/src/lib.rs: total=2 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=2, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0)\n"));
-    assert!(human_preview.contains("  crates/core/src/math.rs: total=1 (const_context=1, array_length=0, pattern=0, match_guard=0, unsafe_block=0, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0)\n"));
+    assert!(human_preview.contains("  crates/core/src/lib.rs: total=2 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=2, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0)\n"));
+    assert!(human_preview.contains("  crates/core/src/math.rs: total=1 (const_context=1, array_length=0, pattern=0, match_guard=0, unsafe_block=0, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0)\n"));
 
     let mut ws_preview = preview.clone();
     ws_preview.scope.test_packages.clear();
@@ -919,4 +952,860 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
     assert!(json_preview.contains("\"skips_by_file\""));
     let reparsed = DryRunPreview::from_json_reader(json_preview.as_bytes()).unwrap();
     assert_eq!(reparsed, preview);
+}
+
+#[test]
+fn operator_family_render_json_and_stryker_export_compatibility() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+
+    // Unfiltered baseline keeps exact scope line without operators/exclude_operators tokens.
+    let unfiltered = sample_report();
+    let human_unfiltered = render_human_report(&unfiltered, &[]);
+    assert!(!human_unfiltered.contains("operators=["));
+    assert!(!human_unfiltered.contains("exclude_operators=["));
+
+    // Filtered with `operators`.
+    let mut ops_report = sample_report();
+    ops_report.scope.operators = vec![OperatorFamily::Arithmetic, OperatorFamily::FnValue];
+    let human_ops = render_human_report(&ops_report, &[]);
+    assert!(human_ops.contains("operators=[arithmetic, fn_value]"));
+    assert!(!human_ops.contains("exclude_operators=["));
+    let json_ops = render_json_report(&ops_report).unwrap();
+    assert_eq!(
+        RunReport::from_json_reader(json_ops.as_bytes()).unwrap(),
+        ops_report
+    );
+
+    // Filtered with `exclude_operators`.
+    let mut excl_report = sample_report();
+    excl_report.scope.exclude_operators = vec![OperatorFamily::Logical, OperatorFamily::SelectArm];
+    let human_excl = render_human_report(&excl_report, &[]);
+    assert!(human_excl.contains("exclude_operators=[logical, select_arm]"));
+    assert!(!human_excl.contains(" operators=["));
+
+    // Preview rendering preserves operator filters.
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: ops_report.scope.clone(),
+        in_scope_files: vec![rel("src/lib.rs")],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: vec![],
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let human_preview = render_human_preview(&preview);
+    assert!(human_preview.contains("operators=[arithmetic, fn_value]"));
+    let mut preview_excl = preview.clone();
+    preview_excl.scope = excl_report.scope.clone();
+    assert!(
+        render_human_preview(&preview_excl).contains("exclude_operators=[logical, select_arm]")
+    );
+
+    // Offline Stryker v2.0 export validates cleanly when operator filters are active.
+    let outcomes = vec![OutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: fp(1),
+        cache_key: None,
+        file: rel("src/lib.rs"),
+        line: 2,
+        column: Some(5),
+        end_line: Some(2),
+        end_column: Some(10),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 10,
+        killing_test: Some(CanonicalTestKey::try_from("demo::tests::adds").unwrap()),
+        reaching_tests: vec![CanonicalTestKey::try_from("demo::tests::adds").unwrap()],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
+    }];
+    let v2 = build_v2_report(&ops_report, &outcomes, Some(ws.path()), None).unwrap();
+    let v2_json = serde_json::to_value(&v2).unwrap();
+    let validator = load_vendored_v2_validator();
+    assert!(
+        validator.is_valid(&v2_json),
+        "Stryker v2.0 report must remain schema-valid with active operator filters"
+    );
+}
+
+#[test]
+fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata() {
+    assert_eq!(OperatorFamily::ALL.len(), 13);
+    assert_eq!(SkipCategory::ALL.len(), 10);
+
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    let src_lines = [
+        "pub fn demo(a: i32, b: i32, c: bool) -> Option<Vec<i32>> {",
+        "    let s = a + b;",
+        "    let cmp = s < 10;",
+        "    let lg = cmp && c;",
+        "    let bw = (a | 1) & 3;",
+        "    let mut acc = bw;",
+        "    acc += 1;",
+        "    let un = !c;",
+        "    let bl = true;",
+        "    let m = match a { n if n > 0 => n, 1 => 2, _ => 0 };",
+        "    let cond = if lg && un && bl { m } else { 0 };",
+        "    let sat = (acc as u32).saturating_add(1);",
+        "    let sel = cond + (sat as i32);",
+        "    Some(vec![sel])",
+        "}",
+    ]
+    .join("\n");
+    fs::write(ws.path().join("src/lib.rs"), &src_lines).unwrap();
+
+    let mut skips = SkipsByCategory::default();
+    for (idx, cat) in SkipCategory::ALL.into_iter().enumerate() {
+        skips.add_count(cat, (idx as u64) + 1);
+    }
+
+    let mut report = sample_report();
+    report.scope.operators = OperatorFamily::ALL.to_vec();
+    report.skips_by_category = skips;
+    report.score_series_break = Some(ScoreSeriesBreak {
+        previous_series_id: fp(0),
+        current_series_id: fp(1),
+        reasons: vec![
+            ScoreSeriesBreakReason::OperatorAdded,
+            ScoreSeriesBreakReason::SkipRuleChanged,
+        ],
+    });
+    report.verdicts = VerdictSummary {
+        caught: 14,
+        missed: 0,
+        no_coverage: 0,
+        timeout: 0,
+        unviable: 0,
+        equivalent: 0,
+        declined: 0,
+    };
+    report.total = 14;
+    report.mutation_score = Some(100.0);
+    report.killed_including_timeout = Some(100.0);
+    report.caught_over_tested = Some(100.0);
+    report.declined_reason = None;
+    report.equivalent_ids.clear();
+
+    // 14 outcomes covering all 13 OperatorFamily variants (including recursive FnValue).
+    let family_cases: [(&str, &str, u32); 14] = [
+        ("+", "-", 2),
+        ("<", "<=", 3),
+        ("&&", "||", 4),
+        ("|", "&", 5),
+        ("+=", "-=", 7),
+        ("!", "delete_not", 8),
+        ("true", "false", 9),
+        ("fn", "::core::option::Option::None", 1),
+        ("fn", "::core::option::Option::Some(::std::vec![0])", 1),
+        ("=>", "delete_arm", 10),
+        ("if", "false", 10),
+        ("cond", "!cond", 11),
+        ("saturating_add", "saturating_sub", 12),
+        ("select!", "select_arm", 13),
+    ];
+    let outcomes: Vec<OutcomeRecord> = family_cases
+        .iter()
+        .enumerate()
+        .map(|(idx, (op, rep, line))| {
+            let mut rec = outcome(
+                Some((idx as u32) + 1),
+                (idx as u8) % 6,
+                "src/lib.rs",
+                *line,
+                op,
+                rep,
+                Verdict::Caught,
+                None,
+            );
+            let fp_hex = format!("{:064x}", idx + 1);
+            rec.fingerprint = Fingerprint::try_from(fp_hex).unwrap();
+            rec
+        })
+        .collect();
+
+    let (_provider, reader, metrics) = new_metrics();
+    let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
+    assert_eq!(v2.framework.name, "turtles");
+    assert_eq!(v2.framework.version, "0.5.2");
+    assert_eq!(v2.files["src/lib.rs"].mutants.len(), 14);
+    assert_eq!(v2.config.skips_by_category, skips);
+    assert_eq!(v2.config.score_series_break, report.score_series_break);
+
+    // Offline validation against vendored official Stryker v2.0 schema (zero remote $ref).
+    let schema_raw = fs::read_to_string(vendored_v2_schema_path()).expect("read vendored schema");
+    let schema_json: JsonValue = serde_json::from_str(&schema_raw).expect("parse vendored schema");
+    let mut refs = Vec::new();
+    collect_refs(&schema_json, &mut refs);
+    assert!(
+        refs.iter()
+            .all(|r| r.starts_with('#') && !r.contains("http://") && !r.contains("https://"))
+    );
+    let validator = load_vendored_v2_validator();
+    let v2_val = serde_json::to_value(&v2).unwrap();
+    if let Err(err) = validator.validate(&v2_val) {
+        panic!("0.5.2 13-family Stryker v2.0 export failed schema validation: {err}");
+    }
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "report.schema_validation.error_total",
+            "artifact",
+            "report.json"
+        ),
+        0
+    );
+
+    // `cargo-mutants` diff adapter preserves all 10 skip categories, ScoreSeriesBreak, and updated 0.4.0 note.
+    let diff = build_cargo_mutants_diff(&report, &outcomes).unwrap();
+    assert_eq!(diff.caught_count, 14);
+    assert_eq!(diff.outcomes.len(), 14);
+    assert_eq!(diff.native_metadata.skips_by_category, skips);
+    assert_eq!(
+        diff.native_metadata.score_series_break,
+        report.score_series_break
+    );
+    assert_eq!(
+        diff.native_metadata.operator_score_series_note,
+        turtles_report::CARGO_MUTANTS_SCORE_SERIES_NOTE
+    );
+    assert!(
+        diff.native_metadata
+            .operator_score_series_note
+            .contains("0.5.2")
+            && diff
+                .native_metadata
+                .operator_score_series_note
+                .contains("fn_value")
+            && diff
+                .native_metadata
+                .operator_score_series_note
+                .contains("-> impl Trait")
+            && diff
+                .native_metadata
+                .operator_score_series_note
+                .contains("disjoint_bitflag")
+            && diff
+                .native_metadata
+                .operator_score_series_note
+                .contains("zero false-caught"),
+        "CARGO_MUTANTS_SCORE_SERIES_NOTE must honestly describe 0.5.2 parity: {}",
+        diff.native_metadata.operator_score_series_note
+    );
+}
+
+#[test]
+fn cargo_mutants_parity_matches_fn_value_match_arm_and_guard_and_flags_false_caught() {
+    let (_provider, reader, metrics) = new_metrics();
+    let report = sample_report();
+
+    let mut outcomes = vec![
+        outcome(
+            Some(1),
+            0,
+            "src/lib.rs",
+            10,
+            "fn",
+            "::std::string::String::from(\"xyzzy\")",
+            Verdict::Caught,
+            None,
+        ),
+        outcome(
+            Some(2),
+            1,
+            "src/lib.rs",
+            10,
+            "fn",
+            "::std::string::String::new()",
+            Verdict::Missed,
+            None,
+        ),
+        outcome(
+            Some(3),
+            2,
+            "src/lib.rs",
+            16,
+            "fn",
+            "::core::option::Option::Some(::std::vec::Vec::new())",
+            Verdict::Caught,
+            None,
+        ),
+        outcome(
+            Some(4),
+            3,
+            "src/lib.rs",
+            22,
+            "=>",
+            "delete_arm",
+            Verdict::Caught,
+            None,
+        ),
+        outcome(
+            Some(5),
+            4,
+            "src/lib.rs",
+            28,
+            "if",
+            "true",
+            Verdict::Caught,
+            None,
+        ),
+        outcome(
+            Some(6),
+            5,
+            "src/lib.rs",
+            28,
+            "if",
+            "false",
+            Verdict::Missed,
+            None,
+        ),
+        outcome(
+            Some(7),
+            0,
+            "src/lib.rs",
+            34,
+            "!",
+            "delete_not",
+            Verdict::Caught,
+            None,
+        ),
+    ];
+    for (idx, rec) in outcomes.iter_mut().enumerate() {
+        rec.fingerprint = Fingerprint::try_from(format!("{:064x}", idx + 100)).unwrap();
+    }
+    let diff = build_cargo_mutants_diff(&report, &outcomes).unwrap();
+
+    let healthy_json = serde_json::json!({
+        "outcomes": [
+            { "scenario": "Baseline", "summary": "Success" },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 11, "column": 5 }, "end": { "line": 11, "column": 20 } },
+                    "function": { "span": { "start": { "line": 10, "column": 1 }, "end": { "line": 12, "column": 2 } } },
+                    "replacement": "\"xyzzy\".into()", "genre": "FnValue"
+                }},
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 11, "column": 5 }, "end": { "line": 11, "column": 20 } },
+                    "function": { "span": { "start": { "line": 10, "column": 1 }, "end": { "line": 12, "column": 2 } } },
+                    "replacement": "String::new()", "genre": "FnValue"
+                }},
+                "summary": "MissedMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 17, "column": 5 }, "end": { "line": 17, "column": 18 } },
+                    "function": { "span": { "start": { "line": 16, "column": 1 }, "end": { "line": 18, "column": 2 } } },
+                    "replacement": "Some(vec![])", "genre": "FnValue"
+                }},
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 21, "column": 9 }, "end": { "line": 23, "column": 14 } },
+                    "replacement": "", "genre": "MatchArm"
+                }},
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 28, "column": 14 }, "end": { "line": 28, "column": 20 } },
+                    "replacement": "true", "genre": "MatchArmGuard"
+                }},
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 28, "column": 14 }, "end": { "line": 28, "column": 20 } },
+                    "replacement": "false", "genre": "MatchArmGuard"
+                }},
+                "summary": "MissedMutant"
+            },
+            {
+                "scenario": { "Mutant": {
+                    "package": "demo", "file": "src/lib.rs",
+                    "span": { "start": { "line": 34, "column": 5 }, "end": { "line": 34, "column": 6 } },
+                    "replacement": "", "genre": "UnaryOperator"
+                }},
+                "summary": "CaughtMutant"
+            }
+        ]
+    });
+
+    let parsed =
+        parse_cargo_mutants_outcomes_json(serde_json::to_vec(&healthy_json).unwrap().as_slice())
+            .unwrap();
+    assert_eq!(parsed.len(), 7);
+    assert_eq!(parsed[0].end_line, Some(11));
+    assert_eq!(parsed[0].function_start_line, Some(10));
+    assert_eq!(parsed[3].end_line, Some(23));
+    assert_eq!(parsed[3].function_start_line, None);
+
+    let healthy =
+        compare_cargo_mutants_parity(&diff, &parsed, "int-multi-genre-healthy", Some(&metrics));
+    assert!(healthy.is_healthy(), "healthy={healthy:?}");
+    assert_eq!(healthy.reference_compared_sites, 7);
+    assert_eq!(healthy.matched_sites, 7);
+    assert_eq!(healthy.matched_fn_value_sites, 3);
+    assert_eq!(healthy.matched_match_arm_sites, 1);
+    assert_eq!(healthy.matched_match_arm_guard_sites, 2);
+    assert_eq!(healthy.matched_caught_agreement, 5);
+    assert_eq!(healthy.matched_missed_agreement, 2);
+    assert_eq!(healthy.false_caught_count, 0);
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "turtles.parity.false_caught_total",
+            "exporter",
+            "cargo_mutants_diff"
+        ),
+        0
+    );
+
+    // False-caught across FnValue, MatchArm, and MatchArmGuard must all flag & record metrics.
+    let false_refs = vec![
+        ExternalCargoMutantsOutcome {
+            package: "demo".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            line: 11,
+            column: 5,
+            end_line: Some(11),
+            function_start_line: Some(10),
+            replacement: "\"xyzzy\".into()".to_owned(),
+            genre: Some("FnValue".to_owned()),
+            summary: CargoMutantsOutcomeSummary::MissedMutant,
+        },
+        ExternalCargoMutantsOutcome {
+            package: "demo".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            line: 21,
+            column: 9,
+            end_line: Some(23),
+            function_start_line: None,
+            replacement: String::new(),
+            genre: Some("MatchArm".to_owned()),
+            summary: CargoMutantsOutcomeSummary::MissedMutant,
+        },
+        ExternalCargoMutantsOutcome {
+            package: "demo".to_owned(),
+            file: "src/lib.rs".to_owned(),
+            line: 28,
+            column: 14,
+            end_line: Some(28),
+            function_start_line: None,
+            replacement: "true".to_owned(),
+            genre: Some("MatchArmGuard".to_owned()),
+            summary: CargoMutantsOutcomeSummary::MissedMutant,
+        },
+    ];
+    let bad =
+        compare_cargo_mutants_parity(&diff, &false_refs, "int-multi-genre-bad", Some(&metrics));
+    assert!(!bad.is_healthy());
+    assert_eq!(bad.matched_fn_value_sites, 1);
+    assert_eq!(bad.matched_match_arm_sites, 1);
+    assert_eq!(bad.matched_match_arm_guard_sites, 1);
+    assert_eq!(bad.false_caught_count, 3);
+    assert_eq!(bad.false_caught_details.len(), 3);
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "turtles.parity.false_caught_total",
+            "exporter",
+            "cargo_mutants_diff"
+        ),
+        3
+    );
+}
+
+#[test]
+fn v041_preview_and_stryker_export_parity() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .unwrap();
+
+    let (_provider, reader, metrics) = new_metrics();
+    let digest = fp(4);
+    let mut report = sample_report();
+    report.operator_set_digest = Some(digest.clone());
+    report.skip_rule_version = Some(7);
+    report.score_series_break = None;
+
+    // 1. Report JSON preserves catalog identity and round-trips cleanly.
+    let rendered_report = render_json_report(&report).unwrap();
+    let report_json: JsonValue = serde_json::from_str(&rendered_report).unwrap();
+    assert_eq!(report_json["schema_version"], 4);
+    assert_eq!(report_json["operator_set_digest"], digest.as_str());
+    assert_eq!(report_json["skip_rule_version"], 7);
+    assert!(report_json["score_series_break"].is_null());
+    assert_eq!(
+        RunReport::from_json_reader(rendered_report.as_bytes()).unwrap(),
+        report
+    );
+
+    // 2. Preview JSON emits closed-enum `operator_family` across all 13 families.
+    let candidates: Vec<PreviewCandidateMutant> = OperatorFamily::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &family)| PreviewCandidateMutant {
+            package: "demo".to_owned(),
+            file: rel("src/lib.rs"),
+            line: (idx as u32) + 1,
+            column: 1,
+            end_line: (idx as u32) + 1,
+            end_column: 8,
+            enclosing_item_path: format!("item_{idx}"),
+            operator_family: family,
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            fingerprint: Fingerprint::try_from(format!("{:064x}", idx + 1)).unwrap(),
+        })
+        .collect();
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: report.scope.clone(),
+        in_scope_files: vec![rel("src/lib.rs")],
+        excluded_files: vec![],
+        excluded_sites: vec![],
+        candidate_mutants: candidates,
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let rendered_preview = render_json_preview(&preview).unwrap();
+    assert!(!rendered_preview.contains('\x1b'));
+    assert!(!rendered_preview.contains('\x07'));
+    let preview_val: JsonValue = serde_json::from_str(&rendered_preview).unwrap();
+    let emitted_families: BTreeSet<&str> = preview_val["candidate_mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["operator_family"].as_str().unwrap())
+        .collect();
+    let expected_families: BTreeSet<&str> =
+        OperatorFamily::ALL.iter().map(|f| f.as_str()).collect();
+    assert_eq!(emitted_families, expected_families);
+    assert_eq!(
+        DryRunPreview::from_json_reader(rendered_preview.as_bytes()).unwrap(),
+        preview
+    );
+
+    // 3. Offline Stryker v2.0 validation with `framework.version == "0.5.2"` and updated diff note.
+    let outcomes = vec![outcome(
+        Some(1),
+        0,
+        "src/lib.rs",
+        1,
+        "+",
+        "-",
+        Verdict::Caught,
+        None,
+    )];
+    let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
+    assert_eq!(v2.framework.name, "turtles");
+    assert_eq!(v2.framework.version, "0.5.2");
+    let validator = load_vendored_v2_validator();
+    let v2_val = serde_json::to_value(&v2).unwrap();
+    if let Err(err) = validator.validate(&v2_val) {
+        panic!("0.5.2 Stryker v2.0 export failed offline schema validation: {err}");
+    }
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "report.schema_validation.error_total",
+            "artifact",
+            "report.json"
+        ),
+        0
+    );
+
+    let diff = build_cargo_mutants_diff(&report, &outcomes).unwrap();
+    assert!(
+        diff.native_metadata
+            .operator_score_series_note
+            .contains("turtles 0.5.2")
+    );
+}
+
+#[test]
+fn v5_15_stryker_v2_and_diff_exports_validate_offline_across_all_gate_states_and_merged_reports() {
+    use turtles_model::{
+        ConstFallbackSummary, GateStatus, ScoreThreshold, WeakMutationSummary,
+        evaluate_run_exit_code,
+    };
+
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+
+    let (_provider, reader, metrics) = new_metrics();
+    let validator = load_vendored_v2_validator();
+    let threshold = ScoreThreshold::try_from(75.0).unwrap();
+
+    let sample_outcomes = vec![
+        outcome(Some(1), 0, "src/lib.rs", 2, "+", "-", Verdict::Caught, None),
+        outcome(Some(2), 1, "src/lib.rs", 2, "+", "*", Verdict::Caught, None),
+        outcome(Some(3), 2, "src/lib.rs", 2, "+", "/", Verdict::Caught, None),
+        outcome(
+            Some(4),
+            3,
+            "src/lib.rs",
+            2,
+            "==",
+            "!=",
+            Verdict::Missed,
+            None,
+        ),
+    ];
+
+    struct GateExportCase<'a> {
+        label: &'a str,
+        verdicts: VerdictSummary,
+        baseline_failed: bool,
+        declined: bool,
+        min_score: Option<ScoreThreshold>,
+        expected_status: Option<GateStatus>,
+        outcomes: Vec<OutcomeRecord>,
+    }
+
+    let cases = vec![
+        GateExportCase {
+            label: "gate_passed",
+            verdicts: VerdictSummary {
+                caught: 3,
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            baseline_failed: false,
+            declined: false,
+            min_score: Some(threshold),
+            expected_status: Some(GateStatus::Passed),
+            outcomes: sample_outcomes.clone(),
+        },
+        GateExportCase {
+            label: "gate_failed",
+            verdicts: VerdictSummary {
+                caught: 2,
+                missed: 2,
+                ..VerdictSummary::default()
+            },
+            baseline_failed: false,
+            declined: false,
+            min_score: Some(threshold),
+            expected_status: Some(GateStatus::Failed),
+            outcomes: vec![
+                outcome(Some(1), 0, "src/lib.rs", 2, "+", "-", Verdict::Caught, None),
+                outcome(Some(2), 1, "src/lib.rs", 2, "+", "*", Verdict::Caught, None),
+                outcome(Some(3), 2, "src/lib.rs", 2, "+", "/", Verdict::Missed, None),
+                outcome(
+                    Some(4),
+                    3,
+                    "src/lib.rs",
+                    2,
+                    "==",
+                    "!=",
+                    Verdict::Missed,
+                    None,
+                ),
+            ],
+        },
+        GateExportCase {
+            label: "gate_vacuous",
+            verdicts: VerdictSummary {
+                unviable: 1,
+                ..VerdictSummary::default()
+            },
+            baseline_failed: false,
+            declined: false,
+            min_score: Some(threshold),
+            expected_status: Some(GateStatus::Vacuous),
+            outcomes: vec![outcome(
+                Some(1),
+                0,
+                "src/lib.rs",
+                2,
+                "+",
+                "-",
+                Verdict::Unviable,
+                None,
+            )],
+        },
+        GateExportCase {
+            label: "gate_not_evaluated",
+            verdicts: VerdictSummary {
+                declined: 1,
+                ..VerdictSummary::default()
+            },
+            baseline_failed: false,
+            declined: true,
+            min_score: Some(threshold),
+            expected_status: Some(GateStatus::NotEvaluated),
+            outcomes: vec![outcome(
+                None,
+                0,
+                "src/lib.rs",
+                2,
+                "+",
+                "-",
+                Verdict::Declined,
+                Some("max_mutants exceeded"),
+            )],
+        },
+        GateExportCase {
+            label: "gate_none",
+            verdicts: VerdictSummary {
+                caught: 3,
+                missed: 1,
+                ..VerdictSummary::default()
+            },
+            baseline_failed: false,
+            declined: false,
+            min_score: None,
+            expected_status: None,
+            outcomes: sample_outcomes.clone(),
+        },
+    ];
+
+    for GateExportCase {
+        label,
+        verdicts,
+        baseline_failed,
+        declined,
+        min_score,
+        expected_status,
+        outcomes,
+    } in cases
+    {
+        let (exit_code, verification_gate) =
+            evaluate_run_exit_code(baseline_failed, declined, &verdicts, min_score);
+        assert_eq!(
+            verification_gate.map(|g| g.status),
+            expected_status,
+            "unexpected gate status for {label}"
+        );
+
+        let mut report = sample_report();
+        report.execution_mode = ExecutionMode::TwoStageHybrid;
+        report.exit_code = exit_code;
+        report.scope.mode = ExecutionMode::TwoStageHybrid;
+        report.scope.min_score = min_score;
+        report.verdicts = verdicts;
+        report.total = verdicts.total();
+        report.mutation_score = verdicts.mutation_score();
+        report.killed_including_timeout = verdicts.killed_including_timeout_score();
+        report.caught_over_tested = verdicts.caught_over_tested_score();
+        report.declined_reason = declined.then(|| "max_mutants exceeded".to_owned());
+        report.equivalent_ids.clear();
+        report.score_series_break = None;
+        report.skip_rule_version = Some(8);
+        report.const_fallback = ConstFallbackSummary {
+            const_fns_stripped: 1,
+            const_fns_restored_e0015: 1,
+            fallback_mutants_executed: 1,
+            fallback_e0080_caught: 1,
+            fallback_unviable: 0,
+            fallback_timeouts: 0,
+        };
+        report.weak_mutation = WeakMutationSummary {
+            enabled: true,
+            probed_sites: 2,
+            infected_sites: 1,
+            uninfected_short_circuited: 1,
+            ipc_fallback_full_exec: 0,
+        };
+        report.verification_gate = verification_gate;
+
+        // Validate both with workspace_root (live / merged-with-root) and without (offline merge).
+        for root in [Some(ws.path()), None] {
+            let v2 = build_v2_report(&report, &outcomes, root, Some(&metrics)).unwrap();
+            assert_eq!(v2.config.turtles_report_schema_version, 4);
+            assert_eq!(v2.config.const_fallback, Some(report.const_fallback));
+            assert_eq!(v2.config.weak_mutation, Some(report.weak_mutation));
+            assert_eq!(v2.config.verification_gate, report.verification_gate);
+            assert!(v2.thresholds.high <= 100 && v2.thresholds.low <= v2.thresholds.high);
+
+            let v2_val = serde_json::to_value(&v2).unwrap();
+            if let Some(status) = expected_status {
+                assert_eq!(
+                    v2_val["config"]["verification_gate"]["status"],
+                    status.as_str()
+                );
+            } else {
+                assert!(
+                    v2_val["config"].get("verification_gate").is_none(),
+                    "config.verification_gate must be omitted when None ({label})"
+                );
+            }
+            if let Err(err) = validator.validate(&v2_val) {
+                panic!(
+                    "Stryker v2.0 offline validation failed for {label} (root={:?}): {err}",
+                    root.is_some()
+                );
+            }
+        }
+
+        let diff = build_cargo_mutants_diff(&report, &outcomes).unwrap();
+        assert_eq!(
+            diff.cargo_mutants_compat_version,
+            CARGO_MUTANTS_COMPAT_VERSION
+        );
+        assert_eq!(diff.caught_count, verdicts.caught);
+        assert_eq!(diff.missed_count, verdicts.missed + verdicts.no_coverage);
+    }
+
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "report.schema_validation.error_total",
+            "artifact",
+            "report.json"
+        ),
+        0
+    );
+    assert_eq!(
+        counter_value_for_attr(
+            &reader,
+            "report.schema_validation.error_total",
+            "artifact",
+            "outcomes.jsonl"
+        ),
+        0
+    );
 }
