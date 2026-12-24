@@ -4,6 +4,26 @@ All notable changes to `turtles` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3] - 2026-12-24
+
+### Added
+- **Standalone & combined `--lib` test selection:** Added `--lib` to `turtles run` so library unit tests can run standalone or combined with repeatable `--test-target <TARGET>` integration test binaries, with full verdict-cache and warm-cache v7 isolation.
+- **Regex site allowlist (`--include-re`):** Added repeatable `--include-re <REGEX>` (and `.turtles.toml` `include_re`) linear-time regex filtering to restrict mutation sites to matching item/function paths alongside existing `--exclude-re`.
+- **Opt-in timeout classification (`--timeout-as-caught`):** Added opt-in `--timeout-as-caught` (default `false`; timeouts remain exit `3` by default) to classify mutant timeouts as `caught` while keeping verdict caching strictly disabled for transient `timeout` verdicts.
+
+### Fixed
+- **Git mnemonic diff prefixes & zero-match warning:** Extended pure-Rust `--in-diff` parsing to accept git mnemonic diff prefixes (`i/`, `w/`, `c/`, `o/` in addition to `a/`, `b/`) and emit a clear warning on `stderr` when a supplied diff matches zero in-scope mutation sites.
+- **Feature-aware `inactive_cfg` filtering (`SKIP_RULE_VERSION = 9`):** Evaluated `#[cfg(...)]` predicates against resolved per-package Cargo feature sets (default features, `--features`, `--all-features`, `--no-default-features`, including RFC 3143 `dep:` suppression) in addition to host target predicates so inactive feature branches are recorded under `inactive_cfg` instead of polluting denominators.
+- **Cross-crate `E0015` const restoration, `for`-loop range-header schemata, and repo-relative compile-error attribution:** Restored `const` on `const fn` declarations across cross-crate `E0015` compile-time callers, supported line-preserving `for`-loop range-header schemata with bounded unattributable error isolation, and normalized compiler diagnostic prefixes to crate name plus POSIX repo-relative `file:line` ahead of the `256`-byte diagnostic cap.
+- **Pre-symlink `WorkspaceMirrorFilter` & root `.gitignore` fidelity:** Excluded `.venv`, `node_modules`, `__pycache__`, `.mypy_cache`, and nested `**/target/` directories pre-symlink via `WorkspaceMirrorFilter` while mirroring root `.gitignore` cleanly into scratch so workspace tests inspecting `.gitignore` stay accurate.
+- **Nested workspace layout, toolchain pins, sibling deps, and invocation-root `--output-dir`:** Preserved validated `<subdir>/` layout under `<scratch>/enclosing/<subdir>/` for `--manifest-path`, staged ceiling-bounded read-only `rust-toolchain*` pins and enclosing Cargo sibling path dependencies, and resolved relative CLI `--output-dir` paths against the invocation root while keeping `.turtles.toml` and default `target/turtles` relative to the target workspace root.
+- **Confined child IPC isolation & Linux `PR_SET_CHILD_SUBREAPER` teardown:** Hardened child IPC path confinement inside `turtles-runtime` and added Linux `PR_SET_CHILD_SUBREAPER` subreaper teardown so orphaned grandchild processes are reaped deterministically before runner exit.
+- **CI reliability, release-workflow parity, and Epoch 3->4 audit fixes:** Improved CI and release-plz workflow parity, replaced the remaining two static synthetic 36-char `ghp_` test token literals (`cargo_and_loop.rs`, `int_v5_loop_const_and_error_attribution_e2e.rs`) with dynamic `format!` construction for clean-room `gitleaks` parity without weakening `.gitleaks.toml`, and added `#[cfg_attr(loom, allow(dead_code))]` on `IpcSinkKind::Divergence` synced byte-for-byte into the bundled runtime template.
+
+### Changed
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.5.3`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) from `0.5.2` to `0.5.3` via offline workspace-only `Cargo.lock` refresh with zero external dependency pin changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
+
 ## [0.5.2] - 2026-12-15
 
 ### Fixed

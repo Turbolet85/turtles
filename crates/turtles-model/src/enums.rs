@@ -272,15 +272,17 @@ impl ScoreSeriesBreakReason {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum UserExclusionKind {
     ExcludeFile,
+    IncludeRe,
     ExcludeRe,
 }
 
 impl UserExclusionKind {
-    pub const ALL: [Self; 2] = [Self::ExcludeFile, Self::ExcludeRe];
+    pub const ALL: [Self; 3] = [Self::ExcludeFile, Self::IncludeRe, Self::ExcludeRe];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ExcludeFile => "exclude_file",
+            Self::IncludeRe => "include_re",
             Self::ExcludeRe => "exclude_re",
         }
     }
@@ -291,16 +293,23 @@ impl UserExclusionKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum PreviewExclusionReason {
     ExcludeFile,
+    IncludeRe,
     ExcludeRe,
     Equivalent,
 }
 
 impl PreviewExclusionReason {
-    pub const ALL: [Self; 3] = [Self::ExcludeFile, Self::ExcludeRe, Self::Equivalent];
+    pub const ALL: [Self; 4] = [
+        Self::ExcludeFile,
+        Self::IncludeRe,
+        Self::ExcludeRe,
+        Self::Equivalent,
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ExcludeFile => "exclude_file",
+            Self::IncludeRe => "include_re",
             Self::ExcludeRe => "exclude_re",
             Self::Equivalent => "equivalent",
         }
@@ -682,6 +691,7 @@ mod tests {
 
         let expected_user_exclusions = [
             (UserExclusionKind::ExcludeFile, "exclude_file"),
+            (UserExclusionKind::IncludeRe, "include_re"),
             (UserExclusionKind::ExcludeRe, "exclude_re"),
         ];
         assert_eq!(UserExclusionKind::ALL.len(), expected_user_exclusions.len());
@@ -698,6 +708,7 @@ mod tests {
 
         let expected_preview_reasons = [
             (PreviewExclusionReason::ExcludeFile, "exclude_file"),
+            (PreviewExclusionReason::IncludeRe, "include_re"),
             (PreviewExclusionReason::ExcludeRe, "exclude_re"),
             (PreviewExclusionReason::Equivalent, "equivalent"),
         ];

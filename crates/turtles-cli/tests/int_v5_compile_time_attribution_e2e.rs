@@ -431,11 +431,12 @@ fn v5_07_tuple_and_compound_default_e0277_prunes_including_path_attr_tests_dual_
     let ws = tempfile::tempdir().unwrap();
     write_file(
         &ws.path().join("Cargo.toml"),
-        "[package]\nname = \"tuple_default_prune_e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nextra_num = []\n",
+        "[package]\nname = \"tuple_default_prune_e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
     write_file(
         &ws.path().join("src/lib.rs"),
-        r#"#[cfg(feature = "extra_num")]
+        r#"#[allow(unexpected_cfgs)]
+#[cfg(turtles_test_path_attr_only)]
 pub mod num_mod;
 
 pub mod direct_tuple;
@@ -617,11 +618,11 @@ fn v5_07_user_authored_e0277_in_path_attr_module_fails_closed_exit_1() {
     let ws = tempfile::tempdir().unwrap();
     write_file(
         &ws.path().join("Cargo.toml"),
-        "[package]\nname = \"user_e0277_path_attr\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nextra_num = []\n",
+        "[package]\nname = \"user_e0277_path_attr\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
     write_file(
         &ws.path().join("src/lib.rs"),
-        "#[cfg(feature = \"extra_num\")]\npub mod num_mod;\n",
+        "#[allow(unexpected_cfgs)]\n#[cfg(turtles_test_path_attr_only)]\npub mod num_mod;\n",
     );
     write_file(
         &ws.path().join("src/num_mod/mod.rs"),

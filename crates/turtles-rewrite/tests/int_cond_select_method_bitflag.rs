@@ -629,7 +629,7 @@ fn main() {
 
 #[test]
 fn v4_10_module_local_const_bitflags_suppress_only_disjoint_xor_and_keep_unsafe_cases_mutated() {
-    assert_eq!(SKIP_RULE_VERSION, 8);
+    assert_eq!(SKIP_RULE_VERSION, 9);
     let tc = TestToolchain::new();
     let linux_cfg = HostCfg::parse_rustc_print_cfg(
         "unix\ntarget_os=\"linux\"\ntarget_family=\"unix\"\ntarget_arch=\"x86_64\"\n",
@@ -852,5 +852,96 @@ fn main() {
                 site.source_snippet
             );
         }
+    }
+}
+
+#[test]
+fn v5_09_nested_for_loop_range_end_method_swap_compiles_warning_free() {
+    let tc = TestToolchain::new();
+    let code = r#"#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+fn nested_single_and_multi(n: usize, k: usize) -> Result<(usize, usize, u32, u32), ()> {
+    let mut acc = 0usize;
+    let l1 = line!();
+    for i in 1..n.saturating_sub(1) {
+        for j in 1..=k.saturating_sub(1) {
+            acc += i + j;
+        }
+    }
+    let l2 = line!();
+    for i in 1..n
+        .saturating_sub(1)
+        .min(5)
+    {
+        for j in 1..k.saturating_sub(1) + 1 {
+            acc += i * j;
+        }
+    }
+    for i in 1..n.saturating_sub(1) as usize {
+        acc += i;
+    }
+    for i in 1..k.checked_sub(1).ok_or(())? {
+        acc += i;
+    }
+    Ok((acc, n + k, l1, l2))
+}
+
+fn main() {
+    println!("{:?}", nested_single_and_multi(4, 3));
+}
+"#;
+    let source = SourceFile::from_text(rel("src/main.rs"), code.to_owned()).unwrap();
+    let mut cfg = RewriteConfig::new("nested_for_range_end_pkg");
+    cfg.registry = OperatorRegistry::default_v1()
+        .with_enabled_families([OperatorFamily::MethodSwap].into_iter().collect());
+    let mut next_id = 1;
+    let out = rewrite_file(&source, &cfg, &mut next_id, None).unwrap();
+
+    assert!(
+        out.active_sites.len() >= 6,
+        "expected >= 6 method_swap sites in loop headers, got {}",
+        out.active_sites.len()
+    );
+    assert_eq!(
+        out.rewritten_source.bytes().filter(|&b| b == b'\n').count(),
+        code.bytes().filter(|&b| b == b'\n').count()
+    );
+    assert!(out.rewritten_source.contains("for i in 1..({ "));
+    assert!(out.rewritten_source.contains("for j in 1..=({ "));
+    assert!(!out.rewritten_source.contains("for i in ("));
+    assert!(!out.rewritten_source.contains("for j in ("));
+
+    let l1_expected = code
+        .lines()
+        .position(|l| l.contains("let l1 = line!();"))
+        .unwrap() as u32
+        + 1;
+    let l2_expected = code
+        .lines()
+        .position(|l| l.contains("let l2 = line!();"))
+        .unwrap() as u32
+        + 1;
+
+    let bin = tc.compile("v5_09_nested_for_range_end", &out.rewritten_source);
+    let baseline = tc.run_ok(&bin, 0, "v5_09_base");
+    // loop 1: i in 1..3 (1,2), j in 1..=2 (1,2) -> (1+1)+(1+2)+(2+1)+(2+2) = 12
+    // loop 2: i in 1..3 (1,2), j in 1..3 (1,2) -> 1*1+1*2+2*1+2*2 = 9
+    // loop 3: i in 1..3 (1,2) -> 3
+    // loop 4: i in 1..2 (1) -> 1
+    // total = 25
+    assert_eq!(
+        baseline.trim(),
+        format!("Ok((25, 7, {l1_expected}, {l2_expected}))")
+    );
+
+    for site in &out.active_sites {
+        let got = tc.run_ok(&bin, site.id.get(), &format!("v5_09_m{}", site.id.get()));
+        assert!(
+            got.trim()
+                .ends_with(&format!(", 7, {l1_expected}, {l2_expected}))")),
+            "mutant {} shifted line numbers or loop output format: {got}",
+            site.id
+        );
     }
 }

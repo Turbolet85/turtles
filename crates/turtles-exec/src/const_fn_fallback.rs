@@ -40,8 +40,8 @@ use crate::execute::{
 use crate::process::{ChildFaultKind, termination_mechanism_label};
 use crate::prune::{
     CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
-    MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH, normalize_diagnostic_file_path,
-    parse_cargo_build_messages,
+    MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH, format_unattributable_diagnostic_detail,
+    normalize_diagnostic_file_path, parse_cargo_build_messages,
 };
 use crate::scratch::ScratchWorkspace;
 use crate::workspace::lexical_relative;
@@ -62,6 +62,7 @@ pub struct ConstFnFallbackConfig {
     pub build_timeout: Duration,
     pub packages: Vec<String>,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
@@ -90,6 +91,7 @@ impl fmt::Debug for ConstFnFallbackConfig {
             .field("build_timeout", &self.build_timeout)
             .field("packages", &self.packages)
             .field("test_targets", &self.test_targets)
+            .field("test_lib", &self.test_lib)
             .field("features", &self.features)
             .field("all_features", &self.all_features)
             .field("no_default_features", &self.no_default_features)
@@ -123,6 +125,7 @@ impl Default for ConstFnFallbackConfig {
             build_timeout: Duration::from_secs(DEFAULT_STAGE2_BUILD_TIMEOUT_SECS),
             packages: Vec::new(),
             test_targets: Vec::new(),
+            test_lib: false,
             features: Vec::new(),
             all_features: false,
             no_default_features: false,
@@ -243,9 +246,18 @@ pub fn classify_stage2_build_diagnostics(
     error_diagnostics: &[Diagnostic],
     workspace_root: &Path,
 ) -> Stage2BuildClassification {
-    let non_summary: Vec<&Diagnostic> = error_diagnostics
+    classify_stage2_build_diagnostics_with_targets(error_diagnostics, &[], workspace_root)
+}
+
+fn classify_stage2_build_diagnostics_with_targets(
+    error_diagnostics: &[Diagnostic],
+    error_diagnostic_targets: &[Option<String>],
+    workspace_root: &Path,
+) -> Stage2BuildClassification {
+    let non_summary: Vec<(usize, &Diagnostic)> = error_diagnostics
         .iter()
-        .filter(|diag| !is_summary_diagnostic(diag))
+        .enumerate()
+        .filter(|(_, diag)| !is_summary_diagnostic(diag))
         .collect();
 
     if non_summary.is_empty() {
@@ -254,13 +266,12 @@ pub fn classify_stage2_build_diagnostics(
         };
     }
 
-    for diag in &non_summary {
+    for (idx, diag) in &non_summary {
         if diag.code.is_none() && diag.spans.is_empty() {
-            let clean_msg = sanitize_diagnostic_with_paths(
-                &diag.message,
-                Some(workspace_root),
-                DEFAULT_MAX_DIAGNOSTIC_BYTES,
-            );
+            let target = error_diagnostic_targets
+                .get(*idx)
+                .and_then(Option::as_deref);
+            let clean_msg = format_unattributable_diagnostic_detail(workspace_root, diag, target);
             let detail = if clean_msg.is_empty() {
                 "stage-2 build failed with code-less, span-less infrastructure diagnostic"
                     .to_owned()
@@ -273,13 +284,13 @@ pub fn classify_stage2_build_diagnostics(
 
     let has_workspace_span = non_summary
         .iter()
-        .any(|diag| diagnostic_has_workspace_span(diag, workspace_root));
+        .any(|(_, diag)| diagnostic_has_workspace_span(diag, workspace_root));
     if !has_workspace_span {
-        let first_msg = sanitize_diagnostic_with_paths(
-            &non_summary[0].message,
-            Some(workspace_root),
-            DEFAULT_MAX_DIAGNOSTIC_BYTES,
-        );
+        let (first_idx, first_diag) = non_summary[0];
+        let target = error_diagnostic_targets
+            .get(first_idx)
+            .and_then(Option::as_deref);
+        let first_msg = format_unattributable_diagnostic_detail(workspace_root, first_diag, target);
         let detail = if first_msg.is_empty() {
             "stage-2 build failed with zero workspace-attributed diagnostics".to_owned()
         } else {
@@ -292,7 +303,7 @@ pub fn classify_stage2_build_diagnostics(
     let mut has_long_running = false;
     let mut has_other_error = false;
 
-    for diag in &non_summary {
+    for (_, diag) in &non_summary {
         match diag.code.as_ref().map(|c| c.code.as_str()) {
             Some("E0080") => has_e0080 = true,
             Some("long_running_const_eval") => has_long_running = true,
@@ -766,8 +777,11 @@ fn evaluate_stage2_build_output(
         ));
     }
 
-    let classification =
-        classify_stage2_build_diagnostics(&parsed.error_diagnostics, workspace_root);
+    let classification = classify_stage2_build_diagnostics_with_targets(
+        &parsed.error_diagnostics,
+        &parsed.error_diagnostic_targets,
+        workspace_root,
+    );
     let reason = match &classification {
         Stage2BuildClassification::ConstEvalE0080 => {
             Some(CONST_EVAL_E0080_STATUS_REASON.to_owned())
@@ -891,6 +905,7 @@ pub fn execute_const_fn_fallback_mutants(
         timeout: config.build_timeout,
         packages: config.packages.clone(),
         test_targets: config.test_targets.clone(),
+        test_lib: config.test_lib,
         features: config.features.clone(),
         all_features: config.all_features,
         no_default_features: config.no_default_features,
@@ -1485,6 +1500,7 @@ mod tests {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -1493,6 +1509,7 @@ mod tests {
             execution_mode: ExecutionMode::ConstFnFallback,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };

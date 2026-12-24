@@ -63,21 +63,21 @@ fn dual_binaries_report_identical_version_and_strip_cargo_subcommand() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .args(["turtles", "--version"])
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
 }
 
@@ -588,6 +588,7 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             no_default_features: false,
             files: vec![],
             exclude_files: vec![],
+            include_re: vec![],
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
@@ -595,9 +596,11 @@ fn equivalent_mark_prune_and_merge_subcommands_fail_closed_with_sanitized_stderr
             exclude_operators: vec![],
             diff_scoped: false,
             test_targets: vec![],
+            test_lib: false,
             manifest_path: None,
             weak_mutation_enabled: true,
             min_score: None,
+            timeout_as_caught: false,
             extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary::default(),
@@ -1205,4 +1208,37 @@ fn v5_14_rejects_invalid_min_score_flags_and_config_pre_init_dual_cli() {
     assert!(direct_stdout.contains("1 > 4 > 5 > 2 > 3 > 0"));
     assert!(!dir.path().join("target").exists());
     assert!(!dir.path().join(".turtles").exists());
+}
+
+#[test]
+fn include_re_pre_init_rejections_scrub_ansi_and_leave_zero_disk_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let oversized = "a".repeat(turtles_model::MAX_PATTERN_BYTES + 1);
+    let deep_nest = format!(
+        "{}a{}",
+        "(".repeat((turtles_model::MAX_PATTERN_NEST_LIMIT as usize) + 4),
+        ")".repeat((turtles_model::MAX_PATTERN_NEST_LIMIT as usize) + 4)
+    );
+    let cases = [
+        "",
+        "   ",
+        "[unclosed",
+        "bad\x1b[31mregex",
+        "bad\u{0085}c1",
+        oversized.as_str(),
+        deep_nest.as_str(),
+    ];
+
+    for bad in cases {
+        let out = turtles_bin()
+            .current_dir(dir.path())
+            .args(["run", "--include-re", bad])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected exit 1 for {bad:?}");
+        assert!(out.stdout.is_empty());
+        assert_clean_clap_stderr(&out.stderr);
+        assert!(!dir.path().join("target").exists());
+        assert!(!dir.path().join(".turtles").exists());
+    }
 }

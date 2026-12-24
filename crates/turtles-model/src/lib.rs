@@ -65,13 +65,13 @@ pub use path::{
     validate_parent_no_symlink_components,
 };
 pub use patterns::{
-    ExcludeFilePattern, ExcludeRegexPattern, MAX_EXCLUDE_PATTERNS, MAX_GLOB_WILDCARD_TOKENS,
-    MAX_PATTERN_BYTES, MAX_PATTERN_NEST_LIMIT, MAX_PATTERN_REGEX_BYTES, TestFilterPattern,
-    validate_exclude_file_confinement,
+    ExcludeFilePattern, ExcludeRegexPattern, IncludeRegexPattern, MAX_EXCLUDE_PATTERNS,
+    MAX_GLOB_WILDCARD_TOKENS, MAX_PATTERN_BYTES, MAX_PATTERN_NEST_LIMIT, MAX_PATTERN_REGEX_BYTES,
+    TestFilterPattern, validate_exclude_file_confinement,
 };
 pub use prune::{
-    AttributionSpan, FileAttributionMap, FnValuePrologueContext, MutantSpanKind, PruneResplicer,
-    RespliceResult, Stage2MutantPatch, StrippedConstFnContext, StrippedConstFnKey,
+    AttributionSpan, FileAttributionMap, FnValuePrologueContext, MutantSpanKind, MutatedFnScope,
+    PruneResplicer, RespliceResult, Stage2MutantPatch, StrippedConstFnContext, StrippedConstFnKey,
     WorkspaceAttributionMap,
 };
 pub use report::{
@@ -80,9 +80,10 @@ pub use report::{
     MAX_JSON_NESTING_DEPTH, OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink,
     PreviewCandidateMutant, PreviewExcludedSite, REPORT_SCHEMA_VERSION, ReachGraph, RespliceHook,
     RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot,
-    SkipsByCategory, TestBaselineTiming, UserExclusionSummary, VerdictSummary, VerificationGate,
-    WeakMutationSummary, compute_viable_set_digest, evaluate_run_exit_code,
-    exceeds_json_depth_limit,
+    SkipsByCategory, TIMEOUT_AS_CAUGHT_SCORE_FORMULA, TestBaselineTiming, UserExclusionSummary,
+    VerdictSummary, VerificationGate, WeakMutationSummary, compute_viable_set_digest,
+    evaluate_run_exit_code, evaluate_run_exit_code_with_policy, exceeds_json_depth_limit,
+    score_formula_for_policy,
 };
 pub use sanitize::{
     REDACTED_EXTERNAL_PATH, REDACTED_SECRET, normalize_relative_posix_paths_in_text,

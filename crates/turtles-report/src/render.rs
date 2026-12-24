@@ -141,6 +141,15 @@ pub fn render_human_report_with_summary(
             .collect();
         let _ = write!(out, " exclude_files=[{}]", vals.join(", "));
     }
+    if !report.scope.include_re.is_empty() {
+        let vals: Vec<String> = report
+            .scope
+            .include_re
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " include_re=[{}]", vals.join(", "));
+    }
     if !report.scope.exclude_re.is_empty() {
         let vals: Vec<String> = report
             .scope
@@ -181,6 +190,9 @@ pub fn render_human_report_with_summary(
             .collect();
         let _ = write!(out, " exclude_operators=[{}]", vals.join(", "));
     }
+    if report.scope.test_lib {
+        let _ = write!(out, " test_lib=true");
+    }
     if !report.scope.test_targets.is_empty() {
         let vals: Vec<String> = report
             .scope
@@ -195,6 +207,9 @@ pub fn render_human_report_with_summary(
     }
     if let Some(min_score) = report.scope.min_score {
         let _ = write!(out, " min_score={min_score}");
+    }
+    if report.scope.timeout_as_caught {
+        let _ = write!(out, " timeout_as_caught=true");
     }
     if let Some(manifest_path) = &report.scope.manifest_path {
         let _ = write!(out, " manifest_path={}", sanitize(manifest_path.as_str()));
@@ -229,9 +244,17 @@ pub fn render_human_report_with_summary(
 
     let formula = sanitize(&report.score_formula);
     let scored = v.scorable_total();
+    let effective_caught = if report.scope.timeout_as_caught {
+        v.caught.saturating_add(v.timeout)
+    } else {
+        v.caught
+    };
     match report.mutation_score {
         Some(pct) => {
-            let _ = writeln!(out, "score: {pct:.1}% ({}/{scored}) [{formula}]", v.caught);
+            let _ = writeln!(
+                out,
+                "score: {pct:.1}% ({effective_caught}/{scored}) [{formula}]"
+            );
         }
         None => {
             let _ = writeln!(out, "score: n/a (0/0) [{formula}]");
@@ -280,11 +303,15 @@ pub fn render_human_report_with_summary(
 
     if !report.user_exclusions.is_empty() {
         let ux = &report.user_exclusions;
-        let _ = writeln!(
+        let _ = write!(
             out,
             "user_exclusions: files={} file_sites={} regex_sites={}",
             ux.files_excluded, ux.file_sites_excluded, ux.regex_sites_excluded
         );
+        if ux.include_re_sites_excluded > 0 {
+            let _ = write!(out, " include_re_sites={}", ux.include_re_sites_excluded);
+        }
+        out.push('\n');
     }
 
     let cf = &report.const_fallback;
@@ -460,6 +487,15 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
             .collect();
         let _ = write!(out, " exclude_files=[{}]", vals.join(", "));
     }
+    if !preview.scope.include_re.is_empty() {
+        let vals: Vec<String> = preview
+            .scope
+            .include_re
+            .iter()
+            .map(|p| sanitize(p.as_str()))
+            .collect();
+        let _ = write!(out, " include_re=[{}]", vals.join(", "));
+    }
     if !preview.scope.exclude_re.is_empty() {
         let vals: Vec<String> = preview
             .scope
@@ -500,6 +536,9 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
             .collect();
         let _ = write!(out, " exclude_operators=[{}]", vals.join(", "));
     }
+    if preview.scope.test_lib {
+        let _ = write!(out, " test_lib=true");
+    }
     if !preview.scope.test_targets.is_empty() {
         let vals: Vec<String> = preview
             .scope
@@ -514,6 +553,9 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
     }
     if let Some(min_score) = preview.scope.min_score {
         let _ = write!(out, " min_score={min_score}");
+    }
+    if preview.scope.timeout_as_caught {
+        let _ = write!(out, " timeout_as_caught=true");
     }
     if let Some(manifest_path) = &preview.scope.manifest_path {
         let _ = write!(out, " manifest_path={}", sanitize(manifest_path.as_str()));
@@ -545,11 +587,15 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
         preview.excluded_sites.len()
     );
     let ux = &preview.user_exclusions;
-    let _ = writeln!(
+    let _ = write!(
         out,
         "user_exclusions: files={} file_sites={} regex_sites={}",
         ux.files_excluded, ux.file_sites_excluded, ux.regex_sites_excluded
     );
+    if ux.include_re_sites_excluded > 0 {
+        let _ = write!(out, " include_re_sites={}", ux.include_re_sites_excluded);
+    }
+    out.push('\n');
 
     let s = &preview.skips_by_category;
     let _ = writeln!(
@@ -714,6 +760,7 @@ mod tests {
                 no_default_features: false,
                 files: vec![WorkspaceRelPath::try_from("src/lib.rs").unwrap()],
                 exclude_files: vec![],
+                include_re: vec![],
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
@@ -721,8 +768,10 @@ mod tests {
                 exclude_operators: vec![],
                 diff_scoped: true,
                 test_targets: vec![],
+                test_lib: false,
                 weak_mutation_enabled: true,
                 min_score: None,
+                timeout_as_caught: false,
                 manifest_path: None,
                 extra_sibling_assets: vec![],
             },

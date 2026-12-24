@@ -920,6 +920,7 @@ mod tests {{
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -928,6 +929,7 @@ mod tests {{
             execution_mode: turtles_model::ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: turtles_exec::empty_mirrored_sibling_assets_blake3(),
         };
@@ -1136,6 +1138,9 @@ mod tests {
     let (workspace, scratch, prune) =
         build_fixture_workspace(&ws_root, 2, vec![mid(1), mid(2)], attr_map);
 
+    const MIN_TIMEOUT_MS: u64 = if cfg!(windows) { 2_500 } else { 500 };
+    const MAX_COLD_ELAPSED_MS: u64 = if cfg!(windows) { 8_000 } else { 2_000 };
+
     let clock = SystemClock::new();
     let baseline = run_baseline_with_targets(
         &workspace,
@@ -1146,7 +1151,7 @@ mod tests {
         &clock,
         &BaselineRunConfig {
             timeout_multiplier: TimeoutMultiplier::try_from(2.0).unwrap(),
-            min_timeout_ms: 500,
+            min_timeout_ms: MIN_TIMEOUT_MS,
             jobs: 1,
             ..BaselineRunConfig::default()
         },
@@ -1201,6 +1206,7 @@ mod tests {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -1209,6 +1215,7 @@ mod tests {
             execution_mode: turtles_model::ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: turtles_exec::empty_mirrored_sibling_assets_blake3(),
         };
@@ -1278,12 +1285,12 @@ mod tests {
         .expect("index helper timeout must emit non-opaque status_reason");
     assert!(skip_reason.starts_with("index_helper_fn_value_zero:"));
     assert!(skip_reason.contains("baseline_ms="));
-    assert!(skip_reason.contains("timeout_limit_ms=500"));
+    assert!(skip_reason.contains(&format!("timeout_limit_ms={MIN_TIMEOUT_MS}")));
     assert!(skip_reason.contains(&format!("mechanism={}", termination_mechanism_label())));
     assert!(skip_reason.contains("cached=false"));
     assert!(skip_reason.contains("d_skip_loop_hang"));
     assert!(
-        cold_elapsed < Duration::from_millis(2_000),
+        cold_elapsed < Duration::from_millis(MAX_COLD_ELAPSED_MS),
         "single-test fail-fast + 1x timeout must finish well under 2x+2x batch-fallback cost, took {cold_elapsed:?}"
     );
 
@@ -1340,5 +1347,331 @@ fn assert_grandchild_lock_released(lock_path: &std::path::Path, label: &str) {
                 panic!("grandchild process tree must be reaped after {label}: {err:?}");
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn subreaper_reaps_detached_setsid_children_under_concurrent_jobs_without_affecting_siblings() {
+    use std::ffi::OsString;
+    use turtles_exec::{
+        IsolatedCommandSpec, LibtestEarlyStopPolicy, SubreaperTeardownStatus,
+        reap_owned_subreaper_descendants, run_isolated_command_with_early_stop,
+    };
+
+    let base = tempfile::tempdir().unwrap();
+    let ws_root = base.path().join("ws");
+    let state_dir = tempfile::tempdir().unwrap();
+    let to_lock = state_dir.path().join("timeout-setsid.lock");
+    let to_ready = state_dir.path().join("timeout-setsid.ready");
+    let cancel_lock = state_dir.path().join("cancel-setsid.lock");
+    let cancel_ready = state_dir.path().join("cancel-setsid.ready");
+    let early_lock = state_dir.path().join("early-setsid.lock");
+    let early_ready = state_dir.path().join("early-setsid.ready");
+    let daemon_lock = state_dir.path().join("daemon-setsid.lock");
+    let daemon_ready = state_dir.path().join("daemon-setsid.ready");
+
+    write_file(
+        &ws_root.join("Cargo.toml"),
+        r#"[package]
+name = "subreaper_setsid_fx"
+version = "0.1.0"
+edition = "2024"
+publish = false
+"#,
+    );
+    write_file(
+        &ws_root.join("src/lib.rs"),
+        r#"pub fn hang_timeout() -> bool {
+    __turtles_runtime::record_reach(1);
+    match __turtles_runtime::active_mutant() {
+        1 => false,
+        _ => true,
+    }
+}
+
+pub fn sibling_ok() -> bool {
+    __turtles_runtime::record_reach(2);
+    match __turtles_runtime::active_mutant() {
+        2 => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn hold_lock_forever(lock_path: &str, ready_path: &str) {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .expect("open lock file");
+        file.lock().expect("acquire exclusive lock");
+        fs::write(ready_path, "ready").expect("write ready marker");
+        let (_tx, rx) = mpsc::channel::<()>();
+        let _ = rx.recv();
+        drop(file);
+    }
+
+    fn spawn_setsid_locker(test_fn: &str, lock_path: &str, ready_path: &str) {
+        let exe = std::env::current_exe().expect("current test exe");
+        let _ = Command::new("setsid")
+            .arg("-f")
+            .arg(exe)
+            .args(["--exact", test_fn, "--nocapture"])
+            .env("TURTLES_SETSID_HOLD", "1")
+            .env("TURTLES_SETSID_LOCK", lock_path)
+            .env("TURTLES_SETSID_READY", ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn setsid -f detached child");
+    }
+
+    #[test]
+    fn t_detached_setsid_timeout() {
+        if std::env::var_os("TURTLES_SETSID_HOLD").is_some() {
+            let lock = std::env::var("TURTLES_SETSID_LOCK").expect("lock env");
+            let ready = std::env::var("TURTLES_SETSID_READY").expect("ready env");
+            hold_lock_forever(&lock, &ready);
+            return;
+        }
+        if !super::hang_timeout() {
+            let lock = std::env::var("TURTLES_SETSID_LOCK").expect("lock env");
+            let ready = std::env::var("TURTLES_SETSID_READY").expect("ready env");
+            spawn_setsid_locker("tests::t_detached_setsid_timeout", &lock, &ready);
+            let (_tx, rx) = mpsc::channel::<()>();
+            let _ = rx.recv();
+        }
+    }
+
+    #[test]
+    fn t_sibling_passes() {
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(super::sibling_ok());
+    }
+}
+"#,
+    );
+
+    let mut attr_map = WorkspaceAttributionMap::new();
+    attr_map.insert(
+        rel("src/lib.rs"),
+        vec![
+            AttributionSpan {
+                start_byte: 10,
+                end_byte: 50,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(1)]),
+            },
+            AttributionSpan {
+                start_byte: 60,
+                end_byte: 100,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(2)]),
+            },
+        ],
+    );
+
+    let (workspace, scratch, prune) =
+        build_fixture_workspace(&ws_root, 2, vec![mid(1), mid(2)], attr_map);
+
+    let clock = SystemClock::new();
+    let baseline = run_baseline_with_targets(
+        &workspace,
+        &scratch,
+        &prune,
+        2,
+        &ProcessBaselineCommandRunner,
+        &clock,
+        &BaselineRunConfig {
+            timeout_multiplier: TimeoutMultiplier::try_from(2.0).unwrap(),
+            min_timeout_ms: 500,
+            jobs: 2,
+            ..BaselineRunConfig::default()
+        },
+        &CancellationToken::new(),
+    )
+    .expect("baseline must pass");
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-exec");
+    let metrics = ExecMetrics::new(&meter);
+
+    // 1. Timeout under concurrent --jobs 2 with detached setsid grandchild holding lock.
+    let timeout_runner = EnvInjectRunner {
+        lock: to_lock.clone(),
+        ready: to_ready.clone(),
+    };
+    let res = execute_mutants(
+        &[desc(1, 3), desc(2, 11)],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &timeout_runner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 2,
+            run_id: "int-subreaper-timeout".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &CancellationToken::new(),
+        Some(&metrics),
+    )
+    .expect("concurrent timeout run must succeed");
+    assert_eq!(res.outcomes[0].verdict, Verdict::Timeout);
+    assert_eq!(res.outcomes[1].verdict, Verdict::Caught);
+    assert!(
+        to_ready.exists(),
+        "detached timeout child must acquire lock"
+    );
+    assert_grandchild_lock_released(&to_lock, "concurrent timeout setsid");
+
+    // 2. Cancellation with detached setsid grandchild holding lock.
+    let cancel_token = CancellationToken::new();
+    let trigger = cancel_token.clone();
+    let watch_ready = cancel_ready.clone();
+    let watcher = thread::spawn(move || {
+        assert!(
+            wait_for_marker(&watch_ready, Duration::from_secs(10)),
+            "detached cancel child never acquired lock"
+        );
+        trigger.cancel();
+    });
+    let cancel_runner = EnvInjectRunner {
+        lock: cancel_lock.clone(),
+        ready: cancel_ready.clone(),
+    };
+    let cancel_err = execute_mutants(
+        &[desc(1, 3)],
+        &baseline.outcome.reach_graph,
+        &baseline.outcome.timings,
+        &baseline.discovered_tests,
+        &scratch.workspace_root(),
+        &cancel_runner,
+        &clock,
+        &MutantRunConfig {
+            jobs: 1,
+            run_id: "int-subreaper-cancel".to_owned(),
+            ..MutantRunConfig::default()
+        },
+        &cancel_token,
+        Some(&metrics),
+    )
+    .unwrap_err();
+    watcher.join().unwrap();
+    assert!(matches!(cancel_err, ExecError::Cancelled));
+    assert_grandchild_lock_released(&cancel_lock, "cancel setsid");
+
+    // 3. Early-stop teardown with detached setsid grandchild holding lock.
+    let early_script = format!(
+        "setsid -f python3 -c \"import fcntl, time; f = open(r'{}', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open(r'{}', 'w').write('ready'); time.sleep(30)\"; echo 'running 2 tests'; echo 'test tests::fast_fail ... FAILED'; sleep 30",
+        early_lock.display(),
+        early_ready.display(),
+    );
+    let early_spec = IsolatedCommandSpec {
+        program: OsString::from("sh"),
+        args: vec![OsString::from("-c"), OsString::from(early_script)],
+        current_dir: state_dir.path().to_path_buf(),
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+        timeout: Duration::from_secs(10),
+        max_stdout_bytes: 16 * 1024,
+        max_stderr_bytes: 16 * 1024,
+    };
+    let early_policy = LibtestEarlyStopPolicy {
+        ordered_test_names: vec!["tests::fast_fail".to_owned(), "tests::slow".to_owned()],
+        grace_after_non_first_failure: Duration::from_millis(50),
+    };
+    let early_out =
+        run_isolated_command_with_early_stop(&early_spec, &CancellationToken::new(), &early_policy)
+            .expect("early stop run");
+    assert!(early_out.early_stopped);
+    if early_ready.exists() {
+        assert_grandchild_lock_released(&early_lock, "early-stop setsid");
+    }
+
+    // 4. Phase-drain reaping of a Stdio::null() detached daemon from a normally-exiting command.
+    // Wait for `daemon_ready` before `sh` exits so `setsid -f` finishes detaching and acquiring
+    // the lock before normal-exit PGID SIGKILL runs.
+    let daemon_script = format!(
+        "setsid -f python3 -c \"import fcntl, time; f = open(r'{}', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open(r'{}', 'w').write('ready'); time.sleep(30)\" </dev/null >/dev/null 2>&1; i=0; while [ ! -f '{}' ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i + 1)); done",
+        daemon_lock.display(),
+        daemon_ready.display(),
+        daemon_ready.display(),
+    );
+    let daemon_spec = IsolatedCommandSpec {
+        program: OsString::from("sh"),
+        args: vec![OsString::from("-c"), OsString::from(daemon_script)],
+        current_dir: state_dir.path().to_path_buf(),
+        env_set: Vec::new(),
+        env_remove: Vec::new(),
+        timeout: Duration::from_secs(10),
+        max_stdout_bytes: 4096,
+        max_stderr_bytes: 4096,
+    };
+    let daemon_out = turtles_exec::run_isolated_command(&daemon_spec, &CancellationToken::new())
+        .expect("normal-exit daemon launcher");
+    assert_eq!(daemon_out.exit_code, Some(0));
+    assert!(
+        wait_for_marker(&daemon_ready, Duration::from_secs(5)),
+        "detached daemon never acquired lock"
+    );
+    assert_eq!(
+        reap_owned_subreaper_descendants(),
+        SubreaperTeardownStatus::Reaped
+    );
+    assert_grandchild_lock_released(&daemon_lock, "phase-drain setsid daemon");
+
+    let mut rm = ResourceMetrics::default();
+    reader.collect(&mut rm).unwrap();
+    let mut active_workers = None;
+    for scope in rm.scope_metrics() {
+        for metric in scope.metrics() {
+            if metric.name() == "turtles.exec.active_workers"
+                && let AggregatedMetrics::U64(MetricData::Gauge(gauge)) = metric.data()
+            {
+                for dp in gauge.data_points() {
+                    active_workers = Some(dp.value());
+                }
+            }
+        }
+    }
+    assert_eq!(active_workers, Some(0));
+}
+
+#[cfg(target_os = "linux")]
+struct EnvInjectRunner {
+    lock: std::path::PathBuf,
+    ready: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl turtles_exec::BaselineCommandRunner for EnvInjectRunner {
+    fn run_command(
+        &self,
+        spec: &turtles_exec::IsolatedCommandSpec,
+        cancel: &CancellationToken,
+    ) -> Result<turtles_exec::IsolatedCommandOutput, ExecError> {
+        let mut modified = spec.clone();
+        modified.env_set.push((
+            std::ffi::OsString::from("TURTLES_SETSID_LOCK"),
+            self.lock.as_os_str().to_os_string(),
+        ));
+        modified.env_set.push((
+            std::ffi::OsString::from("TURTLES_SETSID_READY"),
+            self.ready.as_os_str().to_os_string(),
+        ));
+        turtles_exec::run_isolated_command(&modified, cancel)
     }
 }

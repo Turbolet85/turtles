@@ -90,6 +90,7 @@ impl VerdictCacheSession {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -98,6 +99,7 @@ impl VerdictCacheSession {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -183,6 +185,18 @@ impl VerdictCacheSession {
         self
     }
 
+    /// Attaches canonical sorted unique `--include-re` patterns to this session's
+    /// cache key environment and recomputes the key basis.
+    pub fn with_include_re(mut self, include_re: Vec<String>) -> Self {
+        self.env.include_re = include_re
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
     /// Attaches canonical sorted unique operator-family filter lists to this session's
     /// cache key environment and recomputes the key basis.
     pub fn with_operator_filters(
@@ -228,6 +242,14 @@ impl VerdictCacheSession {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        self.current_basis = CacheKeyBasis::from_env(&self.env);
+        self
+    }
+
+    /// Attaches explicit `--lib` library test selection to this session's cache
+    /// key environment and recomputes the key basis (`ScopeChanged` on toggle).
+    pub fn with_test_lib(mut self, test_lib: bool) -> Self {
+        self.env.test_lib = test_lib;
         self.current_basis = CacheKeyBasis::from_env(&self.env);
         self
     }
@@ -799,6 +821,7 @@ mod tests {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -807,6 +830,7 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -1055,6 +1079,7 @@ mod tests {
                 test_packages: Vec::new(),
                 test_workspace: false,
                 exclude_files: Vec::new(),
+                include_re: Vec::new(),
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
@@ -1063,6 +1088,7 @@ mod tests {
                 execution_mode: ExecutionMode::SingleBuildSchemata,
                 weak_mutation_enabled: true,
                 test_targets: Vec::new(),
+                test_lib: false,
                 manifest_path: None,
                 mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             }
@@ -1406,6 +1432,57 @@ mod tests {
         assert_ne!(
             compute_verdict_cache_key(base.environment(), &fp, "+", "-", &dummy, &dummy),
             compute_verdict_cache_key(custom.environment(), &fp, "+", "-", &dummy, &dummy),
+        );
+    }
+
+    #[test]
+    fn include_re_isolates_verdict_cache_keys_and_reports_scope_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let open = || {
+            VerdictCacheSession::open_for_workspace(
+                &ws,
+                None,
+                &cache_rel,
+                &out_rel,
+                "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "test",
+                vec![],
+                hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None),
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let fp = Fingerprint::try_from("f".repeat(64)).unwrap();
+        let dummy = CacheKey::try_from("0".repeat(64)).unwrap();
+
+        let base = open();
+        let inc_a = open().with_include_re(vec![
+            "z_fn".to_owned(),
+            "a_fn".to_owned(),
+            "a_fn".to_owned(),
+        ]);
+        let inc_b = open().with_include_re(vec!["a_fn".to_owned(), "z_fn".to_owned()]);
+        let inc_c = open().with_include_re(vec!["other_fn".to_owned()]);
+
+        assert_eq!(inc_a.environment().include_re, vec!["a_fn", "z_fn"]);
+        let k_base = compute_verdict_cache_key(base.environment(), &fp, "+", "-", &dummy, &dummy);
+        let k_a = compute_verdict_cache_key(inc_a.environment(), &fp, "+", "-", &dummy, &dummy);
+        let k_b = compute_verdict_cache_key(inc_b.environment(), &fp, "+", "-", &dummy, &dummy);
+        let k_c = compute_verdict_cache_key(inc_c.environment(), &fp, "+", "-", &dummy, &dummy);
+        assert_eq!(k_a, k_b);
+        assert_ne!(k_base, k_a);
+        assert_ne!(k_a, k_c);
+
+        let basis_base = CacheKeyBasis::from_env(base.environment());
+        let basis_a = CacheKeyBasis::from_env(inc_a.environment());
+        assert_eq!(
+            basis_a.classify_diff(&basis_base),
+            Some(CacheInvalidationReason::ScopeChanged)
         );
     }
 }

@@ -959,6 +959,18 @@ pub fn run_baseline_checked(
                 });
             }
         });
+        let subreaper_status = crate::process::reap_owned_subreaper_descendants();
+        if subreaper_status == crate::process::SubreaperTeardownStatus::Reaped {
+            let _teardown_span = info_span!(
+                "ipc.teardown_process_tree",
+                "otel.kind" = "client",
+                "os.type" = os_type_label(),
+                termination_mechanism = termination_mechanism_label(),
+                reason = "detached_descendant",
+                subreaper_status = subreaper_status.as_str(),
+            )
+            .entered();
+        }
         drop(worker_tmp_pool);
     }
 

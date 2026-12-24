@@ -1,6 +1,7 @@
 //! Cross-OS process-tree isolated child-process runner using `process-wrap`
 //! (`ProcessGroup::leader()` on Unix, `JobObject` with `KILL_ON_JOB_CLOSE` on Windows).
 
+mod subreaper;
 mod wait;
 
 use std::ffi::OsString;
@@ -14,6 +15,8 @@ use process_wrap::std::CommandWrap;
 use tracing::info_span;
 use turtles_model::ReadBoundedError;
 
+use self::subreaper::{SubreaperInvocationGuard, prepare_invocation_token};
+pub use self::subreaper::{SubreaperTeardownStatus, reap_owned_subreaper_descendants};
 pub use self::wait::LibtestEarlyStopPolicy;
 use self::wait::{
     AdaptiveBackoff, ChildWaitController, EarlyStopAction, LibtestEarlyStopTracker,
@@ -252,6 +255,8 @@ fn run_isolated_command_inner(
         });
     }
 
+    let subreaper_token = prepare_invocation_token();
+
     let mut command = CommandWrap::with_new(&spec.program, |cmd| {
         cmd.args(&spec.args)
             .current_dir(&spec.current_dir)
@@ -263,6 +268,10 @@ fn run_isolated_command_inner(
         }
         for (key, value) in &spec.env_set {
             cmd.env(key, value);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(token) = subreaper_token.as_deref() {
+            cmd.env(subreaper::SUBREAPER_TOKEN_ENV, token);
         }
     });
 
@@ -278,6 +287,7 @@ fn run_isolated_command_inner(
             err.kind()
         ),
     })?;
+    let mut subreaper_guard = SubreaperInvocationGuard::register(child.id(), subreaper_token);
 
     let controller = ChildWaitController::new();
     let tracker = early_stop_policy.map(LibtestEarlyStopTracker::new);
@@ -331,7 +341,16 @@ fn run_isolated_command_inner(
             break;
         }
 
-        match child.try_wait() {
+        // Poll the direct child (`inner_mut()`) rather than the outer ProcessGroup/JobObject
+        // wrapper. On Unix under `PR_SET_CHILD_SUBREAPER`, `ProcessGroupChild::try_wait()`
+        // loops `waitpid(-pgid, WNOHANG)` and discards the leader's exit status when a
+        // reparented same-group descendant is still running, then calls `inner.try_wait()` on
+        // the already-reaped leader PID and fails with `ECHILD` (`ErrorKind::Uncategorized`).
+        // On Windows, `JobObjectChild::try_wait()` similarly stays `Ok(None)` while any job
+        // descendant remains alive. Polling `inner_mut().try_wait()` observes the leader's own
+        // exit promptly and leaves the outer wrapper ready for `child.kill()` + `child.wait()`
+        // to terminate and reap the full process group / JobObject during teardown.
+        match child.inner_mut().try_wait() {
             Ok(Some(status)) => {
                 exit_code = status.code();
                 #[cfg(unix)]
@@ -342,6 +361,7 @@ fn run_isolated_command_inner(
                 break;
             }
             Ok(None) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 wait_error = Some(err.kind());
                 break;
@@ -397,19 +417,59 @@ fn run_isolated_command_inner(
     // timed-out, cancelled, early-stopped, overflowed, or orphaned grandchildren are always
     // terminated and never hold inherited stdout/stderr pipe descriptors open.
     if let Some(reason) = teardown_reason {
-        let _teardown_span = info_span!(
+        let teardown_span = info_span!(
             "ipc.teardown_process_tree",
             "otel.kind" = "client",
             "os.type" = os_type_label(),
             termination_mechanism = termination_mechanism_label(),
             reason = reason,
-        )
-        .entered();
+            subreaper_status = tracing::field::Empty,
+        );
+        let _entered = teardown_span.enter();
+        let pre_kill_acted = subreaper_guard.capture_and_kill_pre_kill();
         let _ = child.kill();
         let _ = child.wait();
+        let subreaper_status = subreaper_guard.finish_forced_teardown(pre_kill_acted);
+        teardown_span.record("subreaper_status", subreaper_status.as_str());
     } else {
-        let _ = child.kill();
-        let _ = child.wait();
+        // On normal exit, avoid /proc scans whenever stdout/stderr pipes reach EOF cleanly.
+        let mut snap = controller.snapshot();
+        if !snap.stdout_eof || !snap.stderr_eof {
+            let eof_deadline = Instant::now() + Duration::from_millis(25);
+            while !snap.stdout_eof || !snap.stderr_eof {
+                let now = Instant::now();
+                if now >= eof_deadline {
+                    break;
+                }
+                snap = controller.wait_for_event_or_timeout(
+                    snap.wake_epoch,
+                    eof_deadline.saturating_duration_since(now),
+                );
+            }
+        }
+        let pipes_open = !snap.stdout_eof || !snap.stderr_eof;
+        let kill_res = child.kill();
+        let wait_res = child.wait();
+        let teardown_incomplete = matches!(
+            &kill_res,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted
+        ) || wait_res.is_err();
+        if pipes_open || teardown_incomplete {
+            let subreaper_status = subreaper_guard.teardown_after_exit();
+            if subreaper_status == SubreaperTeardownStatus::Reaped {
+                let _teardown_span = info_span!(
+                    "ipc.teardown_process_tree",
+                    "otel.kind" = "client",
+                    "os.type" = os_type_label(),
+                    termination_mechanism = termination_mechanism_label(),
+                    reason = "detached_descendant",
+                    subreaper_status = subreaper_status.as_str(),
+                )
+                .entered();
+            }
+        } else {
+            subreaper_guard.finish_normal_exit();
+        }
     }
 
     let stdout_res = match stdout_handle.join() {
@@ -620,6 +680,85 @@ mod tests {
                 let _ = std::io::stdout().flush();
                 thread::sleep(Duration::from_secs(30));
                 std::process::exit(101);
+            }
+            "spawn_live_broker_and_exit" => {
+                // Simulate a test binary spawning a live same-process-group broker subprocess
+                // that is still running when the test binary exits 0 (e.g., async shutdown or
+                // detached background service).
+                let exe = std::env::current_exe().expect("current test exe");
+                let lock_path = std::env::var_os(LOCK_FILE_ENV).expect("lock file env");
+                let ready_path = std::env::var_os(READY_FILE_ENV).expect("ready file env");
+                let inherit_stdio = std::env::var_os("TURTLES_BROKER_INHERIT_STDIO").is_some();
+                let mut broker_cmd = CommandWrap::with_new(exe, |cmd| {
+                    cmd.args([
+                        "--exact",
+                        "process::tests::child_helper_entrypoint",
+                        "--nocapture",
+                    ])
+                    .env(TEST_MODE_ENV, "hold_lock_sleep")
+                    .env(LOCK_FILE_ENV, &lock_path)
+                    .env(READY_FILE_ENV, &ready_path)
+                    .stdin(Stdio::null())
+                    .stdout(if inherit_stdio {
+                        Stdio::inherit()
+                    } else {
+                        Stdio::null()
+                    })
+                    .stderr(if inherit_stdio {
+                        Stdio::inherit()
+                    } else {
+                        Stdio::null()
+                    });
+                });
+                let _broker = broker_cmd.spawn().expect("spawn live broker subprocess");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !Path::new(&ready_path).exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "live broker never signaled readiness"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = writeln!(std::io::stdout(), "test result: ok.");
+                let _ = std::io::stdout().flush();
+                let code = std::env::var("TURTLES_BROKER_EXIT_CODE")
+                    .ok()
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(0);
+                std::process::exit(code);
+            }
+            #[cfg(target_os = "linux")]
+            "spawn_setsid_broker_and_exit" => {
+                let exe = std::env::current_exe().expect("current test exe");
+                let lock_path = std::env::var_os(LOCK_FILE_ENV).expect("lock file env");
+                let ready_path = std::env::var_os(READY_FILE_ENV).expect("ready file env");
+                let mut broker_cmd = CommandWrap::with_new("setsid", |cmd| {
+                    cmd.arg("-f")
+                        .arg(exe)
+                        .args([
+                            "--exact",
+                            "process::tests::child_helper_entrypoint",
+                            "--nocapture",
+                        ])
+                        .env(TEST_MODE_ENV, "hold_lock_sleep")
+                        .env(LOCK_FILE_ENV, &lock_path)
+                        .env(READY_FILE_ENV, &ready_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                });
+                let _broker = broker_cmd.spawn().expect("spawn setsid broker subprocess");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !Path::new(&ready_path).exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "setsid broker never signaled readiness"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = writeln!(std::io::stdout(), "test result: ok.");
+                let _ = std::io::stdout().flush();
+                std::process::exit(0);
             }
             _ => false,
         }
@@ -845,14 +984,32 @@ mod tests {
             started.elapsed()
         );
 
+        assert_lock_released(&lock_path, "cancellation grandchild");
+    }
+
+    fn assert_lock_released(lock_path: &std::path::Path, context: &str) {
         let verify_file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(&lock_path)
-            .expect("open lock file after teardown");
-        verify_file
-            .try_lock()
-            .expect("grandchild process must be reaped so exclusive lock is released immediately");
+            .open(lock_path)
+            .unwrap_or_else(|err| panic!("open lock file after teardown ({context}): {err}"));
+        // Process-group SIGKILL triggers async kernel fd/flock release on macOS; poll briefly
+        // while still failing immediately if a live subprocess keeps holding the lock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match verify_file.try_lock() {
+                Ok(()) => return,
+                Err(err) if Instant::now() < deadline => {
+                    let _ = err;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    panic!(
+                        "live subprocess must be killed and reaped on teardown ({context}): {err:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -995,5 +1152,159 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "early stop must reap looping child well before 10s timeout, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn normal_exit_with_live_same_pgid_subprocess_succeeds_and_reaps_orphan() {
+        for inherit_stdio in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let lock_path = dir.path().join("broker.lock");
+            let ready_path = dir.path().join("broker.ready");
+            let cancel = CancellationToken::new();
+
+            let mut spec = helper_spec(
+                dir.path(),
+                "spawn_live_broker_and_exit",
+                Duration::from_secs(10),
+            );
+            spec.env_set.push((
+                OsString::from(LOCK_FILE_ENV),
+                lock_path.as_os_str().to_os_string(),
+            ));
+            spec.env_set.push((
+                OsString::from(READY_FILE_ENV),
+                ready_path.as_os_str().to_os_string(),
+            ));
+            if inherit_stdio {
+                spec.env_set.push((
+                    OsString::from("TURTLES_BROKER_INHERIT_STDIO"),
+                    OsString::from("1"),
+                ));
+            }
+
+            let started = Instant::now();
+            let out = run_isolated_command(&spec, &cancel).unwrap_or_else(|err| {
+                panic!("normal exit with live broker (inherit_stdio={inherit_stdio}) failed: {err}")
+            });
+            let elapsed = started.elapsed();
+
+            assert_eq!(out.exit_code, Some(0));
+            assert!(!out.timed_out);
+            assert!(!out.cancelled);
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains("test result: ok."),
+                "unexpected stdout: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "normal exit + orphan broker cleanup must finish promptly, took {elapsed:?}"
+            );
+
+            assert_lock_released(
+                &lock_path,
+                &format!("normal exit live broker inherit_stdio={inherit_stdio}"),
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_workers_with_live_subprocesses_and_nonzero_exit_never_fail_polling() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+
+        #[derive(Clone, Copy)]
+        struct Case {
+            label: &'static str,
+            mode: &'static str,
+            inherit_stdio: bool,
+            exit_code: i32,
+        }
+
+        let cases: Vec<Case> = vec![
+            Case {
+                label: "null_pass",
+                mode: "spawn_live_broker_and_exit",
+                inherit_stdio: false,
+                exit_code: 0,
+            },
+            Case {
+                label: "inherit_pass",
+                mode: "spawn_live_broker_and_exit",
+                inherit_stdio: true,
+                exit_code: 0,
+            },
+            Case {
+                label: "null_caught",
+                mode: "spawn_live_broker_and_exit",
+                inherit_stdio: false,
+                exit_code: 101,
+            },
+            #[cfg(target_os = "linux")]
+            Case {
+                label: "setsid_pass",
+                mode: "spawn_setsid_broker_and_exit",
+                inherit_stdio: true,
+                exit_code: 0,
+            },
+            #[cfg(not(target_os = "linux"))]
+            Case {
+                label: "inherit_caught",
+                mode: "spawn_live_broker_and_exit",
+                inherit_stdio: true,
+                exit_code: 101,
+            },
+        ];
+
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for case in cases {
+                let work_dir = dir.path().to_path_buf();
+                let cancel_ref = &cancel;
+                handles.push(scope.spawn(move || {
+                    let lock_path = work_dir.join(format!("{}.lock", case.label));
+                    let ready_path = work_dir.join(format!("{}.ready", case.label));
+                    let mut spec = helper_spec(&work_dir, case.mode, Duration::from_secs(10));
+                    spec.env_set.push((
+                        OsString::from(LOCK_FILE_ENV),
+                        lock_path.as_os_str().to_os_string(),
+                    ));
+                    spec.env_set.push((
+                        OsString::from(READY_FILE_ENV),
+                        ready_path.as_os_str().to_os_string(),
+                    ));
+                    spec.env_set.push((
+                        OsString::from("TURTLES_BROKER_EXIT_CODE"),
+                        OsString::from(case.exit_code.to_string()),
+                    ));
+                    if case.inherit_stdio {
+                        spec.env_set.push((
+                            OsString::from("TURTLES_BROKER_INHERIT_STDIO"),
+                            OsString::from("1"),
+                        ));
+                    }
+
+                    let out = run_isolated_command(&spec, cancel_ref).unwrap_or_else(|err| {
+                        panic!("concurrent worker '{}' failed: {err}", case.label)
+                    });
+                    assert_eq!(
+                        out.exit_code,
+                        Some(case.exit_code),
+                        "worker '{}' exit code mismatch",
+                        case.label
+                    );
+                    assert!(!out.timed_out);
+                    assert!(!out.cancelled);
+
+                    assert_lock_released(
+                        &lock_path,
+                        &format!("concurrent worker '{}'", case.label),
+                    );
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }

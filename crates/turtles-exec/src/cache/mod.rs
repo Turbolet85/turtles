@@ -348,6 +348,7 @@ pub(super) mod tests {
 
         TargetWorkspace {
             root: root.to_path_buf(),
+            enclosing_ceiling: None,
             has_lockfile: true,
             members: vec![WorkspaceMember {
                 name: "demo".to_owned(),
@@ -369,6 +370,7 @@ pub(super) mod tests {
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
+                active_features: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -473,6 +475,7 @@ pub(super) mod tests {
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
+                active_features: BTreeSet::new(),
             },
             WorkspaceMember {
                 name: "disjoint".to_owned(),
@@ -487,6 +490,7 @@ pub(super) mod tests {
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
+                active_features: BTreeSet::new(),
             },
         ];
 

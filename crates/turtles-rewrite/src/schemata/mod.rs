@@ -27,8 +27,9 @@ use opentelemetry::metrics::{Counter, Histogram, Meter};
 use tracing::info_span;
 use turtles_model::{
     AttributionSpan, Fingerprint, FnValuePrologueContext, HostCfg, MAX_WORKSPACE_MUTANT_SITES,
-    MutantId, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipMetricCategory, SkipsByCategory,
-    StrippedConstFnContext, StrippedConstFnKey, UserExclusionKind, WorkspaceRelPath,
+    MutantId, MutatedFnScope, ScoreSeriesBreak, ScoreSeriesBreakReason, SkipMetricCategory,
+    SkipsByCategory, StrippedConstFnContext, StrippedConstFnKey, UserExclusionKind,
+    WorkspaceRelPath,
 };
 
 use crate::RewriteError;
@@ -278,6 +279,14 @@ pub struct RecordedSkip {
     pub end_line: u32,
 }
 
+/// Original-source scope and directly enclosed mutant IDs for a function declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedFnScope {
+    pub sig_span: SourceSpan,
+    pub body_span: SourceSpan,
+    pub mutant_ids: Vec<MutantId>,
+}
+
 /// Pre-planned mutation schemata for a single file, supporting selective pruning without re-parsing.
 #[derive(Debug, Clone)]
 pub struct RewritePlan {
@@ -286,6 +295,7 @@ pub struct RewritePlan {
     nodes: Vec<PlannedNode>,
     root_nodes: Vec<usize>,
     const_fns: Vec<PlannedConstFn>,
+    fn_scopes: Vec<PlannedFnScope>,
     out_of_line_mods: Vec<OutOfLineModDecl>,
     recorded_skips: Vec<RecordedSkip>,
     skip_breakdown: SkipBreakdown,
@@ -308,6 +318,10 @@ impl RewritePlan {
 
     pub fn const_fns(&self) -> &[PlannedConstFn] {
         &self.const_fns
+    }
+
+    pub fn fn_scopes(&self) -> &[PlannedFnScope] {
+        &self.fn_scopes
     }
 
     pub fn out_of_line_mods(&self) -> &[OutOfLineModDecl] {
@@ -351,6 +365,7 @@ pub struct RewriteOutput {
     pub attribution_spans: Vec<AttributionSpan>,
     pub fn_value_contexts: Vec<FnValuePrologueContext>,
     pub stripped_const_fns: Vec<StrippedConstFnContext>,
+    pub mutated_fn_scopes: Vec<MutatedFnScope>,
     pub rewritten_source: String,
 }
 
@@ -628,5 +643,18 @@ mod tests {
         let out = rewrite_file(&source, &cfg, &mut next_id, Some(&metrics)).unwrap();
         assert_eq!(out.active_sites.len(), 5);
         assert_eq!(collect_per_kloc_histogram_count(&reader), 1);
+    }
+
+    #[test]
+    fn config_with_file_module_path_and_plan_const_fn_and_scope_accessors() {
+        let source = src("pub const fn add_c(a: i32, b: i32) -> i32 {\n    a + b\n}\n");
+        let cfg = RewriteConfig::new("demo")
+            .with_file_module_path(vec!["sub".to_owned(), "inner".to_owned()]);
+        assert_eq!(cfg.file_module_path, vec!["sub", "inner"]);
+
+        let mut next_id = 1;
+        let plan = plan_file_mutations(&source, &cfg, &mut next_id).unwrap();
+        assert_eq!(plan.const_fns().len(), 1);
+        assert_eq!(plan.fn_scopes().len(), 1);
     }
 }

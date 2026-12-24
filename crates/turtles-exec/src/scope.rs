@@ -22,6 +22,8 @@ pub struct ResolvedWorkspaceScope {
     pub test_workspace: bool,
     /// Canonical sorted unique integration test target names selected via `--test-target` / `.turtles.toml`.
     pub test_targets: Vec<String>,
+    /// `true` when `--lib` / `test_lib = true` explicitly selects library unit test targets.
+    pub test_lib: bool,
     /// Canonical sorted unique workspace-relative files explicitly selected via `-f` or `.turtles.toml`.
     pub selected_files: Vec<WorkspaceRelPath>,
     /// `true` when explicit `-p` / `-f` or `.turtles.toml` `packages` / `files` selectors were active.
@@ -193,13 +195,49 @@ fn validate_requested_test_targets(
     Ok(canonical.into_iter().collect())
 }
 
+fn validate_test_lib(
+    workspace: &TargetWorkspace,
+    effective_test_packages: Option<&[String]>,
+    test_lib: bool,
+) -> Result<(), ExecError> {
+    if !test_lib {
+        return Ok(());
+    }
+    let pkg_filter: Option<BTreeSet<&str>> =
+        effective_test_packages.map(|pkgs| pkgs.iter().map(String::as_str).collect());
+    let has_lib = workspace.members.iter().any(|member| {
+        pkg_filter
+            .as_ref()
+            .is_none_or(|pkgs| pkgs.contains(member.name.as_str()))
+            && member.has_lib_target()
+    });
+    if !has_lib {
+        let detail = "no library targets found in selected test scope".to_owned();
+        tracing::error!(
+            input_rejected_reason = "invalid_flag",
+            exit_code = 1_i64,
+            error = %detail,
+            "workspace library test scope validation rejected"
+        );
+        return Err(ExecError::Model(TurtlesError::Config(
+            ConfigError::InvalidField {
+                field: "test_lib",
+                detail,
+            },
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves requested mutation package/file selectors and decoupled test-execution
 /// package/workspace/target selectors against discovered workspace members.
 ///
 /// Fails closed with `ConfigError::InvalidField` if `test_workspace` conflicts with
 /// `requested_test_packages`, if any requested package or test package does not exist
-/// in `workspace.members`, or if any requested integration test target is absent from
-/// the effective Cargo test package set. Test-only packages are never added to `build_packages`.
+/// in `workspace.members`, if any requested integration test target is absent from
+/// the effective Cargo test package set, or if `test_lib` is requested when no member
+/// in the effective Cargo test package set has a library target. Test-only packages
+/// are never added to `build_packages`.
 pub fn resolve_workspace_scope(
     workspace: &TargetWorkspace,
     requested_packages: &[String],
@@ -207,6 +245,7 @@ pub fn resolve_workspace_scope(
     requested_test_packages: &[String],
     test_workspace: bool,
     requested_test_targets: &[String],
+    test_lib: bool,
 ) -> Result<ResolvedWorkspaceScope, ExecError> {
     if test_workspace && !requested_test_packages.is_empty() {
         let detail = "test_workspace cannot be combined with test_packages".to_owned();
@@ -246,6 +285,7 @@ pub fn resolve_workspace_scope(
             test_packages,
             test_workspace,
             test_targets: Vec::new(),
+            test_lib,
             selected_files: Vec::new(),
             is_scoped: false,
             is_test_scoped,
@@ -258,6 +298,7 @@ pub fn resolve_workspace_scope(
             test_packages,
             test_workspace,
             test_targets: Vec::new(),
+            test_lib,
             selected_files: Vec::new(),
             is_scoped: true,
             is_test_scoped,
@@ -274,6 +315,7 @@ pub fn resolve_workspace_scope(
                 test_packages,
                 test_workspace,
                 test_targets: Vec::new(),
+                test_lib,
                 selected_files,
                 is_scoped: true,
                 is_test_scoped,
@@ -289,6 +331,7 @@ pub fn resolve_workspace_scope(
                 test_packages,
                 test_workspace,
                 test_targets: Vec::new(),
+                test_lib,
                 selected_files,
                 is_scoped: true,
                 is_test_scoped,
@@ -304,6 +347,7 @@ pub fn resolve_workspace_scope(
         } else {
             Some(&scope.build_packages)
         };
+    validate_test_lib(workspace, effective_pkgs, test_lib)?;
     scope.test_targets =
         validate_requested_test_targets(workspace, effective_pkgs, requested_test_targets)?;
 
@@ -341,6 +385,7 @@ mod tests {
             excluded: ExcludedTargets::default(),
             harness_false_targets: BTreeSet::new(),
             integration_test_targets: BTreeSet::new(),
+            active_features: BTreeSet::new(),
         }
     }
 
@@ -374,16 +419,143 @@ mod tests {
         }
         TargetWorkspace {
             root: PathBuf::from("/workspace"),
+            enclosing_ceiling: None,
             has_lockfile: true,
             members,
             siblings: Vec::new(),
         }
     }
 
+    fn bin_only_member(name: &str, manifest: &str, bin_path: &str) -> WorkspaceMember {
+        WorkspaceMember {
+            name: name.to_owned(),
+            version: "0.2.0".to_owned(),
+            manifest_rel: rel(manifest),
+            targets: vec![MutationTarget {
+                name: name.to_owned(),
+                kind: TargetKind::Bin,
+                rel_path: rel(bin_path),
+            }],
+            extra_target_paths: Vec::new(),
+            excluded: ExcludedTargets::default(),
+            harness_false_targets: BTreeSet::new(),
+            integration_test_targets: BTreeSet::new(),
+            active_features: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn v5_lib_target_selection_validates_lib_bin_mixed_and_multi_crate_scopes() {
+        let lib_only_ws = TargetWorkspace {
+            root: PathBuf::from("/workspace"),
+            enclosing_ceiling: None,
+            has_lockfile: true,
+            members: vec![member_with_tests(
+                "libcrate",
+                "Cargo.toml",
+                "src/lib.rs",
+                &["it_a"],
+            )],
+            siblings: Vec::new(),
+        };
+        let lib_scope = resolve_workspace_scope(
+            &lib_only_ws,
+            &[],
+            &[],
+            &[],
+            false,
+            &["it_a".to_owned()],
+            true,
+        )
+        .unwrap();
+        assert!(lib_scope.test_lib);
+        assert_eq!(lib_scope.test_targets, vec!["it_a"]);
+
+        let bin_only_ws = TargetWorkspace {
+            root: PathBuf::from("/workspace"),
+            enclosing_ceiling: None,
+            has_lockfile: true,
+            members: vec![bin_only_member("binonly", "Cargo.toml", "src/main.rs")],
+            siblings: Vec::new(),
+        };
+        let bin_err =
+            resolve_workspace_scope(&bin_only_ws, &[], &[], &[], false, &[], true).unwrap_err();
+        assert_eq!(bin_err.exit_code(), ExitCode::InternalOrUsageError);
+        assert!(matches!(
+            bin_err,
+            ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
+                field: "test_lib",
+                ref detail,
+            })) if detail == "no library targets found in selected test scope"
+        ));
+
+        let mixed_ws = TargetWorkspace {
+            root: PathBuf::from("/workspace"),
+            enclosing_ceiling: None,
+            has_lockfile: true,
+            members: vec![
+                member(
+                    "libpkg",
+                    "crates/libpkg/Cargo.toml",
+                    "crates/libpkg/src/lib.rs",
+                ),
+                bin_only_member(
+                    "binpkg",
+                    "crates/binpkg/Cargo.toml",
+                    "crates/binpkg/src/main.rs",
+                ),
+            ],
+            siblings: Vec::new(),
+        };
+        assert!(
+            resolve_workspace_scope(&mixed_ws, &[], &[], &[], false, &[], true)
+                .unwrap()
+                .test_lib
+        );
+        let scoped_bin_err = resolve_workspace_scope(
+            &mixed_ws,
+            &["libpkg".to_owned()],
+            &[],
+            &["binpkg".to_owned()],
+            false,
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            scoped_bin_err,
+            ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
+                field: "test_lib",
+                ..
+            }))
+        ));
+        let tw_mixed =
+            resolve_workspace_scope(&mixed_ws, &["binpkg".to_owned()], &[], &[], true, &[], true)
+                .unwrap();
+        assert!(tw_mixed.test_lib);
+        let empty_err = resolve_workspace_scope(
+            &mixed_ws,
+            &["libpkg".to_owned()],
+            &[rel("crates/binpkg/src/main.rs")],
+            &[],
+            false,
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            empty_err,
+            ExecError::Model(TurtlesError::Config(ConfigError::InvalidField {
+                field: "test_lib",
+                ..
+            }))
+        ));
+    }
+
     #[test]
     fn unscoped_mode_selects_all_workspace_members_sorted_and_unscoped() {
         let ws = multi_crate_workspace(false);
-        let scope = resolve_workspace_scope(&ws, &[], &[], &[], false, &[]).unwrap();
+        let scope = resolve_workspace_scope(&ws, &[], &[], &[], false, &[], false).unwrap();
         assert_eq!(
             scope,
             ResolvedWorkspaceScope {
@@ -400,6 +572,7 @@ mod tests {
                 test_packages: vec![],
                 test_workspace: false,
                 test_targets: vec![],
+                test_lib: false,
                 selected_files: vec![],
                 is_scoped: false,
                 is_test_scoped: false,
@@ -418,6 +591,7 @@ mod tests {
             &[],
             false,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -428,6 +602,7 @@ mod tests {
                 test_packages: vec![],
                 test_workspace: false,
                 test_targets: vec![],
+                test_lib: false,
                 selected_files: vec![],
                 is_scoped: true,
                 is_test_scoped: false,
@@ -442,9 +617,16 @@ mod tests {
             vec!["alpha@0.2.0".to_owned(), "beta@0.2.0".to_owned()]
         );
 
-        let err =
-            resolve_workspace_scope(&ws, &["does-not-exist".to_owned()], &[], &[], false, &[])
-                .unwrap_err();
+        let err = resolve_workspace_scope(
+            &ws,
+            &["does-not-exist".to_owned()],
+            &[],
+            &[],
+            false,
+            &[],
+            false,
+        )
+        .unwrap_err();
         assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
         assert!(matches!(
             err,
@@ -455,8 +637,9 @@ mod tests {
         ));
 
         let dirty_pkg = "\x1b[31mghost-pkg\x1b[0m\nspoof";
-        let dirty_err = resolve_workspace_scope(&ws, &[dirty_pkg.to_owned()], &[], &[], false, &[])
-            .unwrap_err();
+        let dirty_err =
+            resolve_workspace_scope(&ws, &[dirty_pkg.to_owned()], &[], &[], false, &[], false)
+                .unwrap_err();
         let rendered = dirty_err.to_string();
         assert!(rendered.contains("unknown workspace package 'ghost-pkg spoof'"));
         assert!(!rendered.contains('\x1b'));
@@ -495,6 +678,7 @@ mod tests {
             &[],
             false,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -505,6 +689,7 @@ mod tests {
                 test_packages: vec![],
                 test_workspace: false,
                 test_targets: vec![],
+                test_lib: false,
                 selected_files: vec![
                     rel("crates/alpha/sub/src/deep.rs"),
                     rel("crates/beta/src/util.rs"),
@@ -517,9 +702,16 @@ mod tests {
         // Virtual workspace file outside any member directory returns None / empty owners.
         let virtual_ws = multi_crate_workspace(false);
         assert!(find_member_for_file(&virtual_ws, &rel("README.md")).is_none());
-        let orphan_scope =
-            resolve_workspace_scope(&virtual_ws, &[], &[rel("README.md")], &[], false, &[])
-                .unwrap();
+        let orphan_scope = resolve_workspace_scope(
+            &virtual_ws,
+            &[],
+            &[rel("README.md")],
+            &[],
+            false,
+            &[],
+            false,
+        )
+        .unwrap();
         assert!(orphan_scope.selected_packages.is_empty());
         assert!(orphan_scope.build_packages.is_empty());
         assert_eq!(orphan_scope.selected_files, vec![rel("README.md")]);
@@ -538,6 +730,7 @@ mod tests {
             &[],
             false,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -548,6 +741,7 @@ mod tests {
                 test_packages: vec![],
                 test_workspace: false,
                 test_targets: vec![],
+                test_lib: false,
                 selected_files: vec![rel("crates/alpha/src/math.rs")],
                 is_scoped: true,
                 is_test_scoped: false,
@@ -562,6 +756,7 @@ mod tests {
             &[],
             false,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -572,6 +767,7 @@ mod tests {
                 test_packages: vec![],
                 test_workspace: false,
                 test_targets: vec![],
+                test_lib: false,
                 selected_files: vec![rel("crates/beta/src/lib.rs")],
                 is_scoped: true,
                 is_test_scoped: false,
@@ -591,6 +787,7 @@ mod tests {
             &["beta".to_owned(), "alpha-sub".to_owned(), "beta".to_owned()],
             false,
             &[],
+            false,
         )
         .unwrap();
         assert_eq!(scoped_tests.selected_packages, vec!["alpha"]);
@@ -610,7 +807,8 @@ mod tests {
 
         // `-p alpha --test-workspace` mutates only `alpha` while directing cargo test to `--workspace` (empty list).
         let ws_tests =
-            resolve_workspace_scope(&ws, &["alpha".to_owned()], &[], &[], true, &[]).unwrap();
+            resolve_workspace_scope(&ws, &["alpha".to_owned()], &[], &[], true, &[], false)
+                .unwrap();
         assert_eq!(ws_tests.selected_packages, vec!["alpha"]);
         assert_eq!(ws_tests.build_packages, vec!["alpha"]);
         assert!(ws_tests.test_packages.is_empty());
@@ -627,6 +825,7 @@ mod tests {
             &["beta".to_owned()],
             true,
             &[],
+            false,
         )
         .unwrap_err();
         assert_eq!(conflict.exit_code(), ExitCode::InternalOrUsageError);
@@ -647,6 +846,7 @@ mod tests {
             &[dirty_test_pkg.to_owned()],
             false,
             &[],
+            false,
         )
         .unwrap_err();
         assert_eq!(unknown.exit_code(), ExitCode::InternalOrUsageError);
@@ -667,6 +867,7 @@ mod tests {
     fn test_target_allowlist_validates_against_effective_test_packages_and_rejects_unknown() {
         let ws = TargetWorkspace {
             root: PathBuf::from("/workspace"),
+            enclosing_ceiling: None,
             has_lockfile: true,
             members: vec![
                 member_with_tests(
@@ -703,6 +904,7 @@ mod tests {
                 "alpha_it".to_owned(),
                 "gamma_it".to_owned(),
             ],
+            false,
         )
         .unwrap();
         assert_eq!(unscoped.test_targets, vec!["alpha_it", "gamma_it"]);
@@ -715,6 +917,7 @@ mod tests {
             &["beta".to_owned()],
             false,
             &["shared_it".to_owned(), "beta_it".to_owned()],
+            false,
         )
         .unwrap();
         assert_eq!(tp_ok.test_targets, vec!["beta_it", "shared_it"]);
@@ -726,6 +929,7 @@ mod tests {
             &["beta".to_owned()],
             false,
             &["alpha_it".to_owned()],
+            false,
         )
         .unwrap_err();
         assert_eq!(tp_out_of_scope.exit_code(), ExitCode::InternalOrUsageError);
@@ -745,6 +949,7 @@ mod tests {
             &[],
             true,
             &["gamma_it".to_owned()],
+            false,
         )
         .unwrap();
         assert_eq!(tw_ok.test_targets, vec!["gamma_it"]);
@@ -757,6 +962,7 @@ mod tests {
             &[],
             false,
             &["alpha_it".to_owned()],
+            false,
         )
         .unwrap();
         assert_eq!(p_ok.test_targets, vec!["alpha_it"]);
@@ -768,6 +974,7 @@ mod tests {
             &[],
             false,
             &["beta_it".to_owned()],
+            false,
         )
         .unwrap_err();
         assert!(matches!(
@@ -786,6 +993,7 @@ mod tests {
             &[],
             false,
             &["alpha_it".to_owned()],
+            false,
         )
         .unwrap_err();
         assert!(matches!(
@@ -799,7 +1007,7 @@ mod tests {
         // 6. Unknown target with ANSI escape / newline is rejected and scrubbed cleanly.
         let dirty_target = "\x1b[31mphantom_it\x1b[0m\nspoof";
         let dirty_err =
-            resolve_workspace_scope(&ws, &[], &[], &[], false, &[dirty_target.to_owned()])
+            resolve_workspace_scope(&ws, &[], &[], &[], false, &[dirty_target.to_owned()], false)
                 .unwrap_err();
         assert_eq!(dirty_err.exit_code(), ExitCode::InternalOrUsageError);
         assert!(matches!(

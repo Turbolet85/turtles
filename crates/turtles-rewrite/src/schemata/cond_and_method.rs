@@ -194,7 +194,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
         }
         self.push_exprs_rev(call.args.iter());
         self.worklist
-            .push(WorkItem::Expr(&call.receiver, ExprCtx::NONE));
+            .push(WorkItem::Expr(&call.receiver, ctx.left_continuation()));
         Ok(())
     }
 }

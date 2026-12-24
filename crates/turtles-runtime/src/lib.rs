@@ -8,9 +8,9 @@ use std::env::VarError;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU32, Ordering as StdOrdering};
 #[cfg(not(loom))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering as StdOrdering};
 use std::sync::{Mutex, OnceLock};
 
 pub const MAX_WORKSPACE_MUTANT_SITES: u32 = 1_000_000;
@@ -69,6 +69,8 @@ static DIVERGENCE_BITSET: ReachBitset<{ config::WORDS }> = ReachBitset::new();
 static DIVERGENCE_PATH: OnceLock<Option<String>> = OnceLock::new();
 #[cfg(not(loom))]
 static DIVERGENCE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(not(loom))]
+static IPC_CONFINED_DENIED: AtomicBool = AtomicBool::new(false);
 #[cfg(all(test, not(loom)))]
 static FORK_CHECK_CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -190,12 +192,35 @@ pub fn parse_mutant_id(raw: Option<&str>) -> Result<u32, &'static str> {
     Ok(parsed)
 }
 
-#[cfg(any(unix, all(test, not(loom))))]
 fn parse_runner_pid(raw: &str) -> Option<u32> {
     if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     raw.parse::<u32>().ok()
+}
+
+fn is_non_root_child_binary() -> bool {
+    let raw_pid = match std::env::var(REACH_RUNNER_PID_ENV) {
+        Ok(raw) => raw,
+        Err(_) => return false,
+    };
+    let Some(runner_pid) = parse_runner_pid(&raw_pid) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if std::os::unix::process::parent_id() != runner_pid {
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = runner_pid;
+    if let Some(expected_exe) = std::env::var_os(REACH_TEST_EXE_ENV)
+        && !expected_exe.is_empty()
+        && let Some(arg0) = std::env::args_os().next()
+        && arg0 != expected_exe
+    {
+        return true;
+    }
+    false
 }
 
 fn ensure_root_pid_in(slot: &AtomicU32, current_pid: u32) -> u32 {
@@ -305,6 +330,11 @@ pub fn record_reach(id: u32) {
         return;
     }
 
+    #[cfg(not(loom))]
+    if IPC_CONFINED_DENIED.load(StdOrdering::Acquire) {
+        return;
+    }
+
     if is_forked_child_process() {
         return;
     }
@@ -317,7 +347,14 @@ pub fn record_reach(id: u32) {
                 drop(file);
                 Some(raw)
             }
-            Err(msg) => fail_closed(msg),
+            Err(IpcOpenError::PermissionDenied(_)) if is_non_root_child_binary() => {
+                #[cfg(not(loom))]
+                IPC_CONFINED_DENIED.store(true, StdOrdering::Release);
+                None
+            }
+            Err(IpcOpenError::PermissionDenied(msg)) | Err(IpcOpenError::Fatal(msg)) => {
+                fail_closed(msg)
+            }
         },
         Err(VarError::NotPresent) => None,
         Err(VarError::NotUnicode(_)) => {
@@ -342,7 +379,14 @@ pub fn record_reach(id: u32) {
     };
     let mut file = match open_confined_reach_sink(path) {
         Ok(file) => file,
-        Err(msg) => fail_closed(msg),
+        Err(IpcOpenError::PermissionDenied(_)) if is_non_root_child_binary() => {
+            #[cfg(not(loom))]
+            IPC_CONFINED_DENIED.store(true, StdOrdering::Release);
+            return;
+        }
+        Err(IpcOpenError::PermissionDenied(msg)) | Err(IpcOpenError::Fatal(msg)) => {
+            fail_closed(msg)
+        }
     };
     if file.write_all(line).is_err() || file.flush().is_err() {
         fail_closed("failed to flush reach sink");
@@ -352,6 +396,9 @@ pub fn record_reach(id: u32) {
 
 #[cfg(not(loom))]
 fn init_divergence_path() -> Option<&'static str> {
+    if IPC_CONFINED_DENIED.load(StdOrdering::Acquire) {
+        return None;
+    }
     DIVERGENCE_PATH
         .get_or_init(|| match std::env::var(DIVERGENCE_OUT_ENV) {
             Ok(raw) => {
@@ -361,7 +408,13 @@ fn init_divergence_path() -> Option<&'static str> {
                 };
                 let mut file = match open_confined_ipc_sink(&raw, IpcSinkKind::Divergence) {
                     Ok(file) => file,
-                    Err(msg) => fail_closed(msg),
+                    Err(IpcOpenError::PermissionDenied(_)) if is_non_root_child_binary() => {
+                        IPC_CONFINED_DENIED.store(true, StdOrdering::Release);
+                        return None;
+                    }
+                    Err(IpcOpenError::PermissionDenied(msg)) | Err(IpcOpenError::Fatal(msg)) => {
+                        fail_closed(msg)
+                    }
                 };
                 if file.write_all(b"0\n").is_err() || file.flush().is_err() {
                     fail_closed("failed to flush divergence sink");
@@ -389,6 +442,10 @@ pub fn should_probe_divergence() -> bool {
 
     #[cfg(not(loom))]
     {
+        if IPC_CONFINED_DENIED.load(StdOrdering::Acquire) {
+            return false;
+        }
+
         if let Some(opt) = DIVERGENCE_PATH.get() {
             return opt.is_some();
         }
@@ -427,6 +484,10 @@ pub fn record_divergence(id: u32) {
             return;
         }
 
+        if IPC_CONFINED_DENIED.load(StdOrdering::Acquire) {
+            return;
+        }
+
         if matches!(DIVERGENCE_PATH.get(), Some(None)) {
             return;
         }
@@ -451,7 +512,13 @@ pub fn record_divergence(id: u32) {
         };
         let mut file = match open_confined_ipc_sink(path, IpcSinkKind::Divergence) {
             Ok(file) => file,
-            Err(msg) => fail_closed(msg),
+            Err(IpcOpenError::PermissionDenied(_)) if is_non_root_child_binary() => {
+                IPC_CONFINED_DENIED.store(true, StdOrdering::Release);
+                return;
+            }
+            Err(IpcOpenError::PermissionDenied(msg)) | Err(IpcOpenError::Fatal(msg)) => {
+                fail_closed(msg)
+            }
         };
         if file.write_all(line).is_err() || file.flush().is_err() {
             fail_closed("failed to flush divergence sink");
@@ -569,6 +636,7 @@ fn format_u32_line(id: u32, buf: &mut [u8; 16]) -> &[u8] {
 #[derive(Clone, Copy)]
 enum IpcSinkKind {
     Reach,
+    #[cfg_attr(loom, allow(dead_code))]
     Divergence,
 }
 
@@ -672,95 +740,131 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn open_confined_ipc_sink(raw: &str, kind: IpcSinkKind) -> Result<File, &'static str> {
-    let path = validate_ipc_path_str(raw, kind)?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcOpenError {
+    PermissionDenied(&'static str),
+    Fatal(&'static str),
+}
+
+fn open_confined_ipc_sink(raw: &str, kind: IpcSinkKind) -> Result<File, IpcOpenError> {
+    let path = match validate_ipc_path_str(raw, kind) {
+        Ok(path) => path,
+        Err(msg) => return Err(IpcOpenError::Fatal(msg)),
+    };
     let Some(parent) = path.parent() else {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: missing parent directory",
             "invalid TURTLES_DIVERGENCE_OUT: missing parent directory",
-        ));
+        )));
     };
 
     // Check immediate parent directory only (never walk OS ancestor symlinks like /var -> /private/var).
-    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
-        return Err(kind.err(
-            "invalid TURTLES_REACH_OUT: parent directory unavailable",
-            "invalid TURTLES_DIVERGENCE_OUT: parent directory unavailable",
-        ));
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(IpcOpenError::PermissionDenied(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory unavailable",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory unavailable",
+            )));
+        }
+        Err(_) => {
+            return Err(IpcOpenError::Fatal(kind.err(
+                "invalid TURTLES_REACH_OUT: parent directory unavailable",
+                "invalid TURTLES_DIVERGENCE_OUT: parent directory unavailable",
+            )));
+        }
     };
     if is_symlink_or_reparse(&parent_meta) {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: parent directory is a symlink or reparse point",
             "invalid TURTLES_DIVERGENCE_OUT: parent directory is a symlink or reparse point",
-        ));
+        )));
     }
     if !parent_meta.file_type().is_dir() {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: parent path is not a directory",
             "invalid TURTLES_DIVERGENCE_OUT: parent path is not a directory",
-        ));
+        )));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let Ok(parent_handle) = OpenOptions::new()
+        let parent_handle = match OpenOptions::new()
             .read(true)
             .custom_flags(O_NOFOLLOW)
             .open(parent)
-        else {
-            return Err(kind.err(
-                "invalid TURTLES_REACH_OUT: parent directory open rejected",
-                "invalid TURTLES_DIVERGENCE_OUT: parent directory open rejected",
-            ));
+        {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(IpcOpenError::PermissionDenied(kind.err(
+                    "invalid TURTLES_REACH_OUT: parent directory open rejected",
+                    "invalid TURTLES_DIVERGENCE_OUT: parent directory open rejected",
+                )));
+            }
+            Err(_) => {
+                return Err(IpcOpenError::Fatal(kind.err(
+                    "invalid TURTLES_REACH_OUT: parent directory open rejected",
+                    "invalid TURTLES_DIVERGENCE_OUT: parent directory open rejected",
+                )));
+            }
         };
         let Ok(handle_meta) = parent_handle.metadata() else {
-            return Err(kind.err(
+            return Err(IpcOpenError::Fatal(kind.err(
                 "invalid TURTLES_REACH_OUT: parent directory metadata unavailable",
                 "invalid TURTLES_DIVERGENCE_OUT: parent directory metadata unavailable",
-            ));
+            )));
         };
         if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_dir() {
-            return Err(kind.err(
+            return Err(IpcOpenError::Fatal(kind.err(
                 "invalid TURTLES_REACH_OUT: parent directory failed confinement check",
                 "invalid TURTLES_DIVERGENCE_OUT: parent directory failed confinement check",
-            ));
+            )));
         }
         if (handle_meta.permissions().mode() & 0o777) != 0o700 {
-            return Err(kind.err(
+            return Err(IpcOpenError::Fatal(kind.err(
                 "invalid TURTLES_REACH_OUT: parent directory permissions must be 0700",
                 "invalid TURTLES_DIVERGENCE_OUT: parent directory permissions must be 0700",
-            ));
+            )));
         }
     }
 
-    let Ok(file_meta) = fs::symlink_metadata(path) else {
-        return Err(kind.err(
-            "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible",
-            "invalid TURTLES_DIVERGENCE_OUT: divergence file does not exist or is inaccessible",
-        ));
+    let file_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(IpcOpenError::PermissionDenied(kind.err(
+                "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible",
+                "invalid TURTLES_DIVERGENCE_OUT: divergence file does not exist or is inaccessible",
+            )));
+        }
+        Err(_) => {
+            return Err(IpcOpenError::Fatal(kind.err(
+                "invalid TURTLES_REACH_OUT: reach file does not exist or is inaccessible",
+                "invalid TURTLES_DIVERGENCE_OUT: divergence file does not exist or is inaccessible",
+            )));
+        }
     };
     if is_symlink_or_reparse(&file_meta) {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: reach file is a symlink or reparse point",
             "invalid TURTLES_DIVERGENCE_OUT: divergence file is a symlink or reparse point",
-        ));
+        )));
     }
     if !file_meta.file_type().is_file() {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: reach path is not a regular file",
             "invalid TURTLES_DIVERGENCE_OUT: divergence path is not a regular file",
-        ));
+        )));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if (file_meta.permissions().mode() & 0o777) != 0o600 {
-            return Err(kind.err(
+            return Err(IpcOpenError::Fatal(kind.err(
                 "invalid TURTLES_REACH_OUT: reach file permissions must be 0600",
                 "invalid TURTLES_DIVERGENCE_OUT: divergence file permissions must be 0600",
-            ));
+            )));
         }
     }
 
@@ -779,40 +883,49 @@ fn open_confined_ipc_sink(raw: &str, kind: IpcSinkKind) -> Result<File, &'static
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
-    let Ok(file) = opts.open(path) else {
-        return Err(kind.err(
-            "invalid TURTLES_REACH_OUT: confined append open failed",
-            "invalid TURTLES_DIVERGENCE_OUT: confined append open failed",
-        ));
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(IpcOpenError::PermissionDenied(kind.err(
+                "invalid TURTLES_REACH_OUT: confined append open failed",
+                "invalid TURTLES_DIVERGENCE_OUT: confined append open failed",
+            )));
+        }
+        Err(_) => {
+            return Err(IpcOpenError::Fatal(kind.err(
+                "invalid TURTLES_REACH_OUT: confined append open failed",
+                "invalid TURTLES_DIVERGENCE_OUT: confined append open failed",
+            )));
+        }
     };
     let Ok(handle_meta) = file.metadata() else {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: reach file handle metadata unavailable",
             "invalid TURTLES_DIVERGENCE_OUT: divergence file handle metadata unavailable",
-        ));
+        )));
     };
     if is_symlink_or_reparse(&handle_meta) || !handle_meta.file_type().is_file() {
-        return Err(kind.err(
+        return Err(IpcOpenError::Fatal(kind.err(
             "invalid TURTLES_REACH_OUT: reach file failed handle confinement check",
             "invalid TURTLES_DIVERGENCE_OUT: divergence file failed handle confinement check",
-        ));
+        )));
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if (handle_meta.permissions().mode() & 0o777) != 0o600 {
-            return Err(kind.err(
+            return Err(IpcOpenError::Fatal(kind.err(
                 "invalid TURTLES_REACH_OUT: reach file handle permissions must be 0600",
                 "invalid TURTLES_DIVERGENCE_OUT: divergence file handle permissions must be 0600",
-            ));
+            )));
         }
     }
 
     Ok(file)
 }
 
-fn open_confined_reach_sink(raw: &str) -> Result<File, &'static str> {
+fn open_confined_reach_sink(raw: &str) -> Result<File, IpcOpenError> {
     open_confined_ipc_sink(raw, IpcSinkKind::Reach)
 }
 
@@ -2440,6 +2553,262 @@ mod tests {
             assert!(cold_out.status.success());
             assert!(cold_out.stderr.is_empty());
         }
+    }
+
+    #[test]
+    fn confined_child_ipc_detects_non_root_child_identity() {
+        const MODE_ENV: &str = "TURTLES_RUNTIME_TEST_CHILD_ID_MODE";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            match mode.as_str() {
+                "absent" | "bad_pid" | "root_match" => {
+                    assert!(!super::is_non_root_child_binary());
+                }
+                "diff_exe" => {
+                    assert!(super::is_non_root_child_binary());
+                }
+                #[cfg(unix)]
+                "diff_ppid" => {
+                    assert!(super::is_non_root_child_binary());
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let test_name = "tests::confined_child_ipc_detects_non_root_child_identity";
+        let self_pid = std::process::id().to_string();
+
+        let absent = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "absent")
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run absent");
+        assert!(absent.status.success());
+
+        let bad_pid = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "bad_pid")
+            .env(REACH_RUNNER_PID_ENV, "0")
+            .env(REACH_TEST_EXE_ENV, &exe)
+            .output()
+            .expect("run bad_pid");
+        assert!(bad_pid.status.success());
+
+        let root_match = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "root_match")
+            .env(REACH_RUNNER_PID_ENV, &self_pid)
+            .env(REACH_TEST_EXE_ENV, &exe)
+            .output()
+            .expect("run root_match");
+        assert!(root_match.status.success());
+
+        let diff_exe = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "diff_exe")
+            .env(REACH_RUNNER_PID_ENV, &self_pid)
+            .env(REACH_TEST_EXE_ENV, "other-test-binary-name")
+            .output()
+            .expect("run diff_exe");
+        assert!(diff_exe.status.success());
+
+        #[cfg(unix)]
+        {
+            let diff_ppid = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, "diff_ppid")
+                .env(
+                    REACH_RUNNER_PID_ENV,
+                    std::process::id().wrapping_add(99_999).to_string(),
+                )
+                .env(REACH_TEST_EXE_ENV, &exe)
+                .output()
+                .expect("run diff_ppid");
+            assert!(diff_ppid.status.success());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_child_ipc_degrades_permission_denied_only_for_non_root_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MODE_ENV: &str = "TURTLES_RUNTIME_TEST_CONFINED_MODE";
+        if let Ok(mode) = std::env::var(MODE_ENV) {
+            match mode.as_str() {
+                "initial_reach_denied" => {
+                    record_reach(1);
+                    assert!(!should_probe_divergence());
+                    record_divergence(2);
+                }
+                "initial_div_denied" => {
+                    assert!(!should_probe_divergence());
+                    record_divergence(1);
+                    record_reach(2);
+                }
+                "post_init_reach_denied" => {
+                    let reach_path =
+                        PathBuf::from(std::env::var(REACH_OUT_ENV).expect("REACH_OUT_ENV"));
+                    let parent = reach_path.parent().expect("parent");
+                    record_reach(1);
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o000))
+                        .expect("chmod 000");
+                    record_reach(2);
+                    assert!(!should_probe_divergence());
+                }
+                "post_init_div_denied" => {
+                    let div_path = PathBuf::from(
+                        std::env::var(DIVERGENCE_OUT_ENV).expect("DIVERGENCE_OUT_ENV"),
+                    );
+                    let parent = div_path.parent().expect("parent");
+                    assert!(should_probe_divergence());
+                    record_divergence(1);
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o000))
+                        .expect("chmod 000");
+                    record_divergence(2);
+                    assert!(!should_probe_divergence());
+                }
+                "root_reach_denied" | "non_root_tamper_fatal" => {
+                    record_reach(1);
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let dir = TempDirGuard::new("confined-child");
+        let denied_dir = dir.path.join("denied");
+        fs::create_dir_all(&denied_dir).expect("create denied dir");
+        let denied_reach = denied_dir.join("r.reach");
+        let denied_div = denied_dir.join("d.divergence");
+        fs::write(&denied_reach, b"").expect("create reach");
+        fs::write(&denied_div, b"").expect("create div");
+        fs::set_permissions(&denied_reach, fs::Permissions::from_mode(0o600)).expect("0600");
+        fs::set_permissions(&denied_div, fs::Permissions::from_mode(0o600)).expect("0600");
+        fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o000)).expect("0000");
+
+        // Skip permission-denial assertions only if running as privileged root (uid 0).
+        let is_denied_error = matches!(
+            open_confined_reach_sink(denied_reach.to_str().expect("utf8")),
+            Err(super::IpcOpenError::PermissionDenied(_))
+        );
+        if !is_denied_error {
+            fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test exe");
+        let under_self_host = std::env::var_os(MUTANT_ID_ENV).is_some()
+            || std::env::var_os(REACH_RUNNER_PID_ENV).is_some();
+        let test_name =
+            "tests::confined_child_ipc_degrades_permission_denied_only_for_non_root_child";
+        let other_pid = std::process::id().wrapping_add(77_777).to_string();
+
+        for (mode, reach, div) in [
+            ("initial_reach_denied", &denied_reach, &denied_div),
+            ("initial_div_denied", &denied_reach, &denied_div),
+        ] {
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", test_name])
+                .env(MODE_ENV, mode)
+                .env(MUTANT_ID_ENV, "0")
+                .env(REACH_OUT_ENV, reach)
+                .env(DIVERGENCE_OUT_ENV, div)
+                .env(REACH_RUNNER_PID_ENV, &other_pid)
+                .env(REACH_TEST_EXE_ENV, "other-test-binary")
+                .output()
+                .expect("run initial denied mode");
+            assert!(
+                out.status.success(),
+                "{mode} failed: {:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.stderr.is_empty());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("turtles-runtime:"));
+        }
+
+        let root_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "root_reach_denied")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &denied_reach)
+            .env(REACH_RUNNER_PID_ENV, std::process::id().to_string())
+            .env(REACH_TEST_EXE_ENV, &exe)
+            .output()
+            .expect("run root_reach_denied");
+        assert_eq!(root_out.status.code(), Some(101));
+
+        fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+
+        // Post-init confinement tests.
+        let post_reach_dir = dir.path.join("post_reach");
+        fs::create_dir_all(&post_reach_dir).expect("create post_reach");
+        fs::set_permissions(&post_reach_dir, fs::Permissions::from_mode(0o700)).expect("0700");
+        let post_reach = post_reach_dir.join("r.reach");
+        fs::write(&post_reach, b"").expect("create post reach");
+        fs::set_permissions(&post_reach, fs::Permissions::from_mode(0o600)).expect("0600");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "post_init_reach_denied")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &post_reach)
+            .env(REACH_RUNNER_PID_ENV, &other_pid)
+            .env(REACH_TEST_EXE_ENV, "other-test-binary")
+            .output()
+            .expect("run post_init_reach_denied");
+        fs::set_permissions(&post_reach_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("turtles-runtime:"));
+        let post_reach_raw = fs::read_to_string(&post_reach).expect("read");
+        if !under_self_host {
+            assert_eq!(post_reach_raw, "1\n");
+        } else {
+            assert!(
+                post_reach_raw.lines().any(|l| l == "1"),
+                "expected reach line \"1\", got {post_reach_raw:?}"
+            );
+        }
+
+        let post_div_dir = dir.path.join("post_div");
+        fs::create_dir_all(&post_div_dir).expect("create post_div");
+        fs::set_permissions(&post_div_dir, fs::Permissions::from_mode(0o700)).expect("0700");
+        let post_div = post_div_dir.join("d.divergence");
+        fs::write(&post_div, b"").expect("create post div");
+        fs::set_permissions(&post_div, fs::Permissions::from_mode(0o600)).expect("0600");
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "post_init_div_denied")
+            .env(MUTANT_ID_ENV, "0")
+            .env(DIVERGENCE_OUT_ENV, &post_div)
+            .env(REACH_RUNNER_PID_ENV, &other_pid)
+            .env(REACH_TEST_EXE_ENV, "other-test-binary")
+            .output()
+            .expect("run post_init_div_denied");
+        fs::set_permissions(&post_div_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("turtles-runtime:"));
+        assert_eq!(fs::read_to_string(&post_div).expect("read"), "0\n1\n");
+
+        // Mode tamper inside non-root child binary must remain fail-closed exit 101.
+        let loose = post_reach_dir.join("loose.reach");
+        fs::write(&loose, b"").expect("create loose");
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).expect("0644");
+        let tamper_out = std::process::Command::new(&exe)
+            .args(["--exact", test_name])
+            .env(MODE_ENV, "non_root_tamper_fatal")
+            .env(MUTANT_ID_ENV, "0")
+            .env(REACH_OUT_ENV, &loose)
+            .env(REACH_RUNNER_PID_ENV, &other_pid)
+            .env(REACH_TEST_EXE_ENV, "other-test-binary")
+            .output()
+            .expect("run non_root_tamper_fatal");
+        assert_eq!(tamper_out.status.code(), Some(101));
     }
 }
 

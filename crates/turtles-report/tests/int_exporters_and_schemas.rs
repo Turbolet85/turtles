@@ -175,6 +175,7 @@ fn sample_report() -> RunReport {
             no_default_features: false,
             files: vec![],
             exclude_files: vec![],
+            include_re: vec![],
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
@@ -182,9 +183,11 @@ fn sample_report() -> RunReport {
             exclude_operators: vec![],
             diff_scoped: false,
             test_targets: vec![],
+            test_lib: false,
             manifest_path: None,
             weak_mutation_enabled: true,
             min_score: None,
+            timeout_as_caught: false,
             extra_sibling_assets: vec![],
         },
         verdicts: VerdictSummary {
@@ -736,6 +739,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
     report.user_exclusions = UserExclusionSummary {
         files_excluded: 1,
         file_sites_excluded: 3,
+        include_re_sites_excluded: 0,
         regex_sites_excluded: 2,
     };
 
@@ -770,6 +774,7 @@ fn preview_renderers_and_report_schema_validate_offline() {
             no_default_features: report.scope.no_default_features,
             files: vec![rel("src/lib.rs")],
             exclude_files: report.scope.exclude_files.clone(),
+            include_re: report.scope.include_re.clone(),
             exclude_re: report.scope.exclude_re.clone(),
             test_filters: report.scope.test_filters.clone(),
             exclude_tests: report.scope.exclude_tests.clone(),
@@ -777,9 +782,11 @@ fn preview_renderers_and_report_schema_validate_offline() {
             exclude_operators: report.scope.exclude_operators.clone(),
             diff_scoped: false,
             test_targets: vec![],
+            test_lib: false,
             manifest_path: None,
             weak_mutation_enabled: true,
             min_score: None,
+            timeout_as_caught: false,
             extra_sibling_assets: vec![],
         },
         in_scope_files: vec![rel("src/lib.rs")],
@@ -906,6 +913,7 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
             no_default_features: false,
             files: vec![],
             exclude_files: vec![],
+            include_re: vec![],
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
@@ -913,9 +921,11 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
             exclude_operators: vec![],
             diff_scoped: true,
             test_targets: vec![],
+            test_lib: false,
             manifest_path: None,
             weak_mutation_enabled: true,
             min_score: None,
+            timeout_as_caught: false,
             extra_sibling_assets: vec![],
         },
         in_scope_files: vec![file_a.clone(), file_b.clone()],
@@ -1144,7 +1154,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     let (_provider, reader, metrics) = new_metrics();
     let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
     assert_eq!(v2.framework.name, "turtles");
-    assert_eq!(v2.framework.version, "0.5.2");
+    assert_eq!(v2.framework.version, "0.5.3");
     assert_eq!(v2.files["src/lib.rs"].mutants.len(), 14);
     assert_eq!(v2.config.skips_by_category, skips);
     assert_eq!(v2.config.score_series_break, report.score_series_break);
@@ -1161,7 +1171,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     let validator = load_vendored_v2_validator();
     let v2_val = serde_json::to_value(&v2).unwrap();
     if let Err(err) = validator.validate(&v2_val) {
-        panic!("0.5.2 13-family Stryker v2.0 export failed schema validation: {err}");
+        panic!("0.5.3 13-family Stryker v2.0 export failed schema validation: {err}");
     }
     assert_eq!(
         counter_value_for_attr(
@@ -1189,7 +1199,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     assert!(
         diff.native_metadata
             .operator_score_series_note
-            .contains("0.5.2")
+            .contains("0.5.3")
             && diff
                 .native_metadata
                 .operator_score_series_note
@@ -1206,7 +1216,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
                 .native_metadata
                 .operator_score_series_note
                 .contains("zero false-caught"),
-        "CARGO_MUTANTS_SCORE_SERIES_NOTE must honestly describe 0.5.2 parity: {}",
+        "CARGO_MUTANTS_SCORE_SERIES_NOTE must honestly describe 0.5.3 parity: {}",
         diff.native_metadata.operator_score_series_note
     );
 }
@@ -1523,7 +1533,7 @@ fn v041_preview_and_stryker_export_parity() {
         preview
     );
 
-    // 3. Offline Stryker v2.0 validation with `framework.version == "0.5.2"` and updated diff note.
+    // 3. Offline Stryker v2.0 validation with `framework.version == "0.5.3"` and updated diff note.
     let outcomes = vec![outcome(
         Some(1),
         0,
@@ -1536,11 +1546,11 @@ fn v041_preview_and_stryker_export_parity() {
     )];
     let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
     assert_eq!(v2.framework.name, "turtles");
-    assert_eq!(v2.framework.version, "0.5.2");
+    assert_eq!(v2.framework.version, "0.5.3");
     let validator = load_vendored_v2_validator();
     let v2_val = serde_json::to_value(&v2).unwrap();
     if let Err(err) = validator.validate(&v2_val) {
-        panic!("0.5.2 Stryker v2.0 export failed offline schema validation: {err}");
+        panic!("0.5.3 Stryker v2.0 export failed offline schema validation: {err}");
     }
     assert_eq!(
         counter_value_for_attr(
@@ -1556,7 +1566,7 @@ fn v041_preview_and_stryker_export_parity() {
     assert!(
         diff.native_metadata
             .operator_score_series_note
-            .contains("turtles 0.5.2")
+            .contains("turtles 0.5.3")
     );
 }
 
@@ -1808,4 +1818,64 @@ fn v5_15_stryker_v2_and_diff_exports_validate_offline_across_all_gate_states_and
         ),
         0
     );
+}
+
+#[test]
+fn v5_timeout_policy_export_preserves_stryker_timeout_and_validates_schema() {
+    let (_provider, _reader, metrics) = new_metrics();
+    let validator = load_vendored_v2_validator();
+
+    let mut report = sample_report();
+    report.scope.test_lib = true;
+    report.scope.timeout_as_caught = true;
+    report.verdicts = VerdictSummary {
+        caught: 1,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    report.total = report.verdicts.total();
+    report.score_formula = turtles_model::TIMEOUT_AS_CAUGHT_SCORE_FORMULA.to_owned();
+    report.mutation_score = report.verdicts.effective_mutation_score(true);
+    report.killed_including_timeout = report.verdicts.killed_including_timeout_score();
+    report.caught_over_tested = report.verdicts.caught_over_tested_score();
+    report.exit_code = ExitCode::Success;
+    report.verification_gate = None;
+
+    let outcomes = vec![
+        outcome(Some(1), 0, "src/lib.rs", 5, "+", "-", Verdict::Caught, None),
+        outcome(
+            Some(2),
+            1,
+            "src/lib.rs",
+            9,
+            "*",
+            "/",
+            Verdict::Timeout,
+            Some("timed_out"),
+        ),
+    ];
+
+    let v2 = build_v2_report(&report, &outcomes, None, Some(&metrics)).unwrap();
+    assert!(v2.config.timeout_as_caught);
+    let statuses: Vec<V2MutantStatus> = v2
+        .files
+        .values()
+        .flat_map(|f| f.mutants.iter().map(|m| m.status))
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![V2MutantStatus::Killed, V2MutantStatus::Timeout]
+    );
+    let v2_val = serde_json::to_value(&v2).unwrap();
+    assert!(validator.is_valid(&v2_val));
+
+    // Backward-compatible deserialization when config.timeout_as_caught is omitted.
+    let mut legacy_val = v2_val;
+    legacy_val["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_as_caught");
+    let parsed: turtles_report::MutationTestingV2Report =
+        serde_json::from_value(legacy_val).unwrap();
+    assert!(!parsed.config.timeout_as_caught);
 }

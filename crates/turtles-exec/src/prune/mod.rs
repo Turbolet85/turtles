@@ -21,9 +21,11 @@ use turtles_model::{
     DEFAULT_MAX_PRUNE_ITERATIONS, MutantId, StrippedConstFnKey, WorkspaceAttributionMap,
 };
 
-pub use attribution::attribute_compile_errors;
+pub use attribution::{attribute_compile_errors, attribute_compile_errors_with_targets};
 pub use cargo_build::{CargoBuildRunner, ProcessCargoBuildRunner, parse_cargo_build_messages};
-pub(crate) use diagnostics::normalize_diagnostic_file_path;
+pub(crate) use diagnostics::{
+    format_unattributable_diagnostic_detail, normalize_diagnostic_file_path,
+};
 pub use loop_driver::prune_and_build_workspace;
 
 const DEFAULT_BUILD_TIMEOUT_SECS: u64 = 600;
@@ -40,6 +42,7 @@ pub struct PruneConfig {
     pub locked: bool,
     pub packages: Vec<String>,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
@@ -55,6 +58,7 @@ impl Default for PruneConfig {
             locked: false,
             packages: Vec::new(),
             test_targets: Vec::new(),
+            test_lib: false,
             features: Vec::new(),
             all_features: false,
             no_default_features: false,
@@ -73,6 +77,7 @@ pub struct CargoBuildRequest {
     pub timeout: Duration,
     pub packages: Vec<String>,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
@@ -103,6 +108,7 @@ pub struct CompiledTestBinary {
 #[derive(Debug, Clone)]
 pub struct ParsedCargoBuildMessages {
     pub error_diagnostics: Vec<Diagnostic>,
+    pub error_diagnostic_targets: Vec<Option<String>>,
     pub compiled_test_binaries: Vec<CompiledTestBinary>,
 }
 

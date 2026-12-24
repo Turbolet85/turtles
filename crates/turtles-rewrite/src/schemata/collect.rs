@@ -17,8 +17,8 @@ use super::purity::{
     PrimitiveScopeFrame, record_fn_sig_primitive_params, record_pat_primitive_bindings,
 };
 use super::{
-    MutantSite, OutOfLineModDecl, PlannedArm, PlannedConstFn, PlannedNode, PlannedNodeKind,
-    RecordedSkip, RewriteConfig, RewritePlan,
+    MutantSite, OutOfLineModDecl, PlannedArm, PlannedConstFn, PlannedFnScope, PlannedNode,
+    PlannedNodeKind, RecordedSkip, RewriteConfig, RewritePlan,
 };
 use crate::RewriteError;
 use crate::bitflag::{BitOrChainDecision, ConstBitflagEnv};
@@ -34,6 +34,7 @@ pub(super) struct ExprCtx {
     stmt_or_arm_start: bool,
     has_continuation: bool,
     let_else_right_edge: bool,
+    range_end_start: bool,
 }
 
 impl ExprCtx {
@@ -41,25 +42,38 @@ impl ExprCtx {
         stmt_or_arm_start: false,
         has_continuation: false,
         let_else_right_edge: false,
+        range_end_start: false,
     };
 
     pub(super) const STMT_OR_ARM_START: Self = Self {
         stmt_or_arm_start: true,
         has_continuation: false,
         let_else_right_edge: false,
+        range_end_start: false,
     };
 
     pub(super) const LET_ELSE_RIGHT_EDGE: Self = Self {
         stmt_or_arm_start: false,
         has_continuation: false,
         let_else_right_edge: true,
+        range_end_start: false,
     };
+
+    pub(super) const fn range_end(self) -> Self {
+        Self {
+            stmt_or_arm_start: false,
+            has_continuation: false,
+            let_else_right_edge: self.let_else_right_edge,
+            range_end_start: true,
+        }
+    }
 
     pub(super) const fn left_continuation(self) -> Self {
         Self {
             stmt_or_arm_start: self.stmt_or_arm_start,
             has_continuation: self.stmt_or_arm_start,
             let_else_right_edge: false,
+            range_end_start: self.range_end_start,
         }
     }
 
@@ -68,11 +82,14 @@ impl ExprCtx {
             stmt_or_arm_start: false,
             has_continuation: false,
             let_else_right_edge: self.let_else_right_edge,
+            range_end_start: false,
         }
     }
 
     pub(super) const fn needs_parens(self) -> bool {
-        (self.stmt_or_arm_start && self.has_continuation) || self.let_else_right_edge
+        (self.stmt_or_arm_start && self.has_continuation)
+            || self.let_else_right_edge
+            || self.range_end_start
     }
 }
 
@@ -101,6 +118,7 @@ pub(super) enum WorkItem<'a> {
     PopEnclosingGenerics,
     PopConstScope,
     PopConstFn,
+    PopFnScope,
     PopBitOrChain,
     PopUnsafeScope,
     PopPrimitiveScope,
@@ -122,6 +140,8 @@ pub(super) struct CollectorState<'src> {
     pub(super) root_nodes: Vec<usize>,
     pub(super) const_fns: Vec<PlannedConstFn>,
     pub(super) const_fn_stack: Vec<usize>,
+    pub(super) fn_scopes: Vec<PlannedFnScope>,
+    pub(super) fn_scope_stack: Vec<usize>,
     pub(super) out_of_line_mods: Vec<OutOfLineModDecl>,
     pub(super) inline_mod_stack: Vec<String>,
     pub(super) inline_rust_mod_stack: Vec<String>,
@@ -180,6 +200,8 @@ pub(super) fn collect_plan(
         root_nodes: Vec::new(),
         const_fns: Vec::new(),
         const_fn_stack: Vec::new(),
+        fn_scopes: Vec::new(),
+        fn_scope_stack: Vec::new(),
         out_of_line_mods: Vec::new(),
         inline_mod_stack: Vec::new(),
         inline_rust_mod_stack: Vec::new(),
@@ -210,6 +232,7 @@ pub(super) fn collect_plan(
         nodes: state.nodes,
         root_nodes: state.root_nodes,
         const_fns: state.const_fns,
+        fn_scopes: state.fn_scopes,
         out_of_line_mods: state.out_of_line_mods,
         recorded_skips: state.recorded_skips,
         skip_breakdown: state.skip_breakdown,
@@ -334,6 +357,9 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             WorkItem::PopConstFn => {
                 self.const_fn_stack.pop();
             }
+            WorkItem::PopFnScope => {
+                self.fn_scope_stack.pop();
+            }
             WorkItem::PopBitOrChain => {
                 self.bitor_chain_stack.pop();
             }
@@ -438,6 +464,23 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             return true;
         }
         false
+    }
+
+    fn enter_fn_scope(
+        &mut self,
+        sig: &syn::Signature,
+        block: &syn::Block,
+    ) -> Result<(), RewriteError> {
+        let sig_span = self.line_index.span_from_proc_macro2(sig.span())?;
+        let body_span = self.line_index.span_from_proc_macro2(block.span())?;
+        let fn_idx = self.fn_scopes.len();
+        self.fn_scopes.push(PlannedFnScope {
+            sig_span,
+            body_span,
+            mutant_ids: Vec::new(),
+        });
+        self.fn_scope_stack.push(fn_idx);
+        Ok(())
     }
 
     fn enter_const_fn_if_const(
@@ -692,6 +735,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
         self.tracker.push_fn(item_fn);
         let pushed_const_fn =
             self.enter_const_fn_if_const(Some(&item_fn.vis), &item_fn.sig, false)?;
+        self.enter_fn_scope(&item_fn.sig, &item_fn.block)?;
         self.register_fn_value_node(
             &item_fn.sig,
             &item_fn.attrs,
@@ -701,6 +745,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             item_fn.span(),
         )?;
         self.worklist.push(WorkItem::PopItemPath);
+        self.worklist.push(WorkItem::PopFnScope);
         if pushed_const_fn {
             self.worklist.push(WorkItem::PopConstFn);
         }
@@ -837,6 +882,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
                 self.tracker.push_impl_fn(impl_fn);
                 let pushed_const_fn =
                     self.enter_const_fn_if_const(Some(&impl_fn.vis), &impl_fn.sig, true)?;
+                self.enter_fn_scope(&impl_fn.sig, &impl_fn.block)?;
                 self.register_fn_value_node(
                     &impl_fn.sig,
                     &impl_fn.attrs,
@@ -846,6 +892,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
                     impl_fn.span(),
                 )?;
                 self.worklist.push(WorkItem::PopItemPath);
+                self.worklist.push(WorkItem::PopFnScope);
                 if pushed_const_fn {
                     self.worklist.push(WorkItem::PopConstFn);
                 }
@@ -943,6 +990,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
         self.push_fn_sig(&trait_fn.sig);
         self.tracker.push_trait_fn(trait_fn);
         let pushed_const_fn = self.enter_const_fn_if_const(None, &trait_fn.sig, true)?;
+        self.enter_fn_scope(&trait_fn.sig, default_block)?;
         self.register_fn_value_node(
             &trait_fn.sig,
             &trait_fn.attrs,
@@ -952,6 +1000,7 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             trait_fn.span(),
         )?;
         self.worklist.push(WorkItem::PopItemPath);
+        self.worklist.push(WorkItem::PopFnScope);
         if pushed_const_fn {
             self.worklist.push(WorkItem::PopConstFn);
         }
@@ -1283,6 +1332,9 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             let state = &mut *self.state;
             for &cf_idx in &state.const_fn_stack {
                 state.const_fns[cf_idx].mutant_ids.push(id);
+            }
+            if let Some(&fn_idx) = state.fn_scope_stack.last() {
+                state.fn_scopes[fn_idx].mutant_ids.push(id);
             }
         }
 

@@ -3,22 +3,22 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use cargo_metadata::diagnostic::Diagnostic;
+use cargo_metadata::diagnostic::{Diagnostic, DiagnosticSpan};
 use tracing::info_span;
 use turtles_model::{
-    AttributionSpan, DEFAULT_MAX_DIAGNOSTIC_BYTES, MutantId, MutantSpanKind, StrippedConstFnKey,
-    WorkspaceAttributionMap, sanitize_diagnostic_with_paths,
+    AttributionSpan, MutantId, MutantSpanKind, StrippedConstFnKey, WorkspaceAttributionMap,
 };
 
 use super::diagnostics::{
     AttributedHit, ChildResolvedSpan, DiagMeta, NarrowedArmHit, ResolvedSpan, arm_hit_for_span,
     collect_child_resolved_spans, collect_sig_overlap_hits, collect_subset_arm_hits, diag_code_str,
-    fn_context_default_hit, is_cascade_tolerable_code, is_default_trait_e0277,
-    is_summary_diagnostic, is_tier2b_attributable_code, match_e0382_move_origin_wrapper_in_spans,
-    matching_fn_context_for_wrapper, resolve_workspace_span, wide_arms_fallback_hit,
-    wrapper_fallback_hit,
+    fn_context_default_hit, format_unattributable_diagnostic_detail, is_cascade_tolerable_code,
+    is_default_trait_e0277, is_isolatable_unattributable_diagnostic, is_summary_diagnostic,
+    is_tier2b_attributable_code, match_e0382_move_origin_wrapper_in_spans,
+    matching_fn_context_for_wrapper, resolve_workspace_span, resolve_workspace_span_for_fn_scope,
+    wide_arms_fallback_hit, wrapper_fallback_hit,
 };
-use super::{AttributionOutcome, format_mutant_ids};
+use super::{AttributionOutcome, MAX_DIAGNOSTIC_CHILD_DEPTH, format_mutant_ids};
 use crate::const_fn_attr::attribute_e0015_diagnostic;
 
 #[derive(Clone, Copy)]
@@ -77,6 +77,7 @@ impl AttributionRoundState {
         &mut self,
         workspace_root: &Path,
         diag: &Diagnostic,
+        crate_target: Option<&str>,
         map: &WorkspaceAttributionMap,
     ) {
         if is_summary_diagnostic(diag) {
@@ -94,7 +95,7 @@ impl AttributionRoundState {
                 &mut self.stage2_routed_mutant_ids,
             );
             if !matched {
-                self.record_unattributable(workspace_root, &diag.message, false);
+                self.record_unattributable(workspace_root, diag, crate_target, false);
             }
             return;
         }
@@ -103,7 +104,8 @@ impl AttributionRoundState {
         if diag_hits.is_empty() {
             self.record_unattributable(
                 workspace_root,
-                &diag.message,
+                diag,
+                crate_target,
                 is_cascade_tolerable_code(diag),
             );
         } else {
@@ -114,7 +116,8 @@ impl AttributionRoundState {
     fn record_unattributable(
         &mut self,
         workspace_root: &Path,
-        message: &str,
+        diag: &Diagnostic,
+        crate_target: Option<&str>,
         cascade_tolerable: bool,
     ) {
         self.unattributable_error = true;
@@ -122,10 +125,10 @@ impl AttributionRoundState {
             self.all_unattributable_are_cascade_codes = false;
         }
         if self.unattributable_detail.is_none() {
-            self.unattributable_detail = Some(sanitize_diagnostic_with_paths(
-                message,
-                Some(workspace_root),
-                DEFAULT_MAX_DIAGNOSTIC_BYTES,
+            self.unattributable_detail = Some(format_unattributable_diagnostic_detail(
+                workspace_root,
+                diag,
+                crate_target,
             ));
         }
     }
@@ -144,6 +147,18 @@ pub fn attribute_compile_errors(
     diagnostics: &[Diagnostic],
     attribution_map: &WorkspaceAttributionMap,
 ) -> AttributionOutcome {
+    attribute_compile_errors_with_targets(workspace_root, diagnostics, &[], attribution_map)
+}
+
+/// Variant of [`attribute_compile_errors`] that pairs each diagnostic with its Cargo target name
+/// so unattributable diagnostics report POSIX repository-relative crate and source attribution
+/// ahead of the 256-byte cap.
+pub fn attribute_compile_errors_with_targets(
+    workspace_root: &Path,
+    diagnostics: &[Diagnostic],
+    error_diagnostic_targets: &[Option<String>],
+    attribution_map: &WorkspaceAttributionMap,
+) -> AttributionOutcome {
     let attr_span = info_span!(
         "exec.attribute_compile_errors",
         "otel.kind" = "internal",
@@ -156,8 +171,9 @@ pub fn attribute_compile_errors(
     let _entered = attr_span.enter();
 
     let mut state = AttributionRoundState::new();
-    for diag in diagnostics {
-        state.process_diagnostic(workspace_root, diag, attribution_map);
+    for (idx, diag) in diagnostics.iter().enumerate() {
+        let crate_target = error_diagnostic_targets.get(idx).and_then(Option::as_deref);
+        state.process_diagnostic(workspace_root, diag, crate_target, attribution_map);
     }
 
     let mut attributed_ids = defer_nested_and_cascade_hits(&state.round_hits);
@@ -685,4 +701,102 @@ fn is_e0308_deferred_by_e0369(hit: &AttributedHit, other: &AttributedHit) -> boo
         (Some((a_start, a_end)), Some((b_start, b_end))) if a_start <= b_end && b_start <= a_end
     );
     shared_outer || lines_overlap
+}
+
+fn collect_diagnostic_child_spans<'a>(
+    children: &'a [Diagnostic],
+    depth: usize,
+    out: &mut Vec<&'a DiagnosticSpan>,
+) {
+    if depth >= MAX_DIAGNOSTIC_CHILD_DEPTH {
+        return;
+    }
+    for child in children {
+        out.extend(child.spans.iter());
+        collect_diagnostic_child_spans(&child.children, depth + 1, out);
+    }
+}
+
+fn isolate_fn_scope_ids_for_spans(
+    workspace_root: &Path,
+    spans: &[&DiagnosticSpan],
+    attribution_map: &WorkspaceAttributionMap,
+    already_disabled: &BTreeSet<MutantId>,
+) -> BTreeSet<MutantId> {
+    let mut ids = BTreeSet::new();
+    for span in spans {
+        let Some((rel, start, end)) =
+            resolve_workspace_span_for_fn_scope(workspace_root, span, attribution_map)
+        else {
+            continue;
+        };
+        for scope in attribution_map.enclosing_mutated_fn_scopes(&rel, start, end) {
+            let remaining: Vec<MutantId> = scope
+                .active_mutant_ids
+                .iter()
+                .copied()
+                .filter(|id| !already_disabled.contains(id))
+                .collect();
+            if !remaining.is_empty() {
+                ids.extend(remaining);
+                break;
+            }
+        }
+    }
+    ids
+}
+
+/// Maps isolatable unattributable diagnostics to the innermost enclosing
+/// `MutatedFnScope` containing at least one remaining active mutant ID.
+///
+/// Returns an empty set immediately if any unattributable diagnostic is non-isolatable
+/// (unstripped `E0015` or missing compile-time asset inclusion) so genuine baseline
+/// failures abort fail-closed on iteration 0 with zero wasted rebuilds.
+pub(super) fn collect_unattributable_fn_isolation_ids(
+    workspace_root: &Path,
+    diagnostics: &[Diagnostic],
+    attribution_map: &WorkspaceAttributionMap,
+    already_disabled: &BTreeSet<MutantId>,
+) -> BTreeSet<MutantId> {
+    let mut isolated = BTreeSet::new();
+    for diag in diagnostics {
+        if is_summary_diagnostic(diag) {
+            continue;
+        }
+        let code = diag_code_str(diag);
+        if code == Some("E0015") {
+            if attribute_e0015_diagnostic(workspace_root, diag, attribution_map).is_none() {
+                return BTreeSet::new();
+            }
+            continue;
+        }
+        if !attribute_single_diagnostic(workspace_root, diag, code, attribution_map).is_empty() {
+            continue;
+        }
+        if !is_isolatable_unattributable_diagnostic(diag) {
+            return BTreeSet::new();
+        }
+
+        let primary_spans: Vec<&DiagnosticSpan> =
+            diag.spans.iter().filter(|s| s.is_primary).collect();
+        let mut diag_ids = isolate_fn_scope_ids_for_spans(
+            workspace_root,
+            &primary_spans,
+            attribution_map,
+            already_disabled,
+        );
+        if diag_ids.is_empty() {
+            let mut fallback_spans: Vec<&DiagnosticSpan> =
+                diag.spans.iter().filter(|s| !s.is_primary).collect();
+            collect_diagnostic_child_spans(&diag.children, 0, &mut fallback_spans);
+            diag_ids = isolate_fn_scope_ids_for_spans(
+                workspace_root,
+                &fallback_spans,
+                attribution_map,
+                already_disabled,
+            );
+        }
+        isolated.extend(diag_ids);
+    }
+    isolated
 }

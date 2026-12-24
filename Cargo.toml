@@ -11,7 +11,7 @@ members = [
 exclude = ["tests/fixtures/*"]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
@@ -28,10 +28,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage, coverage_nightly
 disallowed_methods = "deny"
 
 [workspace.dependencies]
-turtles-model = { path = "crates/turtles-model", version = "0.5.2" }
-turtles-rewrite = { path = "crates/turtles-rewrite", version = "0.5.2" }
-turtles-exec = { path = "crates/turtles-exec", version = "0.5.2" }
-turtles-report = { path = "crates/turtles-report", version = "0.5.2" }
+turtles-model = { path = "crates/turtles-model", version = "0.5.3" }
+turtles-rewrite = { path = "crates/turtles-rewrite", version = "0.5.3" }
+turtles-exec = { path = "crates/turtles-exec", version = "0.5.3" }
+turtles-report = { path = "crates/turtles-report", version = "0.5.3" }
 
 anstyle-parse = "1.0.0"
 anyhow = "1.0.105"
@@ -57,6 +57,7 @@ process-wrap = { version = "10.0.1", default-features = false, features = ["std"
 proptest = "1.12.0"
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
 rstest = "0.29.0"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"

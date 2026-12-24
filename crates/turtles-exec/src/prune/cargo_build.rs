@@ -59,6 +59,9 @@ fn push_package_and_target_args(request: &CargoBuildRequest, args: &mut Vec<OsSt
             args.push(OsString::from(package));
         }
     }
+    if request.test_lib {
+        args.push(OsString::from("--lib"));
+    }
     if !request.test_targets.is_empty() {
         let canonical: BTreeSet<&str> = request.test_targets.iter().map(String::as_str).collect();
         for target in canonical {
@@ -142,6 +145,7 @@ impl CargoBuildRunner for ProcessCargoBuildRunner {
 /// (`MAX_CARGO_MESSAGE_LINE_BYTES`) and default 128-level JSON recursion depth protection.
 pub fn parse_cargo_build_messages(stdout: &[u8]) -> Result<ParsedCargoBuildMessages, ExecError> {
     let mut error_diagnostics = Vec::new();
+    let mut error_diagnostic_targets = Vec::new();
     let mut compiled_test_binaries = Vec::new();
 
     for raw_line in stdout.split(|&b| b == b'\n') {
@@ -163,11 +167,17 @@ pub fn parse_cargo_build_messages(stdout: &[u8]) -> Result<ParsedCargoBuildMessa
             })
         })?;
 
-        record_parsed_message(message, &mut error_diagnostics, &mut compiled_test_binaries);
+        record_parsed_message(
+            message,
+            &mut error_diagnostics,
+            &mut error_diagnostic_targets,
+            &mut compiled_test_binaries,
+        );
     }
 
     Ok(ParsedCargoBuildMessages {
         error_diagnostics,
+        error_diagnostic_targets,
         compiled_test_binaries,
     })
 }
@@ -175,12 +185,14 @@ pub fn parse_cargo_build_messages(stdout: &[u8]) -> Result<ParsedCargoBuildMessa
 fn record_parsed_message(
     message: Message,
     error_diagnostics: &mut Vec<Diagnostic>,
+    error_diagnostic_targets: &mut Vec<Option<String>>,
     compiled_test_binaries: &mut Vec<CompiledTestBinary>,
 ) {
     match message {
         Message::CompilerMessage(cm) => {
             if cm.message.level == DiagnosticLevel::Error {
                 error_diagnostics.push(cm.message);
+                error_diagnostic_targets.push(Some(cm.target.name));
             }
         }
         Message::CompilerArtifact(artifact) => {

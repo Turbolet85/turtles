@@ -1,80 +1,90 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="556" viewBox="0 0 980 556" role="img">
-<defs>
-  <linearGradient id="grad-cold-diff-dark" x1="0%" y1="0%" x2="100%" y2="0%">
-    <stop offset="0%" stop-color="#34d399"/>
-    <stop offset="100%" stop-color="#10b981"/>
-  </linearGradient>
-  <linearGradient id="grad-warm-diff-dark" x1="0%" y1="0%" x2="100%" y2="0%">
-    <stop offset="0%" stop-color="#22d3ee"/>
-    <stop offset="100%" stop-color="#0ea5e9"/>
-  </linearGradient>
-</defs>
-<rect x="0.5" y="0.5" width="979" height="555" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
-<text x="28" y="38" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#f0f6fc">Pull-Request Diff Mode (--in-diff) CI Turnaround</text>
-<text x="28" y="60" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#9da7b3">Pure-Rust unified-diff scoping on real upstream diffs · Zero external git/coverage binaries required</text>
-<rect x="28.0" y="74.0" width="12" height="12" rx="3" fill="#6e7681"/>
-<text x="46.0" y="84.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#9da7b3">cargo-mutants --in-diff</text>
-<rect x="215.5" y="74.0" width="12" height="12" rx="3" fill="url(#grad-cold-diff-dark)"/>
-<text x="233.5" y="84.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#9da7b3">turtles --in-diff (cold)</text>
-<rect x="409.5" y="74.0" width="12" height="12" rx="3" fill="url(#grad-warm-diff-dark)"/>
-<text x="427.5" y="84.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#9da7b3">turtles --in-diff (warm cache)</text>
-<line x1="240.0" y1="106" x2="240.0" y2="504" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="240.0" y="519" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7d8590">0.000s</text>
-<line x1="348.8" y1="106" x2="348.8" y2="504" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="348.8" y="519" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7d8590">20.0s</text>
-<line x1="457.5" y1="106" x2="457.5" y2="504" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="457.5" y="519" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7d8590">40.0s</text>
-<line x1="566.2" y1="106" x2="566.2" y2="504" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="566.2" y="519" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7d8590">60.0s</text>
-<line x1="675.0" y1="106" x2="675.0" y2="504" stroke="#21262d" stroke-width="1" stroke-dasharray="3,4"/>
-<text x="675.0" y="519" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7d8590">80.0s</text>
-<rect x="18" y="110.0" width="944" height="88.0" rx="8" fill="#161b22" opacity="0.55"/>
-<text x="30" y="148.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">csv (PR: serde_core)</text>
-<text x="30" y="165.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#7d8590">deps: switch serde dependenc…</text>
-<text x="30" y="179.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#7d8590">commit f8e6b07</text>
-<rect x="240.0" y="118.0" width="229.8" height="20" rx="5" fill="#6e7681"/>
-<text x="478.8" y="132.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#9da7b3">42.3s (22m)</text>
-<rect x="240.0" y="144.0" width="24.1" height="20" rx="5" fill="url(#grad-cold-diff-dark)"/>
-<text x="273.1" y="158.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">4.44s (18m)</text>
-<g transform="translate(357.9,144.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#064e3b" stroke="#059669" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">9.5x faster</text></g>
-<rect x="240.0" y="170.0" width="5.0" height="20" rx="5" fill="url(#grad-warm-diff-dark)"/>
-<text x="254.0" y="184.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">0.086s (cached)</text>
-<g transform="translate(366.0,170.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#083344" stroke="#0891b2" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#67e8f9">491x cached</text></g>
-<rect x="18" y="210.0" width="944" height="88.0" rx="8" fill="#161b22" opacity="0.55"/>
-<text x="30" y="248.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">uuid (v1.29.2..HEAD)</text>
-<text x="30" y="265.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#7d8590">serde cleanup &amp; u64 timestam…</text>
-<text x="30" y="279.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#7d8590">commit a6f3723</text>
-<rect x="240.0" y="218.0" width="372.4" height="20" rx="5" fill="#6e7681"/>
-<text x="621.4" y="232.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#9da7b3">68.5s (56m)</text>
-<rect x="240.0" y="244.0" width="202.6" height="20" rx="5" fill="url(#grad-cold-diff-dark)"/>
-<text x="451.6" y="258.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">37.3s (52m)</text>
-<g transform="translate(536.4,244.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#064e3b" stroke="#059669" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">1.8x faster</text></g>
-<rect x="240.0" y="270.0" width="5.0" height="20" rx="5" fill="url(#grad-warm-diff-dark)"/>
-<text x="254.0" y="284.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">0.081s (cached)</text>
-<g transform="translate(366.0,270.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#083344" stroke="#0891b2" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#67e8f9">846x cached</text></g>
-<rect x="18" y="310.0" width="944" height="88.0" rx="8" fill="#161b22" opacity="0.55"/>
-<text x="30" y="348.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">toml_parser (PR #1266)</text>
-<text x="30" y="365.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#7d8590">fix(parser): Apply the recur…</text>
-<text x="30" y="379.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#7d8590">commit 59f68fa</text>
-<rect x="240.0" y="318.0" width="81.6" height="20" rx="5" fill="#6e7681"/>
-<text x="330.6" y="332.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#9da7b3">15.0s (21m)</text>
-<rect x="240.0" y="344.0" width="16.6" height="20" rx="5" fill="url(#grad-cold-diff-dark)"/>
-<text x="265.6" y="358.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">3.06s (21m)</text>
-<g transform="translate(350.4,344.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#064e3b" stroke="#059669" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">4.9x faster</text></g>
-<rect x="240.0" y="370.0" width="5.0" height="20" rx="5" fill="url(#grad-warm-diff-dark)"/>
-<text x="254.0" y="384.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">0.21s (cached)</text>
-<g transform="translate(359.2,370.5)"><rect x="0" y="0" width="99" height="19" rx="9.5" fill="#083344" stroke="#0891b2" stroke-width="1"/><text x="49.5" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#67e8f9">70.8x cached</text></g>
-<rect x="18" y="410.0" width="944" height="88.0" rx="8" fill="#161b22" opacity="0.55"/>
-<text x="30" y="448.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#f0f6fc">url (PR #1161)</text>
-<text x="30" y="465.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#7d8590">Reject backslashes in port s…</text>
-<text x="30" y="479.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#7d8590">commit 33b9b89</text>
-<rect x="240.0" y="418.0" width="78.5" height="20" rx="5" fill="#6e7681"/>
-<text x="327.5" y="432.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="500" fill="#9da7b3">14.4s (7m)</text>
-<rect x="240.0" y="444.0" width="30.2" height="20" rx="5" fill="url(#grad-cold-diff-dark)"/>
-<text x="279.2" y="458.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">5.56s (9m)</text>
-<g transform="translate(357.2,444.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#064e3b" stroke="#059669" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#6ee7b7">2.6x faster</text></g>
-<rect x="240.0" y="470.0" width="5.0" height="20" rx="5" fill="url(#grad-warm-diff-dark)"/>
-<text x="254.0" y="484.0" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#f0f6fc">0.081s (cached)</text>
-<g transform="translate(366.0,470.5)"><rect x="0" y="0" width="92" height="19" rx="9.5" fill="#083344" stroke="#0891b2" stroke-width="1"/><text x="46.0" y="13" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#67e8f9">178x cached</text></g>
-<text x="28" y="542" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10.5" fill="#7d8590">AMD Ryzen 9 5950X 16-Core  ·  -j 8  ·  turtles 0.5.1 vs cargo-mutants 27.1.0  ·  Lower is better  ·  Real upstream PR diffs</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="590" viewBox="0 0 1080 590" role="img">
+<rect x="0.5" y="0.5" width="1079" height="589" fill="#161616" stroke="#393939" stroke-width="1"/>
+<rect x="0" y="0" width="1080" height="3" fill="#4589ff"/>
+<text x="32" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" font-weight="600" letter-spacing="1.1" fill="#8d8d8d">CI TURNAROUND  /  PULL-REQUEST DIFF MODE (--in-diff)</text>
+<text x="32" y="52" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="19" font-weight="600" fill="#f4f4f4">Pull-Request Diff Mode Turnaround on Real Upstream Commits</text>
+<text x="32" y="72" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">Pure-Rust unified-diff scoping with zero external git/coverage binaries. Warm cache re-runs skip compilation.</text>
+<rect x="32.0" y="89.0" width="10" height="10" rx="1" fill="#6f6f6f"/>
+<text x="48.0" y="98.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.5" fill="#c6c6c6">cargo-mutants --in-diff</text>
+<rect x="221.8" y="89.0" width="10" height="10" rx="1" fill="#4589ff"/>
+<text x="237.8" y="98.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.5" fill="#c6c6c6">turtles --in-diff (cold)</text>
+<rect x="418.2" y="89.0" width="10" height="10" rx="1" fill="#08bdba"/>
+<text x="434.2" y="98.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.5" fill="#c6c6c6">turtles --in-diff (warm BLAKE3 cache)</text>
+<line x1="32" y1="112" x2="1048" y2="112" stroke="#393939" stroke-width="1"/>
+<text x="32" y="126" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">UPSTREAM PR DIFF</text>
+<text x="264" y="126" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">WALL-CLOCK SECONDS</text>
+<text x="684" y="126" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">MEASURED</text>
+<text x="1048" y="126" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">SPEEDUP</text>
+<line x1="32" y1="136" x2="1048" y2="136" stroke="#525252" stroke-width="1"/>
+<line x1="264.0" y1="136" x2="264.0" y2="532" stroke="#525252" stroke-width="1"/>
+<text x="264.0" y="547" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">0s</text>
+<line x1="364.0" y1="136" x2="364.0" y2="532" stroke="#2e2e2e" stroke-width="1"/>
+<text x="364.0" y="547" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">20s</text>
+<line x1="464.0" y1="136" x2="464.0" y2="532" stroke="#2e2e2e" stroke-width="1"/>
+<text x="464.0" y="547" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">40s</text>
+<line x1="564.0" y1="136" x2="564.0" y2="532" stroke="#2e2e2e" stroke-width="1"/>
+<text x="564.0" y="547" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">60s</text>
+<line x1="664.0" y1="136" x2="664.0" y2="532" stroke="#2e2e2e" stroke-width="1"/>
+<text x="664.0" y="547" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">80s</text>
+<text x="36" y="178.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="13" font-weight="600" fill="#f4f4f4">csv (PR: serde_core)</text>
+<text x="36" y="194.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="10.5" fill="#c6c6c6">deps: switch serde dependency ...</text>
+<text x="36" y="209.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">commit f8e6b07</text>
+<rect x="264.0" y="153.0" width="211.3" height="18" rx="1" fill="#6f6f6f"/>
+<text x="684.0" y="166.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="400" fill="#c6c6c6" xml:space="preserve">42.3s   (22m)</text>
+<rect x="264.0" y="177.0" width="22.2" height="18" rx="1" fill="#4589ff"/>
+<text x="684.0" y="190.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">4.44s   (18m)</text>
+<g transform="translate(966.0,177.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#1c2d4a" stroke="#335c9c" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#a6c8ff">9.5x cold</text></g>
+<rect x="264.0" y="201.0" width="3.0" height="18" rx="1" fill="#08bdba"/>
+<text x="684.0" y="214.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">0.086s  (100% cached)</text>
+<g transform="translate(966.0,201.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#113333" stroke="#007d79" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#9ef0f0">491x warm</text></g>
+<line x1="32" y1="236.0" x2="1048" y2="236.0" stroke="#393939" stroke-width="1"/>
+<rect x="32" y="242.0" width="1016" height="88.0" fill="#262626" opacity="0.55"/>
+<line x1="264.0" y1="242.0" x2="264.0" y2="330.0" stroke="#525252" stroke-width="1"/>
+<line x1="364.0" y1="242.0" x2="364.0" y2="330.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="464.0" y1="242.0" x2="464.0" y2="330.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="564.0" y1="242.0" x2="564.0" y2="330.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="664.0" y1="242.0" x2="664.0" y2="330.0" stroke="#2e2e2e" stroke-width="1"/>
+<text x="36" y="278.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="13" font-weight="600" fill="#f4f4f4">uuid (v1.29.2..HEAD)</text>
+<text x="36" y="294.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="10.5" fill="#c6c6c6">serde cleanup &amp; u64 timestamp ...</text>
+<text x="36" y="309.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">commit a6f3723</text>
+<rect x="264.0" y="253.0" width="342.4" height="18" rx="1" fill="#6f6f6f"/>
+<text x="684.0" y="266.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="400" fill="#c6c6c6" xml:space="preserve">68.5s   (56m)</text>
+<rect x="264.0" y="277.0" width="186.3" height="18" rx="1" fill="#4589ff"/>
+<text x="684.0" y="290.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">37.3s   (52m)</text>
+<g transform="translate(966.0,277.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#1c2d4a" stroke="#335c9c" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#a6c8ff">1.8x cold</text></g>
+<rect x="264.0" y="301.0" width="3.0" height="18" rx="1" fill="#08bdba"/>
+<text x="684.0" y="314.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">0.081s  (100% cached)</text>
+<g transform="translate(966.0,301.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#113333" stroke="#007d79" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#9ef0f0">846x warm</text></g>
+<line x1="32" y1="336.0" x2="1048" y2="336.0" stroke="#393939" stroke-width="1"/>
+<text x="36" y="378.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="13" font-weight="600" fill="#f4f4f4">toml_parser (PR #1266)</text>
+<text x="36" y="394.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="10.5" fill="#c6c6c6">fix(parser): Apply the recursi...</text>
+<text x="36" y="409.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">commit 59f68fa</text>
+<rect x="264.0" y="353.0" width="75.0" height="18" rx="1" fill="#6f6f6f"/>
+<text x="684.0" y="366.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="400" fill="#c6c6c6" xml:space="preserve">15.0s   (21m)</text>
+<rect x="264.0" y="377.0" width="15.3" height="18" rx="1" fill="#4589ff"/>
+<text x="684.0" y="390.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">3.06s   (21m)</text>
+<g transform="translate(966.0,377.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#1c2d4a" stroke="#335c9c" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#a6c8ff">4.9x cold</text></g>
+<rect x="264.0" y="401.0" width="3.0" height="18" rx="1" fill="#08bdba"/>
+<text x="684.0" y="414.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">0.21s   (100% cached)</text>
+<g transform="translate(963.0,401.0)"><rect x="0" y="0" width="81" height="18.0" rx="2" fill="#113333" stroke="#007d79" stroke-width="1"/><text x="40.5" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#9ef0f0">70.8x warm</text></g>
+<line x1="32" y1="436.0" x2="1048" y2="436.0" stroke="#393939" stroke-width="1"/>
+<rect x="32" y="442.0" width="1016" height="88.0" fill="#262626" opacity="0.55"/>
+<line x1="264.0" y1="442.0" x2="264.0" y2="530.0" stroke="#525252" stroke-width="1"/>
+<line x1="364.0" y1="442.0" x2="364.0" y2="530.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="464.0" y1="442.0" x2="464.0" y2="530.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="564.0" y1="442.0" x2="564.0" y2="530.0" stroke="#2e2e2e" stroke-width="1"/>
+<line x1="664.0" y1="442.0" x2="664.0" y2="530.0" stroke="#2e2e2e" stroke-width="1"/>
+<text x="36" y="478.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="13" font-weight="600" fill="#f4f4f4">url (PR #1161)</text>
+<text x="36" y="494.0" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="10.5" fill="#c6c6c6">Reject backslashes in port sta...</text>
+<text x="36" y="509.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">commit 33b9b89</text>
+<rect x="264.0" y="453.0" width="72.2" height="18" rx="1" fill="#6f6f6f"/>
+<text x="684.0" y="466.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="400" fill="#c6c6c6" xml:space="preserve">14.4s   (7m)</text>
+<rect x="264.0" y="477.0" width="27.8" height="18" rx="1" fill="#4589ff"/>
+<text x="684.0" y="490.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">5.56s   (9m)</text>
+<g transform="translate(966.0,477.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#1c2d4a" stroke="#335c9c" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#a6c8ff">2.6x cold</text></g>
+<rect x="264.0" y="501.0" width="3.0" height="18" rx="1" fill="#08bdba"/>
+<text x="684.0" y="514.0" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11" font-weight="600" fill="#f4f4f4" xml:space="preserve">0.081s  (100% cached)</text>
+<g transform="translate(966.0,501.0)"><rect x="0" y="0" width="78" height="18.0" rx="2" fill="#113333" stroke="#007d79" stroke-width="1"/><text x="39.0" y="12.8" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.2" font-weight="600" fill="#9ef0f0">178x warm</text></g>
+<line x1="32" y1="558" x2="1048" y2="558" stroke="#393939" stroke-width="1"/>
+<text x="32" y="576" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" fill="#8d8d8d">AMD Ryzen 9 5950X 16-Core  |  -j 8  |  turtles 0.5.3 (0.5.1 engine bench) vs cargo-mutants 27.1.0  |  Lower is better  |  Real upstream PR diffs</text>
 </svg>

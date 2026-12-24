@@ -591,6 +591,7 @@ pub(super) mod test_support {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -599,6 +600,7 @@ pub(super) mod test_support {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };

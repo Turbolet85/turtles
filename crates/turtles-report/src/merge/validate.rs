@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use tracing::info_span;
 use turtles_model::{
-    BaselineSummary, CanonicalTestKey, ConstFallbackSummary, DEFAULT_SCORE_FORMULA, ExecutionMode,
-    ExitCode, Fingerprint, GateStatus, MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId,
-    OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
-    VerificationGate, WeakMutationSummary, compute_viable_set_digest, evaluate_run_exit_code,
+    BaselineSummary, CanonicalTestKey, ConstFallbackSummary, ExecutionMode, ExitCode, Fingerprint,
+    GateStatus, MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId, OutcomeRecord,
+    REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
+    VerificationGate, WeakMutationSummary, compute_viable_set_digest,
+    evaluate_run_exit_code_with_policy, score_formula_for_policy,
 };
 
 use super::{ReportMetrics, ShardInputData};
@@ -209,6 +210,12 @@ pub(super) fn validate_and_order_shards(
                 detail: format!("mismatched scope.exclude_files in shard {spec}"),
             });
         }
+        if rep.scope.include_re != first_report.scope.include_re {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.include_re in shard {spec}"),
+            });
+        }
         if rep.scope.exclude_re != first_report.scope.exclude_re {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
@@ -251,6 +258,12 @@ pub(super) fn validate_and_order_shards(
                 detail: format!("mismatched scope.test_targets in shard {spec}"),
             });
         }
+        if rep.scope.test_lib != first_report.scope.test_lib {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.test_lib in shard {spec}"),
+            });
+        }
         if rep.scope.weak_mutation_enabled != first_report.scope.weak_mutation_enabled {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
@@ -261,6 +274,12 @@ pub(super) fn validate_and_order_shards(
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
                 detail: format!("mismatched scope.min_score in shard {spec}"),
+            });
+        }
+        if rep.scope.timeout_as_caught != first_report.scope.timeout_as_caught {
+            metrics.record_abort("shard_validation");
+            return Err(ReportError::MergeAborted {
+                detail: format!("mismatched scope.timeout_as_caught in shard {spec}"),
             });
         }
         if rep.scope.manifest_path != first_report.scope.manifest_path {
@@ -647,16 +666,17 @@ pub(super) fn recompute_merged_report(
             ExitCode::InternalOrUsageError,
             first.scope.min_score.map(|min_score| VerificationGate {
                 min_score,
-                actual_score: verdicts.mutation_score(),
+                actual_score: verdicts.effective_mutation_score(first.scope.timeout_as_caught),
                 status: GateStatus::NotEvaluated,
             }),
         )
     } else {
-        evaluate_run_exit_code(
+        evaluate_run_exit_code_with_policy(
             any_baseline_failure,
             any_declined,
             &verdicts,
             first.scope.min_score,
+            first.scope.timeout_as_caught,
         )
     };
 
@@ -724,6 +744,7 @@ pub(super) fn recompute_merged_report(
             no_default_features: first.scope.no_default_features,
             files: first.scope.files.clone(),
             exclude_files: first.scope.exclude_files.clone(),
+            include_re: first.scope.include_re.clone(),
             exclude_re: first.scope.exclude_re.clone(),
             test_filters: first.scope.test_filters.clone(),
             exclude_tests: first.scope.exclude_tests.clone(),
@@ -731,15 +752,17 @@ pub(super) fn recompute_merged_report(
             exclude_operators: first.scope.exclude_operators.clone(),
             diff_scoped: first.scope.diff_scoped,
             test_targets: first.scope.test_targets.clone(),
+            test_lib: first.scope.test_lib,
             weak_mutation_enabled: first.scope.weak_mutation_enabled,
             min_score: first.scope.min_score,
+            timeout_as_caught: first.scope.timeout_as_caught,
             manifest_path: first.scope.manifest_path.clone(),
             extra_sibling_assets: first.scope.extra_sibling_assets.clone(),
         },
         verdicts,
         total: verdicts.total(),
-        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
-        mutation_score: verdicts.mutation_score(),
+        score_formula: score_formula_for_policy(first.scope.timeout_as_caught).to_owned(),
+        mutation_score: verdicts.effective_mutation_score(first.scope.timeout_as_caught),
         killed_including_timeout: verdicts.killed_including_timeout_score(),
         caught_over_tested: verdicts.caught_over_tested_score(),
         skips_by_category: first.skips_by_category,

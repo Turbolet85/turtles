@@ -142,6 +142,32 @@ impl StrippedConstFnContext {
     }
 }
 
+/// Rewritten-source byte span and active mutant IDs for a function containing at
+/// least one active mutant, used for bounded innermost-scope unattributable isolation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutatedFnScope {
+    pub sig_start_byte: usize,
+    pub body_start_byte: usize,
+    pub body_end_byte: usize,
+    pub active_mutant_ids: Vec<MutantId>,
+}
+
+impl MutatedFnScope {
+    /// Returns `true` when `[start_byte, end_byte)` overlaps `[sig_start_byte, body_end_byte)`.
+    pub fn overlaps(&self, start_byte: usize, end_byte: usize) -> bool {
+        ranges_overlap(
+            self.sig_start_byte,
+            self.body_end_byte,
+            start_byte,
+            end_byte,
+        )
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.body_end_byte.saturating_sub(self.sig_start_byte)
+    }
+}
+
 /// Attribution spans recorded for a single rewritten workspace file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAttributionMap {
@@ -155,6 +181,8 @@ pub struct WorkspaceAttributionMap {
     files: BTreeMap<WorkspaceRelPath, Vec<AttributionSpan>>,
     fn_contexts: BTreeMap<WorkspaceRelPath, Vec<FnValuePrologueContext>>,
     stripped_const_fns: BTreeMap<WorkspaceRelPath, Vec<StrippedConstFnContext>>,
+    mutated_fn_scopes: BTreeMap<WorkspaceRelPath, Vec<MutatedFnScope>>,
+    package_crate_names: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl WorkspaceAttributionMap {
@@ -165,6 +193,7 @@ impl WorkspaceAttributionMap {
     pub fn insert(&mut self, file: WorkspaceRelPath, spans: Vec<AttributionSpan>) {
         self.fn_contexts.remove(&file);
         self.stripped_const_fns.remove(&file);
+        self.mutated_fn_scopes.remove(&file);
         self.files.insert(file, spans);
     }
 
@@ -180,6 +209,7 @@ impl WorkspaceAttributionMap {
             self.fn_contexts.insert(file.clone(), contexts);
         }
         self.stripped_const_fns.remove(&file);
+        self.mutated_fn_scopes.remove(&file);
         self.files.insert(file, spans);
     }
 
@@ -205,6 +235,61 @@ impl WorkspaceAttributionMap {
         } else {
             self.stripped_const_fns.insert(file, stripped);
         }
+    }
+
+    pub fn insert_mutated_fn_scopes(
+        &mut self,
+        file: WorkspaceRelPath,
+        scopes: Vec<MutatedFnScope>,
+    ) {
+        if scopes.is_empty() {
+            self.mutated_fn_scopes.remove(&file);
+        } else {
+            self.mutated_fn_scopes.insert(file, scopes);
+        }
+    }
+
+    pub fn mutated_fn_scopes_for(&self, file: &WorkspaceRelPath) -> &[MutatedFnScope] {
+        self.mutated_fn_scopes.get(file).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns enclosing mutated function scopes overlapping `[start_byte, end_byte)`,
+    /// ordered innermost-first by `(byte_len, sig_start_byte, body_end_byte)`.
+    pub fn enclosing_mutated_fn_scopes(
+        &self,
+        file: &WorkspaceRelPath,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Vec<&MutatedFnScope> {
+        let mut scopes: Vec<&MutatedFnScope> = self
+            .mutated_fn_scopes_for(file)
+            .iter()
+            .filter(|scope| scope.overlaps(start_byte, end_byte))
+            .collect();
+        scopes.sort_by_key(|scope| (scope.byte_len(), scope.sig_start_byte, scope.body_end_byte));
+        scopes
+    }
+
+    pub fn insert_package_crate_names(
+        &mut self,
+        package_crate_names: BTreeMap<String, BTreeSet<String>>,
+    ) {
+        self.package_crate_names = package_crate_names;
+    }
+
+    /// Returns all known Rust crate identifiers for `package_name`, always including
+    /// `package_name.replace('-', "_")` plus any registered custom target crate identifiers.
+    pub fn crate_idents_for(&self, package_name: &str) -> BTreeSet<String> {
+        let mut idents = BTreeSet::new();
+        idents.insert(package_name.replace('-', "_"));
+        if let Some(custom) = self.package_crate_names.get(package_name) {
+            for ident in custom {
+                if !ident.is_empty() {
+                    idents.insert(ident.replace('-', "_"));
+                }
+            }
+        }
+        idents
     }
 
     pub fn fn_contexts_for(&self, file: &WorkspaceRelPath) -> &[FnValuePrologueContext] {
@@ -896,5 +981,98 @@ mod tests {
             .resplice_with_restored_const_fns(&disabled, &restored)
             .unwrap();
         assert_eq!(res.active_mutant_ids, vec![mid(2)]);
+    }
+
+    #[test]
+    fn mutated_fn_scopes_and_package_crate_names_resolve_innermost_and_custom_idents() {
+        use std::collections::BTreeMap;
+
+        use super::MutatedFnScope;
+
+        let file = rel("src/lib.rs");
+        let outer = MutatedFnScope {
+            sig_start_byte: 0,
+            body_start_byte: 25,
+            body_end_byte: 200,
+            active_mutant_ids: vec![mid(1), mid(2)],
+        };
+        let inner = MutatedFnScope {
+            sig_start_byte: 40,
+            body_start_byte: 60,
+            body_end_byte: 120,
+            active_mutant_ids: vec![mid(3)],
+        };
+        let inverted = MutatedFnScope {
+            sig_start_byte: 150,
+            body_start_byte: 100,
+            body_end_byte: 80,
+            active_mutant_ids: vec![mid(9)],
+        };
+
+        assert_eq!(outer.byte_len(), 200);
+        assert_eq!(inner.byte_len(), 80);
+        assert_eq!(inverted.byte_len(), 0);
+        assert!(outer.overlaps(0, 10));
+        assert!(outer.overlaps(199, 200));
+        assert!(!outer.overlaps(200, 210));
+        assert!(inner.overlaps(80, 90));
+        assert!(inner.overlaps(80, 80));
+        assert!(!inverted.overlaps(80, 150));
+
+        let mut map = WorkspaceAttributionMap::new();
+        assert!(map.mutated_fn_scopes_for(&file).is_empty());
+        assert_eq!(
+            map.crate_idents_for("demo-proto"),
+            BTreeSet::from(["demo_proto".to_owned()])
+        );
+
+        map.insert(file.clone(), Vec::new());
+        map.insert_mutated_fn_scopes(file.clone(), vec![outer.clone(), inner.clone()]);
+        assert_eq!(map.mutated_fn_scopes_for(&file).len(), 2);
+
+        let enclosing = map.enclosing_mutated_fn_scopes(&file, 80, 90);
+        assert_eq!(enclosing, vec![&inner, &outer]);
+        let outer_only = map.enclosing_mutated_fn_scopes(&file, 150, 160);
+        assert_eq!(outer_only, vec![&outer]);
+        assert!(map.enclosing_mutated_fn_scopes(&file, 250, 260).is_empty());
+
+        let mut crate_names = BTreeMap::new();
+        crate_names.insert(
+            "demo-proto".to_owned(),
+            BTreeSet::from(["proto_custom".to_owned(), "proto-alias".to_owned()]),
+        );
+        map.insert_package_crate_names(crate_names);
+        assert_eq!(
+            map.crate_idents_for("demo-proto"),
+            BTreeSet::from([
+                "demo_proto".to_owned(),
+                "proto_custom".to_owned(),
+                "proto_alias".to_owned(),
+            ])
+        );
+        assert_eq!(
+            map.crate_idents_for("other-pkg"),
+            BTreeSet::from(["other_pkg".to_owned()])
+        );
+
+        // insert and insert_with_fn_contexts clear stale mutated_fn_scopes.
+        map.insert(file.clone(), Vec::new());
+        assert!(map.mutated_fn_scopes_for(&file).is_empty());
+        map.insert_mutated_fn_scopes(file.clone(), vec![inner.clone()]);
+        assert_eq!(map.mutated_fn_scopes_for(&file).len(), 1);
+        map.insert_with_fn_contexts(file.clone(), Vec::new(), Vec::new());
+        assert!(map.mutated_fn_scopes_for(&file).is_empty());
+        map.insert_mutated_fn_scopes(file.clone(), vec![inner]);
+        map.insert_mutated_fn_scopes(file.clone(), Vec::new());
+        assert!(map.mutated_fn_scopes_for(&file).is_empty());
+        // package_crate_names persists across file updates.
+        assert_eq!(
+            map.crate_idents_for("demo-proto"),
+            BTreeSet::from([
+                "demo_proto".to_owned(),
+                "proto_custom".to_owned(),
+                "proto_alias".to_owned(),
+            ])
+        );
     }
 }

@@ -88,8 +88,8 @@ impl DiffScope {
                     });
                 };
 
-                let _old_path = parse_unified_header_path(old_raw, Some("a/"))?;
-                current_target = parse_unified_header_path(new_raw, Some("b/"))?;
+                let _old_path = parse_unified_header_path(old_raw, true)?;
+                current_target = parse_unified_header_path(new_raw, true)?;
                 in_git_header = false;
                 has_file_headers = true;
                 saw_any_diff_entry = true;
@@ -287,23 +287,38 @@ fn has_header_control_chars(raw: &str) -> bool {
     })
 }
 
+const GIT_MNEMONIC_PREFIXES: [&str; 6] = ["a/", "b/", "c/", "i/", "w/", "o/"];
+
+fn strip_single_git_mnemonic_prefix(raw: &str) -> &str {
+    for prefix in GIT_MNEMONIC_PREFIXES {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    raw
+}
+
 fn validate_git_diff_header(rest: &str) -> Result<(), RewriteError> {
     if has_header_control_chars(rest) {
         return Err(RewriteError::InvalidDiffPath {
             detail: "diff header contains forbidden control characters".to_owned(),
         });
     }
-    let (lhs, rhs) = if let Some((left, right)) = rest.split_once(" b/") {
-        (left, format!("b/{right}"))
-    } else if let Some((left, right)) = rest.split_once(' ') {
-        (left, right.to_owned())
-    } else {
-        return Err(RewriteError::InvalidDiff {
+    let (lhs, rhs) = [" b/", " w/", " i/", " c/", " o/", " a/"]
+        .into_iter()
+        .find_map(|sep| {
+            let (left, right) = rest.split_once(sep)?;
+            Some((left, format!("{}{right}", &sep[1..])))
+        })
+        .or_else(|| {
+            let (left, right) = rest.split_once(' ')?;
+            Some((left, right.to_owned()))
+        })
+        .ok_or_else(|| RewriteError::InvalidDiff {
             detail: "malformed 'diff --git' header".to_owned(),
-        });
-    };
-    let _ = parse_diff_rel_path(lhs, Some("a/"))?;
-    let _ = parse_diff_rel_path(&rhs, Some("b/"))?;
+        })?;
+    let _ = parse_diff_rel_path(lhs, true)?;
+    let _ = parse_diff_rel_path(&rhs, true)?;
     Ok(())
 }
 
@@ -325,7 +340,7 @@ fn parse_git_extended_header(line: &str) -> Result<bool, RewriteError> {
     }
     for prefix in ["rename from ", "rename to ", "copy from ", "copy to "] {
         if let Some(raw_path) = line.strip_prefix(prefix) {
-            let _ = parse_diff_rel_path(raw_path, None)?;
+            let _ = parse_diff_rel_path(raw_path, false)?;
             return Ok(true);
         }
     }
@@ -334,8 +349,8 @@ fn parse_git_extended_header(line: &str) -> Result<bool, RewriteError> {
         .and_then(|s| s.strip_suffix(" differ"))
         && let Some((lhs, rhs)) = body.split_once(" and ")
     {
-        let _ = parse_diff_rel_path_or_dev_null(lhs, Some("a/"))?;
-        let _ = parse_diff_rel_path_or_dev_null(rhs, Some("b/"))?;
+        let _ = parse_diff_rel_path_or_dev_null(lhs, true)?;
+        let _ = parse_diff_rel_path_or_dev_null(rhs, true)?;
         return Ok(true);
     }
     Ok(false)
@@ -343,7 +358,7 @@ fn parse_git_extended_header(line: &str) -> Result<bool, RewriteError> {
 
 fn parse_unified_header_path(
     raw: &str,
-    strip_prefix: Option<&str>,
+    strip_mnemonic: bool,
 ) -> Result<Option<WorkspaceRelPath>, RewriteError> {
     if has_header_control_chars(raw) {
         return Err(RewriteError::InvalidDiffPath {
@@ -351,26 +366,24 @@ fn parse_unified_header_path(
         });
     }
     let path_part = raw.split('\t').next().unwrap_or(raw);
-    parse_diff_rel_path_or_dev_null(path_part, strip_prefix)
+    parse_diff_rel_path_or_dev_null(path_part, strip_mnemonic)
 }
 
 fn parse_diff_rel_path_or_dev_null(
     raw: &str,
-    strip_prefix: Option<&str>,
+    strip_mnemonic: bool,
 ) -> Result<Option<WorkspaceRelPath>, RewriteError> {
     if raw == "/dev/null" {
         return Ok(None);
     }
-    parse_diff_rel_path(raw, strip_prefix).map(Some)
+    parse_diff_rel_path(raw, strip_mnemonic).map(Some)
 }
 
-fn parse_diff_rel_path(
-    raw: &str,
-    strip_prefix: Option<&str>,
-) -> Result<WorkspaceRelPath, RewriteError> {
-    let trimmed = match strip_prefix {
-        Some(prefix) => raw.strip_prefix(prefix).unwrap_or(raw),
-        None => raw,
+fn parse_diff_rel_path(raw: &str, strip_mnemonic: bool) -> Result<WorkspaceRelPath, RewriteError> {
+    let trimmed = if strip_mnemonic {
+        strip_single_git_mnemonic_prefix(raw)
+    } else {
+        raw
     };
     WorkspaceRelPath::try_from(trimmed).map_err(|err| RewriteError::InvalidDiffPath {
         detail: err.to_string(),
@@ -748,5 +761,75 @@ index 4444444..0000000
             parse_hunk_header("not a hunk"),
             Err(RewriteError::InvalidDiff { .. })
         ));
+    }
+
+    #[rstest]
+    #[case("a/", "b/")]
+    #[case("c/", "w/")]
+    #[case("i/", "w/")]
+    #[case("c/", "i/")]
+    #[case("o/", "w/")]
+    #[case("o/", "c/")]
+    #[case("i/", "o/")]
+    #[case("a/", "a/")]
+    fn mnemonic_prefix_normalizes_all_six_git_prefixes_and_binary_headers(
+        #[case] lhs_prefix: &str,
+        #[case] rhs_prefix: &str,
+    ) {
+        let diff = format!(
+            "diff --git {lhs_prefix}src/lib.rs {rhs_prefix}src/lib.rs\n\
+index 1111111..2222222 100644\n\
+--- {lhs_prefix}src/lib.rs\n\
++++ {rhs_prefix}src/lib.rs\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n\
+diff --git {lhs_prefix}assets/a.bin {rhs_prefix}assets/a.bin\n\
+Binary files {lhs_prefix}assets/a.bin and {rhs_prefix}assets/a.bin differ\n"
+        );
+        let scope = DiffScope::parse_str(&diff).unwrap();
+        assert_eq!(scope.file_count(), 1);
+        assert!(scope.matches_line_range(&rel("src/lib.rs"), 1, 1));
+    }
+
+    #[test]
+    fn mnemonic_prefix_strips_at_most_once_preserving_real_nested_dirs() {
+        let diff = "\
+diff --git i/a/b/foo.rs w/w/mod.rs
+--- i/a/b/foo.rs
++++ w/w/mod.rs
+@@ -1 +1 @@
+-x
++y
+diff --git c/o/nested.rs o/c/nested.rs
+--- c/o/nested.rs
++++ o/c/nested.rs
+@@ -2 +2 @@
+-x
++y
+";
+        let scope = DiffScope::parse_str(diff).unwrap();
+        assert_eq!(scope.file_count(), 2);
+        assert!(scope.matches_line_range(&rel("w/mod.rs"), 1, 1));
+        assert!(scope.matches_line_range(&rel("c/nested.rs"), 2, 2));
+    }
+
+    #[rstest]
+    #[case("diff --git i/src/lib.rs w/../escape.rs\n")]
+    #[case("diff --git c/src/lib.rs o//etc/passwd\n")]
+    #[case("diff --git w/src/lib.rs i/\n")]
+    #[case("diff --git o/src/lib.rs w/C:\\evil\\lib.rs\n")]
+    #[case("diff --git i/src/lib.rs w/src/lib.rs\x1b[31m\n")]
+    #[case("--- i/src/lib.rs\n+++ w/\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case("--- c/src/lib.rs\n+++ o/../escape.rs\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\n+++ w//etc/passwd\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case("--- a/src/lib.rs\n+++ c/C:\\evil.rs\n@@ -1 +1 @@\n-a\n+b\n")]
+    #[case(
+        "diff --git i/src/lib.rs w/src/lib.rs\nBinary files c/src/lib.rs and w/../evil.bin differ\n"
+    )]
+    fn mnemonic_prefix_rejects_traversal_absolute_drive_empty_and_control(#[case] raw: &str) {
+        let err = DiffScope::parse_str(raw).unwrap_err();
+        assert!(matches!(err, RewriteError::InvalidDiffPath { .. }));
+        assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
     }
 }

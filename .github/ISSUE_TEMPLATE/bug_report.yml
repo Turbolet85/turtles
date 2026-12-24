@@ -33,7 +33,7 @@ body:
     attributes:
       label: turtles version
       description: Output of `turtles --version` (or `cargo turtles --version`).
-      placeholder: "turtles 0.5.2"
+      placeholder: "turtles 0.5.3"
     validations:
       required: true
   - type: input

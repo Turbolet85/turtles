@@ -551,6 +551,7 @@ pub fn out_of_diff_fn(a: i32, b: i32) -> i32 {
             rel("src/core.rs"),
         ])),
         exclude_files: vec![ExcludeFilePattern::try_from("src/generated/**").unwrap()],
+        include_re: Vec::new(),
         exclude_re: vec![ExcludeRegexPattern::try_from("^demo::legacy_").unwrap()],
         diff_scope: Some(diff_scope),
         equivalents: Some(ledger),
@@ -717,6 +718,7 @@ pub fn root_fn(a: i32, b: i32) -> i32 {
     let filter = WorkspaceFilter {
         files: None,
         exclude_files: vec![ExcludeFilePattern::try_from("src/untouched.rs").unwrap()],
+        include_re: Vec::new(),
         exclude_re: vec![ExcludeRegexPattern::try_from("legacy_").unwrap()],
         diff_scope: Some(diff_scope),
         equivalents: None,
@@ -799,5 +801,81 @@ proptest! {
             prop_assert!(!scope_lf.matches_line_range(&path, 1, start_line - 1));
         }
         prop_assert!(!scope_lf.matches_line_range(&path, end_line + 1, end_line + 5));
+    }
+}
+
+#[test]
+fn mnemonic_diff_prefixes_and_include_re_compose_with_exclude_re_and_telemetry() {
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src/a")).unwrap();
+    let lib_src = "pub mod a;\n";
+    let mod_src = "\
+pub fn allow_keep(x: i32, y: i32) -> i32 { x + y }
+pub fn allow_drop(x: i32, y: i32) -> i32 { x - y }
+pub fn outside_fn(x: i32, y: i32) -> i32 { x * y }
+";
+    fs::write(ws.path().join("src/lib.rs"), lib_src).unwrap();
+    fs::write(ws.path().join("src/a/mod.rs"), mod_src).unwrap();
+
+    let targets = vec![RewriteTargetRoot {
+        package_name: "demo".to_owned(),
+        root_file: rel("src/lib.rs"),
+    }];
+    let cfg = WorkspaceRewriteConfig::default();
+
+    let diff = DiffScope::parse_str(concat!(
+        "diff --git i/src/a/mod.rs w/src/a/mod.rs\n",
+        "--- i/src/a/mod.rs\n",
+        "+++ w/src/a/mod.rs\n",
+        "@@ -0,0 +1,3 @@\n",
+        "+pub fn allow_keep(x: i32, y: i32) -> i32 { x + y }\n",
+        "+pub fn allow_drop(x: i32, y: i32) -> i32 { x - y }\n",
+        "+pub fn outside_fn(x: i32, y: i32) -> i32 { x * y }\n",
+    ))
+    .unwrap();
+    let filter = WorkspaceFilter {
+        files: None,
+        exclude_files: Vec::new(),
+        include_re: vec![turtles_model::IncludeRegexPattern::try_from("^demo::allow_").unwrap()],
+        exclude_re: vec![ExcludeRegexPattern::try_from("allow_drop$").unwrap()],
+        diff_scope: Some(diff),
+        equivalents: None,
+        max_mutants: None,
+    };
+
+    let reader = TestMetricReader(Arc::new(ManualReader::builder().build()));
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-rewrite-test");
+    let metrics = RewriteMetrics::new(&meter);
+
+    let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
+        ws.path(),
+        &targets,
+        &cfg,
+        &filter,
+        Some(&metrics),
+    )
+    .unwrap();
+    let WorkspaceRewriteOutcome::Ready { summary, .. } = outcome else {
+        panic!("expected Ready outcome");
+    };
+    assert_eq!(summary.diff_matched_files, 1);
+    assert!(summary.user_exclusions.include_re_sites_excluded > 0);
+    assert!(summary.user_exclusions.regex_sites_excluded > 0);
+    assert!(
+        summary
+            .sites
+            .iter()
+            .all(|s| s.enclosing_item_path == "allow_keep")
+    );
+    let labels = collect_skips_by_category_label(&reader);
+    assert_eq!(
+        labels.get("include_re").copied(),
+        Some(summary.user_exclusions.include_re_sites_excluded)
+    );
+    for key in labels.keys() {
+        assert!(!key.contains("allow_"));
     }
 }

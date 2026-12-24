@@ -721,8 +721,9 @@ mod tests {
     let nested_report: JsonValue = serde_json::from_slice(&nested_res.stdout).unwrap();
     assert_eq!(nested_report["scope"]["diff_scoped"], true);
     assert_eq!(nested_report["scope"]["manifest_path"], "nested/Cargo.toml");
-    let nested_diag =
-        parse_diagnostics_jsonl(&nested.join("target/turtles/abs-diff-nested/diagnostics.jsonl"));
+    let nested_diag = parse_diagnostics_jsonl(
+        &enclosing.join("target/turtles/abs-diff-nested/diagnostics.jsonl"),
+    );
     let nested_diff_evt = find_log_event(&nested_diag, "diff_parsed");
     assert_eq!(
         nested_diff_evt["fields"]["diff_source"], "patches/nested.diff",
@@ -759,7 +760,7 @@ mod tests {
             !stderr.contains(external_arg),
             "raw external host path leaked into stderr: {stderr}"
         );
-        assert!(!nested.join("target/turtles/should-not-write").exists());
+        assert!(!enclosing.join("target/turtles/should-not-write").exists());
     }
 
     // --- Part D: Unified-diff payload headers remain strictly workspace-relative ---

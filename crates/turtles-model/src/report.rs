@@ -23,13 +23,25 @@ use crate::limits::{
     MAX_TEST_TARGETS, read_bounded,
 };
 use crate::path::WorkspaceRelPath;
-use crate::patterns::{ExcludeFilePattern, ExcludeRegexPattern, TestFilterPattern};
+use crate::patterns::{
+    ExcludeFilePattern, ExcludeRegexPattern, IncludeRegexPattern, MAX_EXCLUDE_PATTERNS,
+    TestFilterPattern,
+};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 4;
 pub const OUTCOME_SCHEMA_VERSION: u32 = 3;
 pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
 pub const SCORE_SERIES_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SCORE_FORMULA: &str = "caught / viable";
+pub const TIMEOUT_AS_CAUGHT_SCORE_FORMULA: &str = "(caught + timeout) / viable";
+
+pub const fn score_formula_for_policy(timeout_as_caught: bool) -> &'static str {
+    if timeout_as_caught {
+        TIMEOUT_AS_CAUGHT_SCORE_FORMULA
+    } else {
+        DEFAULT_SCORE_FORMULA
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,6 +165,8 @@ pub struct RunScope {
     #[serde(default)]
     pub exclude_files: Vec<ExcludeFilePattern>,
     #[serde(default)]
+    pub include_re: Vec<IncludeRegexPattern>,
+    #[serde(default)]
     pub exclude_re: Vec<ExcludeRegexPattern>,
     #[serde(default)]
     pub test_filters: Vec<TestFilterPattern>,
@@ -165,10 +179,14 @@ pub struct RunScope {
     pub diff_scoped: bool,
     #[serde(default)]
     pub test_targets: Vec<String>,
+    #[serde(default)]
+    pub test_lib: bool,
     #[serde(default = "default_weak_mutation_enabled")]
     pub weak_mutation_enabled: bool,
     #[serde(default)]
     pub min_score: Option<ScoreThreshold>,
+    #[serde(default)]
+    pub timeout_as_caught: bool,
     #[serde(default)]
     pub manifest_path: Option<WorkspaceRelPath>,
     #[serde(default)]
@@ -234,6 +252,14 @@ impl VerdictSummary {
             None
         } else {
             Some((self.caught.saturating_add(self.timeout) as f64 * 100.0) / scorable as f64)
+        }
+    }
+
+    pub fn effective_mutation_score(&self, timeout_as_caught: bool) -> Option<f64> {
+        if timeout_as_caught {
+            self.killed_including_timeout_score()
+        } else {
+            self.mutation_score()
         }
     }
 
@@ -378,18 +404,25 @@ impl ExcludedTargetsSummary {
     }
 }
 
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UserExclusionSummary {
     pub files_excluded: u64,
     pub file_sites_excluded: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub include_re_sites_excluded: u64,
     pub regex_sites_excluded: u64,
 }
 
 impl UserExclusionSummary {
     pub const fn total_sites(&self) -> u64 {
         self.file_sites_excluded
+            .saturating_add(self.include_re_sites_excluded)
             .saturating_add(self.regex_sites_excluded)
     }
 
@@ -402,6 +435,9 @@ impl UserExclusionSummary {
         self.file_sites_excluded = self
             .file_sites_excluded
             .saturating_add(other.file_sites_excluded);
+        self.include_re_sites_excluded = self
+            .include_re_sites_excluded
+            .saturating_add(other.include_re_sites_excluded);
         self.regex_sites_excluded = self
             .regex_sites_excluded
             .saturating_add(other.regex_sites_excluded);
@@ -584,7 +620,17 @@ pub fn evaluate_run_exit_code(
     verdicts: &VerdictSummary,
     min_score: Option<ScoreThreshold>,
 ) -> (ExitCode, Option<VerificationGate>) {
-    let actual_score = verdicts.mutation_score();
+    evaluate_run_exit_code_with_policy(baseline_failed, declined, verdicts, min_score, false)
+}
+
+pub fn evaluate_run_exit_code_with_policy(
+    baseline_failed: bool,
+    declined: bool,
+    verdicts: &VerdictSummary,
+    min_score: Option<ScoreThreshold>,
+    timeout_as_caught: bool,
+) -> (ExitCode, Option<VerificationGate>) {
+    let actual_score = verdicts.effective_mutation_score(timeout_as_caught);
     if baseline_failed {
         let gate = min_score.map(|min_score| VerificationGate {
             min_score,
@@ -605,7 +651,7 @@ pub fn evaluate_run_exit_code(
         None => {
             let exit_code = if verdicts.missed > 0 || verdicts.no_coverage > 0 {
                 ExitCode::MissedMutant
-            } else if verdicts.timeout > 0 {
+            } else if verdicts.timeout > 0 && !timeout_as_caught {
                 ExitCode::Timeout
             } else {
                 ExitCode::Success
@@ -633,7 +679,7 @@ pub fn evaluate_run_exit_code(
                         status: GateStatus::Failed,
                     }),
                 )
-            } else if verdicts.timeout > 0 {
+            } else if verdicts.timeout > 0 && !timeout_as_caught {
                 (
                     ExitCode::Timeout,
                     Some(VerificationGate {
@@ -745,6 +791,20 @@ fn validate_enclosing_item_path(path: &str) -> Result<(), SchemaError> {
             detail: format!(
                 "enclosing_item_path must be non-empty, single-line, <= {MAX_ENCLOSING_ITEM_PATH_BYTES} bytes, and free of control characters"
             ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_scope_include_re(include_re: &[IncludeRegexPattern]) -> Result<(), SchemaError> {
+    if include_re.len() > MAX_EXCLUDE_PATTERNS {
+        return Err(SchemaError::InvariantViolation {
+            detail: format!("scope.include_re exceeds maximum of {MAX_EXCLUDE_PATTERNS} entries"),
+        });
+    }
+    if include_re.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(SchemaError::InvariantViolation {
+            detail: "scope.include_re must be strictly sorted and unique".to_owned(),
         });
     }
     Ok(())
@@ -923,18 +983,20 @@ impl RunReport {
                 ),
             });
         }
-        if self.score_formula != DEFAULT_SCORE_FORMULA {
+        let expected_formula = score_formula_for_policy(self.scope.timeout_as_caught);
+        if self.score_formula != expected_formula {
             return Err(SchemaError::InvariantViolation {
                 detail: format!(
                     "report score_formula {:?} does not match expected {:?}",
-                    self.score_formula, DEFAULT_SCORE_FORMULA
+                    self.score_formula, expected_formula
                 ),
             });
         }
         validate_optional_percentage(
             "mutation_score",
             self.mutation_score,
-            self.verdicts.mutation_score(),
+            self.verdicts
+                .effective_mutation_score(self.scope.timeout_as_caught),
         )?;
         validate_optional_percentage(
             "killed_including_timeout",
@@ -947,6 +1009,7 @@ impl RunReport {
             self.verdicts.caught_over_tested_score(),
         )?;
         validate_scope_features(&self.scope.features)?;
+        validate_scope_include_re(&self.scope.include_re)?;
         validate_scope_test_packages(&self.scope.test_packages, self.scope.test_workspace)?;
         validate_scope_operators(&self.scope.operators, &self.scope.exclude_operators)?;
         validate_scope_test_targets(&self.scope.test_targets)?;
@@ -1019,7 +1082,8 @@ impl RunReport {
                 validate_optional_percentage(
                     "verification_gate.actual_score",
                     gate.actual_score,
-                    self.verdicts.mutation_score(),
+                    self.verdicts
+                        .effective_mutation_score(self.scope.timeout_as_caught),
                 )?;
                 if matches!(
                     self.exit_code,
@@ -1031,8 +1095,13 @@ impl RunReport {
                         });
                     }
                 } else {
-                    let (expected_exit, expected_gate) =
-                        evaluate_run_exit_code(false, false, &self.verdicts, Some(min_score));
+                    let (expected_exit, expected_gate) = evaluate_run_exit_code_with_policy(
+                        false,
+                        false,
+                        &self.verdicts,
+                        Some(min_score),
+                        self.scope.timeout_as_caught,
+                    );
                     let expected_status = expected_gate
                         .expect("min_score Some always yields VerificationGate")
                         .status;
@@ -1144,6 +1213,7 @@ impl DryRunPreview {
             });
         }
         validate_scope_features(&self.scope.features)?;
+        validate_scope_include_re(&self.scope.include_re)?;
         validate_scope_test_packages(&self.scope.test_packages, self.scope.test_workspace)?;
         validate_scope_operators(&self.scope.operators, &self.scope.exclude_operators)?;
         validate_scope_test_targets(&self.scope.test_targets)?;

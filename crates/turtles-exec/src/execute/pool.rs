@@ -34,6 +34,9 @@ use crate::cache::{CacheShardDescriptor, VerdictCacheSession};
 use crate::flake_diag::{
     FlakeDiagConfig, detect_concurrency_flake_suspects, emit_concurrency_flake_warnings,
 };
+use crate::process::{
+    SubreaperTeardownStatus, reap_owned_subreaper_descendants, termination_mechanism_label,
+};
 use crate::worker_tmp::{WorkerTempPool, WorkerTempSlot};
 use crate::{CancellationToken, ExecError, os_type_label};
 
@@ -501,6 +504,18 @@ pub fn execute_mutants_with_cache_and_sink(
             &mut sink,
             &mut progress,
         );
+        let subreaper_status = reap_owned_subreaper_descendants();
+        if subreaper_status == SubreaperTeardownStatus::Reaped {
+            let _teardown_span = info_span!(
+                "ipc.teardown_process_tree",
+                "otel.kind" = "client",
+                "os.type" = os_type_label(),
+                termination_mechanism = termination_mechanism_label(),
+                reason = "detached_descendant",
+                subreaper_status = subreaper_status.as_str(),
+            )
+            .entered();
+        }
         drop(worker_tmp_pool);
     } else {
         dispatch_span.record("worker_tmp_confined", false);

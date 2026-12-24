@@ -88,6 +88,7 @@ fn base_cache_env() -> CacheKeyEnvironment {
         test_packages: Vec::new(),
         test_workspace: false,
         exclude_files: Vec::new(),
+        include_re: Vec::new(),
         exclude_re: Vec::new(),
         test_filters: Vec::new(),
         exclude_tests: Vec::new(),
@@ -96,6 +97,7 @@ fn base_cache_env() -> CacheKeyEnvironment {
         execution_mode: ExecutionMode::SingleBuildSchemata,
         weak_mutation_enabled: true,
         test_targets: Vec::new(),
+        test_lib: false,
         manifest_path: None,
         mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
     }
@@ -215,6 +217,7 @@ fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
         no_default_features: false,
         selected_files: Vec::new(),
         exclude_files: Vec::new(),
+        include_re: Vec::new(),
         exclude_re: Vec::new(),
         test_filters: Vec::new(),
         exclude_tests: Vec::new(),
@@ -233,6 +236,7 @@ fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
         execution_mode: ExecutionMode::SingleBuildSchemata,
         weak_mutation_enabled: true,
         test_targets: vec!["lib".to_owned()],
+        test_lib: false,
         manifest_path: Some(rel("Cargo.toml")),
         extra_sibling_assets: vec!["fixtures/a.bin".to_owned()],
     };
@@ -320,6 +324,7 @@ fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
         execution_mode: ExecutionMode::SingleBuildSchemata,
         weak_mutation_enabled: true,
         test_targets: vec!["lib".to_owned()],
+        test_lib: false,
         manifest_path: Some(rel("Cargo.toml")),
         extra_sibling_assets: vec!["fixtures/a.bin".to_owned()],
         mirrored_sibling_assets_blake3: asset_digest.clone(),
@@ -547,6 +552,7 @@ fn shard_merge_recomputes_v050_summaries_gate_and_rejects_conflicts() {
                 no_default_features: false,
                 files: Vec::new(),
                 exclude_files: Vec::new(),
+                include_re: Vec::new(),
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
@@ -554,9 +560,11 @@ fn shard_merge_recomputes_v050_summaries_gate_and_rejects_conflicts() {
                 exclude_operators: Vec::new(),
                 diff_scoped: false,
                 test_targets: vec!["lib".to_owned()],
+                test_lib: false,
                 manifest_path: Some(rel("Cargo.toml")),
                 weak_mutation_enabled: true,
                 min_score,
+                timeout_as_caught: false,
                 extra_sibling_assets: vec!["fixtures/a.bin".to_owned()],
             },
             verdicts,
@@ -784,6 +792,129 @@ fn all_24_v050_telemetry_keys_are_preserved_end_to_end_and_unlisted_dropped() {
         !fields.contains_key("unlisted_v5_secret_field"),
         "unlisted telemetry field must be stripped by allowlist"
     );
+}
+
+#[test]
+fn v5_lib_and_timeout_policy_cache_warm_merge_and_telemetry_contracts() {
+    use turtles_exec::{VerdictCacheStore, compute_verdict_cache_key};
+    use turtles_model::{
+        GateStatus, ScoreThreshold, TIMEOUT_AS_CAUGHT_SCORE_FORMULA,
+        evaluate_run_exit_code_with_policy,
+    };
+
+    // 1. Verdict cache v2 isolates test_lib; timeout_as_caught does not pollute cache keys.
+    let mut base_env = base_cache_env();
+    base_env.test_targets = vec!["it_a".to_owned()];
+    let mut lib_env = base_env.clone();
+    lib_env.test_lib = true;
+    let fp = Fingerprint::try_from("a".repeat(64)).unwrap();
+    let dummy = CacheKey::try_from("b".repeat(64)).unwrap();
+    assert_ne!(
+        compute_verdict_cache_key(&base_env, &fp, "+", "-", &dummy, &dummy),
+        compute_verdict_cache_key(&lib_env, &fp, "+", "-", &dummy, &dummy)
+    );
+
+    // Verify VerdictCacheSession::with_test_lib helper compiles & updates key basis cleanly.
+    let ws = tempfile::tempdir().unwrap();
+    let store = VerdictCacheStore::open(ws.path(), &rel(".turtles/cache"), None).unwrap();
+    let session =
+        VerdictCacheSession::from_parts(store, base_env, BTreeMap::new()).with_test_lib(true);
+    assert!(session.environment().test_lib);
+    assert_eq!(
+        session.environment().execution_mode,
+        ExecutionMode::SingleBuildSchemata
+    );
+
+    // 2. WarmScopeDescriptor isolates test_lib.
+    let warm_base = WarmScopeDescriptor {
+        selected_packages: vec!["demo".to_owned()],
+        build_packages: vec!["demo".to_owned()],
+        test_packages: Vec::new(),
+        test_workspace: false,
+        features: Vec::new(),
+        all_features: false,
+        no_default_features: false,
+        selected_files: Vec::new(),
+        exclude_files: Vec::new(),
+        include_re: Vec::new(),
+        exclude_re: Vec::new(),
+        test_filters: Vec::new(),
+        exclude_tests: Vec::new(),
+        operators: Vec::new(),
+        exclude_operators: Vec::new(),
+        is_scoped: true,
+        allow_unsafe: false,
+        exclude_flaky: false,
+        max_prune_iterations: 8,
+        max_mutants: None,
+        timeout_multiplier_bits: 5.0_f64.to_bits(),
+        min_timeout_ms: 5_000,
+        diff_scoped: false,
+        diff_scope_blake3: None,
+        equivalents_blake3: None,
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        weak_mutation_enabled: true,
+        test_targets: vec!["it_a".to_owned()],
+        test_lib: false,
+        manifest_path: Some(rel("Cargo.toml")),
+        extra_sibling_assets: Vec::new(),
+    };
+    let mut warm_lib = warm_base.clone();
+    warm_lib.test_lib = true;
+    assert_ne!(warm_base.scope_key(), warm_lib.scope_key());
+
+    // 3. Timeout verdict stays strictly uncacheable regardless of scoring policy.
+    assert!(!Verdict::Timeout.is_cacheable());
+    let verdicts = VerdictSummary {
+        caught: 2,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let min_score = Some(ScoreThreshold::try_from(80.0).unwrap());
+    let (ec_def, gate_def) =
+        evaluate_run_exit_code_with_policy(false, false, &verdicts, min_score, false);
+    assert_eq!(ec_def, ExitCode::MissedMutant);
+    assert_eq!(gate_def.unwrap().status, GateStatus::Failed);
+    let (ec_opt, gate_opt) =
+        evaluate_run_exit_code_with_policy(false, false, &verdicts, min_score, true);
+    assert_eq!(ec_opt, ExitCode::Success);
+    assert_eq!(gate_opt.unwrap().status, GateStatus::Passed);
+    assert_eq!(
+        TIMEOUT_AS_CAUGHT_SCORE_FORMULA,
+        "(caught + timeout) / viable"
+    );
+
+    // 4. Allowlisted telemetry keys scope.test_lib & scope.timeout_as_caught survive scrubbing.
+    assert!(turtles_cli::telemetry::is_allowed_telemetry_key(
+        "scope.test_lib"
+    ));
+    assert!(turtles_cli::telemetry::is_allowed_telemetry_key(
+        "scope.timeout_as_caught"
+    ));
+    let diag_cfg = TelemetryConfig {
+        workspace_root: ws.path().to_path_buf(),
+        output_dir: rel("target/turtles/v5-policy"),
+        verbosity: Verbosity::<InfoLevel>::new(1, 0),
+        deployment_env: DeploymentEnvironment::Local,
+        enable_stderr: false,
+    };
+    let scoped = init_stage1_scoped(&diag_cfg).unwrap();
+    let diag_path = scoped.diagnostics_path().to_path_buf();
+    tracing::info!(
+        target: "turtles_cli",
+        stage = "v5_policy_probe",
+        "scope.test_lib" = true,
+        "scope.timeout_as_caught" = true,
+        "v5 policy telemetry probe"
+    );
+    scoped.shutdown();
+    let records = parse_diagnostics_stream(&diag_path);
+    let rec = records
+        .iter()
+        .find(|r| r["fields"]["stage"] == "v5_policy_probe")
+        .expect("v5_policy_probe record");
+    assert_eq!(rec["fields"]["scope.test_lib"], true);
+    assert_eq!(rec["fields"]["scope.timeout_as_caught"], true);
 }
 
 #[test]

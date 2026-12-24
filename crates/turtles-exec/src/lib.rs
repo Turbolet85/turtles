@@ -16,10 +16,12 @@ pub mod cache_inputs;
 mod confined_symlink;
 mod const_fn_attr;
 pub mod const_fn_fallback;
+mod enclosing;
 pub mod execute;
 pub mod flake_diag;
 pub mod host_cfg;
 pub mod ipc;
+mod mirror_filter;
 pub mod process;
 pub mod prune;
 pub mod scope;
@@ -83,8 +85,9 @@ pub use ipc::{
 };
 pub use process::{
     ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec,
-    LibtestEarlyStopPolicy, classify_child_fault, run_isolated_command,
-    run_isolated_command_with_early_stop, termination_mechanism_label,
+    LibtestEarlyStopPolicy, SubreaperTeardownStatus, classify_child_fault,
+    reap_owned_subreaper_descendants, run_isolated_command, run_isolated_command_with_early_stop,
+    termination_mechanism_label,
 };
 pub use prune::{
     AttributionOutcome, CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,

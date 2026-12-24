@@ -15,7 +15,7 @@ use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, ExitCode, OperatorFamily,
     ResolvedRunConfig, ScoreThreshold, TurtlesError, WorkspaceRelPath,
     normalize_workspace_internal_absolute_path, open_confined_readonly,
-    validate_exclude_file_confinement,
+    sanitize_diagnostic_with_paths, validate_exclude_file_confinement,
 };
 use turtles_report::{
     ReportError, ReportMetrics, RunSummaryMetrics, build_cargo_mutants_diff, build_v2_report,
@@ -31,7 +31,7 @@ use super::{
     validate_cache_dir_confinement, validate_export_target_confinement,
 };
 use crate::telemetry::{DeploymentEnvironment, TelemetryConfig, record_pre_init_input_rejected};
-use crate::{ActiveTelemetryGuard, TelemetryInitMode, pipeline};
+use crate::{ActiveTelemetryGuard, MAX_STDERR_LINE_BYTES, TelemetryInitMode, pipeline};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_run(
@@ -39,6 +39,7 @@ pub(crate) fn execute_run(
     workspace_root: &Path,
     stdin: &mut dyn Read,
     stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
     verbosity: Verbosity<InfoLevel>,
     deployment_env: DeploymentEnvironment,
     telemetry_mode: TelemetryInitMode,
@@ -52,6 +53,7 @@ pub(crate) fn execute_run(
 
     let enclosing_ceiling = workspace_root.to_path_buf();
     let manifest_path = args.manifest_path;
+    let cli_output_dir_provided = args.output_dir.is_some();
 
     let (effective_workspace_root, resolved, equivalents, diff_scope, diff_source) = {
         let _validate_span = tracing::info_span!(
@@ -115,14 +117,17 @@ pub(crate) fn execute_run(
             locked: args.locked.then_some(true),
             files: (!args.file.is_empty()).then_some(args.file),
             exclude_files: (!args.exclude_file.is_empty()).then_some(args.exclude_file),
+            include_re: (!args.include_re.is_empty()).then_some(args.include_re),
             exclude_re: (!args.exclude_re.is_empty()).then_some(args.exclude_re),
             tests: (!args.test.is_empty()).then_some(args.test),
             exclude_tests: (!args.exclude_test.is_empty()).then_some(args.exclude_test),
             operators: (!cli_operators.is_empty()).then_some(cli_operators),
             exclude_operators: (!cli_exclude_operators.is_empty()).then_some(cli_exclude_operators),
             test_targets: (!args.test_target.is_empty()).then_some(args.test_target),
+            test_lib: args.lib.then_some(true),
             weak_mutation: args.no_weak_mutation.then_some(false),
             min_score: args.min_score,
+            timeout_as_caught: args.timeout_as_caught.then_some(true),
             extra_sibling_assets: (!args.extra_sibling_asset.is_empty())
                 .then_some(args.extra_sibling_asset),
         };
@@ -206,9 +211,15 @@ pub(crate) fn execute_run(
     let output_format = args.format;
     let export_v2_path = args.export_v2;
     let export_diff_path = args.export_cargo_mutants_diff;
+    let output_root = if cli_output_dir_provided {
+        enclosing_ceiling.clone()
+    } else {
+        effective_workspace_root.clone()
+    };
     let pipeline_opts = pipeline::PipelineOptions {
         manifest_path: manifest_path.clone(),
         enclosing_ceiling: Some(enclosing_ceiling),
+        output_root: Some(output_root.clone()),
         ..pipeline::PipelineOptions::default()
     };
 
@@ -219,18 +230,35 @@ pub(crate) fn execute_run(
     // Route --list / --dry-run strictly BEFORE ActiveTelemetryGuard::init so zero writes
     // occur anywhere (target repo, scratch, cache_dir, output_dir, or diagnostics.jsonl).
     if args.list || args.dry_run {
+        let diff_non_empty = diff_scope.as_ref().is_some_and(|s| !s.is_empty());
+        let diff_source_for_warn = diff_source.clone();
         let run_filter = pipeline::WorkspaceRunFilter {
             diff_scope,
             diff_source,
             equivalents,
         };
-        let preview = pipeline::run_dry_run_preview(
+        let (preview, diff_matched_files) = pipeline::run_dry_run_preview_with_diff_matches(
             &effective_workspace_root,
             &resolved,
             &pipeline_opts,
             &run_filter,
             cancel,
         )?;
+        if diff_non_empty
+            && diff_matched_files == 0
+            && verbosity.tracing_level_filter() >= LevelFilter::WARN
+        {
+            let source_label = diff_source_for_warn.as_deref().unwrap_or("diff");
+            let raw_warn = format!(
+                "WARN: unified diff ({source_label}) matched zero target workspace files; completing with exit 0"
+            );
+            let sanitized = sanitize_diagnostic_with_paths(
+                &raw_warn,
+                Some(&effective_workspace_root),
+                MAX_STDERR_LINE_BYTES,
+            );
+            let _ = writeln!(stderr, "{sanitized}");
+        }
         let rendered = match output_format {
             Some(CliOutputFormat::Json) => render_json_preview(&preview)?,
             Some(CliOutputFormat::Human) | None => render_human_preview(&preview),
@@ -244,7 +272,7 @@ pub(crate) fn execute_run(
     }
 
     let telemetry_cfg = TelemetryConfig {
-        workspace_root: effective_workspace_root.clone(),
+        workspace_root: output_root.clone(),
         output_dir: resolved.output_dir.clone(),
         deployment_env,
         verbosity,
@@ -261,7 +289,9 @@ pub(crate) fn execute_run(
             run_id = %run_id,
             output_dir = %resolved.output_dir,
             allow_unsafe = resolved.allow_unsafe,
+            "scope.test_lib" = resolved.test_lib,
             "scope.min_score" = resolved.min_score.map(ScoreThreshold::get),
+            "scope.timeout_as_caught" = resolved.timeout_as_caught,
             "gate.min_score" = tracing::field::Empty,
             "gate.actual_score" = tracing::field::Empty,
             "gate.status" = tracing::field::Empty,
@@ -331,6 +361,7 @@ pub(crate) fn execute_run(
             "scope.packages" = scope_packages_str.as_deref(),
             "scope.test_packages" = scope_test_packages_str.as_deref(),
             "scope.test_workspace" = resolved.test_workspace,
+            "scope.test_lib" = resolved.test_lib,
             "scope.test_targets" = scope_test_targets_str.as_deref(),
             "scope.features" = scope_features_str.as_deref(),
             "scope.all_features" = resolved.all_features,
@@ -342,6 +373,7 @@ pub(crate) fn execute_run(
             "scope.active_operators" = scope_active_operators_str.as_str(),
             "scope.weak_mutation_enabled" = resolved.weak_mutation_enabled,
             "scope.min_score" = resolved.min_score.map(ScoreThreshold::get),
+            "scope.timeout_as_caught" = resolved.timeout_as_caught,
             "scope.manifest_path" = manifest_path.as_ref().map(WorkspaceRelPath::as_str),
             "scope.extra_sibling_assets" = scope_extra_sibling_assets_str.as_deref(),
             "stage1 telemetry initialized"
@@ -461,12 +493,14 @@ pub(crate) fn execute_run(
                         Some(&prune_metrics),
                     ) {
                         Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
-                            let series_break = pipeline::resolve_score_series_break(
-                                &effective_workspace_root,
-                                &resolved,
-                                Some(&rewrite_metrics),
-                            )?
-                            .0;
+                            let series_break =
+                                pipeline::resolve_score_series_break_with_output_root(
+                                    &effective_workspace_root,
+                                    &declined.output_root,
+                                    &resolved,
+                                    Some(&rewrite_metrics),
+                                )?
+                                .0;
                             match pipeline::emit_declined_workspace_run_with_series_break(
                                 *declined,
                                 &effective_workspace_root,
@@ -528,8 +562,10 @@ pub(crate) fn execute_run(
                                         run_id = %run_id,
                                         max_mutants = resolved.max_mutants.map(u64::from),
                                         declined_reason = reason_label,
+                                        "scope.test_lib" = resolved.test_lib,
                                         "scope.min_score" =
                                             resolved.min_score.map(ScoreThreshold::get),
+                                        "scope.timeout_as_caught" = resolved.timeout_as_caught,
                                         "gate.min_score" = gate.map(|g| g.min_score.get()),
                                         "gate.actual_score" = gate.and_then(|g| g.actual_score),
                                         "gate.status" = gate.map(|g| g.status.as_str()),
@@ -649,6 +685,7 @@ pub(crate) fn execute_run(
                             | "test_packages"
                             | "test_workspace"
                             | "test_targets"
+                            | "test_lib"
                             | "features"
                             | "all_features"
                             | "no_default_features"

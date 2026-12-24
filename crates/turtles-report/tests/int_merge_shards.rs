@@ -224,6 +224,7 @@ fn make_shard_data(
             no_default_features: false,
             files: vec![],
             exclude_files: vec![],
+            include_re: vec![],
             exclude_re: vec![],
             test_filters: vec![],
             exclude_tests: vec![],
@@ -231,9 +232,11 @@ fn make_shard_data(
             exclude_operators: vec![],
             diff_scoped: false,
             test_targets: vec![],
+            test_lib: false,
             manifest_path: None,
             weak_mutation_enabled: true,
             min_score: None,
+            timeout_as_caught: false,
             extra_sibling_assets: vec![],
         },
         verdicts,
@@ -1382,6 +1385,7 @@ fn merge_rejects_mismatched_exclusions_and_test_filters() {
     let ux = UserExclusionSummary {
         files_excluded: 1,
         file_sites_excluded: 4,
+        include_re_sites_excluded: 0,
         regex_sites_excluded: 2,
     };
 
@@ -2451,4 +2455,200 @@ fn v5_14_shard_merge_recomputes_gate_rejects_min_score_mismatch_and_validates_v2
         );
         assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
     }
+}
+
+#[test]
+fn merge_preserves_matching_include_re_and_aborts_on_mismatch() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let v1 = make_outcome(1, 501, Verdict::Caught, 5);
+    let v2 = make_outcome(2, 502, Verdict::Caught, 6);
+    let digest = compute_viable_set_digest([
+        (v1.mutant_id.unwrap(), &v1.fingerprint),
+        (v2.mutant_id.unwrap(), &v2.fingerprint),
+    ]);
+
+    let inc_a = vec![turtles_model::IncludeRegexPattern::try_from("^demo::core_").unwrap()];
+    let inc_b = vec![turtles_model::IncludeRegexPattern::try_from("^demo::other_").unwrap()];
+    let ux = UserExclusionSummary {
+        files_excluded: 0,
+        file_sites_excluded: 0,
+        include_re_sites_excluded: 5,
+        regex_sites_excluded: 0,
+    };
+
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![v1],
+        passing_baseline(2, 10),
+        false,
+    );
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![v2],
+        passing_baseline(2, 11),
+        false,
+    );
+    for s in [&mut s1, &mut s2] {
+        s.report.scope.include_re = inc_a.clone();
+        s.report.user_exclusions = ux;
+    }
+
+    let s1_dir = WorkspaceRelPath::try_from("inc_s1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("inc_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("inc_merged_ok").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert_eq!(merged.report.scope.include_re, inc_a);
+    assert_eq!(merged.report.user_exclusions.include_re_sites_excluded, 5);
+    let human = turtles_report::render_human_report(&merged.report, &merged.outcomes);
+    assert!(human.contains("include_re=[^demo::core_]"));
+    assert!(human.contains("include_re_sites=5"));
+
+    let mut s2_bad = s2;
+    s2_bad.report.scope.include_re = inc_b;
+    let s2_bad_dir = WorkspaceRelPath::try_from("inc_s2_bad").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_bad_dir, &s2_bad.report, &s2_bad.outcomes).unwrap();
+    let bad_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("inc_bad").unwrap()).unwrap();
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let err = merge_shard_inputs(ws.path(), &[s1_dir, s2_bad_dir], &bad_out, &metrics).unwrap_err();
+    assert!(matches!(err, ReportError::MergeAborted { .. }));
+    assert!(err.to_string().contains("scope.include_re"));
+    assert!(!ws.path().join("inc_bad").exists());
+    assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
+}
+
+#[test]
+fn v5_lib_and_timeout_policy_merge_parity_recomputes_score_and_rejects_mismatches() {
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+
+    let o1 = make_outcome(1, 501, Verdict::Caught, 10);
+    let o2 = make_outcome(2, 502, Verdict::Timeout, 200);
+    let digest = compute_viable_set_digest([
+        (o1.mutant_id.unwrap(), &o1.fingerprint),
+        (o2.mutant_id.unwrap(), &o2.fingerprint),
+    ]);
+
+    let min_score = turtles_model::ScoreThreshold::try_from(80.0).unwrap();
+    let mut s1 = make_shard_data(
+        ShardSpec::new(1, 2).unwrap(),
+        2,
+        digest.clone(),
+        vec![o1],
+        passing_baseline(2, 10),
+        false,
+    );
+    let mut s2 = make_shard_data(
+        ShardSpec::new(2, 2).unwrap(),
+        2,
+        digest,
+        vec![o2],
+        passing_baseline(2, 10),
+        false,
+    );
+    for s in [&mut s1, &mut s2] {
+        s.report.scope.test_lib = true;
+        s.report.scope.timeout_as_caught = true;
+        s.report.scope.min_score = Some(min_score);
+        s.report.score_formula = turtles_model::TIMEOUT_AS_CAUGHT_SCORE_FORMULA.to_owned();
+        s.report.mutation_score = s.report.verdicts.effective_mutation_score(true);
+        let (ec, gate) = turtles_model::evaluate_run_exit_code_with_policy(
+            false,
+            false,
+            &s.report.verdicts,
+            Some(min_score),
+            true,
+        );
+        s.report.exit_code = ec;
+        s.report.verification_gate = gate;
+    }
+
+    let s1_dir = WorkspaceRelPath::try_from("v5_policy_s1").unwrap();
+    let s2_dir = WorkspaceRelPath::try_from("v5_policy_s2").unwrap();
+    write_run_artifacts_atomic(ws.path(), &s1_dir, &s1.report, &s1.outcomes).unwrap();
+    write_run_artifacts_atomic(ws.path(), &s2_dir, &s2.report, &s2.outcomes).unwrap();
+
+    let ok_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("v5_policy_ok").unwrap())
+            .unwrap();
+    let merged =
+        merge_shard_inputs(ws.path(), &[s1_dir.clone(), s2_dir], &ok_out, &metrics).unwrap();
+    assert!(merged.report.scope.test_lib);
+    assert!(merged.report.scope.timeout_as_caught);
+    assert_eq!(
+        merged.report.score_formula,
+        turtles_model::TIMEOUT_AS_CAUGHT_SCORE_FORMULA
+    );
+    assert_eq!(merged.report.mutation_score, Some(100.0));
+    assert_eq!(merged.report.exit_code, ExitCode::Success);
+    assert_eq!(
+        merged.report.verification_gate.unwrap().status,
+        turtles_model::GateStatus::Passed
+    );
+    assert_eq!(merged.report.verdicts.timeout, 1);
+
+    let human = turtles_report::render_human_report(&merged.report, &merged.outcomes);
+    assert!(human.contains("test_lib=true"));
+    assert!(human.contains("timeout_as_caught=true"));
+    assert!(human.contains("score: 100.0% (2/2) [(caught + timeout) / viable]"));
+    assert!(human.contains("timeout=1"));
+    assert!(human.contains("[timeout]"));
+
+    // Mismatched scope.test_lib fails closed.
+    let mut bad_lib = s2.clone();
+    bad_lib.report.scope.test_lib = false;
+    let bad_lib_dir = WorkspaceRelPath::try_from("v5_bad_lib").unwrap();
+    write_run_artifacts_atomic(ws.path(), &bad_lib_dir, &bad_lib.report, &bad_lib.outcomes)
+        .unwrap();
+    let bad_lib_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("v5_bad_lib_out").unwrap())
+            .unwrap();
+    let aborts_before = counter_sum(&reader, "merge.abort_total");
+    let err_lib = merge_shard_inputs(
+        ws.path(),
+        &[s1_dir.clone(), bad_lib_dir],
+        &bad_lib_out,
+        &metrics,
+    )
+    .unwrap_err();
+    assert!(matches!(err_lib, ReportError::MergeAborted { .. }));
+    assert!(err_lib.to_string().contains("scope.test_lib"));
+    assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 1);
+
+    // Mismatched scope.timeout_as_caught fails closed.
+    let mut bad_to = s2;
+    bad_to.report.scope.timeout_as_caught = false;
+    bad_to.report.score_formula = turtles_model::DEFAULT_SCORE_FORMULA.to_owned();
+    bad_to.report.mutation_score = bad_to.report.verdicts.effective_mutation_score(false);
+    let (ec, gate) = turtles_model::evaluate_run_exit_code_with_policy(
+        false,
+        false,
+        &bad_to.report.verdicts,
+        Some(min_score),
+        false,
+    );
+    bad_to.report.exit_code = ec;
+    bad_to.report.verification_gate = gate;
+    let bad_to_dir = WorkspaceRelPath::try_from("v5_bad_to").unwrap();
+    write_run_artifacts_atomic(ws.path(), &bad_to_dir, &bad_to.report, &bad_to.outcomes).unwrap();
+    let bad_to_out =
+        MergeOutputPaths::from_output_dir(WorkspaceRelPath::try_from("v5_bad_to_out").unwrap())
+            .unwrap();
+    let err_to =
+        merge_shard_inputs(ws.path(), &[s1_dir, bad_to_dir], &bad_to_out, &metrics).unwrap_err();
+    assert!(matches!(err_to, ReportError::MergeAborted { .. }));
+    assert!(err_to.to_string().contains("scope.timeout_as_caught"));
+    assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 2);
 }

@@ -715,7 +715,7 @@ fn v041_shard_merge_catalog_identity_parity() {
         .unwrap();
         assert_eq!(rep.operator_set_digest, Some(expected_digest.clone()));
         assert_eq!(rep.skip_rule_version, Some(SKIP_RULE_VERSION));
-        assert_eq!(rep.skip_rule_version, Some(8));
+        assert_eq!(rep.skip_rule_version, Some(9));
     }
 
     // 1. Matching catalog identity merges cleanly and propagates both fields.
@@ -753,7 +753,7 @@ fn v041_shard_merge_catalog_identity_parity() {
         merged_rep.operator_set_digest,
         Some(expected_digest.clone())
     );
-    assert_eq!(merged_rep.skip_rule_version, Some(8));
+    assert_eq!(merged_rep.skip_rule_version, Some(9));
 
     // 2. Tampering shard 2 operator_set_digest aborts fail-closed (exit 1) with zero output.
     let s2_report_path = target.path().join("target/turtles/cat-shard-2/report.json");

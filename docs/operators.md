@@ -1,6 +1,6 @@
 # Mutation Operators & Safety Rules
 
-This document is the authoritative operator catalog for `turtles` `0.5.2`. Every mutation is injected into a symlink-safe scratch copy of the target workspace using line-preserving, single-build mutant schemata (with two-stage `const fn` handling and baseline weak-mutation pre-filtering) — the target repository is never modified.
+This document is the authoritative operator catalog for `turtles` `0.5.3`. Every mutation is injected into a symlink-safe scratch copy of the target workspace using line-preserving, single-build mutant schemata (with two-stage `const fn` handling, `for`-loop range-header schemata, and baseline weak-mutation pre-filtering) — the target repository is never modified.
 
 ## 1. Operator Catalog (13 Families, 49 Operators)
 
@@ -91,14 +91,14 @@ When `fn_value` is enabled, `turtles` inspects each eligible function or method 
 
 ### Two-Stage `const fn` Mutation Pipeline (`E0015` / `E0080`)
 
-In `turtles` `0.5.2`, `const fn` bodies are mutated rather than skipped upfront:
-1. **Stage 1 (single-build schemata):** `turtles` strips `const` from eligible `const fn` declarations in scratch so runtime callers execute through the fast single-build switch. If a caller evaluates the function in a compile-time context and `rustc` emits `E0015`, `turtles` selectively restores `const` on that function during pruning and queues its sites for Stage 2.
+In `turtles` `0.5.3`, `const fn` bodies are mutated rather than skipped upfront:
+1. **Stage 1 (single-build schemata):** `turtles` strips `const` from eligible `const fn` declarations in scratch so runtime callers execute through the fast single-build switch. If a caller (including cross-crate compile-time callers) evaluates the function in a compile-time context and `rustc` emits `E0015`, `turtles` selectively restores `const` on that function during pruning and queues its sites for Stage 2.
 2. **Stage 2 (isolated compile-time fallback):** Restored `const fn` sites are evaluated in isolated single-mutant builds. If mutating the body triggers a `rustc` CTFE evaluation failure (`E0080`), `turtles` classifies the mutant directly as `caught` (`const_eval_trap`). All Stage-1/Stage-2 counts are reported in `report.json` (`const_fallback`).
 
 ### Weak-Mutation Local-Divergence Pre-Filtering & Timeout Ergonomics
 
 - **Weak-mutation purity eligibility:** During baseline execution, `turtles` injects local-divergence probes (`TURTLES_DIVERGENCE_OUT`) on pure, side-effect-free sites (`BorrowCompare`, `&&`/`||`, and `MatchArmGuard` outside `unsafe`, bounded by `128`-level AST depth). Mutants whose mutated expression never diverges from the baseline value across any reaching test short-circuit immediately to `missed` (`not_infected`) with zero mutant test executions. Pass `--no-weak-mutation` (or set `weak_mutation = false` in `.turtles.toml`) to disable pre-filtering.
-- **Index-helper timeout ergonomics:** Mutating loop indices or indexing helpers can induce non-terminating loops; `turtles` bounds each mutant by `max(baseline_ms * timeout_multiplier, min_timeout_ms)` and reaps full process groups / Job Objects cleanly so hanging index-helper mutants classify deterministically as `timeout` without leaking child processes.
+- **Index-helper timeout ergonomics:** Mutating loop indices or `for`-loop range headers can induce non-terminating loops; `turtles` bounds each mutant by `max(baseline_ms * timeout_multiplier, min_timeout_ms)` and reaps full process groups / Job Objects cleanly so hanging index-helper mutants classify deterministically as `timeout` (exit `3` by default; pass opt-in `--timeout-as-caught`, default `false`, to classify timeouts as `caught` without caching transient timeouts) without leaking child processes.
 
 ## 2. Anti-Noise & Safety Exclusions (10 `SkipCategory` / 15 `SkipMetricCategory`)
 
@@ -114,8 +114,8 @@ In `turtles` `0.5.2`, `const fn` bodies are mutated rather than skipped upfront:
 | `macro_invocation` | `macro` | Arbitrary macro invocations are not expanded; only bounded `tokio::select!` and `futures::select!` arm bodies are descended into when `select_arm` is enabled. |
 | `non_switchable_operator` | `non_switchable` | Operators that cannot be switched safely (such as unary dereference `*` and signed-minimum integer literals like `-128i8`). |
 | `disjoint_bitflag` | `disjoint_bitflag` | Suppresses the equivalent `| -> ^` mutant (while keeping `| -> &`) when operands (including multi-operand bitwise OR chains) are statically proven disjoint constant bitflags (integer literals, shifts, or typed/module-local `const` flags). |
-| `inactive_cfg` | `inactive_cfg` | Items or arms gated by `#[cfg(...)]` predicates that evaluate false for the active host target / Cargo feature set are skipped so dead platform branches do not pollute denominators. |
-| `fn_value_excluded` | `fn_signature`, `fn_stub_body`, `fn_trivial_body`, `fn_tuple_cartesian_cap` | Excludes `Default::default`, `Debug::fmt`, `Display::fmt`, `-> impl Trait`, unbounded generic type-parameter returns, tuple Cartesian candidates beyond the per-function cap (`SKIP_RULE_VERSION = 8`), raw pointers, `!` (never), `&mut T`, return types deeper than `MAX_FN_VALUE_TYPE_DEPTH` (`128`), stub macro bodies (`todo!()`, `unimplemented!()`, `unreachable!()`, `panic!()`), and trivial bodies that already equal a candidate replacement. |
+| `inactive_cfg` | `inactive_cfg` | Items, out-of-line modules, blocks, statements, or arms gated by `#[cfg(...)]` predicates that evaluate false for the active host target or resolved per-package Cargo feature set (default features, `--features`, `--all-features`, `--no-default-features`, including RFC 3143 `dep:` suppression) are skipped so dead platform and feature branches do not pollute denominators. |
+| `fn_value_excluded` | `fn_signature`, `fn_stub_body`, `fn_trivial_body`, `fn_tuple_cartesian_cap` | Excludes `Default::default`, `Debug::fmt`, `Display::fmt`, `-> impl Trait`, unbounded generic type-parameter returns, tuple Cartesian candidates beyond the per-function cap (`SKIP_RULE_VERSION = 9`), raw pointers, `!` (never), `&mut T`, return types deeper than `MAX_FN_VALUE_TYPE_DEPTH` (`128`), stub macro bodies (`todo!()`, `unimplemented!()`, `unreachable!()`, `panic!()`), and trivial bodies that already equal a candidate replacement. |
 
 ### Explicit Non-Goals
 
@@ -145,6 +145,8 @@ In `turtles` `0.5.2`, `const fn` bodies are mutated rather than skipped upfront:
   - Unknown family names, uppercase/whitespace/control characters, empty lists, tokens exceeding `64` bytes, or more than `64` entries fail closed pre-init with exit `1` and zero disk writes.
   - Active operator filters are included in both the length-framed BLAKE3 verdict cache keys and warm-cache v7 scope descriptors so switching families never serves cross-family stale verdicts.
 
+- **Test & site targeting filters:** Use `--lib` (standalone or combined with `--test-target <TARGET>`) to select library and integration test targets, and `--include-re <REGEX>` / `--exclude-re <REGEX>` to filter mutation sites by item/function path.
+
 ### Default-Off `unsafe` Mutation Policy
 
 Mutating inside `unsafe { ... }` blocks and non-const `unsafe fn` bodies is **disabled by default** (`allow_unsafe = false`). Skipped sites are counted under `skips_by_category.unsafe_block`.
@@ -163,9 +165,9 @@ See [SECURITY.md](../SECURITY.md) for the full local trust-boundary model, input
 
 ## 5. Honest Parity Matrix vs `cargo-mutants` v27.1.0
 
-Both `turtles` `0.5.2` and `cargo-mutants` `27.1.0` target stable Rust workspaces, with distinct engineering trade-offs:
+Both `turtles` `0.5.3` and `cargo-mutants` `27.1.0` target stable Rust workspaces, with distinct engineering trade-offs:
 
-| Capability / Dimension | `turtles` `0.5.2` | `cargo-mutants` `27.1.0` |
+| Capability / Dimension | `turtles` `0.5.3` | `cargo-mutants` `27.1.0` |
 |---|---|---|
 | **Compilation model** | **Single-build mutant schemata + two-stage `const fn`**: compiles the mutated workspace once per run (with iterative per-mutant compiler-error pruning and `E0015` `const fn` restoration), switches active mutants via `TURTLES_MUTANT_ID`, and runs isolated Stage-2 builds for compile-time `const fn` callers (classifying `E0080` CTFE traps as `caught`). | **Per-mutant rebuild**: applies one textual mutation per build slot and runs incremental `cargo` builds per mutant. |
 | **Test selection, weak mutation & zero-reach accounting** | Per-test cross-crate reach and baseline weak-mutation local-divergence probing (`--no-weak-mutation` to disable) via zero-dependency `std`-only `AtomicU64` bitsets; short-circuits non-diverging pure sites to `missed` (`not_infected`), runs reaching tests fastest-first with tail-straggler parallelism, and reports zero-reach sites natively as `no_coverage`. | Runs test binaries per mutated build without a built-in reach-pruning or weak-mutation runtime; uncovered mutants report as `MissedMutant`. |

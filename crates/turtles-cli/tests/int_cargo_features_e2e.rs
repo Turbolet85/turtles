@@ -589,7 +589,7 @@ fn feature_gated_targets_compile_reach_score_and_isolate_caches_with_telemetry()
     assert_eq!(
         run4.status.code(),
         Some(2),
-        "stderr: {}",
+        "expected exit 2 (only uncovered fn_value in default_tool::main), stderr: {}",
         String::from_utf8_lossy(&run4.stderr)
     );
     let report4 =
@@ -597,6 +597,32 @@ fn feature_gated_targets_compile_reach_score_and_isolate_caches_with_telemetry()
     assert!(report4.scope.features.is_empty());
     assert!(!report4.scope.all_features);
     assert!(!report4.scope.no_default_features);
+    assert_eq!(
+        report4.verdicts.no_coverage, 1,
+        "only src/bin/default_tool.rs::main should be uncovered in default mode"
+    );
+    assert!(
+        report4.skips_by_category.inactive_cfg >= 1,
+        "expected inactive_cfg skip for #[cfg(feature = \"alpha\")] alpha_mul in default mode; got {:?}",
+        report4.skips_by_category
+    );
+    let outcomes4 =
+        read_outcomes_jsonl(fs::File::open(ws.join("out/run4/outcomes.jsonl")).unwrap()).unwrap();
+    assert!(
+        outcomes4.iter().all(|o| !o
+            .enclosing_item_path
+            .as_deref()
+            .is_some_and(|p| p.contains("alpha_mul"))),
+        "inactive #[cfg(feature = \"alpha\")] alpha_mul must not appear in default outcomes"
+    );
+    assert!(
+        outcomes4
+            .iter()
+            .filter(|o| o.verdict == turtles_model::Verdict::NoCoverage)
+            .all(|o| o.file.as_str() == "src/bin/default_tool.rs"
+                && o.enclosing_item_path.as_deref() == Some("main")),
+        "unexpected no_coverage outcomes in default mode: {outcomes4:?}"
+    );
     let diags4 = parse_diagnostics_jsonl(&ws.join("out/run4/diagnostics.jsonl"));
     assert!(
         sum_metric_counter(
@@ -724,4 +750,479 @@ fn merge_cli_preserves_matching_features_and_fails_closed_on_feature_mismatch() 
         !ws.join("out/merged_bad").exists(),
         "aborted merge must create zero output directory"
     );
+}
+
+fn seed_v5_07_cfg_feature_fixture(root: &Path) {
+    write_file(
+        &root.join("Cargo.toml"),
+        r#"[package]
+name = "v5_07_feat_cfg"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["std_mode"]
+std_mode = []
+alpha = []
+beta = []
+
+[[bin]]
+name = "alpha_tool"
+path = "src/bin/alpha_tool.rs"
+required-features = ["alpha"]
+"#,
+    );
+    write_file(
+        &root.join("src/lib.rs"),
+        r#"#[cfg(feature = "alpha")]
+pub mod alpha_mod;
+
+#[cfg(feature = "beta")]
+pub mod beta_mod;
+
+pub struct Widget(pub i32);
+
+pub fn core_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(feature = "std_mode")]
+pub fn std_double(x: i32) -> i32 {
+    x + x
+}
+
+#[cfg(feature = "alpha")]
+pub fn alpha_inline(x: i32, y: i32) -> i32 {
+    x * y
+}
+
+#[cfg(feature = "beta")]
+impl Widget {
+    pub fn beta_bump(&self, delta: i32) -> i32 {
+        self.0 + delta
+    }
+}
+
+#[cfg(all(not(test), feature = "beta"))]
+pub fn beta_non_test(x: i32) -> i32 {
+    x - 1
+}
+
+#[cfg(all(test, feature = "beta"))]
+fn test_and_beta_helper(x: i32) -> i32 {
+    x + 9
+}
+
+#[cfg(any(test, feature = "beta"))]
+fn test_or_beta_helper(x: i32) -> i32 {
+    x + 11
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn covers_core() {
+        assert_eq!(super::core_add(2, 3), 5);
+        assert_eq!(super::core_add(7, 4), 11);
+    }
+
+    #[cfg(feature = "std_mode")]
+    #[test]
+    fn covers_std() {
+        assert_eq!(super::std_double(3), 6);
+        assert_eq!(super::std_double(5), 10);
+    }
+
+    #[cfg(feature = "alpha")]
+    #[test]
+    fn covers_alpha() {
+        assert_eq!(super::alpha_inline(3, 4), 12);
+        assert_eq!(super::alpha_mod::alpha_sub(9, 2), 7);
+    }
+
+    #[cfg(feature = "beta")]
+    #[test]
+    fn covers_beta() {
+        assert_eq!(super::beta_mod::beta_add(4, 5), 9);
+        assert_eq!(super::Widget(2).beta_bump(3), 5);
+        assert_eq!(super::test_and_beta_helper(1), 10);
+        assert_eq!(super::test_or_beta_helper(1), 12);
+    }
+}
+"#,
+    );
+    write_file(
+        &root.join("src/alpha_mod.rs"),
+        r#"pub fn alpha_sub(a: i32, b: i32) -> i32 {
+    a - b
+}
+"#,
+    );
+    write_file(
+        &root.join("src/beta_mod.rs"),
+        r#"pub fn beta_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+"#,
+    );
+    write_file(
+        &root.join("src/bin/alpha_tool.rs"),
+        r#"fn tool_step(x: i32) -> i32 {
+    x + 3
+}
+
+fn main() {
+    let _ = tool_step(1);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn covers_tool() {
+        assert_eq!(super::tool_step(2), 5);
+    }
+}
+"#,
+    );
+    write_file(
+        &root.join("tests/int_beta.rs"),
+        r#"#[cfg(feature = "beta")]
+#[test]
+fn covers_beta_non_test() {
+    assert_eq!(v5_07_feat_cfg::beta_non_test(5), 4);
+    assert_eq!(v5_07_feat_cfg::beta_non_test(10), 9);
+}
+"#,
+    );
+    generate_lockfile_offline(root);
+}
+
+fn has_span_attr(diags: &[JsonValue], span_name: &str, key: &str, value: &str) -> bool {
+    diags.iter().any(|rec| {
+        rec.get("resourceSpans")
+            .and_then(JsonValue::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|rs| {
+                rs.get("scopeSpans")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|ss| {
+                ss.get("spans")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|span| span.get("name").and_then(JsonValue::as_str) == Some(span_name))
+            .flat_map(|span| {
+                span.get("attributes")
+                    .and_then(JsonValue::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .any(|attr| {
+                attr.get("key").and_then(JsonValue::as_str) == Some(key)
+                    && attr
+                        .get("value")
+                        .and_then(|v| v.get("stringValue"))
+                        .and_then(JsonValue::as_str)
+                        == Some(value)
+            })
+    })
+}
+
+#[test]
+fn e2e_v5_07_feature_aware_inactive_cfg_discovery_preview_cache_and_equiv_prune() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    seed_v5_07_cfg_feature_fixture(&ws);
+    let before = hash_tree_blake3_excluding_outputs(&ws);
+
+    // 1. Zero-write `--dry-run --format json` and `--list` preview parity across feature modes.
+    let dry_default = turtles_bin()
+        .current_dir(&ws)
+        .args(["-q", "run", "--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_default.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_default.stderr)
+    );
+    let preview_default = DryRunPreview::from_json_reader(dry_default.stdout.as_slice()).unwrap();
+    assert!(preview_default.skips_by_category.inactive_cfg >= 1);
+    assert!(
+        preview_default
+            .in_scope_files
+            .iter()
+            .all(|f| f.as_str() != "src/alpha_mod.rs" && f.as_str() != "src/beta_mod.rs")
+    );
+
+    let list_alpha = cargo_turtles_bin()
+        .current_dir(&ws)
+        .args([
+            "turtles",
+            "run",
+            "--list",
+            "--features",
+            "alpha",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        list_alpha.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_alpha.stderr)
+    );
+    let preview_alpha = DryRunPreview::from_json_reader(list_alpha.stdout.as_slice()).unwrap();
+    assert!(
+        preview_alpha
+            .in_scope_files
+            .iter()
+            .any(|f| f.as_str() == "src/alpha_mod.rs")
+    );
+    assert!(
+        preview_alpha
+            .in_scope_files
+            .iter()
+            .all(|f| f.as_str() != "src/beta_mod.rs")
+    );
+    assert!(preview_alpha.skips_by_category.inactive_cfg >= 1);
+    assert_eq!(before, hash_tree_blake3_excluding_outputs(&ws));
+
+    // 2. Default features run: exit 0, zero no_coverage inflation, inactive_cfg metric emitted.
+    let run_default = turtles_bin()
+        .current_dir(&ws)
+        .args([
+            "-v",
+            "run",
+            "--exclude-operators",
+            "fn_value",
+            "--cache-dir",
+            ".turtles/cache",
+            "--output-dir",
+            "out/default",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_default.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_default.stderr)
+    );
+    let report_default =
+        read_report_json(fs::File::open(ws.join("out/default/report.json")).unwrap()).unwrap();
+    assert_eq!(report_default.verdicts.no_coverage, 0);
+    assert!(report_default.skips_by_category.inactive_cfg >= 1);
+    assert_eq!(
+        report_default.skips_by_category.inactive_cfg,
+        preview_default.skips_by_category.inactive_cfg
+    );
+    let outcomes_default =
+        read_outcomes_jsonl(fs::File::open(ws.join("out/default/outcomes.jsonl")).unwrap())
+            .unwrap();
+    assert!(
+        outcomes_default
+            .iter()
+            .all(|o| o.file.as_str() != "src/alpha_mod.rs" && o.file.as_str() != "src/beta_mod.rs")
+    );
+    let diags_default = parse_diagnostics_jsonl(&ws.join("out/default/diagnostics.jsonl"));
+    assert!(
+        sum_metric_counter(
+            &diags_default,
+            "turtles.rewrite.skips_total",
+            Some(("category", "inactive_cfg"))
+        ) >= 1
+    );
+
+    // 3. `--features alpha` via `cargo-turtles`: includes alpha_mod & alpha_tool, skips beta_mod,
+    //    and isolates caches (`invalidation_reason == "build_config_changed"`).
+    let run_alpha = cargo_turtles_bin()
+        .current_dir(&ws)
+        .args([
+            "turtles",
+            "-v",
+            "run",
+            "--features",
+            "alpha",
+            "--exclude-operators",
+            "fn_value",
+            "--cache-dir",
+            ".turtles/cache",
+            "--output-dir",
+            "out/alpha",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_alpha.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_alpha.stderr)
+    );
+    let report_alpha =
+        read_report_json(fs::File::open(ws.join("out/alpha/report.json")).unwrap()).unwrap();
+    assert_eq!(report_alpha.verdicts.no_coverage, 0);
+    assert!(report_alpha.skips_by_category.inactive_cfg >= 1);
+    let outcomes_alpha =
+        read_outcomes_jsonl(fs::File::open(ws.join("out/alpha/outcomes.jsonl")).unwrap()).unwrap();
+    assert!(
+        outcomes_alpha
+            .iter()
+            .any(|o| o.file.as_str() == "src/alpha_mod.rs")
+    );
+    assert!(
+        outcomes_alpha
+            .iter()
+            .any(|o| o.file.as_str() == "src/bin/alpha_tool.rs")
+    );
+    assert!(
+        outcomes_alpha
+            .iter()
+            .all(|o| o.file.as_str() != "src/beta_mod.rs")
+    );
+    let diags_alpha = parse_diagnostics_jsonl(&ws.join("out/alpha/diagnostics.jsonl"));
+    assert!(has_span_attr(
+        &diags_alpha,
+        "cache.lookup",
+        "invalidation_reason",
+        "build_config_changed"
+    ));
+
+    // 4. `--no-default-features` run: exit 0, skips std_mode, alpha_mod, and beta_mod.
+    let run_nodef = turtles_bin()
+        .current_dir(&ws)
+        .args([
+            "-q",
+            "run",
+            "--no-default-features",
+            "--exclude-operators",
+            "fn_value",
+            "--cache-dir",
+            ".turtles/cache",
+            "--output-dir",
+            "out/nodef",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_nodef.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_nodef.stderr)
+    );
+    let report_nodef =
+        read_report_json(fs::File::open(ws.join("out/nodef/report.json")).unwrap()).unwrap();
+    assert_eq!(report_nodef.verdicts.no_coverage, 0);
+    assert!(
+        report_nodef.skips_by_category.inactive_cfg > report_alpha.skips_by_category.inactive_cfg
+    );
+
+    // 5. `--all-features` run: exit 0, includes both alpha_mod and beta_mod and alpha_tool.
+    let run_all = turtles_bin()
+        .current_dir(&ws)
+        .args([
+            "-q",
+            "run",
+            "--all-features",
+            "--exclude-operators",
+            "fn_value",
+            "--cache-dir",
+            ".turtles/cache",
+            "--output-dir",
+            "out/all",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_all.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_all.stderr)
+    );
+    let report_all =
+        read_report_json(fs::File::open(ws.join("out/all/report.json")).unwrap()).unwrap();
+    assert_eq!(report_all.verdicts.no_coverage, 0);
+    assert_eq!(report_all.skips_by_category.inactive_cfg, 0);
+    let outcomes_all =
+        read_outcomes_jsonl(fs::File::open(ws.join("out/all/outcomes.jsonl")).unwrap()).unwrap();
+    let beta_fp = outcomes_all
+        .iter()
+        .find(|o| o.file.as_str() == "src/beta_mod.rs")
+        .expect("beta_mod.rs site under --all-features")
+        .fingerprint
+        .clone();
+    let tool_fp = outcomes_all
+        .iter()
+        .find(|o| o.file.as_str() == "src/bin/alpha_tool.rs")
+        .expect("alpha_tool.rs site under --all-features")
+        .fingerprint
+        .clone();
+    let stale_fp = "a".repeat(64);
+
+    // 6. Fail-open `turtles equivalent prune` without `--all-features` preserves both
+    //    inactive-feature (`beta_mod.rs`) and `required-features` (`alpha_tool.rs`) ledger entries
+    //    while pruning a genuinely deleted/stale fingerprint.
+    for (fp, reason) in [
+        (beta_fp.as_str(), "valid inactive-feature site"),
+        (tool_fp.as_str(), "valid required-features bin site"),
+        (stale_fp.as_str(), "stale deleted site"),
+    ] {
+        let mark = turtles_bin()
+            .current_dir(&ws)
+            .args([
+                "-q",
+                "equivalent",
+                "mark",
+                "--fingerprint",
+                fp,
+                "--reason",
+                reason,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            mark.status.code(),
+            Some(0),
+            "mark failed: {}",
+            String::from_utf8_lossy(&mark.stderr)
+        );
+    }
+
+    let prune = turtles_bin()
+        .current_dir(&ws)
+        .args(["-q", "equivalent", "prune"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        prune.status.code(),
+        Some(0),
+        "prune failed: {}",
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let ledger_text = fs::read_to_string(ws.join(".turtles/equivalents.toml")).unwrap();
+    assert!(
+        ledger_text.contains(beta_fp.as_str()),
+        "equivalent prune must preserve valid inactive-feature entry:\n{ledger_text}"
+    );
+    assert!(
+        ledger_text.contains(tool_fp.as_str()),
+        "equivalent prune must preserve valid required-features bin entry:\n{ledger_text}"
+    );
+    assert!(
+        !ledger_text.contains(stale_fp.as_str()),
+        "equivalent prune must drop genuinely stale entry:\n{ledger_text}"
+    );
+
+    // Remove .turtles/equivalents.toml before checking source-tree invariance.
+    let _ = fs::remove_file(ws.join(".turtles/equivalents.toml"));
+    assert_eq!(before, hash_tree_blake3_excluding_outputs(&ws));
 }

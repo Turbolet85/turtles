@@ -1431,8 +1431,8 @@ fn manifests_enforce_msrv_1_89_0_and_zero_serde_in_turtles_exec() {
     );
     assert_eq!(
         root_doc["workspace"]["package"]["version"].as_str(),
-        Some("0.5.2"),
-        "root [workspace.package].version must be 0.5.2"
+        Some("0.5.3"),
+        "root [workspace.package].version must be 0.5.3"
     );
 
     let nextest_raw =
@@ -1840,7 +1840,7 @@ fn stand_parity_workflow_enforces_timeout_exit_code_and_contiguous_shards() {
     }
 
     assert_eq!(per_crate["turtles-report"].len(), 1);
-    assert_eq!(per_crate["turtles-model"].len(), 3);
+    assert_eq!(per_crate["turtles-model"].len(), 6);
     assert!(
         per_crate["turtles-rewrite"].len() >= 16,
         "turtles-rewrite must be partitioned into at least 16 shards, got {}",

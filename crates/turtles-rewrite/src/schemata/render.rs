@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use turtles_model::{
-    AttributionSpan, FnValuePrologueContext, MutantId, MutantSpanKind, StrippedConstFnContext,
-    StrippedConstFnKey,
+    AttributionSpan, FnValuePrologueContext, MutantId, MutantSpanKind, MutatedFnScope,
+    StrippedConstFnContext, StrippedConstFnKey,
 };
 
 use super::purity::compare_op_code;
@@ -61,6 +61,7 @@ pub(super) fn render_plan_with_disabled_and_restored(
         build_fn_value_contexts(plan, disabled_ids, &attribution_spans, &edit_offsets);
     let stripped_const_fns =
         build_stripped_const_fns(plan, disabled_ids, restored_const_fns, &edit_offsets);
+    let mutated_fn_scopes = build_mutated_fn_scopes(plan, disabled_ids, &edit_offsets);
 
     let active_sites = plan
         .sites
@@ -77,6 +78,7 @@ pub(super) fn render_plan_with_disabled_and_restored(
         attribution_spans,
         fn_value_contexts,
         stripped_const_fns,
+        mutated_fn_scopes,
         rewritten_source,
     })
 }
@@ -284,6 +286,37 @@ fn build_stripped_const_fns(
         });
     }
     stripped
+}
+
+fn build_mutated_fn_scopes(
+    plan: &RewritePlan,
+    disabled_ids: &BTreeSet<MutantId>,
+    edit_offsets: &[EditOffsetEntry],
+) -> Vec<MutatedFnScope> {
+    let mut scopes = Vec::new();
+    for planned in &plan.fn_scopes {
+        let active_mutant_ids: Vec<MutantId> = planned
+            .mutant_ids
+            .iter()
+            .copied()
+            .filter(|id| !disabled_ids.contains(id))
+            .collect();
+        if active_mutant_ids.is_empty() {
+            continue;
+        }
+        let (sig_start_byte, _) = map_orig_span_to_rewritten(planned.sig_span, edit_offsets);
+        let (body_start_byte, body_end_byte) =
+            map_orig_span_to_rewritten(planned.body_span, edit_offsets);
+        let body_start_byte = body_start_byte.max(sig_start_byte);
+        let body_end_byte = body_end_byte.max(body_start_byte);
+        scopes.push(MutatedFnScope {
+            sig_start_byte,
+            body_start_byte,
+            body_end_byte,
+            active_mutant_ids,
+        });
+    }
+    scopes
 }
 
 fn map_orig_span_to_rewritten(span: SourceSpan, edits: &[EditOffsetEntry]) -> (usize, usize) {
@@ -2560,5 +2593,125 @@ pub fn multiline_stmt_cast(a: u32, b: u32) -> (usize, u32) {
             !out.rewritten_source.contains("}))"),
             "must never emit double closing parens"
         );
+    }
+
+    #[test]
+    fn for_loop_range_end_and_mutated_fn_scopes_preserve_lines_and_spans() {
+        let code = r#"
+pub fn range_headers(k: usize) -> Result<usize, ()> {
+    let mut total = 0;
+    for i in 1..k.saturating_sub(1) {
+        total += i;
+    }
+    for i in 1..=k.saturating_sub(1) {
+        total += i;
+    }
+    for i in 1..k.saturating_sub(1) + 1 {
+        total += i;
+    }
+    for i in 1..k.saturating_sub(1).min(10) {
+        total += i;
+    }
+    for i in 1..k.saturating_sub(1) as usize {
+        total += i;
+    }
+    for i in 1..k.checked_sub(1).ok_or(())? {
+        total += i;
+    }
+    Ok(total)
+}
+
+pub fn with_nested_helper(x: i32) -> i32 {
+    fn inner_only(y: i32) -> i32 {
+        y + 1
+    }
+    inner_only(x) + 2
+}
+
+pub fn zero_mutants() -> i32 {
+    const { 1 + 2 }
+}
+"#;
+        let source = src(code);
+        let mut cfg = RewriteConfig::new("demo");
+        cfg.registry = crate::operators::OperatorRegistry::default_v1().with_enabled_families(
+            [
+                turtles_model::OperatorFamily::MethodSwap,
+                turtles_model::OperatorFamily::Arithmetic,
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut next_id = 1;
+        let out = rewrite_file(&source, &cfg, &mut next_id, None).unwrap();
+
+        assert_eq!(
+            out.rewritten_source.bytes().filter(|&b| b == b'\n').count(),
+            code.bytes().filter(|&b| b == b'\n').count(),
+            "range-end parenthesization must emit zero extra newlines"
+        );
+        syn::parse_file(&out.rewritten_source).expect("rewritten for-loop source must parse");
+
+        // Every range-end mutant header must be parenthesized (`..({ ... })` or `..=({ ... })`),
+        // without wrapping the entire `for i in (...)` iterator expression.
+        assert!(out.rewritten_source.contains("for i in 1..({ "));
+        assert!(out.rewritten_source.contains("for i in 1..=({ "));
+        assert!(!out.rewritten_source.contains("for i in ("));
+
+        // Zero-mutant function `zero_mutants` must be omitted from mutated_fn_scopes.
+        assert_eq!(
+            out.mutated_fn_scopes.len(),
+            3,
+            "expected scopes for range_headers, with_nested_helper, and inner_only"
+        );
+        for scope in &out.mutated_fn_scopes {
+            assert!(!scope.active_mutant_ids.is_empty());
+            assert!(scope.sig_start_byte < scope.body_start_byte);
+            assert!(scope.body_start_byte < scope.body_end_byte);
+            let slice = &out.rewritten_source[scope.sig_start_byte..scope.body_end_byte];
+            assert!(slice.contains("fn "), "scope must start at fn signature");
+            assert!(slice.ends_with('}'), "scope must end at closing brace");
+        }
+
+        // Verify MethodSwap-only mode still parenthesizes left-spine range ends when outer op is unmutated.
+        let mut ms_cfg = RewriteConfig::new("demo");
+        ms_cfg.registry = crate::operators::OperatorRegistry::default_v1().with_enabled_families(
+            [turtles_model::OperatorFamily::MethodSwap]
+                .into_iter()
+                .collect(),
+        );
+        let mut ms_id = 1;
+        let ms_out = rewrite_file(&source, &ms_cfg, &mut ms_id, None).unwrap();
+        syn::parse_file(&ms_out.rewritten_source)
+            .expect("method-swap-only range-end source must parse");
+        assert!(ms_out.rewritten_source.contains("for i in 1..({ "));
+        assert!(ms_out.rewritten_source.contains("for i in 1..=({ "));
+        assert!(!ms_out.rewritten_source.contains("for i in ("));
+
+        // Disabling every mutant inside `inner_only` omits its scope while keeping `with_nested_helper`.
+        let inner_scope = out
+            .mutated_fn_scopes
+            .iter()
+            .find(|s| {
+                out.rewritten_source[s.sig_start_byte..s.body_end_byte]
+                    .trim_start()
+                    .starts_with("fn inner_only")
+            })
+            .expect("inner_only scope");
+        let disabled: BTreeSet<MutantId> = inner_scope.active_mutant_ids.iter().copied().collect();
+        let respliced = super::render_plan_with_disabled_and_restored(
+            &source,
+            &out.plan,
+            &disabled,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(respliced.mutated_fn_scopes.len(), 2);
+        assert!(respliced.mutated_fn_scopes.iter().all(|s| {
+            !respliced.rewritten_source[s.sig_start_byte..s.body_end_byte]
+                .trim_start()
+                .starts_with("fn inner_only")
+                && s.active_mutant_ids.iter().all(|id| !disabled.contains(id))
+        }));
     }
 }

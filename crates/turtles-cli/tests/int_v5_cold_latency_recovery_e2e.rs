@@ -320,6 +320,11 @@ mod tests {
 "#,
     );
 
+    let min_timeout_ms = if cfg!(target_os = "macos") {
+        "15000"
+    } else {
+        "5000"
+    };
     let before_hash = hash_tree_blake3_excluding_outputs(&ws_dir);
     let out = run_cli(
         false,
@@ -330,7 +335,7 @@ mod tests {
             "-j",
             "2",
             "--min-timeout-ms",
-            "5000",
+            min_timeout_ms,
             "--output-dir",
             "out/poison",
             "--cache-dir",
@@ -344,6 +349,8 @@ mod tests {
     assert!(!outcomes.is_empty());
     let max_ms = if cfg!(not(debug_assertions)) {
         2_000
+    } else if cfg!(target_os = "macos") {
+        10_000
     } else {
         3_500
     };

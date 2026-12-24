@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -25,7 +25,7 @@ use turtles_rewrite::{
     OperatorKind, OperatorRegistry, OperatorReplacement, RewriteConfig, RewriteMetrics,
     RewriteTargetRoot, SKIP_RULE_VERSION, ScoreSeriesDescriptor, SourceFile, WorkspaceFilter,
     WorkspaceRewriteConfig, detect_and_record_score_series_breaks, preview_workspace_mutations,
-    rewrite_file,
+    rewrite_file, scan_workspace_active_sites,
 };
 
 const CHILD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -964,4 +964,175 @@ pub fn mixed_subtrees(x: i32) -> i32 {
             .iter()
             .all(|s| s.file.as_str() == "src/lib.rs")
     );
+}
+
+#[test]
+fn v5_07_feature_aware_inactive_cfg_skips_mods_items_blocks_with_test_precedence() {
+    let reader = SharedTestReader(Arc::new(ManualReader::builder().build()));
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-rewrite-v5-07-test");
+    let metrics = RewriteMetrics::new(&meter);
+
+    let active_alpha_cfg = HostCfg::parse_rustc_print_cfg(
+        "unix\ntarget_os=\"linux\"\ntarget_family=\"unix\"\ntarget_arch=\"x86_64\"\n",
+    )
+    .with_active_features(BTreeSet::from(["alpha".to_owned()]));
+
+    let code = r#"
+#[cfg(feature = "alpha")]
+pub fn alpha_fn(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(feature = "beta")]
+pub fn beta_fn(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+pub struct S(pub i32);
+
+#[cfg(feature = "beta")]
+impl S {
+    pub fn beta_method(&self, x: i32) -> i32 {
+        self.0 + x
+    }
+}
+
+pub fn with_inline_cfgs(x: i32, y: i32) -> i32 {
+    #[cfg(feature = "beta")]
+    let hidden = x + y;
+    #[cfg(feature = "beta")]
+    let hidden2 = {
+        x - y
+    };
+    let z = match x {
+        #[cfg(feature = "beta")]
+        1 => y + 1,
+        _ => y + 2,
+    };
+    z
+}
+
+#[cfg(all(test, feature = "beta"))]
+fn test_and_beta(a: i32) -> i32 {
+    a + 1
+}
+
+#[cfg(any(test, feature = "beta"))]
+fn test_or_beta(a: i32) -> i32 {
+    a + 2
+}
+
+#[cfg(feature = "beta")]
+#[cfg(test)]
+fn stacked_beta_test(a: i32) -> i32 {
+    a + 3
+}
+
+#[cfg(all(not(test), feature = "beta"))]
+pub fn not_test_and_beta(a: i32) -> i32 {
+    a + 4
+}
+
+#[cfg(all(not(test), feature = "alpha"))]
+pub fn not_test_and_alpha(a: i32) -> i32 {
+    a + 5
+}
+
+#[cfg(all(feature = "alpha", unknown_flag))]
+pub fn alpha_and_unknown(a: i32) -> i32 {
+    a + 6
+}
+"#;
+
+    let src = SourceFile::from_text(rel("src/lib.rs"), code.to_owned()).unwrap();
+    let cfg = RewriteConfig::new("demo").with_host_cfg(active_alpha_cfg.clone());
+    let mut next_id = 1;
+    let out = rewrite_file(&src, &cfg, &mut next_id, Some(&metrics)).unwrap();
+
+    let active_paths: BTreeSet<&str> = out
+        .active_sites
+        .iter()
+        .map(|s| s.enclosing_item_path.as_str())
+        .collect();
+    assert!(active_paths.contains("alpha_fn"));
+    assert!(active_paths.contains("with_inline_cfgs"));
+    assert!(active_paths.contains("not_test_and_alpha"));
+    assert!(active_paths.contains("alpha_and_unknown"));
+
+    assert!(!active_paths.contains("beta_fn"));
+    assert!(!active_paths.contains("S::beta_method"));
+    assert!(!active_paths.contains("test_and_beta"));
+    assert!(!active_paths.contains("test_or_beta"));
+    assert!(!active_paths.contains("stacked_beta_test"));
+    assert!(!active_paths.contains("not_test_and_beta"));
+
+    // 3 test-precedence functions excluded as inline test items, not inactive_cfg.
+    assert_eq!(out.excluded_test_items(), 3);
+    // beta_fn + impl S + 2 beta stmts + 1 beta match arm + not_test_and_beta = 6 inactive_cfg skips.
+    assert_eq!(out.skip_breakdown().inactive_cfg, 6);
+    assert_eq!(out.skips().inactive_cfg, 6);
+
+    let skip_metrics =
+        collect_u64_counter_by_attr(&reader, "turtles.rewrite.skips_total", "category");
+    assert_eq!(skip_metrics.get("inactive_cfg"), Some(&6));
+
+    // Inner `#![cfg(feature = "beta")]` skips entire file.
+    let inner_src = SourceFile::from_text(
+        rel("src/beta_inner.rs"),
+        "#![cfg(feature = \"beta\")]\npub fn g(a: i32) -> i32 { a + 1 }\n".to_owned(),
+    )
+    .unwrap();
+    let mut inner_id = 1;
+    let inner_out = rewrite_file(&inner_src, &cfg, &mut inner_id, None).unwrap();
+    assert!(inner_out.active_sites.is_empty());
+    assert_eq!(inner_out.skips().inactive_cfg, 1);
+
+    // Workspace-level out-of-line `#[cfg(feature = "beta")] mod beta_mod;` skip vs fail-open scan.
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src")).unwrap();
+    fs::write(
+        ws.path().join("src/lib.rs"),
+        "#[cfg(feature = \"alpha\")]\npub mod alpha_mod;\n#[cfg(feature = \"beta\")]\npub mod beta_mod;\npub fn base(a: i32) -> i32 { a + 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/alpha_mod.rs"),
+        "pub fn af(a: i32) -> i32 { a + 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/beta_mod.rs"),
+        "pub fn bf(a: i32) -> i32 { a + 3 }\n",
+    )
+    .unwrap();
+
+    let targets = vec![RewriteTargetRoot {
+        package_name: "demo".to_owned(),
+        root_file: rel("src/lib.rs"),
+    }];
+    let mut pkg_feats = BTreeMap::new();
+    pkg_feats.insert("demo".to_owned(), BTreeSet::from(["alpha".to_owned()]));
+    let preview = preview_workspace_mutations(
+        ws.path(),
+        &targets,
+        &WorkspaceRewriteConfig {
+            host_cfg: Some(active_alpha_cfg),
+            package_active_features: pkg_feats,
+            ..WorkspaceRewriteConfig::default()
+        },
+        &WorkspaceFilter::default(),
+    )
+    .unwrap();
+    assert!(preview.in_scope_files.contains(&rel("src/lib.rs")));
+    assert!(preview.in_scope_files.contains(&rel("src/alpha_mod.rs")));
+    assert!(!preview.in_scope_files.contains(&rel("src/beta_mod.rs")));
+    assert_eq!(preview.skips_by_category.inactive_cfg, 1);
+
+    let scan = scan_workspace_active_sites(ws.path(), &targets, &WorkspaceRewriteConfig::default())
+        .unwrap();
+    assert!(scan.scanned_files.contains(&rel("src/alpha_mod.rs")));
+    assert!(scan.scanned_files.contains(&rel("src/beta_mod.rs")));
 }

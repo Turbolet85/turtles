@@ -386,10 +386,14 @@ fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_she
             .into_iter()
             .collect()
     );
+    let rp_gate = &rp_jobs["pre-publish-gate"];
+    assert!(!rp_gate.contains("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"));
+
     let rp_pr = &rp_jobs["release-plz-pr"];
     assert!(rp_pr.contains("needs: [pre-publish-gate]"));
     assert!(!rp_pr.contains("id-token: write"));
     assert!(!rp_pr.contains("attestations: write"));
+    assert!(!rp_pr.contains("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"));
     assert!(rp_pr.contains("release-plz@0.4.3"));
 
     let rp_pub = &rp_jobs["release-plz-publish"];
@@ -397,7 +401,15 @@ fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_she
     assert!(rp_pub.contains("environment: release"));
     assert!(rp_pub.contains("id-token: write"));
     assert!(rp_pub.contains("TURTLES_DEPLOYMENT_ENV: release"));
+    assert!(rp_pub.contains("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"));
     assert!(rp_pub.contains("release-plz@0.4.3"));
+
+    for other_wf in ["ci.yml", "stand-parity.yml", "release.yml"] {
+        assert!(
+            !workflow_files[other_wf].contains("CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"),
+            "{other_wf} must never set CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE"
+        );
+    }
 
     // Strict OIDC, attestation, and environment scoping on release.yml.
     let rel_raw = &workflow_files["release.yml"];
@@ -481,6 +493,116 @@ fn all_github_workflows_enforce_least_privilege_sha_pins_oidc_scoping_and_no_she
             "{wf} missing consistent cargo-nextest@0.9.152 pin"
         );
     }
+}
+
+#[test]
+fn release_plz_publish_age_tolerance_is_strictly_scoped_to_publish_step() {
+    const VAR_NAME: &str = "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE";
+    const PUBLISH_STEP_NAME: &str =
+        "Publish workspace crates using crates.io OIDC Trusted Publishing";
+
+    let root = workspace_root();
+    let workflows_dir = root.join(".github/workflows");
+    let rp_raw = fs::read_to_string(workflows_dir.join("release-plz.yml"))
+        .expect("read .github/workflows/release-plz.yml");
+
+    assert_eq!(
+        rp_raw.matches(VAR_NAME).count(),
+        1,
+        "{VAR_NAME} must occur exactly once in release-plz.yml"
+    );
+
+    for other in ["ci.yml", "release.yml", "stand-parity.yml"] {
+        let raw = fs::read_to_string(workflows_dir.join(other))
+            .unwrap_or_else(|e| panic!("read .github/workflows/{other}: {e}"));
+        assert!(
+            !raw.contains(VAR_NAME),
+            "{other} must not contain {VAR_NAME}"
+        );
+    }
+
+    let (top_level, _jobs_tail) = rp_raw
+        .split_once("\njobs:")
+        .expect("release-plz.yml must contain top-level jobs: section");
+    assert!(
+        !top_level.contains(VAR_NAME),
+        "{VAR_NAME} must not appear in release-plz.yml top-level env/header before jobs:"
+    );
+
+    let rp_jobs = extract_jobs(&rp_raw);
+    assert!(
+        !rp_jobs["pre-publish-gate"].contains(VAR_NAME),
+        "{VAR_NAME} must not appear in pre-publish-gate"
+    );
+    assert!(
+        !rp_jobs["release-plz-pr"].contains(VAR_NAME),
+        "{VAR_NAME} must not appear in release-plz-pr"
+    );
+
+    let rp_pub = &rp_jobs["release-plz-publish"];
+    assert!(
+        rp_pub.contains("environment: release"),
+        "release-plz-publish must keep environment: release"
+    );
+    assert!(
+        rp_pub.contains("id-token: write"),
+        "release-plz-publish must keep id-token: write"
+    );
+
+    let pub_lines: Vec<&str> = rp_pub.lines().collect();
+    let step_start = pub_lines
+        .iter()
+        .position(|line| line.trim() == format!("- name: {PUBLISH_STEP_NAME}"))
+        .expect("release-plz-publish must contain OIDC publish step");
+    let step_indent = leading_spaces(pub_lines[step_start]);
+    let step_end = pub_lines[step_start + 1..]
+        .iter()
+        .position(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && leading_spaces(line) <= step_indent && trimmed.starts_with("- ")
+        })
+        .map_or(pub_lines.len(), |offset| step_start + 1 + offset);
+    let step_lines = &pub_lines[step_start..step_end];
+
+    let env_idx = step_lines
+        .iter()
+        .position(|line| line.trim() == "env:")
+        .expect("publish step must declare an env: block");
+    let env_indent = leading_spaces(step_lines[env_idx]);
+    let mut env_hits = Vec::new();
+    for line in &step_lines[env_idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if leading_spaces(line) <= env_indent {
+            break;
+        }
+        if trimmed.contains(VAR_NAME) {
+            env_hits.push(trimmed);
+        }
+    }
+    assert_eq!(
+        env_hits,
+        vec!["CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow"],
+        "{VAR_NAME} must be set exactly as 'CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow' inside the publish step env: block"
+    );
+
+    for forbidden in ["printenv", "env |", "GITHUB_STEP_SUMMARY"] {
+        assert!(
+            !rp_raw.contains(forbidden),
+            "release-plz.yml must not contain ambient env-dump pattern {forbidden:?}"
+        );
+    }
+
+    let cargo_cfg_raw =
+        fs::read_to_string(root.join(".cargo/config.toml")).expect("read .cargo/config.toml");
+    let cargo_cfg: toml::Value = toml::from_str(&cargo_cfg_raw).expect("parse .cargo/config.toml");
+    assert_eq!(
+        cargo_cfg["registry"]["global-min-publish-age"].as_str(),
+        Some("7 days"),
+        ".cargo/config.toml must retain global-min-publish-age = \"7 days\""
+    );
 }
 
 #[test]
@@ -1766,7 +1888,7 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
 
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
     for required in [
-        "v0.5.2",
+        "v0.5.3",
         "cargo-mutants",
         "docs/architecture.md",
         "docs/operators.md",
@@ -1779,19 +1901,24 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
         "--list",
         "--dry-run",
         "--exclude-file",
+        "--include-re",
         "--exclude-re",
         "--operators",
         "--exclude-operators",
         "--test-package",
         "--test-workspace",
+        "--lib",
         "--test-target",
         "--manifest-path",
         "--extra-sibling-asset",
         "--min-score",
+        "--timeout-as-caught",
         "--no-weak-mutation",
         "--locked",
         "--allow-unsafe",
         "--export-v2",
+        ".gitignore",
+        "PR_SET_CHILD_SUBREAPER",
         "E0015",
         "E0080",
         "cargo vet",
@@ -1800,13 +1927,13 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     ] {
         assert!(
             readme.contains(required),
-            "README.md missing expected 0.5.2 launch section/token: {required}"
+            "README.md missing expected 0.5.3 launch section/token: {required}"
         );
     }
 
     let arch = fs::read_to_string(root.join("docs/architecture.md")).expect("read architecture.md");
     for required in [
-        "0.5.2",
+        "0.5.3",
         "operator_set_digest",
         "skip_rule_version",
         "docs/operators.md",
@@ -1823,10 +1950,16 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
         "O_NOFOLLOW",
         "BLAKE3",
         "process-wrap",
+        "PR_SET_CHILD_SUBREAPER",
+        "WorkspaceMirrorFilter",
+        ".gitignore",
         "E0015",
         "E0080",
         "TURTLES_DIVERGENCE_OUT",
+        "--lib",
         "--test-target",
+        "--include-re",
+        "--timeout-as-caught",
         "--manifest-path",
         "--extra-sibling-asset",
         "--min-score",
@@ -1843,8 +1976,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
     for ver in [
-        "[0.5.2]", "[0.5.1]", "[0.5.0]", "[0.4.1]", "[0.4.0]", "[0.3.0]", "[0.2.0]", "[0.1.5]",
-        "[0.1.0]",
+        "[0.5.3]", "[0.5.2]", "[0.5.1]", "[0.5.0]", "[0.4.1]", "[0.4.0]", "[0.3.0]", "[0.2.0]",
+        "[0.1.5]", "[0.1.0]",
     ] {
         assert!(
             changelog.contains(ver),
@@ -1855,16 +1988,16 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     let bug_template = fs::read_to_string(root.join(".github/ISSUE_TEMPLATE/bug_report.yml"))
         .expect("read bug_report.yml");
     assert!(
-        bug_template.contains("turtles 0.5.2"),
-        ".github/ISSUE_TEMPLATE/bug_report.yml placeholder must reference turtles 0.5.2"
+        bug_template.contains("turtles 0.5.3"),
+        ".github/ISSUE_TEMPLATE/bug_report.yml placeholder must reference turtles 0.5.3"
     );
 
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let root_doc: toml::Value = toml::from_str(&root_manifest).expect("parse Cargo.toml");
     assert_eq!(
         root_doc["workspace"]["package"]["version"].as_str(),
-        Some("0.5.2"),
-        "workspace version must be 0.5.2"
+        Some("0.5.3"),
+        "workspace version must be 0.5.3"
     );
     for dep in [
         "turtles-model",
@@ -1874,8 +2007,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     ] {
         assert_eq!(
             root_doc["workspace"]["dependencies"][dep]["version"].as_str(),
-            Some("0.5.2"),
-            "workspace dependency {dep} version must be 0.5.2"
+            Some("0.5.3"),
+            "workspace dependency {dep} version must be 0.5.3"
         );
     }
 
@@ -1941,13 +2074,16 @@ fn operator_catalog_doc_covers_all_13_families_policy_trust_boundary_and_parity(
 
     // Bounds, default-off unsafe policy, CLI/TOML filters, trust boundary, and honest cargo-mutants parity matrix.
     for required in [
-        "0.5.2",
-        "SKIP_RULE_VERSION = 8",
+        "0.5.3",
+        "SKIP_RULE_VERSION = 9",
         "49 Operators",
         "MAX_FN_VALUE_TYPE_DEPTH",
         "MAX_FN_VALUE_CANDIDATES_PER_FN",
         "E0015",
         "E0080",
+        "--lib",
+        "--include-re",
+        "--timeout-as-caught",
         "--no-weak-mutation",
         "--operators",
         "--exclude-operators",

@@ -8,10 +8,12 @@ use tracing::{error, info, info_span};
 use turtles_model::{
     ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, MAX_PRUNE_ITERATIONS, MutantId, PruneResplicer,
     RespliceResult, StrippedConstFnKey, TurtlesError, UnviableBuildError, WorkspaceAttributionMap,
-    sanitize_diagnostic_with_paths,
+    sanitize_diagnostic_with_paths, strip_backtrace_lines,
 };
 
-use super::attribution::attribute_compile_errors;
+use super::attribution::{
+    attribute_compile_errors_with_targets, collect_unattributable_fn_isolation_ids,
+};
 use super::cargo_build::{CargoBuildRunner, parse_cargo_build_messages};
 use super::{
     AttributionOutcome, CargoBuildOutput, CargoBuildRequest, PruneBuildOutcome, PruneConfig,
@@ -136,6 +138,7 @@ fn build_cargo_request(scratch: &ScratchWorkspace, config: &PruneConfig) -> Carg
         timeout: config.build_timeout,
         packages: config.packages.clone(),
         test_targets: config.test_targets.clone(),
+        test_lib: config.test_lib,
         features: config.features.clone(),
         all_features: config.all_features,
         no_default_features: config.no_default_features,
@@ -254,11 +257,9 @@ fn format_unattributable_detail(
         return detail.clone();
     }
     let raw_stderr = String::from_utf8_lossy(stderr);
-    let cleaned = sanitize_diagnostic_with_paths(
-        raw_stderr.trim(),
-        Some(workspace_root),
-        DEFAULT_MAX_DIAGNOSTIC_BYTES,
-    );
+    let no_bt = strip_backtrace_lines(raw_stderr.trim());
+    let cleaned =
+        sanitize_diagnostic_with_paths(&no_bt, Some(workspace_root), DEFAULT_MAX_DIAGNOSTIC_BYTES);
     if cleaned.is_empty() {
         "cargo build exited non-zero without attributable diagnostics".to_owned()
     } else {
@@ -447,22 +448,36 @@ pub fn prune_and_build_workspace(
             });
         }
 
-        let attr = attribute_compile_errors(
+        let mut attr = attribute_compile_errors_with_targets(
             &state.workspace_root,
             &parsed.error_diagnostics,
+            &parsed.error_diagnostic_targets,
             &attribution_map,
         );
         if should_abort_unattributable(&attr) {
-            let detail =
-                format_unattributable_detail(&attr, &build_out.stderr, &state.workspace_root);
-            return Err(abort_unattributable(
-                detail,
-                iteration,
-                config.max_prune_iterations,
-                &state,
-                &loop_span,
-                "unattributable compile error aborted single-build pruning",
-            ));
+            let isolated_ids = if attr.non_summary_error_count > 0 {
+                collect_unattributable_fn_isolation_ids(
+                    &state.workspace_root,
+                    &parsed.error_diagnostics,
+                    &attribution_map,
+                    &state.stage1_disabled_ids(),
+                )
+            } else {
+                BTreeSet::new()
+            };
+            if isolated_ids.is_empty() {
+                let detail =
+                    format_unattributable_detail(&attr, &build_out.stderr, &state.workspace_root);
+                return Err(abort_unattributable(
+                    detail,
+                    iteration,
+                    config.max_prune_iterations,
+                    &state,
+                    &loop_span,
+                    "unattributable compile error aborted single-build pruning",
+                ));
+            }
+            attr.attributed_ids.extend(isolated_ids);
         }
 
         let deltas = state.compute_round_deltas(&attr);

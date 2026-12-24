@@ -513,3 +513,236 @@ fn e0015_restores_selectively_routes_stage2_disjointly_and_fails_closed_on_basel
         .sum();
     assert_eq!(unviable_total, 1);
 }
+
+#[test]
+fn v5_08_cross_crate_reexported_e0015_restores_and_unstripped_fails_closed() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let scratch = make_scratch();
+    let ws_root = scratch.workspace_root();
+    let proto_file = rel("crates/demo-proto/src/swarm.rs");
+    let key_edge = StrippedConstFnKey {
+        file: proto_file.clone(),
+        orig_const_start: 4,
+        orig_const_end: 9,
+    };
+    let ctx_edge = StrippedConstFnContext {
+        key: key_edge.clone(),
+        package_name: "demo-proto".to_owned(),
+        canonical_path: "swarm::EdgeId::as_u16".to_owned(),
+        fn_name: "as_u16".to_owned(),
+        is_associated: true,
+        sig_start_byte: 0,
+        sig_end_byte: 40,
+        mutant_ids: vec![mid(1), mid(2)],
+    };
+
+    let mut map = WorkspaceAttributionMap::new();
+    map.insert(
+        proto_file.clone(),
+        vec![
+            AttributionSpan {
+                start_byte: 41,
+                end_byte: 80,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(1), mid(2)]),
+            },
+            AttributionSpan {
+                start_byte: 45,
+                end_byte: 60,
+                kind: MutantSpanKind::Arm(mid(1)),
+            },
+            AttributionSpan {
+                start_byte: 61,
+                end_byte: 75,
+                kind: MutantSpanKind::Arm(mid(2)),
+            },
+        ],
+    );
+    map.insert_stripped_const_fns(proto_file.clone(), vec![ctx_edge]);
+    let mut crate_names = BTreeMap::new();
+    crate_names.insert(
+        "demo-proto".to_owned(),
+        BTreeSet::from(["proto_rt".to_owned()]),
+    );
+    map.insert_package_crate_names(crate_names);
+
+    let reexport_e0015 = json!({
+        "reason": "compiler-message",
+        "package_id": "app 0.1.0",
+        "manifest_path": "crates/app/Cargo.toml",
+        "target": {
+            "kind": ["lib"],
+            "crate_types": ["lib"],
+            "name": "app",
+            "src_path": "crates/app/src/lib.rs",
+            "edition": "2024",
+            "doc": true,
+            "doctest": true,
+            "test": true
+        },
+        "message": {
+            "message": "cannot call non-const method `proto_rt::EdgeId::as_u16` in constants",
+            "code": { "code": "E0015", "explanation": null },
+            "level": "error",
+            "spans": [span_json_at_line("crates/app/src/lib.rs", 10, 28, 3, 3, true, None)],
+            "children": [],
+            "rendered": null
+        }
+    })
+    .to_string();
+
+    // 1. Round 0 hits cross-crate re-exported E0015 under custom lib name -> restores & routes to Stage 2.
+    struct TwoRoundRunner {
+        calls: AtomicUsize,
+        round0: String,
+    }
+    impl CargoBuildRunner for TwoRoundRunner {
+        fn run_build_no_run(
+            &self,
+            _request: &CargoBuildRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<CargoBuildOutput, ExecError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                Ok(CargoBuildOutput {
+                    exit_code: Some(101),
+                    stdout: self.round0.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            } else {
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            }
+        }
+    }
+
+    struct SimpleResplicer {
+        restored: BTreeSet<StrippedConstFnKey>,
+        disabled: BTreeSet<MutantId>,
+        next_map: WorkspaceAttributionMap,
+    }
+    impl PruneResplicer for SimpleResplicer {
+        fn resplice_disabled(
+            &mut self,
+            _disabled_ids: &BTreeSet<MutantId>,
+        ) -> Result<RespliceResult, TurtlesError> {
+            panic!("expected resplice_with_restored_const_fns");
+        }
+        fn resplice_with_restored_const_fns(
+            &mut self,
+            disabled_ids: &BTreeSet<MutantId>,
+            restored_const_fns: &BTreeSet<StrippedConstFnKey>,
+        ) -> Result<RespliceResult, TurtlesError> {
+            self.disabled = disabled_ids.clone();
+            self.restored = restored_const_fns.clone();
+            Ok(RespliceResult {
+                updated_files: vec![rel("crates/demo-proto/src/swarm.rs")],
+                active_mutant_ids: Vec::new(),
+                attribution_map: self.next_map.clone(),
+            })
+        }
+    }
+
+    let runner = TwoRoundRunner {
+        calls: AtomicUsize::new(0),
+        round0: reexport_e0015,
+    };
+    let mut resplicer = SimpleResplicer {
+        restored: BTreeSet::new(),
+        disabled: BTreeSet::new(),
+        next_map: WorkspaceAttributionMap::new(),
+    };
+    let outcome = prune_and_build_workspace(
+        &scratch,
+        &mut resplicer,
+        map.clone(),
+        vec![mid(1), mid(2)],
+        &runner,
+        &PruneConfig::default(),
+        &CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.iterations, 1);
+    assert_eq!(outcome.const_fns_restored_e0015, BTreeSet::from([key_edge]));
+    assert_eq!(
+        outcome.stage2_routed_mutant_ids,
+        BTreeSet::from([mid(1), mid(2)])
+    );
+    assert!(outcome.pruned_mutant_ids.is_empty());
+
+    // 2. Unstripped cross-crate E0015 fails closed immediately with exit 1 and repo-relative attribution.
+    let unstripped_e0015 = json!({
+        "reason": "compiler-message",
+        "package_id": "app 0.1.0",
+        "manifest_path": "crates/app/Cargo.toml",
+        "target": {
+            "kind": ["lib"],
+            "crate_types": ["lib"],
+            "name": "app",
+            "src_path": "crates/app/src/lib.rs",
+            "edition": "2024",
+            "doc": true,
+            "doctest": true,
+            "test": true
+        },
+        "message": {
+            "message": "cannot call non-const method `proto_rt::Unstripped::boom` in constants",
+            "code": { "code": "E0015", "explanation": null },
+            "level": "error",
+            "spans": [span_json_at_line(
+                &format!("{}/crates/app/src/lib.rs", ws_root.display()),
+                10,
+                32,
+                9,
+                9,
+                true,
+                None
+            )],
+            "children": [],
+            "rendered": null
+        }
+    })
+    .to_string();
+
+    let fail_runner = TwoRoundRunner {
+        calls: AtomicUsize::new(0),
+        round0: unstripped_e0015,
+    };
+    let mut noop_resplicer = SimpleResplicer {
+        restored: BTreeSet::new(),
+        disabled: BTreeSet::new(),
+        next_map: WorkspaceAttributionMap::new(),
+    };
+    let err = prune_and_build_workspace(
+        &scratch,
+        &mut noop_resplicer,
+        map,
+        vec![mid(1), mid(2)],
+        &fail_runner,
+        &PruneConfig::default(),
+        &CancellationToken::new(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.exit_code(),
+        turtles_model::ExitCode::InternalOrUsageError
+    );
+    assert_eq!(fail_runner.calls.load(Ordering::SeqCst), 1);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("app (crates/app/src/lib.rs:9):"),
+        "expected crate and POSIX repo-relative attribution, got: {msg}"
+    );
+}

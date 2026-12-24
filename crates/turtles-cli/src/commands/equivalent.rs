@@ -121,7 +121,13 @@ pub(crate) fn execute_equivalent(
                 return Err(ExecError::Cancelled.into());
             }
 
-            let workspace = discover_workspace(workspace_root, &DiscoverOptions::default())?;
+            let workspace = discover_workspace(
+                workspace_root,
+                &DiscoverOptions {
+                    all_features: true,
+                    ..DiscoverOptions::default()
+                },
+            )?;
             if cancel.is_cancelled() {
                 return Err(ExecError::Cancelled.into());
             }

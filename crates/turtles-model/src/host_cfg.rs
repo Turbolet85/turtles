@@ -76,6 +76,7 @@ impl CfgEval {
 pub struct HostCfg {
     flags: BTreeSet<String>,
     key_values: BTreeMap<String, BTreeSet<String>>,
+    active_features: Option<BTreeSet<String>>,
 }
 
 impl HostCfg {
@@ -83,7 +84,20 @@ impl HostCfg {
         flags: BTreeSet<String>,
         key_values: BTreeMap<String, BTreeSet<String>>,
     ) -> Self {
-        Self { flags, key_values }
+        Self {
+            flags,
+            key_values,
+            active_features: None,
+        }
+    }
+
+    pub fn with_active_features(mut self, active_features: BTreeSet<String>) -> Self {
+        self.active_features = Some(active_features);
+        self
+    }
+
+    pub fn active_features(&self) -> Option<&BTreeSet<String>> {
+        self.active_features.as_ref()
     }
 
     pub fn flags(&self) -> &BTreeSet<String> {
@@ -95,7 +109,7 @@ impl HostCfg {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.flags.is_empty() && self.key_values.is_empty()
+        self.flags.is_empty() && self.key_values.is_empty() && self.active_features.is_none()
     }
 
     pub fn parse_rustc_print_cfg(output: &str) -> Self {
@@ -127,7 +141,11 @@ impl HostCfg {
             }
         }
 
-        Self { flags, key_values }
+        Self {
+            flags,
+            key_values,
+            active_features: None,
+        }
     }
 
     pub fn current_process() -> Self {
@@ -205,7 +223,11 @@ impl HostCfg {
         #[cfg(target_has_atomic = "ptr")]
         insert_kv("target_has_atomic", "ptr");
 
-        Self { flags, key_values }
+        Self {
+            flags,
+            key_values,
+            active_features: None,
+        }
     }
 
     pub fn eval_flag(&self, name: &str) -> CfgEval {
@@ -232,6 +254,13 @@ impl HostCfg {
     }
 
     pub fn eval_key_value(&self, key: &str, value: &str) -> CfgEval {
+        if key == "feature" {
+            return match self.active_features.as_ref() {
+                Some(features) if features.contains(value) => CfgEval::True,
+                Some(_) => CfgEval::False,
+                None => CfgEval::Unknown,
+            };
+        }
         if key == "target_feature" {
             return match self.key_values.get("target_feature") {
                 Some(vals) if vals.contains(value) => CfgEval::True,
@@ -510,5 +539,105 @@ unix
             assert_eq!(host.eval_flag("unix"), CfgEval::False);
         }
         assert_eq!(host.eval_key_value("feature", "any"), CfgEval::Unknown);
+    }
+
+    #[test]
+    fn host_cfg_evaluates_closed_active_features_with_kleene_and_fail_open() {
+        // Default / unset active_features fails open even when host target info is present.
+        let unset = HostCfg::parse_rustc_print_cfg(LINUX_CFG_SAMPLE);
+        assert_eq!(unset.active_features(), None);
+        assert_eq!(unset.eval_key_value("feature", "alpha"), CfgEval::Unknown);
+        assert_eq!(
+            unset.eval_key_value("feature", "alpha").not(),
+            CfgEval::Unknown
+        );
+
+        // Empty closed feature set evaluates every feature predicate to False (not empty HostCfg).
+        let empty_closed = HostCfg::default().with_active_features(BTreeSet::new());
+        assert!(!empty_closed.is_empty());
+        assert_eq!(empty_closed.active_features(), Some(&BTreeSet::new()));
+        assert_eq!(
+            empty_closed.eval_key_value("feature", "alpha"),
+            CfgEval::False
+        );
+        assert_eq!(
+            empty_closed.eval_key_value("feature", "alpha").not(),
+            CfgEval::True
+        );
+        assert_eq!(empty_closed.eval_flag("unix"), CfgEval::Unknown);
+        assert_eq!(
+            empty_closed.eval_key_value("target_os", "linux"),
+            CfgEval::Unknown
+        );
+
+        // Populated closed feature set combined with Linux target cfg.
+        let with_alpha = HostCfg::parse_rustc_print_cfg(LINUX_CFG_SAMPLE)
+            .with_active_features(BTreeSet::from(["alpha".to_owned(), "default".to_owned()]));
+        assert_eq!(with_alpha.eval_key_value("feature", "alpha"), CfgEval::True);
+        assert_eq!(with_alpha.eval_key_value("feature", "beta"), CfgEval::False);
+        assert_eq!(
+            with_alpha.eval_key_value("feature", "default"),
+            CfgEval::True
+        );
+
+        // Kleene combinations with target keys and unknown/dynamic atoms.
+        assert_eq!(
+            CfgEval::all([
+                with_alpha.eval_flag("unix"),
+                with_alpha.eval_key_value("feature", "beta"),
+            ]),
+            CfgEval::False
+        );
+        assert_eq!(
+            CfgEval::all([
+                with_alpha.eval_flag("test"),
+                with_alpha.eval_key_value("feature", "beta"),
+            ]),
+            CfgEval::False
+        );
+        assert_eq!(
+            CfgEval::all([
+                with_alpha.eval_flag("debug_assertions"),
+                with_alpha.eval_key_value("feature", "alpha"),
+            ]),
+            CfgEval::Unknown
+        );
+        assert_eq!(
+            CfgEval::any([
+                with_alpha.eval_key_value("feature", "alpha"),
+                with_alpha.eval_flag("custom_flag"),
+            ]),
+            CfgEval::True
+        );
+        assert_eq!(
+            CfgEval::any([
+                with_alpha.eval_key_value("feature", "beta"),
+                with_alpha.eval_key_value("panic", "abort"),
+            ]),
+            CfgEval::Unknown
+        );
+        assert_eq!(
+            CfgEval::any([
+                with_alpha.eval_key_value("feature", "beta"),
+                with_alpha.eval_flag("windows"),
+            ]),
+            CfgEval::False
+        );
+
+        // Non-deterministic keys remain Unknown even when active_features is closed.
+        assert_eq!(with_alpha.eval_flag("debug_assertions"), CfgEval::Unknown);
+        assert_eq!(with_alpha.eval_flag("test"), CfgEval::Unknown);
+        assert_eq!(
+            with_alpha.eval_key_value("panic", "unwind"),
+            CfgEval::Unknown
+        );
+        assert_eq!(
+            with_alpha.eval_key_value("target_feature", "avx512f"),
+            CfgEval::Unknown
+        );
+        assert_eq!(
+            with_alpha.eval_key_value("custom_key", "value"),
+            CfgEval::Unknown
+        );
     }
 }

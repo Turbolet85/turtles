@@ -1474,4 +1474,40 @@ mod tests {
             .join()
             .unwrap();
     }
+
+    #[test]
+    fn type_mentions_any_param_covers_compound_types_and_depth_limit() {
+        let params: std::collections::BTreeSet<String> = ["T".to_owned()].into_iter().collect();
+        for hit_src in [
+            "T",
+            "(T)",
+            "&T",
+            "*const T",
+            "[T]",
+            "[T; 4]",
+            "(i32, T)",
+            "Option<T>",
+            "<T as core::iter::Iterator>::Item",
+        ] {
+            let ty: syn::Type = syn::parse_str(hit_src).unwrap();
+            assert_eq!(
+                super::type_mentions_any_param(&ty, &params, MAX_FN_VALUE_TYPE_DEPTH),
+                Ok(true),
+                "expected hit for {hit_src}"
+            );
+        }
+        for miss_src in ["i32", "Option<u64>", "&str", "Vec<String>"] {
+            let ty: syn::Type = syn::parse_str(miss_src).unwrap();
+            assert_eq!(
+                super::type_mentions_any_param(&ty, &params, MAX_FN_VALUE_TYPE_DEPTH),
+                Ok(false),
+                "expected miss for {miss_src}"
+            );
+        }
+        let nested_ty: syn::Type = syn::parse_str("&&T").unwrap();
+        assert_eq!(
+            super::type_mentions_any_param(&nested_ty, &params, 1),
+            Err(DepthLimitExceeded)
+        );
+    }
 }

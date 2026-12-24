@@ -27,14 +27,14 @@ use turtles_exec::{
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, ConstFallbackSummary,
-    DEFAULT_SCORE_FORMULA, DryRunPreview, EquivalentsLedger, ExecutionMode, Fingerprint,
-    FramedHasher, HostCfg, MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES,
-    MAX_ENCLOSING_ITEM_PATH_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    PreviewCandidateMutant, PreviewExcludedSite, REPORT_SCHEMA_VERSION, ReachGraph,
-    ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION,
-    ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory, Stage2MutantPatch,
-    UserExclusionSummary, Verdict, VerdictSummary, WeakMutationSummary, WorkspaceRelPath,
-    compute_viable_set_digest, evaluate_run_exit_code, sanitize_diagnostic_fragment,
+    DryRunPreview, EquivalentsLedger, ExecutionMode, Fingerprint, FramedHasher, HostCfg,
+    MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MutantId,
+    OUTCOME_SCHEMA_VERSION, OutcomeRecord, PreviewCandidateMutant, PreviewExcludedSite,
+    REPORT_SCHEMA_VERSION, ReachGraph, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
+    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
+    Stage2MutantPatch, UserExclusionSummary, Verdict, VerdictSummary, WeakMutationSummary,
+    WorkspaceRelPath, compute_viable_set_digest, evaluate_run_exit_code_with_policy,
+    sanitize_diagnostic_fragment, score_formula_for_policy,
 };
 use turtles_report::{
     StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic,
@@ -73,6 +73,9 @@ pub struct PipelineOptions {
     /// Optional enclosing invocation root acting as confinement ceiling for `--manifest-path`
     /// and extra sibling assets.
     pub enclosing_ceiling: Option<PathBuf>,
+    /// Optional root directory for resolving `resolved.output_dir` (report, outcomes,
+    /// and prior-report score-series lookup). Defaults to `workspace_root` when `None`.
+    pub output_root: Option<PathBuf>,
 }
 
 impl Default for PipelineOptions {
@@ -85,8 +88,25 @@ impl Default for PipelineOptions {
             scratch_reuse_dir: None,
             manifest_path: None,
             enclosing_ceiling: None,
+            output_root: None,
         }
     }
+}
+
+fn workspace_local_output_dir(
+    effective_workspace_root: &Path,
+    output_root: &Path,
+    output_dir: &WorkspaceRelPath,
+) -> WorkspaceRelPath {
+    let abs_out = output_dir.to_confined_path(output_root);
+    if let Ok(rel) = abs_out.strip_prefix(effective_workspace_root)
+        && let Some(s) = rel.to_str()
+        && let Ok(ws_rel) = WorkspaceRelPath::try_from(s.replace('\\', "/"))
+    {
+        return ws_rel;
+    }
+    WorkspaceRelPath::try_from(turtles_model::DEFAULT_OUTPUT_DIR)
+        .expect("DEFAULT_OUTPUT_DIR is always valid")
 }
 
 fn discover_for_pipeline(
@@ -167,6 +187,7 @@ pub struct PrunedWorkspaceBuild {
     pub diff_scope_blake3: Option<CacheKey>,
     pub equivalents_blake3: Option<CacheKey>,
     pub manifest_path: Option<WorkspaceRelPath>,
+    pub output_root: PathBuf,
     pub mirrored_sibling_assets_blake3: CacheKey,
     pub mirrored_sibling_assets_count: u64,
 }
@@ -182,6 +203,7 @@ pub struct DeclinedWorkspaceRun {
     pub equivalent_matches: Vec<EquivalentSiteMatch>,
     pub diff_scoped: bool,
     pub manifest_path: Option<WorkspaceRelPath>,
+    pub output_root: PathBuf,
     pub skips_by_category: SkipsByCategory,
     pub excluded_inline_test_items: u64,
     pub user_exclusions: UserExclusionSummary,
@@ -241,6 +263,10 @@ pub fn prepare_and_prune_workspace_filtered(
     prune_metrics: Option<&PruneMetrics>,
 ) -> anyhow::Result<PreparedWorkspaceOutcome> {
     check_cancelled(cancel)?;
+    let output_root = options
+        .output_root
+        .clone()
+        .unwrap_or_else(|| workspace_root.to_path_buf());
     let workspace = discover_for_pipeline(workspace_root, resolved, options)?;
     let (sibling_assets_plan, mirrored_sibling_assets_blake3, mirrored_sibling_assets_count) =
         collect_pipeline_sibling_assets(&workspace, resolved, options, scratch_metrics)?;
@@ -252,6 +278,7 @@ pub fn prepare_and_prune_workspace_filtered(
         &resolved.test_packages,
         resolved.test_workspace,
         &resolved.test_targets,
+        resolved.test_lib,
     )?;
 
     check_cancelled(cancel)?;
@@ -306,6 +333,7 @@ pub fn prepare_and_prune_workspace_filtered(
         files: (!scope.selected_files.is_empty())
             .then(|| scope.selected_files.iter().cloned().collect()),
         exclude_files: resolved.exclude_files.clone(),
+        include_re: resolved.include_re.clone(),
         exclude_re: resolved.exclude_re.clone(),
         diff_scope: filter.diff_scope.clone(),
         equivalents: filter.equivalents.clone(),
@@ -314,12 +342,22 @@ pub fn prepare_and_prune_workspace_filtered(
 
     let host_cfg = query_rustc_host_cfg(&workspace.root, cancel)?;
 
+    let mut package_crate_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for member in &workspace.members {
+        let entry = package_crate_names.entry(member.name.clone()).or_default();
+        for target in &member.targets {
+            entry.insert(target.name.replace('-', "_"));
+        }
+    }
+
     let rewrite_cfg = WorkspaceRewriteConfig {
         registry: OperatorRegistry::default_v1()
             .with_enabled_families(resolved.active_operator_families()),
         allow_unsafe: resolved.allow_unsafe,
         weak_mutation_enabled: resolved.weak_mutation_enabled,
         host_cfg: Some(host_cfg),
+        package_active_features: workspace.member_active_features(),
+        package_crate_names,
         ..WorkspaceRewriteConfig::default()
     };
 
@@ -360,6 +398,7 @@ pub fn prepare_and_prune_workspace_filtered(
                     equivalent_matches,
                     diff_scoped,
                     manifest_path: options.manifest_path.clone(),
+                    output_root,
                     skips_by_category,
                     excluded_inline_test_items,
                     user_exclusions,
@@ -388,7 +427,15 @@ pub fn prepare_and_prune_workspace_filtered(
         scratch.patch_lockfile_for_runtime(&workspace, &injected_runtime)?;
     }
 
-    if diff_scoped && rewrite.sites.is_empty() && rewrite.equivalent_matches.is_empty() {
+    if diff_scoped && !diff_was_empty && rewrite.diff_matched_files == 0 {
+        tracing::warn!(
+            command = "run",
+            stage = "diff_scope_zero_intersection",
+            diff_source = filter.diff_source.as_deref().unwrap_or(""),
+            count = 0_u64,
+            "unified diff matched zero target workspace files; completing with exit 0"
+        );
+    } else if diff_scoped && rewrite.sites.is_empty() && rewrite.equivalent_matches.is_empty() {
         if diff_was_empty {
             tracing::info!(
                 command = "run",
@@ -440,6 +487,7 @@ pub fn prepare_and_prune_workspace_filtered(
                 diff_scope_blake3,
                 equivalents_blake3,
                 manifest_path: options.manifest_path.clone(),
+                output_root,
                 mirrored_sibling_assets_blake3,
                 mirrored_sibling_assets_count,
             },
@@ -456,6 +504,7 @@ pub fn prepare_and_prune_workspace_filtered(
         locked: resolved.locked,
         packages: scope.cargo_test_package_specs(&workspace),
         test_targets: scope.test_targets.clone(),
+        test_lib: scope.test_lib,
         features: resolved.features.clone(),
         all_features: resolved.all_features,
         no_default_features: resolved.no_default_features,
@@ -499,6 +548,7 @@ pub fn prepare_and_prune_workspace_filtered(
             diff_scope_blake3,
             equivalents_blake3,
             manifest_path: options.manifest_path.clone(),
+            output_root,
             mirrored_sibling_assets_blake3,
             mirrored_sibling_assets_count,
         },
@@ -669,6 +719,23 @@ pub fn resolve_score_series_break(
     resolved: &ResolvedRunConfig,
     rewrite_metrics: Option<&RewriteMetrics>,
 ) -> anyhow::Result<(Option<ScoreSeriesBreak>, ScoreSeriesSnapshot)> {
+    resolve_score_series_break_with_output_root(
+        workspace_root,
+        workspace_root,
+        resolved,
+        rewrite_metrics,
+    )
+}
+
+/// Variant of [`resolve_score_series_break`] resolving fallback prior `<output_dir>/report.json`
+/// against an explicit `output_root` while keeping `<cache_dir>/score-series.json` under
+/// `workspace_root`.
+pub fn resolve_score_series_break_with_output_root(
+    workspace_root: &Path,
+    output_root: &Path,
+    resolved: &ResolvedRunConfig,
+    rewrite_metrics: Option<&RewriteMetrics>,
+) -> anyhow::Result<(Option<ScoreSeriesBreak>, ScoreSeriesSnapshot)> {
     let registry =
         OperatorRegistry::default_v1().with_enabled_families(resolved.active_operator_families());
     let current_desc = ScoreSeriesDescriptor::new(
@@ -696,7 +763,7 @@ pub fn resolve_score_series_break(
             prev_snap.operator_pairs,
         ))
     } else if let Some(prior_report) =
-        read_optional_prior_report_metadata(workspace_root, &resolved.output_dir)?
+        read_optional_prior_report_metadata(output_root, &resolved.output_dir)?
     {
         if prior_report.report_schema_version != current_desc.schema_version() {
             Some(ScoreSeriesDescriptor::from_parts(
@@ -810,10 +877,15 @@ pub fn emit_declined_workspace_run_with_series_break(
     let empty_digest = compute_viable_set_digest(std::iter::empty());
     let registry =
         OperatorRegistry::default_v1().with_enabled_families(resolved.active_operator_families());
-    let (exit_code, verification_gate) =
-        evaluate_run_exit_code(false, true, &verdicts, resolved.min_score);
+    let (exit_code, verification_gate) = evaluate_run_exit_code_with_policy(
+        false,
+        true,
+        &verdicts,
+        resolved.min_score,
+        resolved.timeout_as_caught,
+    );
     let total = verdicts.total();
-    let mutation_score = verdicts.mutation_score();
+    let mutation_score = verdicts.effective_mutation_score(resolved.timeout_as_caught);
     let killed_including_timeout = verdicts.killed_including_timeout_score();
     let caught_over_tested = verdicts.caught_over_tested_score();
 
@@ -843,6 +915,7 @@ pub fn emit_declined_workspace_run_with_series_break(
             no_default_features: resolved.no_default_features,
             files: declined.scope.selected_files.clone(),
             exclude_files: resolved.exclude_files.clone(),
+            include_re: resolved.include_re.clone(),
             exclude_re: resolved.exclude_re.clone(),
             test_filters: resolved.test_filters.clone(),
             exclude_tests: resolved.exclude_tests.clone(),
@@ -850,15 +923,17 @@ pub fn emit_declined_workspace_run_with_series_break(
             exclude_operators: resolved.exclude_operators.clone(),
             diff_scoped: declined.diff_scoped,
             test_targets: declined.scope.test_targets.clone(),
+            test_lib: declined.scope.test_lib,
             weak_mutation_enabled: resolved.weak_mutation_enabled,
             min_score: resolved.min_score,
+            timeout_as_caught: resolved.timeout_as_caught,
             manifest_path: declined.manifest_path,
             extra_sibling_assets: resolved.extra_sibling_assets.clone(),
         },
         verdicts,
         total,
         mutation_score,
-        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        score_formula: score_formula_for_policy(resolved.timeout_as_caught).to_owned(),
         killed_including_timeout,
         caught_over_tested,
         skips_by_category: declined.skips_by_category,
@@ -877,7 +952,13 @@ pub fn emit_declined_workspace_run_with_series_break(
         verification_gate,
     };
 
-    write_declined_run_artifacts_atomic(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+    let _ = workspace_root;
+    write_declined_run_artifacts_atomic(
+        &declined.output_root,
+        &resolved.output_dir,
+        &report,
+        &outcomes,
+    )?;
 
     Ok(ShardedRunArtifacts {
         report,
@@ -1089,15 +1170,16 @@ fn build_run_report_from_parts(
     }
     let equivalent_ids: Vec<Fingerprint> = equivalent_set.into_iter().collect();
 
-    let (exit_code, verification_gate) = evaluate_run_exit_code(
+    let (exit_code, verification_gate) = evaluate_run_exit_code_with_policy(
         baseline_failed,
         verdicts.declined > 0,
         &verdicts,
         resolved.min_score,
+        resolved.timeout_as_caught,
     );
 
     let total = verdicts.total();
-    let mutation_score = verdicts.mutation_score();
+    let mutation_score = verdicts.effective_mutation_score(resolved.timeout_as_caught);
     let killed_including_timeout = verdicts.killed_including_timeout_score();
     let caught_over_tested = verdicts.caught_over_tested_score();
     let registry =
@@ -1122,6 +1204,7 @@ fn build_run_report_from_parts(
             no_default_features: resolved.no_default_features,
             files: scope.selected_files.clone(),
             exclude_files: resolved.exclude_files.clone(),
+            include_re: resolved.include_re.clone(),
             exclude_re: resolved.exclude_re.clone(),
             test_filters: resolved.test_filters.clone(),
             exclude_tests: resolved.exclude_tests.clone(),
@@ -1129,15 +1212,17 @@ fn build_run_report_from_parts(
             exclude_operators: resolved.exclude_operators.clone(),
             diff_scoped,
             test_targets: scope.test_targets.clone(),
+            test_lib: scope.test_lib,
             weak_mutation_enabled: resolved.weak_mutation_enabled,
             min_score: resolved.min_score,
+            timeout_as_caught: resolved.timeout_as_caught,
             manifest_path,
             extra_sibling_assets: resolved.extra_sibling_assets.clone(),
         },
         verdicts,
         total,
         mutation_score,
-        score_formula: DEFAULT_SCORE_FORMULA.to_owned(),
+        score_formula: score_formula_for_policy(resolved.timeout_as_caught).to_owned(),
         killed_including_timeout,
         caught_over_tested,
         skips_by_category,
@@ -1201,6 +1286,11 @@ fn build_warm_scope_descriptor(
             .iter()
             .map(|p| p.as_str().to_owned())
             .collect(),
+        include_re: resolved
+            .include_re
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
         test_filters: resolved
             .test_filters
             .iter()
@@ -1226,6 +1316,7 @@ fn build_warm_scope_descriptor(
         execution_mode,
         weak_mutation_enabled: resolved.weak_mutation_enabled,
         test_targets: scope.test_targets.clone(),
+        test_lib: scope.test_lib,
         manifest_path,
         extra_sibling_assets: resolved.extra_sibling_assets.clone(),
     }
@@ -1260,7 +1351,13 @@ pub fn try_resolve_warm_run_prebuild(
         return Ok(None);
     }
 
+    let output_root = options
+        .output_root
+        .clone()
+        .unwrap_or_else(|| workspace_root.to_path_buf());
     let workspace = discover_for_pipeline(workspace_root, resolved, options)?;
+    let cache_output_dir =
+        workspace_local_output_dir(&workspace.root, &output_root, &resolved.output_dir);
     let (_sibling_plan, mirrored_sibling_assets_blake3, mirrored_sibling_assets_count) =
         collect_pipeline_sibling_assets(&workspace, resolved, options, scratch_metrics)?;
     let scope = resolve_workspace_scope(
@@ -1270,6 +1367,7 @@ pub fn try_resolve_warm_run_prebuild(
         &resolved.test_packages,
         resolved.test_workspace,
         &resolved.test_targets,
+        resolved.test_lib,
     )?;
     check_cancelled(cancel)?;
 
@@ -1310,7 +1408,7 @@ pub fn try_resolve_warm_run_prebuild(
             let probe = WarmProbeRequest {
                 workspace: &workspace,
                 cache_dir: &resolved.cache_dir,
-                output_dir: &resolved.output_dir,
+                output_dir: &cache_output_dir,
                 scope: &warm_scope,
                 shard: resolved.shard,
                 rustc_version_verbose: &rustc_version_verbose,
@@ -1358,7 +1456,12 @@ pub fn try_resolve_warm_run_prebuild(
     }
 
     let (score_series_break, current_series_snapshot) =
-        resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
+        resolve_score_series_break_with_output_root(
+            workspace_root,
+            &output_root,
+            resolved,
+            rewrite_metrics,
+        )?;
 
     let selected_viable = resolution.viable_outcomes.len();
     let total_viable = resolution.partition.total_viable;
@@ -1368,7 +1471,7 @@ pub fn try_resolve_warm_run_prebuild(
     let outcomes_rel =
         WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", resolved.output_dir.as_str()))
             .map_err(turtles_model::TurtlesError::from)?;
-    let mut stream_writer = StreamingOutcomesWriter::open(workspace_root, &outcomes_rel)?;
+    let mut stream_writer = StreamingOutcomesWriter::open(&output_root, &outcomes_rel)?;
 
     let mut outcomes = Vec::with_capacity(
         resolution.unviable_outcomes.len()
@@ -1449,7 +1552,7 @@ pub fn try_resolve_warm_run_prebuild(
     );
 
     finalize_streamed_run_artifacts_atomic(
-        workspace_root,
+        &output_root,
         &resolved.output_dir,
         &report,
         &outcomes,
@@ -1538,8 +1641,16 @@ pub fn execute_sharded_workspace_run_with_progress(
     progress_sink: Option<Arc<dyn ProgressSink>>,
 ) -> anyhow::Result<ShardedRunOutcome> {
     check_cancelled(cancel)?;
+    let output_root = pruned.output_root.clone();
+    let cache_output_dir =
+        workspace_local_output_dir(&pruned.workspace.root, &output_root, &resolved.output_dir);
     let (score_series_break, current_series_snapshot) =
-        resolve_score_series_break(workspace_root, resolved, rewrite_metrics)?;
+        resolve_score_series_break_with_output_root(
+            workspace_root,
+            &output_root,
+            resolved,
+            rewrite_metrics,
+        )?;
 
     let unviable_outcomes = resolve_workspace_unviable_outcomes(&pruned)?;
     let equivalent_outcomes = resolve_workspace_equivalent_outcomes(&pruned);
@@ -1592,7 +1703,7 @@ pub fn execute_sharded_workspace_run_with_progress(
             score_series_break,
             weak_mutation_summary,
         );
-        persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &outcomes)?;
+        persist_run_artifacts(&output_root, &resolved.output_dir, &report, &outcomes)?;
         // Never materialize `<cache_dir>` or `<cache_dir>/.gitignore` on zero-mutant / empty-diff runs.
         if VerdictCacheStore::open_existing_readonly(workspace_root, &resolved.cache_dir, None)?
             .is_some()
@@ -1663,7 +1774,7 @@ pub fn execute_sharded_workspace_run_with_progress(
                 score_series_break,
                 weak_mutation_summary,
             );
-            let _ = persist_run_artifacts(workspace_root, &resolved.output_dir, &report, &[]);
+            let _ = persist_run_artifacts(&output_root, &resolved.output_dir, &report, &[]);
             return Ok(ShardedRunOutcome::BaselineFailed { report, error });
         }
     };
@@ -1720,7 +1831,7 @@ pub fn execute_sharded_workspace_run_with_progress(
         &pruned.workspace,
         Some(&pruned.scratch.workspace_root()),
         &resolved.cache_dir,
-        &resolved.output_dir,
+        &cache_output_dir,
         rustc_version_verbose,
         target_triple,
         "test",
@@ -1761,6 +1872,13 @@ pub fn execute_sharded_workspace_run_with_progress(
             .map(|p| p.as_str().to_owned())
             .collect(),
     )
+    .with_include_re(
+        resolved
+            .include_re
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect(),
+    )
     .with_operator_filters(
         resolved.operators.clone(),
         resolved.exclude_operators.clone(),
@@ -1768,6 +1886,7 @@ pub fn execute_sharded_workspace_run_with_progress(
     .with_execution_mode(ExecutionMode::SingleBuildSchemata)
     .with_weak_mutation_enabled(resolved.weak_mutation_enabled)
     .with_test_targets(pruned.scope.test_targets.clone())
+    .with_test_lib(pruned.scope.test_lib)
     .with_manifest_path(pruned.manifest_path.clone())
     .with_mirrored_sibling_assets_blake3(pruned.mirrored_sibling_assets_blake3.clone());
 
@@ -1775,7 +1894,7 @@ pub fn execute_sharded_workspace_run_with_progress(
     let outcomes_rel =
         WorkspaceRelPath::try_from(format!("{}/outcomes.jsonl", resolved.output_dir.as_str()))
             .map_err(turtles_model::TurtlesError::from)?;
-    let mut stream_writer = StreamingOutcomesWriter::open(workspace_root, &outcomes_rel)?;
+    let mut stream_writer = StreamingOutcomesWriter::open(&output_root, &outcomes_rel)?;
     for record in &outcomes {
         stream_writer.write_record(record)?;
     }
@@ -1857,6 +1976,7 @@ pub fn execute_sharded_workspace_run_with_progress(
             build_timeout: pruned.build_timeout,
             packages: pruned.scope.cargo_test_package_specs(&pruned.workspace),
             test_targets: pruned.scope.test_targets.clone(),
+            test_lib: pruned.scope.test_lib,
             features: resolved.features.clone(),
             all_features: resolved.all_features,
             no_default_features: resolved.no_default_features,
@@ -2025,6 +2145,7 @@ pub fn execute_sharded_workspace_run_with_progress(
                 execution_mode,
                 weak_mutation_enabled: cache_env.weak_mutation_enabled,
                 test_targets: cache_env.test_targets.clone(),
+                test_lib: cache_env.test_lib,
                 manifest_path: cache_env.manifest_path.clone(),
                 extra_sibling_assets: warm_scope.extra_sibling_assets.clone(),
                 mirrored_sibling_assets_blake3: cache_env.mirrored_sibling_assets_blake3.clone(),
@@ -2064,7 +2185,7 @@ pub fn execute_sharded_workspace_run_with_progress(
         weak_mutation_summary,
     );
     finalize_streamed_run_artifacts_atomic(
-        workspace_root,
+        &output_root,
         &resolved.output_dir,
         &report,
         &outcomes,
@@ -2102,6 +2223,19 @@ pub fn run_dry_run_preview(
     filter: &WorkspaceRunFilter,
     cancel: &CancellationToken,
 ) -> anyhow::Result<DryRunPreview> {
+    run_dry_run_preview_with_diff_matches(workspace_root, resolved, options, filter, cancel)
+        .map(|(preview, _)| preview)
+}
+
+/// Variant of [`run_dry_run_preview`] that also returns the count of active target
+/// workspace files matched by `filter.diff_scope`.
+pub fn run_dry_run_preview_with_diff_matches(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    options: &PipelineOptions,
+    filter: &WorkspaceRunFilter,
+    cancel: &CancellationToken,
+) -> anyhow::Result<(DryRunPreview, u64)> {
     check_cancelled(cancel)?;
     let workspace = discover_for_pipeline(workspace_root, resolved, options)?;
     let scope = resolve_workspace_scope(
@@ -2111,6 +2245,7 @@ pub fn run_dry_run_preview(
         &resolved.test_packages,
         resolved.test_workspace,
         &resolved.test_targets,
+        resolved.test_lib,
     )?;
     check_cancelled(cancel)?;
 
@@ -2132,6 +2267,7 @@ pub fn run_dry_run_preview(
         files: (!scope.selected_files.is_empty())
             .then(|| scope.selected_files.iter().cloned().collect()),
         exclude_files: resolved.exclude_files.clone(),
+        include_re: resolved.include_re.clone(),
         exclude_re: resolved.exclude_re.clone(),
         diff_scope: filter.diff_scope.clone(),
         equivalents: filter.equivalents.clone(),
@@ -2144,10 +2280,12 @@ pub fn run_dry_run_preview(
         allow_unsafe: resolved.allow_unsafe,
         weak_mutation_enabled: resolved.weak_mutation_enabled,
         host_cfg: Some(HostCfg::current_process()),
+        package_active_features: workspace.member_active_features(),
         ..WorkspaceRewriteConfig::default()
     };
 
     let summary = preview_workspace_mutations(&workspace.root, &targets, &rewrite_cfg, &ws_filter)?;
+    let diff_matched_files = summary.diff_matched_files;
     check_cancelled(cancel)?;
 
     let mut excluded_targets =
@@ -2231,6 +2369,7 @@ pub fn run_dry_run_preview(
             no_default_features: resolved.no_default_features,
             files: scope.selected_files,
             exclude_files: resolved.exclude_files.clone(),
+            include_re: resolved.include_re.clone(),
             exclude_re: resolved.exclude_re.clone(),
             test_filters: resolved.test_filters.clone(),
             exclude_tests: resolved.exclude_tests.clone(),
@@ -2238,8 +2377,10 @@ pub fn run_dry_run_preview(
             exclude_operators: resolved.exclude_operators.clone(),
             diff_scoped: filter.diff_scope.is_some(),
             test_targets: scope.test_targets,
+            test_lib: scope.test_lib,
             weak_mutation_enabled: resolved.weak_mutation_enabled,
             min_score: resolved.min_score,
+            timeout_as_caught: resolved.timeout_as_caught,
             manifest_path: options.manifest_path.clone(),
             extra_sibling_assets: resolved.extra_sibling_assets.clone(),
         },
@@ -2257,5 +2398,5 @@ pub fn run_dry_run_preview(
     preview
         .validate()
         .map_err(turtles_model::TurtlesError::from)?;
-    Ok(preview)
+    Ok((preview, diff_matched_files))
 }

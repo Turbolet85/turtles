@@ -540,4 +540,65 @@ mod tests {
         let win_fn: syn::ItemFn = syn::parse_str("#[cfg(windows)] fn f() {}").unwrap();
         assert!(!has_inactive_host_cfg(&win_fn.attrs, None));
     }
+
+    #[test]
+    fn inactive_host_cfg_evaluates_features_and_preserves_test_precedence() {
+        let with_alpha = HostCfg::parse_rustc_print_cfg(
+            "unix\ntarget_os=\"linux\"\ntarget_family=\"unix\"\ntarget_arch=\"x86_64\"\n",
+        )
+        .with_active_features(std::collections::BTreeSet::from(["alpha".to_owned()]));
+
+        let is_inactive = |src_item: &str| -> bool {
+            let item: syn::ItemFn = syn::parse_str(src_item).expect(src_item);
+            has_inactive_host_cfg(&item.attrs, Some(&with_alpha))
+        };
+        let is_test = |src_item: &str| -> bool {
+            let item: syn::ItemFn = syn::parse_str(src_item).expect(src_item);
+            has_test_attr(&item.attrs)
+        };
+
+        // Direct and negated feature predicates.
+        assert!(!is_inactive("#[cfg(feature = \"alpha\")] fn f() {}"));
+        assert!(is_inactive("#[cfg(feature = \"beta\")] fn f() {}"));
+        assert!(is_inactive("#[cfg(not(feature = \"alpha\"))] fn f() {}"));
+        assert!(!is_inactive("#[cfg(not(feature = \"beta\"))] fn f() {}"));
+
+        // Compound boolean expressions with Kleene fail-open unknown atoms.
+        assert!(is_inactive(
+            "#[cfg(all(unix, feature = \"beta\"))] fn f() {}"
+        ));
+        assert!(!is_inactive(
+            "#[cfg(all(unix, feature = \"alpha\"))] fn f() {}"
+        ));
+        assert!(!is_inactive(
+            "#[cfg(any(feature = \"beta\", feature = \"alpha\"))] fn f() {}"
+        ));
+        assert!(is_inactive(
+            "#[cfg(any(feature = \"beta\", windows))] fn f() {}"
+        ));
+        assert!(!is_inactive(
+            "#[cfg(any(feature = \"beta\", custom_flag))] fn f() {}"
+        ));
+        assert!(!is_inactive(
+            "#[cfg(all(feature = \"alpha\", debug_assertions))] fn f() {}"
+        ));
+        assert!(is_inactive(
+            "#[cfg(all(feature = \"beta\", debug_assertions))] fn f() {}"
+        ));
+
+        // Compound `test` precedence: `test` items are classified as test items,
+        // while `not(test)` stays eligible for inactive-feature skipping.
+        assert!(is_test("#[cfg(all(test, feature = \"beta\"))] fn f() {}"));
+        assert!(is_test("#[cfg(any(test, feature = \"beta\"))] fn f() {}"));
+        assert!(is_test("#[cfg(feature = \"beta\")] #[cfg(test)] fn f() {}"));
+        assert!(!is_test(
+            "#[cfg(all(not(test), feature = \"beta\"))] fn f() {}"
+        ));
+        assert!(is_inactive(
+            "#[cfg(all(not(test), feature = \"beta\"))] fn f() {}"
+        ));
+        assert!(!is_inactive(
+            "#[cfg(all(not(test), feature = \"alpha\"))] fn f() {}"
+        ));
+    }
 }

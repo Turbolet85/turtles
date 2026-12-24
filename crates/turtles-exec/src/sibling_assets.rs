@@ -108,7 +108,7 @@ fn reject_validation(reason: impl Into<String>) -> ExecError {
     scratch_mirror(detail)
 }
 
-fn is_path_equal_or_nested(parent: &str, candidate: &str) -> bool {
+pub(crate) fn is_path_equal_or_nested(parent: &str, candidate: &str) -> bool {
     candidate == parent
         || candidate
             .strip_prefix(parent)
@@ -588,7 +588,10 @@ fn set_open_file_readonly(
     Ok(())
 }
 
-fn mirrored_file_mode_matches(file: &fs::File, unix_executable: bool) -> io::Result<bool> {
+pub(crate) fn mirrored_file_mode_matches(
+    file: &fs::File,
+    unix_executable: bool,
+) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -711,7 +714,7 @@ pub(crate) fn clear_readonly_for_teardown(
     walk_confined_teardown(root, scrub_base, false, metrics)
 }
 
-fn remove_confined_asset_tree(
+pub(crate) fn remove_confined_asset_tree(
     root: &Path,
     scrub_base: &Path,
     metrics: Option<&ScratchMetrics>,
@@ -741,7 +744,7 @@ fn ensure_enclosing_parent_dirs_0700(
     Ok(())
 }
 
-fn write_readonly_mirrored_file(
+pub(crate) fn write_readonly_mirrored_file(
     scratch_root: &Path,
     dest_rel: &WorkspaceRelPath,
     bytes: &[u8],
@@ -800,15 +803,30 @@ pub(crate) fn copy_mirrored_sibling_assets(
     Ok(())
 }
 
-/// Incrementally synchronizes read-only mirrored sibling assets under
-/// `<scratch_root>/enclosing/` while leaving the workspace mirror subtree
-/// untouched, preserving mtimes on unchanged files, rewriting modified files
-/// cleanly, pruning stale mirrored assets, and rejecting runtime symlinks.
-pub(crate) fn sync_mirrored_sibling_assets_incremental(
+fn add_ancestor_dirs(live_dirs: &mut BTreeSet<String>, rel_str: &str) {
+    let mut prefix = String::new();
+    let mut parts = rel_str.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        live_dirs.insert(prefix.clone());
+    }
+}
+
+/// Prunes stale entries under `<scratch_root>/enclosing/` while preserving the
+/// workspace mirror, declared live extra sibling assets, enclosing-staged Cargo
+/// sibling subtrees, and enclosing `rust-toolchain*` files.
+pub(crate) fn prune_enclosing_stale_entries(
     scratch_root: &Path,
-    plan: &MirroredSiblingAssetPlan,
-    caps: SiblingAssetCaps,
-    stats: &mut ScratchStats,
+    ws_rel_str: &str,
+    live_asset_files: &BTreeSet<String>,
+    preserved_enclosing_subtrees: &BTreeSet<String>,
+    preserved_enclosing_files: &BTreeSet<String>,
     metrics: Option<&ScratchMetrics>,
 ) -> Result<(), ExecError> {
     let enclosing_rel =
@@ -816,29 +834,102 @@ pub(crate) fn sync_mirrored_sibling_assets_incremental(
     create_confined_dir_all(scratch_root, &enclosing_rel).map_err(containment)?;
     let enclosing_root = enclosing_rel.to_confined_path(scratch_root);
 
-    let mut live_files: BTreeSet<String> = BTreeSet::new();
     let mut live_dirs: BTreeSet<String> = BTreeSet::new();
-
-    // Preserve workspace subtree and all of its ancestor directories inside `enclosing/`.
-    let ws_rel_str = plan.workspace_rel_in_ceiling.as_str();
-    let mut ws_prefix = String::new();
-    for seg in plan.workspace_rel_in_ceiling.segments() {
-        if !ws_prefix.is_empty() {
-            ws_prefix.push('/');
-        }
-        ws_prefix.push_str(seg);
-        live_dirs.insert(ws_prefix.clone());
+    add_ancestor_dirs(&mut live_dirs, ws_rel_str);
+    for file in live_asset_files {
+        add_ancestor_dirs(&mut live_dirs, file);
     }
+    for sub in preserved_enclosing_subtrees {
+        add_ancestor_dirs(&mut live_dirs, sub);
+    }
+    for file in preserved_enclosing_files {
+        add_ancestor_dirs(&mut live_dirs, file);
+    }
+
+    let mut dirs_to_visit: Vec<(PathBuf, String)> = vec![(enclosing_root, String::new())];
+    let mut stale_dirs: Vec<PathBuf> = Vec::new();
+    while let Some((dir, rel)) = dirs_to_visit.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => return Err(scratch_io(scrub_host_path(&dir, scratch_root), &err)),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => return Err(scratch_io(scrub_host_path(&dir, scratch_root), &err)),
+            };
+            let full = entry.path();
+            let meta = match fs::symlink_metadata(&full) {
+                Ok(meta) => meta,
+                Err(err) => return Err(scratch_io(scrub_host_path(&full, scratch_root), &err)),
+            };
+            if is_symlink_or_reparse(&meta) {
+                return Err(reject_confinement(
+                    metrics,
+                    format!(
+                        "symlink or reparse point rejected at '{}'",
+                        scrub_host_path(&full, scratch_root)
+                    ),
+                ));
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Err(reject_confinement(
+                    metrics,
+                    "non-UTF-8 entry inside mirrored sibling assets directory",
+                ));
+            };
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if child_rel == ws_rel_str || preserved_enclosing_subtrees.contains(&child_rel) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                if live_dirs.contains(&child_rel) {
+                    dirs_to_visit.push((full, child_rel));
+                } else {
+                    stale_dirs.push(full);
+                }
+            } else if !live_asset_files.contains(&child_rel)
+                && !preserved_enclosing_files.contains(&child_rel)
+            {
+                remove_confined_asset_tree(&full, scratch_root, metrics)?;
+            }
+        }
+    }
+    for dir in stale_dirs {
+        remove_confined_asset_tree(&dir, scratch_root, metrics)?;
+    }
+
+    Ok(())
+}
+
+/// Incrementally synchronizes read-only mirrored sibling assets under
+/// `<scratch_root>/enclosing/` while leaving the workspace mirror subtree,
+/// enclosing-staged Cargo siblings, and enclosing toolchain files untouched,
+/// preserving mtimes on unchanged files, rewriting modified files cleanly,
+/// pruning stale mirrored assets, and rejecting runtime symlinks.
+pub(crate) fn sync_mirrored_sibling_assets_incremental(
+    scratch_root: &Path,
+    plan: &MirroredSiblingAssetPlan,
+    caps: SiblingAssetCaps,
+    preserved_enclosing_subtrees: &BTreeSet<String>,
+    preserved_enclosing_files: &BTreeSet<String>,
+    stats: &mut ScratchStats,
+    metrics: Option<&ScratchMetrics>,
+) -> Result<(), ExecError> {
+    let enclosing_rel =
+        WorkspaceRelPath::try_from(ENCLOSING_SCRATCH_SUBDIR).map_err(containment)?;
+    create_confined_dir_all(scratch_root, &enclosing_rel).map_err(containment)?;
+
+    let mut live_files: BTreeSet<String> = BTreeSet::new();
 
     let mut total_bytes: u64 = 0;
     for file_entry in &plan.files {
         let rel_in_enclosing = file_entry.rel_in_ceiling.as_str();
         live_files.insert(rel_in_enclosing.to_owned());
-        let mut parent = file_entry.rel_in_ceiling.parent();
-        while let Some(dir_rel) = parent {
-            live_dirs.insert(dir_rel.as_str().to_owned());
-            parent = dir_rel.parent();
-        }
 
         let remaining = caps.max_total_bytes.saturating_sub(total_bytes);
         let bytes = read_validated_asset_bytes(
@@ -907,63 +998,14 @@ pub(crate) fn sync_mirrored_sibling_assets_incremental(
         }
     }
 
-    // Prune stale mirrored assets inside `enclosing/`, skipping the workspace subtree.
-    let mut dirs_to_visit: Vec<(PathBuf, String)> = vec![(enclosing_root.clone(), String::new())];
-    let mut stale_dirs: Vec<PathBuf> = Vec::new();
-    while let Some((dir, rel)) = dirs_to_visit.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) => return Err(scratch_io(scrub_host_path(&dir, scratch_root), &err)),
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => return Err(scratch_io(scrub_host_path(&dir, scratch_root), &err)),
-            };
-            let full = entry.path();
-            let meta = match fs::symlink_metadata(&full) {
-                Ok(meta) => meta,
-                Err(err) => return Err(scratch_io(scrub_host_path(&full, scratch_root), &err)),
-            };
-            if is_symlink_or_reparse(&meta) {
-                return Err(reject_confinement(
-                    metrics,
-                    format!(
-                        "symlink or reparse point rejected at '{}'",
-                        scrub_host_path(&full, scratch_root)
-                    ),
-                ));
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                return Err(reject_confinement(
-                    metrics,
-                    "non-UTF-8 entry inside mirrored sibling assets directory",
-                ));
-            };
-            let child_rel = if rel.is_empty() {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
-            if child_rel == ws_rel_str {
-                continue;
-            }
-            if meta.file_type().is_dir() {
-                if live_dirs.contains(&child_rel) {
-                    dirs_to_visit.push((full, child_rel));
-                } else {
-                    stale_dirs.push(full);
-                }
-            } else if !live_files.contains(&child_rel) {
-                remove_confined_asset_tree(&full, scratch_root, metrics)?;
-            }
-        }
-    }
-    for dir in stale_dirs {
-        remove_confined_asset_tree(&dir, scratch_root, metrics)?;
-    }
-
-    Ok(())
+    prune_enclosing_stale_entries(
+        scratch_root,
+        plan.workspace_rel_in_ceiling.as_str(),
+        &live_files,
+        preserved_enclosing_subtrees,
+        preserved_enclosing_files,
+        metrics,
+    )
 }
 
 #[cfg(test)]
@@ -1145,11 +1187,14 @@ mod tests {
         }
 
         // Incremental sync with no changes skips rewriting (files_copied == 0).
+        let empty = std::collections::BTreeSet::new();
         let mut sync_stats = ScratchStats::default();
         sync_mirrored_sibling_assets_incremental(
             scratch.path(),
             &plan,
             SiblingAssetCaps::default(),
+            &empty,
+            &empty,
             &mut sync_stats,
             None,
         )
@@ -1168,6 +1213,8 @@ mod tests {
             scratch.path(),
             &plan,
             SiblingAssetCaps::default(),
+            &empty,
+            &empty,
             &mut edit_stats,
             None,
         )
@@ -1190,6 +1237,8 @@ mod tests {
             scratch.path(),
             &plan_shrunk,
             SiblingAssetCaps::default(),
+            &empty,
+            &empty,
             &mut prune_stats,
             None,
         )
@@ -1532,11 +1581,14 @@ mod tests {
         fs::create_dir_all(enclosing_scratch.join("deep/nested")).unwrap();
         fs::write(enclosing_scratch.join("stale.txt"), b"stale").unwrap();
         fs::create_dir_all(enclosing_scratch.join("schemas/v1.json")).unwrap();
+        let empty = std::collections::BTreeSet::new();
         let mut stats = ScratchStats::default();
         sync_mirrored_sibling_assets_incremental(
             scratch.path(),
             &plan,
             SiblingAssetCaps::default(),
+            &empty,
+            &empty,
             &mut stats,
             None,
         )
@@ -1558,6 +1610,8 @@ mod tests {
             scratch.path(),
             &plan,
             SiblingAssetCaps::default(),
+            &empty,
+            &empty,
             &mut mode_stats,
             None,
         )
@@ -1592,6 +1646,8 @@ mod tests {
                     scratch.path(),
                     &plan,
                     SiblingAssetCaps::default(),
+                    &empty,
+                    &empty,
                     &mut stats,
                     None,
                 )
@@ -1608,6 +1664,8 @@ mod tests {
                     scratch.path(),
                     &plan,
                     SiblingAssetCaps::default(),
+                    &empty,
+                    &empty,
                     &mut stats,
                     None,
                 )
@@ -1615,5 +1673,60 @@ mod tests {
             );
             fs::remove_file(enclosing_scratch.join("trap_link")).unwrap();
         }
+    }
+
+    #[test]
+    fn sync_preserves_enclosing_siblings_and_toolchain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ceiling = dir.path().join("repo");
+        let ws = ceiling.join("apps/nested");
+        let schemas = ceiling.join("schemas");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&schemas).unwrap();
+        fs::write(schemas.join("schema.json"), b"{}\n").unwrap();
+
+        let plan = validate_and_collect_sibling_assets(
+            &ceiling,
+            &ws,
+            &["../../schemas/schema.json".to_owned()],
+            SiblingAssetCaps::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let scratch = tempfile::tempdir().unwrap();
+        let enc = scratch.path().join("enclosing");
+        fs::create_dir_all(enc.join("apps/nested")).unwrap();
+        fs::create_dir_all(enc.join("libs/shared")).unwrap();
+        fs::write(enc.join("apps/nested/lib.rs"), b"ws").unwrap();
+        fs::write(enc.join("libs/shared/lib.rs"), b"sib").unwrap();
+        fs::write(enc.join("rust-toolchain.toml"), b"channel = \"1.89.0\"\n").unwrap();
+        fs::write(enc.join("stale_extra.txt"), b"remove-me").unwrap();
+        fs::create_dir_all(enc.join("stale_dir")).unwrap();
+        fs::write(enc.join("stale_dir/x"), b"remove-me").unwrap();
+
+        let preserved_subtrees = std::collections::BTreeSet::from(["libs/shared".to_owned()]);
+        let preserved_files = std::collections::BTreeSet::from(["rust-toolchain.toml".to_owned()]);
+        let mut stats = ScratchStats::default();
+        sync_mirrored_sibling_assets_incremental(
+            scratch.path(),
+            &plan,
+            SiblingAssetCaps::default(),
+            &preserved_subtrees,
+            &preserved_files,
+            &mut stats,
+            None,
+        )
+        .unwrap();
+
+        assert!(enc.join("apps/nested/lib.rs").is_file());
+        assert!(enc.join("libs/shared/lib.rs").is_file());
+        assert!(enc.join("rust-toolchain.toml").is_file());
+        assert!(enc.join("schemas/schema.json").is_file());
+        assert!(!enc.join("stale_extra.txt").exists());
+        assert!(!enc.join("stale_dir").exists());
+
+        clear_readonly_for_teardown(&enc, scratch.path(), None).unwrap();
     }
 }

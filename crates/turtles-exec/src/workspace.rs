@@ -78,12 +78,18 @@ pub struct WorkspaceMember {
     pub excluded: ExcludedTargets,
     pub harness_false_targets: BTreeSet<(String, String)>,
     pub integration_test_targets: BTreeSet<String>,
+    pub active_features: BTreeSet<String>,
 }
 
 impl WorkspaceMember {
     /// Returns the unambiguous `<name>@<version>` Cargo package specification.
     pub fn cargo_pkg_spec(&self) -> String {
         format!("{}@{}", self.name, self.version)
+    }
+
+    /// Returns `true` when this member declares a library production target.
+    pub fn has_lib_target(&self) -> bool {
+        self.targets.iter().any(|t| t.kind == TargetKind::Lib)
     }
 }
 
@@ -104,6 +110,9 @@ pub struct SiblingDependency {
 pub struct TargetWorkspace {
     /// Anchored absolute target workspace root (never `Path::canonicalize()`d).
     pub root: PathBuf,
+    /// Anchored enclosing invocation root when `--manifest-path` targets a nested
+    /// workspace beneath the invocation root (`None` for root invocations).
+    pub enclosing_ceiling: Option<PathBuf>,
     pub has_lockfile: bool,
     pub members: Vec<WorkspaceMember>,
     pub siblings: Vec<SiblingDependency>,
@@ -135,6 +144,14 @@ impl TargetWorkspace {
             }
         }
         summary
+    }
+
+    /// Returns a map from workspace member package name to its resolved active Cargo features.
+    pub fn member_active_features(&self) -> BTreeMap<String, BTreeSet<String>> {
+        self.members
+            .iter()
+            .map(|member| (member.name.clone(), member.active_features.clone()))
+            .collect()
     }
 
     /// Resolves a compiled Cargo artifact's `manifest_path` to its owning
@@ -472,12 +489,20 @@ pub fn validate_manifest_path_no_follow(
     }
     let enclosing = anchor_absolute(enclosing_root)?;
     validate_confined_dir_root(&enclosing).map_err(discovery_err)?;
+    let nested_dir_rel = manifest_rel.parent();
+    if let Some(ref parent_rel) = nested_dir_rel {
+        crate::enclosing::validate_nested_workspace_dir_rel(parent_rel)?;
+    }
     open_confined_readonly(&enclosing, manifest_rel).map_err(discovery_err)?;
-    let effective_workspace_root = match manifest_rel.parent() {
-        Some(parent_rel) => parent_rel.to_confined_path(&enclosing),
-        None => enclosing,
+    let effective_workspace_root = match nested_dir_rel {
+        Some(ref parent_rel) => parent_rel.to_confined_path(&enclosing),
+        None => enclosing.clone(),
     };
     validate_confined_dir_root(&effective_workspace_root).map_err(discovery_err)?;
+    if let Some(ref parent_rel) = nested_dir_rel {
+        let _ = crate::enclosing::discover_enclosing_toolchain_files(&enclosing, parent_rel, None)?;
+    }
+    crate::enclosing::validate_workspace_root_toolchain_files_no_follow(&effective_workspace_root)?;
     Ok(effective_workspace_root)
 }
 
@@ -499,14 +524,22 @@ pub fn discover_workspace(
 ) -> Result<TargetWorkspace, ExecError> {
     let _span_guard = info_span!("exec.discover_workspace", "os.type" = os_type_label()).entered();
 
-    let root = match &options.manifest_path {
-        Some(manifest_rel) => validate_manifest_path_no_follow(target_root, manifest_rel)?,
+    let (root, enclosing_ceiling) = match &options.manifest_path {
+        Some(manifest_rel) => {
+            let effective = validate_manifest_path_no_follow(target_root, manifest_rel)?;
+            let ceiling = manifest_rel
+                .parent()
+                .map(|_| anchor_absolute(target_root))
+                .transpose()?;
+            (effective, ceiling)
+        }
         None => {
             let anchored = anchor_absolute(target_root)?;
             validate_confined_dir_root(&anchored).map_err(discovery_err)?;
             let manifest_rel = WorkspaceRelPath::try_from("Cargo.toml").map_err(discovery_err)?;
             open_confined_readonly(&anchored, &manifest_rel).map_err(discovery_err)?;
-            anchored
+            crate::enclosing::validate_workspace_root_toolchain_files_no_follow(&anchored)?;
+            (anchored, None)
         }
     };
 
@@ -526,6 +559,7 @@ pub fn discover_workspace(
     if let Some(cargo) = &options.cargo_path {
         cmd.cargo_path(cargo);
     }
+    cmd.current_dir(&root);
     cmd.manifest_path(root.join("Cargo.toml"));
     if !options.locked {
         cmd.no_deps();
@@ -575,6 +609,7 @@ pub fn discover_workspace(
 
     Ok(TargetWorkspace {
         root,
+        enclosing_ceiling,
         has_lockfile,
         members,
         siblings,
@@ -756,7 +791,7 @@ fn resolve_active_workspace_features(
         let entry = active_features.entry(name.to_owned()).or_default();
         for dep in &pkg.dependencies {
             let dep_key = dep.rename.as_deref().unwrap_or(dep.name.as_str());
-            if dep.optional && deps.contains(dep_key) {
+            if dep.optional && deps.contains(dep_key) && pkg.features.contains_key(dep_key) {
                 entry.insert(dep_key.to_owned());
             }
         }
@@ -866,6 +901,7 @@ fn build_member(
         excluded,
         harness_false_targets,
         integration_test_targets,
+        active_features: active_features.cloned().unwrap_or_default(),
     })
 }
 
@@ -1656,9 +1692,11 @@ harness = false
             excluded: super::ExcludedTargets::default(),
             harness_false_targets: harness_false,
             integration_test_targets: BTreeSet::new(),
+            active_features: BTreeSet::new(),
         };
         let ws = super::TargetWorkspace {
             root: PathBuf::from("/var/folders/tmp/ws"),
+            enclosing_ceiling: None,
             has_lockfile: false,
             members: vec![member],
             siblings: vec![],
@@ -2628,6 +2666,230 @@ edition = "2024"
             let sym_d_rel = WorkspaceRelPath::try_from("sym_dir/Cargo.toml").unwrap();
             let err = super::validate_manifest_path_no_follow(&enclosing, &sym_d_rel).unwrap_err();
             assert!(matches!(err, ExecError::WorkspaceDiscovery { .. }));
+        }
+    }
+
+    #[test]
+    fn discover_workspace_exposes_active_features_and_respects_dep_syntax() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/src")).unwrap();
+        fs::create_dir_all(root.join("core/src")).unwrap();
+        fs::create_dir_all(root.join("implicit_opt/src")).unwrap();
+        fs::create_dir_all(root.join("suppressed_opt/src")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"[workspace]
+members = ["app", "core", "implicit_opt", "suppressed_opt"]
+resolver = "2"
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("core/Cargo.toml"),
+            r#"[package]
+name = "core_lib"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["base"]
+base = []
+extra = []
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("core/src/lib.rs"), "pub fn c() -> i32 { 1 }\n").unwrap();
+
+        fs::write(
+            root.join("implicit_opt/Cargo.toml"),
+            r#"[package]
+name = "implicit_opt"
+version = "0.1.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("implicit_opt/src/lib.rs"),
+            "pub fn imp() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("suppressed_opt/Cargo.toml"),
+            r#"[package]
+name = "suppressed_opt"
+version = "0.1.0"
+edition = "2024"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("suppressed_opt/src/lib.rs"),
+            "pub fn sup() -> i32 { 3 }\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("app/Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["std_mode"]
+std_mode = []
+use_extra = ["core_lib/extra"]
+use_suppressed = ["dep:suppressed_opt"]
+
+[dependencies]
+core_lib = { path = "../core" }
+implicit_opt = { path = "../implicit_opt", optional = true }
+suppressed_opt = { path = "../suppressed_opt", optional = true }
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("app/src/lib.rs"), "pub fn a() -> i32 { 4 }\n").unwrap();
+
+        // 1. Default features: app has default+std_mode, core_lib has default+base.
+        let default_ws = discover_workspace(root, &DiscoverOptions::default()).unwrap();
+        let default_map = default_ws.member_active_features();
+        assert_eq!(
+            default_map["app"],
+            BTreeSet::from(["default".to_owned(), "std_mode".to_owned()])
+        );
+        assert_eq!(
+            default_map["core_lib"],
+            BTreeSet::from(["default".to_owned(), "base".to_owned()])
+        );
+
+        // 2. --no-default-features: app has empty set, core_lib still gets its default from dep edge.
+        let no_def_ws = discover_workspace(
+            root,
+            &DiscoverOptions {
+                no_default_features: true,
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let no_def_map = no_def_ws.member_active_features();
+        assert!(no_def_map["app"].is_empty());
+        assert_eq!(
+            no_def_map["core_lib"],
+            BTreeSet::from(["default".to_owned(), "base".to_owned()])
+        );
+
+        // 3. Transitive feature + implicit optional dep + RFC 3143 dep: suppression.
+        let feats_ws = discover_workspace(
+            root,
+            &DiscoverOptions {
+                no_default_features: true,
+                features: vec![
+                    "use_extra".to_owned(),
+                    "implicit_opt".to_owned(),
+                    "use_suppressed".to_owned(),
+                ],
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let feats_map = feats_ws.member_active_features();
+        assert!(feats_map["app"].contains("use_extra"));
+        assert!(feats_map["app"].contains("implicit_opt"));
+        assert!(feats_map["app"].contains("use_suppressed"));
+        assert!(
+            !feats_map["app"].contains("suppressed_opt"),
+            "RFC 3143 dep:suppressed_opt must NOT synthesize implicit feature 'suppressed_opt'"
+        );
+        assert!(feats_map["core_lib"].contains("extra"));
+
+        // 4. --all-features: enables all declared + implicit features, still NOT dep:-suppressed name.
+        let all_ws = discover_workspace(
+            root,
+            &DiscoverOptions {
+                all_features: true,
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let all_map = all_ws.member_active_features();
+        assert!(all_map["app"].contains("default"));
+        assert!(all_map["app"].contains("std_mode"));
+        assert!(all_map["app"].contains("use_extra"));
+        assert!(all_map["app"].contains("implicit_opt"));
+        assert!(all_map["app"].contains("use_suppressed"));
+        assert!(!all_map["app"].contains("suppressed_opt"));
+        assert!(all_map["core_lib"].contains("extra"));
+    }
+
+    #[test]
+    fn nested_manifest_dir_validation_and_enclosing_ceiling() {
+        let base = tempfile::tempdir().unwrap();
+        let ceiling = base.path().join("repo");
+        let nested = ceiling.join("apps/demo");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(nested.join("src/lib.rs"), "pub fn f(x: i32) -> i32 { x }\n").unwrap();
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+
+        let nested_rel = WorkspaceRelPath::try_from("apps/demo/Cargo.toml").unwrap();
+        let ws = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(nested_rel.clone()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ws.root, nested);
+        assert_eq!(ws.enclosing_ceiling.as_deref(), Some(ceiling.as_path()));
+
+        // Root manifest yields enclosing_ceiling = None.
+        let root_ws = discover_workspace(
+            &nested,
+            &DiscoverOptions {
+                manifest_path: Some(WorkspaceRelPath::try_from("Cargo.toml").unwrap()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(root_ws.enclosing_ceiling, None);
+
+        // Reserved segment fails closed pre-metadata.
+        fs::create_dir_all(ceiling.join("target")).unwrap();
+        fs::write(ceiling.join("target/Cargo.toml"), "").unwrap();
+        assert!(matches!(
+            super::validate_manifest_path_no_follow(
+                &ceiling,
+                &WorkspaceRelPath::try_from("target/Cargo.toml").unwrap()
+            ),
+            Err(ExecError::WorkspaceDiscovery { .. })
+        ));
+
+        // Symlinked enclosing rust-toolchain.toml fails closed pre-metadata.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_file(ceiling.join("rust-toolchain.toml")).unwrap();
+            let outside = base.path().join("outside_tc.toml");
+            fs::write(&outside, "[toolchain]\nchannel = \"stable\"\n").unwrap();
+            symlink(&outside, ceiling.join("rust-toolchain.toml")).unwrap();
+            assert!(matches!(
+                super::validate_manifest_path_no_follow(&ceiling, &nested_rel),
+                Err(ExecError::ScratchMirror { .. })
+            ));
         }
     }
 }

@@ -25,15 +25,22 @@ use turtles_model::{
 };
 
 use crate::cache::write_and_persist_bytes;
+use crate::enclosing::{
+    EnclosingLayoutPlan, copy_enclosing_toolchain_files, resolve_enclosing_layout,
+    sync_enclosing_toolchain_files_incremental,
+};
+use crate::mirror_filter::{EntryAction, WorkspaceMirrorFilter};
 use crate::scratch::{
     CopyCtx, DEFAULT_MAX_DIR_DEPTH, ScratchMetrics, ScratchOptions, ScratchStats, ScratchWorkspace,
-    containment, copy_tree, prepare_scratch, reject_confinement, resolve_source_symlink_for_copy,
-    rewrite_scratch_manifests, scratch_io, scratch_mirror, source_containment,
-    source_file_scratch_mode, validate_source_root, verify_scratch_root_permissions,
+    containment, copy_tree, map_mirror_filter_err, prepare_scratch, reject_confinement,
+    resolve_source_symlink_for_copy, rewrite_scratch_manifests, scratch_io, scratch_mirror,
+    source_containment, source_file_scratch_mode, validate_source_root,
+    verify_scratch_root_permissions,
 };
 use crate::sibling_assets::{
     MirroredSiblingAssetPlan, SiblingAssetCaps, clear_readonly_for_teardown,
-    copy_mirrored_sibling_assets, sync_mirrored_sibling_assets_incremental,
+    copy_mirrored_sibling_assets, prune_enclosing_stale_entries,
+    sync_mirrored_sibling_assets_incremental,
 };
 use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
@@ -267,16 +274,9 @@ fn validate_single_segment_scratch_subdir(raw: &str) -> Result<WorkspaceRelPath,
     Ok(rel)
 }
 
-fn workspace_rel_in_scratch(options: &ScratchReuseOptions) -> Result<WorkspaceRelPath, ExecError> {
-    match &options.sibling_assets {
-        Some(plan) => Ok(plan.workspace_rel_in_scratch()),
-        None => WorkspaceRelPath::try_from("workspace").map_err(containment),
-    }
-}
-
 fn compute_workspace_slot_key(
     workspace: &TargetWorkspace,
-    sibling_assets: Option<&MirroredSiblingAssetPlan>,
+    layout: &EnclosingLayoutPlan,
 ) -> CacheKey {
     let mut member_manifests: Vec<(&str, &str)> = Vec::with_capacity(workspace.members.len());
     for member in &workspace.members {
@@ -284,12 +284,15 @@ fn compute_workspace_slot_key(
     }
     member_manifests.sort();
 
-    let mut siblings: Vec<(&str, &str, String)> = Vec::with_capacity(workspace.siblings.len());
+    let mut siblings: Vec<(&str, &str, String, String)> =
+        Vec::with_capacity(workspace.siblings.len());
     for sibling in &workspace.siblings {
+        let dest = layout.sibling_dest_rel(&sibling.slug);
         siblings.push((
             sibling.slug.as_str(),
             sibling.name.as_str(),
             sibling.source_root.to_string_lossy().into_owned(),
+            dest.as_str().to_owned(),
         ));
     }
     siblings.sort();
@@ -302,14 +305,28 @@ fn compute_workspace_slot_key(
         hasher.update_str(name).update_str(manifest);
     }
     hasher.update_u64(siblings.len() as u64);
-    for (slug, name, root) in siblings {
-        hasher.update_str(slug).update_str(name).update_str(&root);
+    for (slug, name, root, dest) in siblings {
+        hasher
+            .update_str(slug)
+            .update_str(name)
+            .update_str(&root)
+            .update_str(&dest);
     }
-    if let Some(plan) = sibling_assets {
+    if let Some((ceiling, ws_rel)) = layout
+        .enclosing_ceiling
+        .as_deref()
+        .zip(layout.workspace_rel_in_ceiling.as_ref())
+    {
         hasher
             .update_str("enclosing")
-            .update_str(&plan.enclosing_ceiling.to_string_lossy())
-            .update_str(plan.workspace_rel_in_ceiling.as_str());
+            .update_str(&ceiling.to_string_lossy())
+            .update_str(ws_rel.as_str());
+        hasher.update_u64(layout.toolchain_files.len() as u64);
+        for tc in &layout.toolchain_files {
+            hasher
+                .update_str(tc.rel_in_ceiling.as_str())
+                .update_str(tc.content_blake3.as_str());
+        }
     }
     hasher.finalize_cache_key()
 }
@@ -463,8 +480,9 @@ pub fn prepare_reusable_scratch(
 
     validate_pool_dir(&options.pool_dir, metrics)?;
 
-    let ws_rel_in_scratch = workspace_rel_in_scratch(options)?;
-    let workspace_key = compute_workspace_slot_key(workspace, options.sibling_assets.as_ref());
+    let layout = resolve_enclosing_layout(workspace, options.sibling_assets.as_ref(), metrics)?;
+    let ws_rel_in_scratch = layout.workspace_rel_in_scratch.clone();
+    let workspace_key = compute_workspace_slot_key(workspace, &layout);
     let slot_stem = format!("slot-{}", &workspace_key.as_str()[..16]);
     let lock_rel = WorkspaceRelPath::try_from(format!("{slot_stem}.lock")).map_err(containment)?;
     let state_rel =
@@ -524,6 +542,7 @@ pub fn prepare_reusable_scratch(
             if let Some(reused) = try_reuse_ready_slot(
                 workspace,
                 options,
+                &layout,
                 metrics,
                 &state_rel,
                 &state,
@@ -540,7 +559,12 @@ pub fn prepare_reusable_scratch(
                 };
                 span.record("scratch_reused", true);
                 return Ok(ScratchReuseResult {
-                    scratch: ScratchWorkspace::from_reusable(guard, ws_rel_in_scratch, reused.1),
+                    scratch: ScratchWorkspace::from_reusable(
+                        guard,
+                        ws_rel_in_scratch,
+                        layout.sibling_rel_paths,
+                        reused.1,
+                    ),
                     reused: true,
                     fallback_reason: None,
                 });
@@ -578,8 +602,14 @@ pub fn prepare_reusable_scratch(
         remove_confined_subdir_if_exists(&options.pool_dir, &stale, metrics)?;
     }
 
-    let (scratch_root, scratch_subdir, stats) =
-        create_fresh_reusable_slot(workspace, options, metrics, &state_rel, &workspace_key)?;
+    let (scratch_root, scratch_subdir, stats) = create_fresh_reusable_slot(
+        workspace,
+        options,
+        &layout,
+        metrics,
+        &state_rel,
+        &workspace_key,
+    )?;
 
     let guard = ReusableScratchGuard {
         pool_dir: options.pool_dir.clone(),
@@ -593,7 +623,12 @@ pub fn prepare_reusable_scratch(
     span.record("scratch_reused", false);
 
     Ok(ScratchReuseResult {
-        scratch: ScratchWorkspace::from_reusable(guard, ws_rel_in_scratch, stats),
+        scratch: ScratchWorkspace::from_reusable(
+            guard,
+            ws_rel_in_scratch,
+            layout.sibling_rel_paths,
+            stats,
+        ),
         reused: false,
         fallback_reason,
     })
@@ -602,6 +637,7 @@ pub fn prepare_reusable_scratch(
 fn try_reuse_ready_slot(
     workspace: &TargetWorkspace,
     options: &ScratchReuseOptions,
+    layout: &EnclosingLayoutPlan,
     metrics: Option<&ScratchMetrics>,
     state_rel: &WorkspaceRelPath,
     state: &SlotState,
@@ -633,7 +669,7 @@ fn try_reuse_ready_slot(
         return Err(err);
     }
 
-    let ws_rel_in_scratch = workspace_rel_in_scratch(options)?;
+    let ws_rel_in_scratch = layout.workspace_rel_in_scratch.clone();
     let mut dirs_to_check: Vec<(String, PathBuf)> = Vec::new();
     let mut cur_rel = String::new();
     let mut cur_abs = scratch_root.clone();
@@ -703,30 +739,54 @@ fn try_reuse_ready_slot(
             metrics,
         };
         validate_source_root(&workspace.root, &ctx)?;
-        sync_tree_incremental(&workspace.root, &workspace_dir, true, &mut ctx)?;
+        let mut ws_filter =
+            WorkspaceMirrorFilter::new(workspace, &[turtles_model::DEFAULT_CACHE_DIR])
+                .map_err(|err| map_mirror_filter_err(err, &ctx))?;
+        sync_tree_incremental(
+            &workspace.root,
+            &workspace_dir,
+            true,
+            Some(&mut ws_filter),
+            &mut ctx,
+        )?;
 
         let mut expected_slugs: BTreeSet<&str> = BTreeSet::new();
         for sibling in &workspace.siblings {
-            expected_slugs.insert(sibling.slug.as_str());
+            let dest_rel = layout.sibling_dest_rel(&sibling.slug);
+            if dest_rel.as_str().starts_with("siblings/") {
+                expected_slugs.insert(sibling.slug.as_str());
+            }
         }
         prune_stale_sibling_dirs(&siblings_dir, &expected_slugs, metrics)?;
 
         for sibling in &workspace.siblings {
             validate_source_root(&sibling.source_root, &ctx)?;
-            let slug_rel = WorkspaceRelPath::try_from(format!("siblings/{}", sibling.slug))
-                .map_err(containment)?;
-            create_confined_dir_all(&scratch_root, &slug_rel).map_err(containment)?;
-            let dest = slug_rel.to_confined_path(&scratch_root);
-            sync_tree_incremental(&sibling.source_root, &dest, false, &mut ctx)?;
+            let dest_rel = layout.sibling_dest_rel(&sibling.slug);
+            create_confined_dir_all(&scratch_root, &dest_rel).map_err(containment)?;
+            let dest = dest_rel.to_confined_path(&scratch_root);
+            sync_tree_incremental(&sibling.source_root, &dest, false, None, &mut ctx)?;
         }
     }
+
+    sync_enclosing_toolchain_files_incremental(&scratch_root, layout, &mut stats, metrics)?;
 
     if let Some(plan) = &options.sibling_assets {
         sync_mirrored_sibling_assets_incremental(
             &scratch_root,
             plan,
             options.sibling_asset_caps,
+            &layout.enclosing_sibling_subtrees,
+            &layout.enclosing_toolchain_files,
             &mut stats,
+            metrics,
+        )?;
+    } else if let Some(ws_rel) = layout.workspace_rel_in_ceiling.as_ref() {
+        prune_enclosing_stale_entries(
+            &scratch_root,
+            ws_rel.as_str(),
+            &BTreeSet::new(),
+            &layout.enclosing_sibling_subtrees,
+            &layout.enclosing_toolchain_files,
             metrics,
         )?;
     }
@@ -736,7 +796,7 @@ fn try_reuse_ready_slot(
         &scratch_root,
         &ws_rel_in_scratch,
         &workspace_dir,
-        &siblings_dir,
+        &layout.sibling_rel_paths,
     )?;
     if let Some(m) = metrics {
         m.record_disk_ratio(stats.disk_ratio());
@@ -748,6 +808,7 @@ fn try_reuse_ready_slot(
 fn create_fresh_reusable_slot(
     workspace: &TargetWorkspace,
     options: &ScratchReuseOptions,
+    layout: &EnclosingLayoutPlan,
     metrics: Option<&ScratchMetrics>,
     state_rel: &WorkspaceRelPath,
     workspace_key: &CacheKey,
@@ -790,7 +851,7 @@ fn create_fresh_reusable_slot(
     };
     persist_slot_state(&options.pool_dir, state_rel, &preparing)?;
 
-    let workspace_dir_rel = workspace_rel_in_scratch(options)?;
+    let workspace_dir_rel = layout.workspace_rel_in_scratch.clone();
     let siblings_dir_rel = WorkspaceRelPath::try_from("siblings").map_err(containment)?;
     let target_dir_rel = WorkspaceRelPath::try_from("target").map_err(containment)?;
     create_confined_dir_all(&scratch_root, &workspace_dir_rel).map_err(containment)?;
@@ -798,7 +859,6 @@ fn create_fresh_reusable_slot(
     create_confined_dir_all(&scratch_root, &target_dir_rel).map_err(containment)?;
 
     let workspace_dir = workspace_dir_rel.to_confined_path(&scratch_root);
-    let siblings_dir = siblings_dir_rel.to_confined_path(&scratch_root);
 
     let scratch_opts = ScratchOptions {
         parent_dir: Some(options.pool_dir.clone()),
@@ -818,17 +878,27 @@ fn create_fresh_reusable_slot(
             metrics,
         };
         validate_source_root(&workspace.root, &ctx)?;
-        copy_tree(&workspace.root, &workspace_dir, true, &mut ctx)?;
+        let mut ws_filter =
+            WorkspaceMirrorFilter::new(workspace, &[turtles_model::DEFAULT_CACHE_DIR])
+                .map_err(|err| map_mirror_filter_err(err, &ctx))?;
+        copy_tree(
+            &workspace.root,
+            &workspace_dir,
+            true,
+            Some(&mut ws_filter),
+            &mut ctx,
+        )?;
         for sibling in &workspace.siblings {
             validate_source_root(&sibling.source_root, &ctx)?;
-            let slug_rel = WorkspaceRelPath::try_from(format!("siblings/{}", sibling.slug))
-                .map_err(containment)?;
-            create_confined_dir_all(&scratch_root, &slug_rel).map_err(containment)?;
+            let dest_rel = layout.sibling_dest_rel(&sibling.slug);
+            create_confined_dir_all(&scratch_root, &dest_rel).map_err(containment)?;
             ctx.stats.dirs_created += 1;
-            let dest = slug_rel.to_confined_path(&scratch_root);
-            copy_tree(&sibling.source_root, &dest, false, &mut ctx)?;
+            let dest = dest_rel.to_confined_path(&scratch_root);
+            copy_tree(&sibling.source_root, &dest, false, None, &mut ctx)?;
         }
     }
+
+    copy_enclosing_toolchain_files(&scratch_root, layout, &mut stats, metrics)?;
 
     if let Some(plan) = &options.sibling_assets {
         copy_mirrored_sibling_assets(
@@ -845,7 +915,7 @@ fn create_fresh_reusable_slot(
         &scratch_root,
         &workspace_dir_rel,
         &workspace_dir,
-        &siblings_dir,
+        &layout.sibling_rel_paths,
     )?;
     if let Some(m) = metrics {
         m.record_disk_ratio(stats.disk_ratio());
@@ -862,13 +932,15 @@ fn sync_tree_incremental(
     source_root: &Path,
     dest_root: &Path,
     allow_confined_file_symlinks: bool,
+    mut filter: Option<&mut WorkspaceMirrorFilter>,
     ctx: &mut CopyCtx<'_>,
 ) -> Result<(), ExecError> {
     let mut live_files: BTreeSet<String> = BTreeSet::new();
     let mut live_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut queue: Vec<(PathBuf, String)> = vec![(source_root.to_path_buf(), String::new())];
+    let mut queue: Vec<(PathBuf, String, usize)> =
+        vec![(source_root.to_path_buf(), String::new(), 0)];
 
-    while let Some((dir, rel)) = queue.pop() {
+    while let Some((dir, rel, scope_id)) = queue.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => return Err(scratch_io(scrub_host_path(&dir, source_root), &err)),
@@ -894,6 +966,17 @@ fn sync_tree_incremental(
             } else {
                 format!("{rel}/{name}")
             };
+            if let Some(ws_filter) = filter.as_deref() {
+                match ws_filter.check_entry(&dir, &rel, &name, &child_rel, &meta, scope_id) {
+                    Ok(EntryAction::Keep) => {}
+                    Ok(EntryAction::SkipDir) => {
+                        ctx.stats.excluded_dirs += 1;
+                        continue;
+                    }
+                    Ok(EntryAction::SkipEntry) => continue,
+                    Err(err) => return Err(map_mirror_filter_err(err, ctx)),
+                }
+            }
             if is_symlink_or_reparse(&meta) {
                 let (dest_rel, src_rel, _file, src_len) = resolve_source_symlink_for_copy(
                     source_root,
@@ -907,10 +990,7 @@ fn sync_tree_incremental(
             }
 
             if meta.file_type().is_dir() {
-                if (rel.is_empty() && name == "target")
-                    || name == ".git"
-                    || (rel == ".turtles" && name == "cache")
-                {
+                if filter.is_none() && ((rel.is_empty() && name == "target") || name == ".git") {
                     ctx.stats.excluded_dirs += 1;
                     continue;
                 }
@@ -921,11 +1001,18 @@ fn sync_tree_incremental(
                         ctx.options.max_dir_depth
                     )));
                 }
+                let child_scope = if let Some(ws_filter) = filter.as_deref_mut() {
+                    ws_filter
+                        .enter_dir(&full, &child_rel, scope_id)
+                        .map_err(|err| map_mirror_filter_err(err, ctx))?
+                } else {
+                    0
+                };
                 let rel_path =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
                 create_confined_dir_all(dest_root, &rel_path).map_err(containment)?;
                 live_dirs.insert(rel_path.as_str().to_owned());
-                queue.push((full, rel_path.as_str().to_owned()));
+                queue.push((full, rel_path.as_str().to_owned(), child_scope));
             } else if meta.file_type().is_file() {
                 let file_rel =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
@@ -1380,6 +1467,7 @@ mod tests {
     use opentelemetry_sdk::metrics::SdkMeterProvider;
     use turtles_model::WorkspaceRelPath;
 
+    use super::resolve_enclosing_layout;
     use super::{
         SCRATCH_SLOT_SCHEMA_VERSION, ScratchReuseFallbackReason, ScratchReuseOptions, SlotPhase,
         SlotState, cleanup_reusable_scratch_pool, compute_workspace_slot_key,
@@ -1559,7 +1647,8 @@ mod tests {
         drop(recovered);
 
         // 3. Corrupt state marker falls back cleanly.
-        let slot_key = compute_workspace_slot_key(&ws, None);
+        let slot_key =
+            compute_workspace_slot_key(&ws, &resolve_enclosing_layout(&ws, None, None).unwrap());
         let state_path = pool_dir.join(format!("slot-{}.state.json", &slot_key.as_str()[..16]));
         fs::write(&state_path, b"{not valid json").unwrap();
         let mut after_corrupt = prepare_reusable_scratch(&ws, &opts, None).unwrap();
@@ -2120,7 +2209,10 @@ mod tests {
             drop(after_missing_sub);
 
             // 5. load_slot_state: oversized state file, workspace_key_mismatch, directory at state file & lock file.
-            let slot_key = compute_workspace_slot_key(&ws, None);
+            let slot_key = compute_workspace_slot_key(
+                &ws,
+                &resolve_enclosing_layout(&ws, None, None).unwrap(),
+            );
             let slot_stem = format!("slot-{}", &slot_key.as_str()[..16]);
             let state_path = pool_dir.join(format!("{slot_stem}.state.json"));
             let lock_path = pool_dir.join(format!("{slot_stem}.lock"));
@@ -2384,7 +2476,10 @@ mod tests {
             state_rel: WorkspaceRelPath::try_from("unused.state.json").unwrap(),
             scratch_subdir: WorkspaceRelPath::try_from("turtles-scratch-unused").unwrap(),
             scratch_root: pool.join("turtles-scratch-unused"),
-            workspace_key: compute_workspace_slot_key(&ws, None),
+            workspace_key: compute_workspace_slot_key(
+                &ws,
+                &resolve_enclosing_layout(&ws, None, None).unwrap(),
+            ),
             lock_file: None,
             reused: false,
         };
@@ -2775,9 +2870,26 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        // Both plans share the same enclosing workspace layout even before extra sibling assets
+        // are added; a non-enclosing workspace gets a distinct slot key.
+        let mut non_enclosing_ws = ws.clone();
+        non_enclosing_ws.enclosing_ceiling = None;
+        assert_eq!(
+            compute_workspace_slot_key(&ws, &resolve_enclosing_layout(&ws, None, None).unwrap()),
+            compute_workspace_slot_key(
+                &ws,
+                &resolve_enclosing_layout(&ws, Some(&plan_v1), None).unwrap(),
+            )
+        );
         assert_ne!(
-            compute_workspace_slot_key(&ws, None),
-            compute_workspace_slot_key(&ws, Some(&plan_v1))
+            compute_workspace_slot_key(
+                &non_enclosing_ws,
+                &resolve_enclosing_layout(&non_enclosing_ws, None, None).unwrap(),
+            ),
+            compute_workspace_slot_key(
+                &ws,
+                &resolve_enclosing_layout(&ws, Some(&plan_v1), None).unwrap(),
+            )
         );
 
         let mut opts = ScratchReuseOptions::new(&pool_dir);
@@ -2827,6 +2939,343 @@ mod tests {
         // Cleanup pool removes read-only mirrored assets cleanly without error.
         let cleaned = cleanup_reusable_scratch_pool(&pool_dir, None).unwrap();
         assert_eq!(cleaned.removed_scratch_dirs, 1);
+        assert_eq!(cleaned.remaining_scratch_dirs, 0);
+    }
+
+    #[test]
+    fn v5_11_12_reusable_scratch_filtering_and_root_ignore_sync() {
+        let base = tempfile::tempdir().unwrap();
+        let ws_root = base.path().join("ws");
+        let pool_dir = base.path().join("pool");
+        fs::create_dir_all(&pool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::create_dir_all(ws_root.join("src/target")).unwrap();
+        fs::create_dir_all(ws_root.join("sub_ws/target/debug")).unwrap();
+        fs::create_dir_all(ws_root.join("tools/.venv")).unwrap();
+        fs::create_dir_all(ws_root.join("web/node_modules")).unwrap();
+        fs::create_dir_all(ws_root.join("scripts/__pycache__")).unwrap();
+        fs::create_dir_all(ws_root.join("checks/.mypy_cache")).unwrap();
+        fs::create_dir_all(ws_root.join("later_ignored")).unwrap();
+        fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nexclude = [\"sub_ws\"]\n[package]\nname = \"reuse_filt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("src/lib.rs"),
+            "pub mod target;\npub fn f() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("src/target/mod.rs"),
+            "pub fn ok() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("sub_ws/Cargo.toml"),
+            "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws_root.join("sub_ws/target/debug/blob"), b"big").unwrap();
+        fs::write(ws_root.join("tools/.venv/a"), b"1").unwrap();
+        fs::write(ws_root.join("web/node_modules/b"), b"2").unwrap();
+        fs::write(ws_root.join("scripts/__pycache__/c"), b"3").unwrap();
+        fs::write(ws_root.join("checks/.mypy_cache/d"), b"4").unwrap();
+        fs::write(ws_root.join("later_ignored/keep_first.txt"), b"v1").unwrap();
+        fs::write(ws_root.join("drop.tmp"), b"tmp").unwrap();
+        fs::write(ws_root.join(".gitignore"), "target/\n*.tmp\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/nonexistent/outside", ws_root.join("tools/.venv/link")).unwrap();
+            symlink(
+                "/nonexistent/outside",
+                ws_root.join("sub_ws/target/debug/link"),
+            )
+            .unwrap();
+        }
+
+        let ws = discover_workspace(&ws_root, &DiscoverOptions::default()).unwrap();
+        let opts = ScratchReuseOptions::new(&pool_dir);
+        let meter = opentelemetry::global::meter("scratch-reuse-filt-test");
+        let metrics = ScratchMetrics::new(&meter);
+
+        // Fresh reusable slot copies root .gitignore and skips toolchain/nested target/ignored.
+        let mut first = prepare_reusable_scratch(&ws, &opts, Some(&metrics)).unwrap();
+        assert!(!first.reused);
+        let first_root = first.scratch.scratch_root().to_path_buf();
+        assert_eq!(
+            fs::read_to_string(first.scratch.workspace_root().join(".gitignore")).unwrap(),
+            "target/\n*.tmp\n"
+        );
+        assert!(
+            first
+                .scratch
+                .workspace_root()
+                .join("src/target/mod.rs")
+                .is_file()
+        );
+        assert!(
+            first
+                .scratch
+                .workspace_root()
+                .join("later_ignored/keep_first.txt")
+                .is_file()
+        );
+        assert!(!first.scratch.workspace_root().join("tools/.venv").exists());
+        assert!(
+            !first
+                .scratch
+                .workspace_root()
+                .join("sub_ws/target")
+                .exists()
+        );
+        assert!(!first.scratch.workspace_root().join("drop.tmp").exists());
+        first.scratch.mark_ready().unwrap();
+        drop(first);
+
+        // Edit root .gitignore to ignore `later_ignored/` -> reuse syncs edit and prunes newly ignored dir.
+        fs::write(
+            ws_root.join(".gitignore"),
+            "target/\n*.tmp\nlater_ignored/\n",
+        )
+        .unwrap();
+        let mut second = prepare_reusable_scratch(&ws, &opts, Some(&metrics)).unwrap();
+        assert!(second.reused);
+        assert_eq!(second.scratch.scratch_root(), first_root.as_path());
+        assert_eq!(
+            fs::read_to_string(second.scratch.workspace_root().join(".gitignore")).unwrap(),
+            "target/\n*.tmp\nlater_ignored/\n"
+        );
+        assert!(
+            !second
+                .scratch
+                .workspace_root()
+                .join("later_ignored")
+                .exists()
+        );
+        second.scratch.mark_ready().unwrap();
+        drop(second);
+
+        // Same-length edit to root .gitignore still syncs content.
+        fs::write(
+            ws_root.join(".gitignore"),
+            "target/\n*.log\nlater_ignored/\n",
+        )
+        .unwrap();
+        let mut third = prepare_reusable_scratch(&ws, &opts, None).unwrap();
+        assert!(third.reused);
+        assert_eq!(
+            fs::read_to_string(third.scratch.workspace_root().join(".gitignore")).unwrap(),
+            "target/\n*.log\nlater_ignored/\n"
+        );
+        third.scratch.mark_ready().unwrap();
+        drop(third);
+
+        // Delete root .gitignore -> pruned cleanly from reused scratch.
+        fs::remove_file(ws_root.join(".gitignore")).unwrap();
+        let mut fourth = prepare_reusable_scratch(&ws, &opts, None).unwrap();
+        assert!(fourth.reused);
+        assert!(!fourth.scratch.workspace_root().join(".gitignore").exists());
+        fourth.scratch.mark_ready().unwrap();
+        drop(fourth);
+
+        // Symlinked root and nested .gitignore fail closed on reused and fresh slots.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(ws_root.join("real_gi"), "target/\n").unwrap();
+
+            // Reused slot rejects symlinked nested .gitignore during incremental reuse sync.
+            fs::create_dir_all(ws_root.join("nested")).unwrap();
+            symlink("../real_gi", ws_root.join("nested/.gitignore")).unwrap();
+            assert!(matches!(
+                prepare_reusable_scratch(&ws, &opts, Some(&metrics)),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws_root.join("nested/.gitignore")).unwrap();
+
+            // Reused/recovering slot rejects symlinked root .gitignore.
+            symlink("real_gi", ws_root.join(".gitignore")).unwrap();
+            assert!(matches!(
+                prepare_reusable_scratch(&ws, &opts, Some(&metrics)),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws_root.join(".gitignore")).unwrap();
+
+            // Fresh slot also rejects symlinked root .gitignore without metrics.
+            let fresh_pool = base.path().join("fresh_pool");
+            fs::create_dir_all(&fresh_pool).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&fresh_pool, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            symlink("real_gi", ws_root.join(".gitignore")).unwrap();
+            assert!(matches!(
+                prepare_reusable_scratch(&ws, &ScratchReuseOptions::new(&fresh_pool), None),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws_root.join(".gitignore")).unwrap();
+        }
+
+        // Pool cleanup leaves zero residual scratch dirs.
+        let cleaned = cleanup_reusable_scratch_pool(&pool_dir, None).unwrap();
+        assert_eq!(cleaned.remaining_scratch_dirs, 0);
+    }
+
+    #[test]
+    fn reusable_nested_workspace_syncs_dir_toolchain_and_enclosing_siblings() {
+        use crate::sibling_assets::validate_and_collect_sibling_assets;
+        use crate::workspace::{DiscoverOptions, discover_workspace};
+
+        let base = tempfile::tempdir().unwrap();
+        let ceiling = base.path().join("repo");
+        let nested = ceiling.join("apps/demo");
+        let sib_in = ceiling.join("libs/helper");
+        let sib_out = base.path().join("ext_dep");
+        let schemas = ceiling.join("schemas");
+        let pool_dir = base.path().join("pool");
+        for d in [
+            nested.join("src"),
+            sib_in.join("src"),
+            sib_out.join("src"),
+            schemas.clone(),
+            pool_dir.clone(),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.89.0\"\n",
+        )
+        .unwrap();
+        fs::write(schemas.join("a.json"), "{\"v\":1}\n").unwrap();
+        fs::write(
+            sib_in.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(sib_in.join("src/lib.rs"), "pub fn h() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            sib_out.join("Cargo.toml"),
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(sib_out.join("src/lib.rs"), "pub fn e() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../../libs/helper\" }\next = { path = \"../../../ext_dep\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("src/lib.rs"),
+            "pub fn f() -> i32 { helper::h() + ext::e() }\n",
+        )
+        .unwrap();
+
+        let ws = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(WorkspaceRelPath::try_from("apps/demo/Cargo.toml").unwrap()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let in_sib = ws.siblings.iter().find(|s| s.name == "helper").unwrap();
+        let out_sib = ws.siblings.iter().find(|s| s.name == "ext").unwrap();
+
+        // 1. Fresh nested reusable slot WITHOUT extra_sibling_assets.
+        let opts_no_assets = ScratchReuseOptions::new(&pool_dir);
+        let mut r1 = prepare_reusable_scratch(&ws, &opts_no_assets, None).unwrap();
+        assert!(!r1.reused);
+        let slot1_root = r1.scratch.scratch_root().to_path_buf();
+        assert_eq!(
+            r1.scratch.workspace_root(),
+            slot1_root.join("enclosing/apps/demo")
+        );
+        assert_eq!(
+            r1.scratch.sibling_root(&in_sib.slug),
+            slot1_root.join("enclosing/libs/helper")
+        );
+        assert_eq!(
+            r1.scratch.sibling_root(&out_sib.slug),
+            slot1_root.join("siblings").join(&out_sib.slug)
+        );
+        assert!(slot1_root.join("enclosing/rust-toolchain.toml").is_file());
+        r1.scratch.mark_ready().unwrap();
+        drop(r1);
+
+        // 2. Reuse slot without extra_sibling_assets after editing sibling & adding stale file.
+        fs::write(sib_in.join("src/lib.rs"), "pub fn h() -> i32 { 10 }\n").unwrap();
+        fs::write(slot1_root.join("enclosing/stale.tmp"), "drop-me").unwrap();
+        let mut r2 = prepare_reusable_scratch(&ws, &opts_no_assets, None).unwrap();
+        assert!(r2.reused);
+        assert_eq!(r2.scratch.scratch_root(), slot1_root.as_path());
+        assert!(!slot1_root.join("enclosing/stale.tmp").exists());
+        assert!(
+            fs::read_to_string(slot1_root.join("enclosing/libs/helper/src/lib.rs"))
+                .unwrap()
+                .contains("10")
+        );
+        r2.scratch.mark_ready().unwrap();
+        drop(r2);
+
+        // 3. Reuse WITH extra_sibling_assets preserves enclosing sibling and toolchain pin.
+        let asset_plan = validate_and_collect_sibling_assets(
+            &ceiling,
+            &nested,
+            &["../../schemas/a.json".to_owned()],
+            SiblingAssetCaps::default(),
+            None,
+        )
+        .unwrap();
+        let mut opts_with_assets = ScratchReuseOptions::new(&pool_dir);
+        opts_with_assets.sibling_assets = asset_plan;
+        let mut r3 = prepare_reusable_scratch(&ws, &opts_with_assets, None).unwrap();
+        assert!(r3.reused);
+        assert!(slot1_root.join("enclosing/schemas/a.json").is_file());
+        assert!(
+            slot1_root
+                .join("enclosing/libs/helper/src/lib.rs")
+                .is_file()
+        );
+        assert!(slot1_root.join("enclosing/rust-toolchain.toml").is_file());
+        r3.scratch.mark_ready().unwrap();
+        drop(r3);
+
+        // 4. Editing enclosing rust-toolchain.toml invalidates slot key -> fresh slot!
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.0\"\n",
+        )
+        .unwrap();
+        let mut r4 = prepare_reusable_scratch(&ws, &opts_no_assets, None).unwrap();
+        assert!(!r4.reused);
+        assert_ne!(r4.scratch.scratch_root(), slot1_root.as_path());
+        assert!(
+            fs::read_to_string(
+                r4.scratch
+                    .scratch_root()
+                    .join("enclosing/rust-toolchain.toml")
+            )
+            .unwrap()
+            .contains("1.100.0")
+        );
+        r4.scratch.mark_ready().unwrap();
+        drop(r4);
+
+        let cleaned = cleanup_reusable_scratch_pool(&pool_dir, None).unwrap();
         assert_eq!(cleaned.remaining_scratch_dirs, 0);
     }
 }

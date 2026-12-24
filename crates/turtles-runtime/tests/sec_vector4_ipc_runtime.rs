@@ -833,3 +833,231 @@ fn main() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn confined_child_permission_denied_is_silent_noop_while_root_and_tamper_fail_closed() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+
+    let tmp = TestTempDir::new("confined-child-sec4");
+    let bin = compile_harness(
+        tmp.path(),
+        r#"
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+fn main() {
+    let mode = std::env::args().nth(1).expect("mode");
+    match mode.as_str() {
+        "initial_both_denied" => {
+            __turtles_runtime::record_reach(1);
+            assert!(!__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+        }
+        "initial_div_denied" => {
+            assert!(!__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+            __turtles_runtime::record_reach(1);
+        }
+        "unconfined_child_records" => {
+            __turtles_runtime::record_reach(7);
+            assert!(__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(8);
+        }
+        "post_init_reach_denied" => {
+            let reach = PathBuf::from(std::env::var("TURTLES_REACH_OUT").expect("reach env"));
+            let parent = reach.parent().expect("parent");
+            __turtles_runtime::record_reach(1);
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            __turtles_runtime::record_reach(2);
+            assert!(!__turtles_runtime::should_probe_divergence());
+        }
+        "post_init_div_denied" => {
+            let div = PathBuf::from(std::env::var("TURTLES_DIVERGENCE_OUT").expect("div env"));
+            let parent = div.parent().expect("parent");
+            assert!(__turtles_runtime::should_probe_divergence());
+            __turtles_runtime::record_divergence(1);
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            __turtles_runtime::record_divergence(2);
+            assert!(!__turtles_runtime::should_probe_divergence());
+        }
+        "root_denied" | "tamper" => {
+            __turtles_runtime::record_reach(1);
+            println!("UNEXPECTED_CONTINUE");
+        }
+        other => panic!("unexpected mode: {other}"),
+    }
+}
+"#,
+    );
+
+    let denied_dir = tmp.path().join("denied_dir");
+    fs::create_dir_all(&denied_dir).expect("create denied_dir");
+    let denied_reach = denied_dir.join("r.reach");
+    let denied_div = denied_dir.join("d.divergence");
+    for path in [&denied_reach, &denied_div] {
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create 0600 file");
+        drop(f);
+    }
+    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    // Skip only when running with root privileges where chmod 000 does not yield EACCES.
+    if fs::read_dir(&denied_dir).is_ok() {
+        fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+        return;
+    }
+
+    let other_pid = std::process::id().wrapping_add(55_555).to_string();
+    let self_pid = std::process::id().to_string();
+    let tmp_marker = tmp
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("temp dir name");
+
+    // 1. Confined non-root child: initial PermissionDenied on reach & divergence -> exit 0, zero stdout/stderr.
+    for mode in ["initial_both_denied", "initial_div_denied"] {
+        let out = Command::new(&bin)
+            .arg(mode)
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &denied_reach)
+            .env("TURTLES_DIVERGENCE_OUT", &denied_div)
+            .env("TURTLES_REACH_RUNNER_PID", &other_pid)
+            .env("TURTLES_REACH_TEST_EXE", "other-root-test-exe")
+            .output()
+            .expect("run confined initial denied");
+        assert!(
+            out.status.success(),
+            "{mode} failed: {:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
+    }
+
+    // 2. Root process (matching runner pid + exe) hitting PermissionDenied -> fail closed exit 101.
+    let root_out = Command::new(&bin)
+        .arg("root_denied")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &denied_reach)
+        .env("TURTLES_REACH_RUNNER_PID", &self_pid)
+        .env("TURTLES_REACH_TEST_EXE", &bin)
+        .output()
+        .expect("run root denied");
+    assert_fail_closed_exit_101(&root_out, &[tmp_marker, "UNEXPECTED"]);
+
+    fs::set_permissions(&denied_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+
+    // 3. Unconfined non-root child continues recording reach and divergence normally.
+    let ok_dir = tmp.path().join("ok_dir");
+    fs::create_dir_all(&ok_dir).expect("create ok_dir");
+    fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let ok_reach = ok_dir.join("ok.reach");
+    let ok_div = ok_dir.join("ok.divergence");
+    for path in [&ok_reach, &ok_div] {
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .expect("create 0600");
+        drop(f);
+    }
+    let ok_out = Command::new(&bin)
+        .arg("unconfined_child_records")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &ok_reach)
+        .env("TURTLES_DIVERGENCE_OUT", &ok_div)
+        .env("TURTLES_REACH_RUNNER_PID", &other_pid)
+        .env("TURTLES_REACH_TEST_EXE", "other-root-test-exe")
+        .output()
+        .expect("run unconfined child");
+    assert!(ok_out.status.success());
+    assert!(ok_out.stdout.is_empty());
+    assert!(ok_out.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&ok_reach).expect("read ok reach"), "7\n");
+    assert_eq!(fs::read_to_string(&ok_div).expect("read ok div"), "0\n8\n");
+
+    // 4. Post-init confinement for reach and divergence inside non-root child.
+    let post_reach_dir = tmp.path().join("post_reach");
+    fs::create_dir_all(&post_reach_dir).expect("create post_reach");
+    fs::set_permissions(&post_reach_dir, fs::Permissions::from_mode(0o700)).expect("0700");
+    let post_reach = post_reach_dir.join("r.reach");
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&post_reach)
+            .expect("create post_reach"),
+    );
+    let post_r_out = Command::new(&bin)
+        .arg("post_init_reach_denied")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_REACH_OUT", &post_reach)
+        .env("TURTLES_REACH_RUNNER_PID", &other_pid)
+        .env("TURTLES_REACH_TEST_EXE", "other-root-test-exe")
+        .output()
+        .expect("run post_init_reach_denied");
+    fs::set_permissions(&post_reach_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+    assert!(post_r_out.status.success());
+    assert!(post_r_out.stdout.is_empty());
+    assert!(post_r_out.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&post_reach).expect("read"), "1\n");
+
+    let post_div_dir = tmp.path().join("post_div");
+    fs::create_dir_all(&post_div_dir).expect("create post_div");
+    fs::set_permissions(&post_div_dir, fs::Permissions::from_mode(0o700)).expect("0700");
+    let post_div = post_div_dir.join("d.divergence");
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&post_div)
+            .expect("create post_div"),
+    );
+    let post_d_out = Command::new(&bin)
+        .arg("post_init_div_denied")
+        .env("TURTLES_MUTANT_ID", "0")
+        .env("TURTLES_DIVERGENCE_OUT", &post_div)
+        .env("TURTLES_REACH_RUNNER_PID", &other_pid)
+        .env("TURTLES_REACH_TEST_EXE", "other-root-test-exe")
+        .output()
+        .expect("run post_init_div_denied");
+    fs::set_permissions(&post_div_dir, fs::Permissions::from_mode(0o700)).expect("restore");
+    assert!(post_d_out.status.success());
+    assert!(post_d_out.stdout.is_empty());
+    assert!(post_d_out.stderr.is_empty());
+    assert_eq!(fs::read_to_string(&post_div).expect("read"), "0\n1\n");
+
+    // 5. Symlink, mode, and path tamper inside non-root child remain fail-closed exit 101.
+    let link = ok_dir.join("symlink.reach");
+    symlink(&ok_reach, &link).expect("symlink");
+    let loose = ok_dir.join("loose.reach");
+    fs::write(&loose, b"").expect("create loose");
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).expect("0644");
+    let rel_path = "relative-tamper.reach";
+    for bad in [
+        link.to_string_lossy().into_owned(),
+        loose.to_string_lossy().into_owned(),
+        rel_path.to_owned(),
+    ] {
+        let out = Command::new(&bin)
+            .arg("tamper")
+            .env("TURTLES_MUTANT_ID", "0")
+            .env("TURTLES_REACH_OUT", &bad)
+            .env("TURTLES_REACH_RUNNER_PID", &other_pid)
+            .env("TURTLES_REACH_TEST_EXE", "other-root-test-exe")
+            .output()
+            .expect("run non-root tamper");
+        assert_fail_closed_exit_101(&out, &[tmp_marker, "UNEXPECTED"]);
+    }
+}

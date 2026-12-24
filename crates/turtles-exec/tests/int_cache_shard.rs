@@ -78,6 +78,7 @@ fn create_workspace_with_sibling(ws_root: &Path, sib_root: &Path) -> TargetWorks
 
     TargetWorkspace {
         root: ws_root.to_path_buf(),
+        enclosing_ceiling: None,
         has_lockfile: true,
         members: vec![WorkspaceMember {
             name: "demo".to_owned(),
@@ -92,6 +93,7 @@ fn create_workspace_with_sibling(ws_root: &Path, sib_root: &Path) -> TargetWorks
             excluded: ExcludedTargets::default(),
             harness_false_targets: BTreeSet::new(),
             integration_test_targets: BTreeSet::new(),
+            active_features: BTreeSet::new(),
         }],
         siblings: vec![SiblingDependency {
             slug: "00-sib".to_owned(),
@@ -1579,5 +1581,345 @@ fn test_scope_and_reaching_downstream_test_cache_invalidation() {
     assert_eq!(
         miss_test.invalidation_reason,
         CacheInvalidationReason::ReachingTestsChanged
+    );
+}
+
+#[test]
+fn v5_11_12_cache_filtering_and_root_ignore_soundness() {
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("ws");
+    write_test_file(
+        &root.join("Cargo.toml"),
+        "[workspace]\nexclude = [\"sub_ws\"]\n[package]\nname = \"cache_filt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(
+        &root.join("src/lib.rs"),
+        "pub mod target;\npub fn add(a: i32, b: i32) -> i32 { a + b + target::zero() }\n",
+    );
+    write_test_file(
+        &root.join("src/target/mod.rs"),
+        "pub fn zero() -> i32 { 0 }\n",
+    );
+    write_test_file(
+        &root.join("sub_ws/Cargo.toml"),
+        "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_test_file(&root.join("sub_ws/target/debug/artifact"), "v1");
+    write_test_file(&root.join("training/.venv/py"), "v1");
+    write_test_file(&root.join("frontend/node_modules/js"), "v1");
+    write_test_file(&root.join("scripts/__pycache__/a.pyc"), "v1");
+    write_test_file(&root.join(".mypy_cache/c.json"), "v1");
+    write_test_file(&root.join("ignored_gen/out.dat"), "v1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("/nonexistent/outside", root.join("training/.venv/link")).unwrap();
+        symlink(
+            "/nonexistent/outside",
+            root.join("frontend/node_modules/link"),
+        )
+        .unwrap();
+        symlink(
+            "/nonexistent/outside",
+            root.join("sub_ws/target/debug/link"),
+        )
+        .unwrap();
+    }
+
+    let ws = discover_workspace(&root, &DiscoverOptions::default()).unwrap();
+    let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let mid1 = MutantId::try_from(1).unwrap();
+    let fp = Fingerprint::try_from("c".repeat(64)).unwrap();
+    let t1 = CanonicalTestKey::try_from("cache_filt::tests::t1").unwrap();
+    let discovered = BTreeMap::from([(
+        t1.clone(),
+        DiscoveredBaselineTest {
+            key: t1.clone(),
+            package_name: "cache_filt".to_owned(),
+            executable: PathBuf::from("cache_filt_t"),
+            member_dir: root.clone(),
+            test_name: "tests::t1".to_owned(),
+        },
+    )]);
+    let graph = ReachGraph::from_active_and_hits(
+        &[mid1],
+        BTreeMap::from([(t1.clone(), BTreeSet::from([mid1]))]),
+    );
+    let desc = MutantDescriptor {
+        mutant_id: mid1,
+        fingerprint: fp.clone(),
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 2,
+        column: Some(1),
+        end_line: Some(2),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add".to_owned(),
+    };
+    let rf = hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+    let shards = BTreeMap::from([(
+        mid1,
+        CacheShardDescriptor::new("cache_filt", "lib", "cache_filt"),
+    )]);
+
+    // Custom <cache_dir>/.gitignore stays untouched.
+    let cache_gi = root.join(".turtles/cache/.gitignore");
+    write_test_file(&cache_gi, "# custom user ignore\n*\n");
+
+    let open_session = |metrics: Option<CacheMetrics>| {
+        VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            Vec::new(),
+            rf.clone(),
+            shards.clone(),
+            metrics,
+        )
+    };
+
+    // Absent root .gitignore succeeds cleanly and records verdict.
+    let mut s0 = open_session(None).unwrap();
+    let (sh0, k0) = s0.compute_key(&desc, &graph, &discovered).unwrap();
+    let _ = s0
+        .record_verdict(&sh0, &k0, &fp, Verdict::Caught, 5, Some(t1.clone()))
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&cache_gi).unwrap(),
+        "# custom user ignore\n*\n"
+    );
+
+    // Adding root .gitignore skips ignored_gen/ even when it contains an escaping symlink
+    // and invalidates verdict cache with AssetChanged.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("/nonexistent/outside", root.join("ignored_gen/link")).unwrap();
+    }
+    write_test_file(&root.join(".gitignore"), "target/\nignored_gen/\n");
+    let mut s1 = open_session(None).unwrap();
+    let (sh1, k1) = s1.compute_key(&desc, &graph, &discovered).unwrap();
+    assert_ne!(k1, k0);
+    let miss_add = s1.lookup_with_reason(&sh1, &k1, Some(&fp)).unwrap();
+    assert!(miss_add.entry.is_none());
+    assert_eq!(
+        miss_add.invalidation_reason,
+        CacheInvalidationReason::AssetChanged
+    );
+    let _ = s1
+        .record_verdict(&sh1, &k1, &fp, Verdict::Caught, 5, Some(t1.clone()))
+        .unwrap();
+
+    // Mutating contents inside skipped dirs yields 100% cache hit.
+    write_test_file(&root.join("training/.venv/py"), "v2");
+    write_test_file(&root.join("frontend/node_modules/js"), "v2");
+    write_test_file(&root.join("scripts/__pycache__/a.pyc"), "v2");
+    write_test_file(&root.join(".mypy_cache/c.json"), "v2");
+    write_test_file(&root.join("ignored_gen/out.dat"), "v2");
+    write_test_file(&root.join("sub_ws/target/debug/artifact"), "v2");
+    let mut s_hit = open_session(None).unwrap();
+    let (sh_hit, k_hit) = s_hit.compute_key(&desc, &graph, &discovered).unwrap();
+    assert_eq!(k_hit, k1);
+    assert_eq!(
+        s_hit
+            .lookup_with_reason(&sh_hit, &k_hit, Some(&fp))
+            .unwrap()
+            .entry
+            .as_ref()
+            .map(|e| e.verdict),
+        Some(Verdict::Caught)
+    );
+
+    // Editing root .gitignore invalidates verdict cache with AssetChanged.
+    write_test_file(&root.join(".gitignore"), "target/\nignored_gen/\n*.env\n");
+    let mut s2 = open_session(None).unwrap();
+    let (sh2, k2) = s2.compute_key(&desc, &graph, &discovered).unwrap();
+    assert_ne!(k2, k1);
+    let miss_edit = s2.lookup_with_reason(&sh2, &k2, Some(&fp)).unwrap();
+    assert!(miss_edit.entry.is_none());
+    assert_eq!(
+        miss_edit.invalidation_reason,
+        CacheInvalidationReason::AssetChanged
+    );
+
+    // Deleting root .gitignore exposes ignored_gen/link (fail-closed) and restores key k0
+    // once removed.
+    fs::remove_file(root.join(".gitignore")).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(open_session(None).is_err());
+        fs::remove_file(root.join("ignored_gen/link")).unwrap();
+    }
+    let mut s_del = open_session(None).unwrap();
+    let (sh_del, k_del) = s_del.compute_key(&desc, &graph, &discovered).unwrap();
+    assert_eq!(k_del, k0);
+    assert_eq!(
+        s_del
+            .lookup_with_reason(&sh_del, &k_del, Some(&fp))
+            .unwrap()
+            .entry
+            .as_ref()
+            .map(|e| e.verdict),
+        Some(Verdict::Caught)
+    );
+    assert_eq!(
+        fs::read_to_string(&cache_gi).unwrap(),
+        "# custom user ignore\n*\n"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let meter = provider.meter("turtles-cache-filt-test");
+        let metrics = CacheMetrics::new(&meter);
+
+        // Symlinked root .gitignore fails closed and increments storage.confinement.rejected_total.
+        write_test_file(&root.join("real_ignore"), "target/\n");
+        symlink("real_ignore", root.join(".gitignore")).unwrap();
+        let err = open_session(Some(metrics.clone())).unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        assert!(counter_sum(&reader, "storage.confinement.rejected_total") >= 1);
+        fs::remove_file(root.join(".gitignore")).unwrap();
+
+        // Escaping symlink in src/target/ fails closed even when target/ is ignored.
+        write_test_file(&root.join(".gitignore"), "target/\n");
+        symlink("/nonexistent/escape", root.join("src/target/esc.rs")).unwrap();
+        let before = counter_sum(&reader, "storage.confinement.rejected_total");
+        let err = open_session(Some(metrics)).unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        assert!(counter_sum(&reader, "storage.confinement.rejected_total") > before);
+    }
+}
+
+#[test]
+fn v5_13_enclosing_toolchain_and_sibling_invalidation() {
+    let base = tempfile::tempdir().unwrap();
+    let ceiling = base.path().join("repo");
+    let nested = ceiling.join("apps/svc");
+    let sib = ceiling.join("libs/helper");
+    fs::create_dir_all(nested.join("src")).unwrap();
+    fs::create_dir_all(sib.join("src")).unwrap();
+    write_test_file(
+        &ceiling.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.89.0\"\n",
+    );
+    write_test_file(
+        &sib.join("Cargo.toml"),
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_test_file(&sib.join("src/lib.rs"), "pub fn k() -> i32 { 7 }\n");
+    write_test_file(
+        &nested.join("Cargo.toml"),
+        "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../../libs/helper\" }\n",
+    );
+    write_test_file(
+        &nested.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"helper\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"svc\"\nversion = \"0.1.0\"\ndependencies = [\"helper\"]\n",
+    );
+    write_test_file(
+        &nested.join("src/lib.rs"),
+        "pub fn f() -> i32 { helper::k() }\n",
+    );
+
+    let ws = turtles_exec::discover_workspace(
+        &ceiling,
+        &turtles_exec::DiscoverOptions {
+            manifest_path: Some(WorkspaceRelPath::try_from("apps/svc/Cargo.toml").unwrap()),
+            ..turtles_exec::DiscoverOptions::default()
+        },
+    )
+    .unwrap();
+    let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+    let mid1 = MutantId::try_from(1).unwrap();
+    let fp = Fingerprint::try_from("d".repeat(64)).unwrap();
+    let test_key = CanonicalTestKey::try_from("svc::tests::it").unwrap();
+    let desc = MutantDescriptor {
+        mutant_id: mid1,
+        fingerprint: fp.clone(),
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 1,
+        column: Some(1),
+        end_line: Some(1),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        source_snippet: "helper::k()".to_owned(),
+        enclosing_item_path: "f".to_owned(),
+    };
+    let graph = ReachGraph::from_active_and_hits(
+        &[mid1],
+        BTreeMap::from([(test_key.clone(), BTreeSet::from([mid1]))]),
+    );
+    let discovered = BTreeMap::from([(
+        test_key.clone(),
+        DiscoveredBaselineTest {
+            key: test_key.clone(),
+            package_name: "svc".to_owned(),
+            executable: PathBuf::from("svc_t"),
+            member_dir: nested.clone(),
+            test_name: "tests::it".to_owned(),
+        },
+    )]);
+    let rf = hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+
+    let open = || {
+        VerdictCacheSession::open_for_workspace(
+            &ws,
+            None,
+            &cache_dir,
+            &output_dir,
+            "rustc 1.89.0".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec![],
+            rf.clone(),
+            BTreeMap::from([(mid1, CacheShardDescriptor::new("svc", "lib", "svc"))]),
+            None,
+        )
+        .unwrap()
+    };
+
+    let mut s1 = open();
+    let (sh1, k1) = s1.compute_key(&desc, &graph, &discovered).unwrap();
+    let _ = s1
+        .record_verdict(&sh1, &k1, &fp, Verdict::Caught, 1, Some(test_key.clone()))
+        .unwrap();
+    drop(s1);
+
+    write_test_file(
+        &ceiling.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.100.0\"\n",
+    );
+    let mut s2 = open();
+    let (sh2, k2) = s2.compute_key(&desc, &graph, &discovered).unwrap();
+    assert_ne!(k1, k2);
+    let lookup = s2.lookup_with_reason(&sh2, &k2, Some(&fp)).unwrap();
+    assert!(lookup.entry.is_none());
+    assert_eq!(
+        lookup.invalidation_reason,
+        CacheInvalidationReason::ToolchainChanged
     );
 }

@@ -960,14 +960,14 @@ fn warm_verdict_isolation_for_new_040_families_and_simulated_030_to_040_upgrade(
         "expected turtles.rewrite.score_series_break_total{{reason=skip_rule_changed}} >= 1"
     );
 
-    // Offline Stryker v2.0 export validates cleanly and reports framework.version == "0.5.2".
+    // Offline Stryker v2.0 export validates cleanly and reports framework.version == "0.5.3".
     let v2_validator = load_v2_validator();
     let v2_val: JsonValue =
         serde_json::from_slice(&fs::read(ws.path().join("exports/v2-upgrade.json")).unwrap())
             .unwrap();
-    assert_eq!(v2_val["framework"]["version"], "0.5.2");
+    assert_eq!(v2_val["framework"]["version"], "0.5.3");
     if let Err(err) = v2_validator.validate(&v2_val) {
-        panic!("0.5.2 upgrade Stryker v2.0 export failed offline schema validation: {err}");
+        panic!("0.5.3 upgrade Stryker v2.0 export failed offline schema validation: {err}");
     }
 
     // 5. Subsequent warm run via `cargo-turtles` resolves warm-cache v6 with 0 misses and
@@ -1238,7 +1238,7 @@ fn v041_preview_operator_family_and_upgrade_catalog_identity() {
         Some(expected_digest.clone())
     );
     assert_eq!(fresh_report.skip_rule_version, Some(SKIP_RULE_VERSION));
-    assert_eq!(fresh_report.skip_rule_version, Some(8));
+    assert_eq!(fresh_report.skip_rule_version, Some(9));
 
     let fresh_outcomes = read_outcomes_jsonl(
         fs::read(ws.path().join("target/turtles/v041-fresh/outcomes.jsonl"))
@@ -1358,7 +1358,7 @@ fn v041_preview_operator_family_and_upgrade_catalog_identity() {
     )
     .unwrap();
     assert_eq!(upgrade_report.operator_set_digest, Some(expected_digest));
-    assert_eq!(upgrade_report.skip_rule_version, Some(8));
+    assert_eq!(upgrade_report.skip_rule_version, Some(9));
     let series_break = upgrade_report
         .score_series_break
         .expect("0.4.1 -> 0.5.0 upgrade must emit ScoreSeriesBreak");

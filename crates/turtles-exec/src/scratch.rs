@@ -1,7 +1,7 @@
 //! Symlink-safe ephemeral scratch mirroring of a target workspace and its
 //! declared `../sibling` path dependencies.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use turtles_model::{
     scrub_host_path, validate_confined_dir_root,
 };
 
+use crate::mirror_filter::{EntryAction, MirrorFilterError, WorkspaceMirrorFilter};
 use crate::sibling_assets::{
     ENCLOSING_SCRATCH_SUBDIR, MirroredSiblingAssetPlan, SiblingAssetCaps,
     clear_readonly_for_teardown, copy_mirrored_sibling_assets,
@@ -132,6 +133,7 @@ pub(crate) enum ScratchBacking {
 pub struct ScratchWorkspace {
     backing: ScratchBacking,
     workspace_rel_in_scratch: WorkspaceRelPath,
+    sibling_rel_paths: BTreeMap<String, WorkspaceRelPath>,
     stats: ScratchStats,
 }
 
@@ -148,11 +150,13 @@ impl ScratchWorkspace {
     pub(crate) fn from_reusable(
         guard: crate::scratch_reuse::ReusableScratchGuard,
         workspace_rel_in_scratch: WorkspaceRelPath,
+        sibling_rel_paths: BTreeMap<String, WorkspaceRelPath>,
         stats: ScratchStats,
     ) -> Self {
         Self {
             backing: ScratchBacking::Reusable(guard),
             workspace_rel_in_scratch,
+            sibling_rel_paths,
             stats,
         }
     }
@@ -191,7 +195,10 @@ impl ScratchWorkspace {
     }
 
     pub fn sibling_root(&self, slug: &str) -> PathBuf {
-        self.scratch_root().join("siblings").join(slug)
+        match self.sibling_rel_paths.get(slug) {
+            Some(rel) => rel.to_confined_path(self.scratch_root()),
+            None => self.scratch_root().join("siblings").join(slug),
+        }
     }
 
     pub fn runtime_crate_root(&self) -> PathBuf {
@@ -710,10 +717,12 @@ pub fn prepare_scratch(
 
     verify_scratch_root_permissions(&scratch_root)?;
 
-    let workspace_dir_rel = match &options.sibling_assets {
-        Some(plan) => plan.workspace_rel_in_scratch(),
-        None => WorkspaceRelPath::try_from("workspace").map_err(containment)?,
-    };
+    let layout = crate::enclosing::resolve_enclosing_layout(
+        workspace,
+        options.sibling_assets.as_ref(),
+        metrics,
+    )?;
+    let workspace_dir_rel = layout.workspace_rel_in_scratch.clone();
     let siblings_dir_rel = WorkspaceRelPath::try_from("siblings").map_err(containment)?;
     let target_dir_rel = WorkspaceRelPath::try_from("target").map_err(containment)?;
     create_confined_dir_all(&scratch_root, &workspace_dir_rel).map_err(containment)?;
@@ -721,7 +730,6 @@ pub fn prepare_scratch(
     create_confined_dir_all(&scratch_root, &target_dir_rel).map_err(containment)?;
 
     let workspace_dir = workspace_dir_rel.to_confined_path(&scratch_root);
-    let siblings_dir = siblings_dir_rel.to_confined_path(&scratch_root);
     let target_dir = target_dir_rel.to_confined_path(&scratch_root);
     debug_assert!(target_dir.is_dir());
 
@@ -737,17 +745,27 @@ pub fn prepare_scratch(
             metrics,
         };
         validate_source_root(&workspace.root, &ctx)?;
-        copy_tree(&workspace.root, &workspace_dir, true, &mut ctx)?;
+        let mut ws_filter =
+            WorkspaceMirrorFilter::new(workspace, &[turtles_model::DEFAULT_CACHE_DIR])
+                .map_err(|err| map_mirror_filter_err(err, &ctx))?;
+        copy_tree(
+            &workspace.root,
+            &workspace_dir,
+            true,
+            Some(&mut ws_filter),
+            &mut ctx,
+        )?;
         for sibling in &workspace.siblings {
             validate_source_root(&sibling.source_root, &ctx)?;
-            let slug_rel = WorkspaceRelPath::try_from(format!("siblings/{}", sibling.slug))
-                .map_err(containment)?;
-            create_confined_dir_all(&scratch_root, &slug_rel).map_err(containment)?;
+            let dest_rel = layout.sibling_dest_rel(&sibling.slug);
+            create_confined_dir_all(&scratch_root, &dest_rel).map_err(containment)?;
             ctx.stats.dirs_created += 1;
-            let dest = slug_rel.to_confined_path(&scratch_root);
-            copy_tree(&sibling.source_root, &dest, false, &mut ctx)?;
+            let dest = dest_rel.to_confined_path(&scratch_root);
+            copy_tree(&sibling.source_root, &dest, false, None, &mut ctx)?;
         }
     }
+
+    crate::enclosing::copy_enclosing_toolchain_files(&scratch_root, &layout, &mut stats, metrics)?;
 
     if let Some(plan) = &options.sibling_assets {
         copy_mirrored_sibling_assets(
@@ -764,7 +782,7 @@ pub fn prepare_scratch(
         &scratch_root,
         &workspace_dir_rel,
         &workspace_dir,
-        &siblings_dir,
+        &layout.sibling_rel_paths,
     )?;
 
     if let Some(metrics) = metrics {
@@ -774,6 +792,7 @@ pub fn prepare_scratch(
     Ok(ScratchWorkspace {
         backing: ScratchBacking::Ephemeral(temp),
         workspace_rel_in_scratch: workspace_dir_rel,
+        sibling_rel_paths: layout.sibling_rel_paths,
         stats,
     })
 }
@@ -877,6 +896,32 @@ pub(crate) fn resolve_source_symlink_for_copy(
     )))
 }
 
+pub(crate) fn map_mirror_filter_err(err: MirrorFilterError, ctx: &CopyCtx<'_>) -> ExecError {
+    match err {
+        MirrorFilterError::SymlinkDetected { path } => {
+            if let Some(metrics) = ctx.metrics {
+                metrics.note_confinement_rejected();
+            }
+            warn!(
+                target: "turtles_exec",
+                "scratch mirroring rejected symlink or reparse point at {}", path
+            );
+            scratch_mirror(format!("symlink or reparse point rejected at '{path}'"))
+        }
+        MirrorFilterError::InvalidIgnoreFile { path, detail } => {
+            if let Some(metrics) = ctx.metrics {
+                metrics.note_confinement_rejected();
+            }
+            warn!(
+                target: "turtles_exec",
+                "scratch mirroring rejected invalid ignore file at {}: {}", path, detail
+            );
+            scratch_mirror(format!("invalid ignore file at '{path}': {detail}"))
+        }
+        MirrorFilterError::Io { path, kind } => ExecError::ScratchIo { path, kind },
+    }
+}
+
 /// Iteratively mirrors `source_root` into `dest_root` with a no-follow
 /// worklist bounded by `ctx.options.max_dir_depth`. When
 /// `allow_confined_file_symlinks` is `true` (target workspace root only),
@@ -887,11 +932,13 @@ pub(crate) fn copy_tree(
     source_root: &Path,
     dest_root: &Path,
     allow_confined_file_symlinks: bool,
+    mut filter: Option<&mut WorkspaceMirrorFilter>,
     ctx: &mut CopyCtx<'_>,
 ) -> Result<(), ExecError> {
-    let mut queue: Vec<(PathBuf, String)> = vec![(source_root.to_path_buf(), String::new())];
+    let mut queue: Vec<(PathBuf, String, usize)> =
+        vec![(source_root.to_path_buf(), String::new(), 0)];
 
-    while let Some((dir, rel)) = queue.pop() {
+    while let Some((dir, rel, scope_id)) = queue.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => return Err(scratch_io(scrub_host_path(&dir, source_root), &err)),
@@ -918,6 +965,17 @@ pub(crate) fn copy_tree(
             } else {
                 format!("{rel}/{name}")
             };
+            if let Some(ws_filter) = filter.as_deref() {
+                match ws_filter.check_entry(&dir, &rel, &name, &child_rel, &meta, scope_id) {
+                    Ok(EntryAction::Keep) => {}
+                    Ok(EntryAction::SkipDir) => {
+                        ctx.stats.excluded_dirs += 1;
+                        continue;
+                    }
+                    Ok(EntryAction::SkipEntry) => continue,
+                    Err(err) => return Err(map_mirror_filter_err(err, ctx)),
+                }
+            }
             if is_symlink_or_reparse(&meta) {
                 let (file_rel, _target_rel, mut src, src_len) = resolve_source_symlink_for_copy(
                     source_root,
@@ -943,10 +1001,7 @@ pub(crate) fn copy_tree(
             }
 
             if meta.file_type().is_dir() {
-                if (rel.is_empty() && name == "target")
-                    || name == ".git"
-                    || (rel == ".turtles" && name == "cache")
-                {
+                if filter.is_none() && ((rel.is_empty() && name == "target") || name == ".git") {
                     ctx.stats.excluded_dirs += 1;
                     continue;
                 }
@@ -957,11 +1012,18 @@ pub(crate) fn copy_tree(
                         ctx.options.max_dir_depth
                     )));
                 }
+                let child_scope = if let Some(ws_filter) = filter.as_deref_mut() {
+                    ws_filter
+                        .enter_dir(&full, &child_rel, scope_id)
+                        .map_err(|err| map_mirror_filter_err(err, ctx))?
+                } else {
+                    0
+                };
                 let child_rel =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
                 create_confined_dir_all(dest_root, &child_rel).map_err(containment)?;
                 ctx.stats.dirs_created += 1;
-                queue.push((full, child_rel.as_str().to_owned()));
+                queue.push((full, child_rel.as_str().to_owned(), child_scope));
             } else if meta.file_type().is_file() {
                 let file_rel =
                     WorkspaceRelPath::try_from(child_rel.as_str()).map_err(containment)?;
@@ -1035,14 +1097,14 @@ pub(crate) fn source_containment(
 }
 
 /// Rewrites every external `path` dependency entry in the mirrored workspace,
-/// member, and sibling manifests onto the mirrored `siblings/<slug>` layout,
-/// rejecting undeclared external paths fail-closed.
+/// member, and sibling manifests onto the mirrored scratch layout, rejecting
+/// undeclared external paths fail-closed.
 pub(crate) fn rewrite_scratch_manifests(
     workspace: &TargetWorkspace,
     scratch_root: &Path,
     workspace_rel_in_scratch: &WorkspaceRelPath,
     workspace_dir: &Path,
-    siblings_dir: &Path,
+    sibling_rel_paths: &BTreeMap<String, WorkspaceRelPath>,
 ) -> Result<(), ExecError> {
     struct ScratchManifest {
         /// Absolute mirrored manifest file path.
@@ -1086,10 +1148,17 @@ pub(crate) fn rewrite_scratch_manifests(
         });
     }
     for sibling in &workspace.siblings {
+        let sib_rel = sibling_rel_paths
+            .get(&sibling.slug)
+            .cloned()
+            .unwrap_or_else(|| {
+                WorkspaceRelPath::try_from(format!("siblings/{}", sibling.slug))
+                    .expect("siblings/<slug> is always valid")
+            });
         push_manifest(ScratchManifest {
-            file: siblings_dir.join(&sibling.slug).join("Cargo.toml"),
+            file: sib_rel.to_confined_path(scratch_root).join("Cargo.toml"),
             source_dir: sibling.source_root.clone(),
-            rel_to_scratch: format!("siblings/{}/Cargo.toml", sibling.slug),
+            rel_to_scratch: format!("{}/Cargo.toml", sib_rel.as_str()),
             parent_workspace_root: sibling.parent_workspace_root.clone(),
         });
     }
@@ -1131,8 +1200,9 @@ pub(crate) fn rewrite_scratch_manifests(
         rewrite_manifest_paths(
             &mut value,
             workspace,
+            scratch_root,
             workspace_dir,
-            siblings_dir,
+            sibling_rel_paths,
             &manifest.source_dir,
             &mirror_dir,
             &mut changed,
@@ -1146,11 +1216,13 @@ pub(crate) fn rewrite_scratch_manifests(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_manifest_paths(
     value: &mut toml::Value,
     workspace: &TargetWorkspace,
+    scratch_root: &Path,
     workspace_dir: &Path,
-    siblings_dir: &Path,
+    sibling_rel_paths: &BTreeMap<String, WorkspaceRelPath>,
     source_manifest_dir: &Path,
     mirror_manifest_dir: &Path,
     changed: &mut bool,
@@ -1163,8 +1235,9 @@ fn rewrite_manifest_paths(
             rewrite_dep_table(
                 deps,
                 workspace,
+                scratch_root,
                 workspace_dir,
-                siblings_dir,
+                sibling_rel_paths,
                 source_manifest_dir,
                 mirror_manifest_dir,
                 changed,
@@ -1179,8 +1252,9 @@ fn rewrite_manifest_paths(
         rewrite_dep_table(
             deps,
             workspace,
+            scratch_root,
             workspace_dir,
-            siblings_dir,
+            sibling_rel_paths,
             source_manifest_dir,
             mirror_manifest_dir,
             changed,
@@ -1199,8 +1273,9 @@ fn rewrite_manifest_paths(
                     rewrite_dep_table(
                         deps,
                         workspace,
+                        scratch_root,
                         workspace_dir,
-                        siblings_dir,
+                        sibling_rel_paths,
                         source_manifest_dir,
                         mirror_manifest_dir,
                         changed,
@@ -1212,11 +1287,13 @@ fn rewrite_manifest_paths(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_dep_table(
     deps: &mut toml::Value,
     workspace: &TargetWorkspace,
+    scratch_root: &Path,
     workspace_dir: &Path,
-    siblings_dir: &Path,
+    sibling_rel_paths: &BTreeMap<String, WorkspaceRelPath>,
     source_manifest_dir: &Path,
     mirror_manifest_dir: &Path,
     changed: &mut bool,
@@ -1234,8 +1311,9 @@ fn rewrite_dep_table(
         let raw_path = raw_path.to_owned();
         let target_dir = resolve_dep_scratch_dir(
             workspace,
+            scratch_root,
             workspace_dir,
-            siblings_dir,
+            sibling_rel_paths,
             source_manifest_dir,
             &raw_path,
         )?;
@@ -1255,8 +1333,9 @@ fn rewrite_dep_table(
 
 fn resolve_dep_scratch_dir(
     workspace: &TargetWorkspace,
+    scratch_root: &Path,
     workspace_dir: &Path,
-    siblings_dir: &Path,
+    sibling_rel_paths: &BTreeMap<String, WorkspaceRelPath>,
     source_manifest_dir: &Path,
     raw_path: &str,
 ) -> Result<PathBuf, ExecError> {
@@ -1280,7 +1359,10 @@ fn resolve_dep_scratch_dir(
         if lexical_is_under(&sibling.source_root, &abs) {
             let rel =
                 lexical_relative(&sibling.source_root, &abs).expect("checked under sibling root");
-            let sib_root = siblings_dir.join(&sibling.slug);
+            let sib_root = match sibling_rel_paths.get(&sibling.slug) {
+                Some(dest_rel) => dest_rel.to_confined_path(scratch_root),
+                None => scratch_root.join("siblings").join(&sibling.slug),
+            };
             return Ok(if rel == "." {
                 sib_root
             } else {
@@ -1383,6 +1465,7 @@ mod tests {
         // Bypass discover_workspace to construct a workspace missing `../ghost` in `siblings`.
         let forged = TargetWorkspace {
             root: ws,
+            enclosing_ceiling: None,
             has_lockfile: false,
             members: Vec::new(),
             siblings: Vec::new(),
@@ -1592,6 +1675,7 @@ mod tests {
         // resolve_dep_scratch_dir edge cases
         let ws = TargetWorkspace {
             root: root.path().join("ws"),
+            enclosing_ceiling: None,
             has_lockfile: false,
             members: vec![],
             siblings: vec![SiblingDependency {
@@ -1601,21 +1685,32 @@ mod tests {
                 parent_workspace_root: None,
             }],
         };
-        let ws_dir = root.path().join("scratch/workspace");
-        let sib_dir = root.path().join("scratch/siblings");
+        let scratch_root = root.path().join("scratch");
+        let ws_dir = scratch_root.join("workspace");
+        let sib_dir = scratch_root.join("siblings");
+        let sib_map = std::collections::BTreeMap::new();
         assert_eq!(
-            resolve_dep_scratch_dir(&ws, &ws_dir, &sib_dir, &ws.root, ".").unwrap(),
+            resolve_dep_scratch_dir(&ws, &scratch_root, &ws_dir, &sib_map, &ws.root, ".").unwrap(),
             ws_dir
         );
         assert_eq!(
-            resolve_dep_scratch_dir(&ws, &ws_dir, &sib_dir, &ws.root, "../sib/sub").unwrap(),
+            resolve_dep_scratch_dir(
+                &ws,
+                &scratch_root,
+                &ws_dir,
+                &sib_map,
+                &ws.root,
+                "../sib/sub"
+            )
+            .unwrap(),
             sib_dir.join("00-sib/sub")
         );
         assert!(matches!(
             resolve_dep_scratch_dir(
                 &ws,
+                &scratch_root,
                 &ws_dir,
-                &sib_dir,
+                &sib_map,
                 &ws.root,
                 "../../../../../../../../../../../../../../escape"
             ),
@@ -1929,5 +2024,226 @@ mod tests {
             .unwrap();
         let lock_text = fs::read_to_string(scratch.workspace_root().join("Cargo.lock")).unwrap();
         assert!(lock_text.contains("__turtles_runtime"));
+    }
+
+    #[test]
+    fn v5_11_12_scratch_mirror_filtering_and_root_ignore_fidelity() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(ws.join("src/target")).unwrap();
+        fs::create_dir_all(ws.join("sub_ws/target/debug")).unwrap();
+        fs::create_dir_all(ws.join("tools/.venv")).unwrap();
+        fs::create_dir_all(ws.join("web/node_modules")).unwrap();
+        fs::create_dir_all(ws.join("scripts/__pycache__")).unwrap();
+        fs::create_dir_all(ws.join("checks/.mypy_cache")).unwrap();
+        fs::create_dir_all(ws.join("ignored_gen")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nexclude = [\"sub_ws\"]\n[package]\nname = \"filt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/lib.rs"),
+            "pub mod target;\npub fn f() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/target/mod.rs"), "pub fn ok() -> i32 { 2 }\n").unwrap();
+        fs::write(
+            ws.join("sub_ws/Cargo.toml"),
+            "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("sub_ws/src_note.txt"), "keep").unwrap();
+        fs::write(ws.join("sub_ws/target/debug/blob"), vec![0u8; 4096]).unwrap();
+        fs::write(ws.join("tools/.venv/bin_py"), "py").unwrap();
+        fs::write(ws.join("web/node_modules/pkg.js"), "js").unwrap();
+        fs::write(ws.join("scripts/__pycache__/x.pyc"), "pyc").unwrap();
+        fs::write(ws.join("checks/.mypy_cache/y.json"), "{}").unwrap();
+        fs::write(ws.join("ignored_gen/out.dat"), "gen").unwrap();
+        fs::write(ws.join("drop.tmp"), "drop").unwrap();
+        fs::write(ws.join(".gitignore"), ".*\ntarget/\nignored_gen/\n*.tmp\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/nonexistent/outside", ws.join("tools/.venv/lib64")).unwrap();
+            symlink("/nonexistent/outside", ws.join("web/node_modules/link")).unwrap();
+            symlink("/nonexistent/outside", ws.join("sub_ws/target/debug/link")).unwrap();
+            symlink("/nonexistent/outside", ws.join("ignored_gen/link")).unwrap();
+        }
+
+        let discovered = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+        let scratch = prepare_scratch(&discovered, &ScratchOptions::default(), None).unwrap();
+        assert!(scratch.workspace_root().join(".gitignore").is_file());
+        assert_eq!(
+            fs::read_to_string(scratch.workspace_root().join(".gitignore")).unwrap(),
+            ".*\ntarget/\nignored_gen/\n*.tmp\n"
+        );
+        assert!(scratch.workspace_root().join("src/target/mod.rs").is_file());
+        assert!(!scratch.workspace_root().join("tools/.venv").exists());
+        assert!(!scratch.workspace_root().join("web/node_modules").exists());
+        assert!(
+            !scratch
+                .workspace_root()
+                .join("scripts/__pycache__")
+                .exists()
+        );
+        assert!(!scratch.workspace_root().join("checks/.mypy_cache").exists());
+        assert!(!scratch.workspace_root().join("sub_ws/target").exists());
+        assert!(!scratch.workspace_root().join("ignored_gen").exists());
+        assert!(!scratch.workspace_root().join("drop.tmp").exists());
+        assert!(scratch.stats().disk_ratio() <= 1.0);
+
+        // Absent root .gitignore succeeds cleanly when ignored_gen/ has no symlinks,
+        // and fails closed if ignored_gen/link is no longer ignored.
+        fs::remove_file(ws.join(".gitignore")).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                prepare_scratch(&discovered, &ScratchOptions::default(), None),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws.join("ignored_gen/link")).unwrap();
+        }
+        let scratch_no_gi = prepare_scratch(&discovered, &ScratchOptions::default(), None).unwrap();
+        assert!(!scratch_no_gi.workspace_root().join(".gitignore").exists());
+
+        // Directory and oversized root .gitignore fail closed (with and without metrics).
+        let meter = opentelemetry::global::meter("scratch-filt-test");
+        let metrics = ScratchMetrics::new(&meter);
+        fs::create_dir(ws.join(".gitignore")).unwrap();
+        assert!(matches!(
+            prepare_scratch(&discovered, &ScratchOptions::default(), Some(&metrics)),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(matches!(
+            prepare_scratch(&discovered, &ScratchOptions::default(), None),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        fs::remove_dir(ws.join(".gitignore")).unwrap();
+        fs::write(
+            ws.join(".gitignore"),
+            vec![b'x'; turtles_model::MAX_CONFIG_BYTES + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare_scratch(&discovered, &ScratchOptions::default(), None),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        fs::remove_file(ws.join(".gitignore")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(ws.join("real_gi"), "target/\n").unwrap();
+            symlink("real_gi", ws.join(".gitignore")).unwrap();
+            assert!(matches!(
+                prepare_scratch(&discovered, &ScratchOptions::default(), Some(&metrics)),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            assert!(matches!(
+                prepare_scratch(&discovered, &ScratchOptions::default(), None),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws.join(".gitignore")).unwrap();
+
+            // Escaping symlink in src/target/ fails closed even when target/ is ignored.
+            fs::write(ws.join(".gitignore"), "target/\n").unwrap();
+            symlink("/nonexistent/escape", ws.join("src/target/esc.rs")).unwrap();
+            assert!(matches!(
+                prepare_scratch(&discovered, &ScratchOptions::default(), Some(&metrics)),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            fs::remove_file(ws.join("src/target/esc.rs")).unwrap();
+
+            // Symlinked nested .gitignore fails closed during walk.
+            fs::create_dir_all(ws.join("nested")).unwrap();
+            symlink("../real_gi", ws.join("nested/.gitignore")).unwrap();
+            assert!(matches!(
+                prepare_scratch(&discovered, &ScratchOptions::default(), Some(&metrics)),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn nested_workspace_preserves_dir_toolchain_and_enclosing_siblings() {
+        let base = tempfile::tempdir().unwrap();
+        let ceiling = base.path().join("repo");
+        let nested = ceiling.join("apps/demo");
+        let sib_in = ceiling.join("libs/helper");
+        let sib_out = base.path().join("external_dep");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::create_dir_all(sib_in.join("src")).unwrap();
+        fs::create_dir_all(sib_out.join("src")).unwrap();
+        fs::create_dir_all(ceiling.join("schemas")).unwrap();
+
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+        fs::write(ceiling.join("schemas/cfg.json"), "{}\n").unwrap();
+        fs::write(
+            sib_in.join("Cargo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            sib_in.join("src/lib.rs"),
+            "pub const CFG: &str = include_str!(\"../../schemas/cfg.json\");\n",
+        )
+        .unwrap();
+        fs::write(
+            sib_out.join("Cargo.toml"),
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(sib_out.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nhelper = { path = \"../../libs/helper\" }\next = { path = \"../../../external_dep\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("src/lib.rs"),
+            "pub fn f() -> i32 { ext::v() }\n",
+        )
+        .unwrap();
+
+        let ws = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(WorkspaceRelPath::try_from("apps/demo/Cargo.toml").unwrap()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let scratch = prepare_scratch(&ws, &ScratchOptions::default(), None).unwrap();
+        assert_eq!(
+            scratch.workspace_root(),
+            scratch.scratch_root().join("enclosing/apps/demo")
+        );
+        assert!(
+            scratch
+                .scratch_root()
+                .join("enclosing/rust-toolchain.toml")
+                .is_file()
+        );
+        let in_sib = ws.siblings.iter().find(|s| s.name == "helper").unwrap();
+        let out_sib = ws.siblings.iter().find(|s| s.name == "ext").unwrap();
+        assert_eq!(
+            scratch.sibling_root(&in_sib.slug),
+            scratch.scratch_root().join("enclosing/libs/helper")
+        );
+        assert_eq!(
+            scratch.sibling_root(&out_sib.slug),
+            scratch.scratch_root().join("siblings").join(&out_sib.slug)
+        );
+
+        let manifest_text =
+            fs::read_to_string(scratch.workspace_root().join("Cargo.toml")).unwrap();
+        assert!(manifest_text.contains("../../libs/helper"));
+        assert!(manifest_text.contains(&format!("../../../siblings/{}", out_sib.slug)));
     }
 }

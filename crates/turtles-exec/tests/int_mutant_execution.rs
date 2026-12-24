@@ -645,10 +645,13 @@ publish = false
 
 #[cfg(test)]
 mod tests {{
+    use std::fs::OpenOptions;
+    use std::io::{{ErrorKind, Write}};
     use std::sync::{{Barrier, LazyLock}};
     use super::add_values;
 
     static CONCURRENCY_BARRIER: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+    static MARKER_WRITTEN_BARRIER: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
 
     fn verify_batch_concurrency() {{
         if std::env::var("TURTLES_MUTANT_ID").as_deref() == Ok("0") {{
@@ -658,13 +661,24 @@ mod tests {{
             .find(|a| a.starts_with("--test-threads="))
             .unwrap_or_default();
         if threads_arg == "--test-threads=1" {{
-            std::fs::write({serial_lit:?}, &threads_arg).unwrap();
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open({serial_lit:?})
+            {{
+                Ok(mut file) => file.write_all(threads_arg.as_bytes()).unwrap(),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {{}}
+                Err(err) => panic!("failed to create serial marker: {{err}}"),
+            }}
         }} else {{
-            // Only unblocks if both tests genuinely execute concurrently in one process.
+            // Phase 1 proves both tests execute concurrently in one process.
             let wait_res = CONCURRENCY_BARRIER.wait();
             if wait_res.is_leader() {{
                 std::fs::write({parallel_lit:?}, &threads_arg).unwrap();
             }}
+            // Phase 2 holds both threads until the leader has written and closed the marker,
+            // preventing streaming early-stop from terminating the child before disk write finishes.
+            MARKER_WRITTEN_BARRIER.wait();
         }}
     }}
 
@@ -757,41 +771,45 @@ mod tests {{
         enclosing_item_path: "add_values".to_owned(),
     };
 
-    // 1. jobs=2 runs both slow tests concurrently inside one Tier 2 parallel batch (Barrier::new(2) succeeds!).
+    // 1. jobs=2 runs both slow tests concurrently inside one Tier 2 parallel batch across 5
+    // consecutive rounds (both Barrier::new(2) phases succeed before early-stop can terminate).
     let available = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    let par_res = execute_mutants(
-        std::slice::from_ref(&descriptor),
-        &baseline.outcome.reach_graph,
-        &baseline.outcome.timings,
-        &baseline.discovered_tests,
-        &scratch.workspace_root(),
-        &ProcessBaselineCommandRunner,
-        &clock,
-        &MutantRunConfig {
-            jobs: 2,
-            run_id: "int-parallel-slow-batch".to_owned(),
-            ..MutantRunConfig::default()
-        },
-        &cancel,
-        None,
-    )
-    .expect("parallel slow batch must succeed");
-    assert_eq!(par_res.total_test_invocations, 1);
-    assert_eq!(par_res.outcomes[0].verdict, Verdict::Caught);
-    assert_eq!(
-        par_res.outcomes[0].killing_test,
-        Some(z_key.clone()),
-        "fastest-first attribution must select z_slow_first over a_slow_second"
-    );
-    if available >= 2 {
-        assert!(
-            parallel_marker.is_file(),
-            "Barrier::new(2) rendezvous must complete concurrently under jobs=2"
+    for round in 0..5 {
+        let _ = std::fs::remove_file(&parallel_marker);
+        let par_res = execute_mutants(
+            std::slice::from_ref(&descriptor),
+            &baseline.outcome.reach_graph,
+            &baseline.outcome.timings,
+            &baseline.discovered_tests,
+            &scratch.workspace_root(),
+            &ProcessBaselineCommandRunner,
+            &clock,
+            &MutantRunConfig {
+                jobs: 2,
+                run_id: format!("int-parallel-slow-batch-{round}"),
+                ..MutantRunConfig::default()
+            },
+            &cancel,
+            None,
+        )
+        .expect("parallel slow batch must succeed");
+        assert_eq!(par_res.total_test_invocations, 1);
+        assert_eq!(par_res.outcomes[0].verdict, Verdict::Caught);
+        assert_eq!(
+            par_res.outcomes[0].killing_test,
+            Some(z_key.clone()),
+            "fastest-first attribution must select z_slow_first over a_slow_second (round {round})"
         );
-        let par_arg = std::fs::read_to_string(&parallel_marker).unwrap();
-        assert_eq!(par_arg, "--test-threads=2");
+        if available >= 2 {
+            assert!(
+                parallel_marker.is_file(),
+                "Barrier::new(2) rendezvous must record marker before early-stop under jobs=2 (round {round})"
+            );
+            let par_arg = std::fs::read_to_string(&parallel_marker).unwrap();
+            assert_eq!(par_arg, "--test-threads=2");
+        }
     }
 
     // 2. jobs=1 strictly enforces `--test-threads=1` and still attributes fastest-first winner in 1 invocation.

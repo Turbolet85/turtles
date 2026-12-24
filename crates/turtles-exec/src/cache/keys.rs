@@ -464,6 +464,7 @@ pub struct CacheKeyEnvironment {
     pub test_packages: Vec<String>,
     pub test_workspace: bool,
     pub exclude_files: Vec<String>,
+    pub include_re: Vec<String>,
     pub exclude_re: Vec<String>,
     pub test_filters: Vec<String>,
     pub exclude_tests: Vec<String>,
@@ -472,6 +473,7 @@ pub struct CacheKeyEnvironment {
     pub execution_mode: ExecutionMode,
     pub weak_mutation_enabled: bool,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub manifest_path: Option<WorkspaceRelPath>,
     pub mirrored_sibling_assets_blake3: CacheKey,
 }
@@ -522,9 +524,11 @@ pub fn compute_verdict_cache_key(
     }
     hasher.update_u32(u32::from(env.test_workspace));
     frame_sorted_strings(&mut hasher, &env.test_packages);
+    hasher.update_u32(u32::from(env.test_lib));
     frame_sorted_strings(&mut hasher, &env.test_targets);
     hasher.update_opt_str(env.manifest_path.as_ref().map(WorkspaceRelPath::as_str));
     frame_sorted_strings(&mut hasher, &env.exclude_files);
+    frame_sorted_strings(&mut hasher, &env.include_re);
     frame_sorted_strings(&mut hasher, &env.exclude_re);
     frame_sorted_strings(&mut hasher, &env.test_filters);
     frame_sorted_strings(&mut hasher, &env.exclude_tests);
@@ -588,9 +592,11 @@ impl CacheKeyBasis {
         }
         scope_hasher.update_u32(u32::from(env.test_workspace));
         frame_sorted_strings(&mut scope_hasher, &env.test_packages);
+        scope_hasher.update_u32(u32::from(env.test_lib));
         frame_sorted_strings(&mut scope_hasher, &env.test_targets);
         scope_hasher.update_opt_str(env.manifest_path.as_ref().map(WorkspaceRelPath::as_str));
         frame_sorted_strings(&mut scope_hasher, &env.exclude_files);
+        frame_sorted_strings(&mut scope_hasher, &env.include_re);
         frame_sorted_strings(&mut scope_hasher, &env.exclude_re);
         frame_sorted_strings(&mut scope_hasher, &env.test_filters);
         frame_sorted_strings(&mut scope_hasher, &env.exclude_tests);
@@ -1057,6 +1063,7 @@ dependencies = [
                 test_packages: Vec::new(),
                 test_workspace: false,
                 exclude_files: Vec::new(),
+                include_re: Vec::new(),
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
@@ -1065,6 +1072,7 @@ dependencies = [
                 execution_mode: ExecutionMode::SingleBuildSchemata,
                 weak_mutation_enabled: true,
                 test_targets: Vec::new(),
+                test_lib: false,
                 manifest_path: None,
                 mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             };
@@ -1521,6 +1529,7 @@ tags = ["x", 1, false]
                 test_packages: Vec::new(),
                 test_workspace: false,
                 exclude_files: Vec::new(),
+                include_re: Vec::new(),
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
@@ -1529,6 +1538,7 @@ tags = ["x", 1, false]
                 execution_mode: ExecutionMode::SingleBuildSchemata,
                 weak_mutation_enabled: true,
                 test_targets: Vec::new(),
+                test_lib: false,
                 manifest_path: None,
                 mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             }
@@ -1635,6 +1645,7 @@ tags = ["x", 1, false]
                 test_packages: Vec::new(),
                 test_workspace: false,
                 exclude_files: Vec::new(),
+                include_re: Vec::new(),
                 exclude_re: Vec::new(),
                 test_filters: Vec::new(),
                 exclude_tests: Vec::new(),
@@ -1643,6 +1654,7 @@ tags = ["x", 1, false]
                 execution_mode: ExecutionMode::SingleBuildSchemata,
                 weak_mutation_enabled: true,
                 test_targets: Vec::new(),
+                test_lib: false,
                 manifest_path: None,
                 mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
             }
@@ -1729,6 +1741,7 @@ tags = ["x", 1, false]
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -1737,6 +1750,7 @@ tags = ["x", 1, false]
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -1744,40 +1758,51 @@ tags = ["x", 1, false]
         let env_041 = make_env("0.4.1");
         let env_050 = make_env("0.5.0");
         let env_051 = make_env("0.5.1");
-        let env_052 = make_env(env!("CARGO_PKG_VERSION"));
-        assert_eq!(env_052.turtles_version, "0.5.2");
+        let env_052 = make_env("0.5.2");
+        let env_053 = make_env(env!("CARGO_PKG_VERSION"));
+        assert_eq!(env_053.turtles_version, "0.5.3");
 
         let key_041 = compute_verdict_cache_key(&env_041, &fp, "+", "-", &dummy, &dummy);
         let key_050 = compute_verdict_cache_key(&env_050, &fp, "+", "-", &dummy, &dummy);
         let key_051 = compute_verdict_cache_key(&env_051, &fp, "+", "-", &dummy, &dummy);
         let key_052 = compute_verdict_cache_key(&env_052, &fp, "+", "-", &dummy, &dummy);
+        let key_053 = compute_verdict_cache_key(&env_053, &fp, "+", "-", &dummy, &dummy);
         assert_ne!(
-            key_041, key_052,
-            "0.4.1 -> 0.5.2 upgrade must invalidate verdict cache keys"
+            key_041, key_053,
+            "0.4.1 -> 0.5.3 upgrade must invalidate verdict cache keys"
         );
         assert_ne!(
-            key_050, key_052,
-            "0.5.0 -> 0.5.2 upgrade must invalidate verdict cache keys"
+            key_050, key_053,
+            "0.5.0 -> 0.5.3 upgrade must invalidate verdict cache keys"
         );
         assert_ne!(
-            key_051, key_052,
-            "0.5.1 -> 0.5.2 upgrade must invalidate verdict cache keys"
+            key_051, key_053,
+            "0.5.1 -> 0.5.3 upgrade must invalidate verdict cache keys"
+        );
+        assert_ne!(
+            key_052, key_053,
+            "0.5.2 -> 0.5.3 upgrade must invalidate verdict cache keys"
         );
 
         let basis_041 = CacheKeyBasis::from_env(&env_041);
         let basis_050 = CacheKeyBasis::from_env(&env_050);
         let basis_051 = CacheKeyBasis::from_env(&env_051);
         let basis_052 = CacheKeyBasis::from_env(&env_052);
+        let basis_053 = CacheKeyBasis::from_env(&env_053);
         assert_eq!(
-            basis_052.classify_diff(&basis_041),
+            basis_053.classify_diff(&basis_041),
             Some(CacheInvalidationReason::VersionChanged)
         );
         assert_eq!(
-            basis_052.classify_diff(&basis_050),
+            basis_053.classify_diff(&basis_050),
             Some(CacheInvalidationReason::VersionChanged)
         );
         assert_eq!(
-            basis_052.classify_diff(&basis_051),
+            basis_053.classify_diff(&basis_051),
+            Some(CacheInvalidationReason::VersionChanged)
+        );
+        assert_eq!(
+            basis_053.classify_diff(&basis_052),
             Some(CacheInvalidationReason::VersionChanged)
         );
     }
@@ -1790,7 +1815,7 @@ tags = ["x", 1, false]
 
         let base_env = CacheKeyEnvironment {
             cache_format_version: CACHE_FORMAT_VERSION,
-            turtles_version: "0.5.2".to_owned(),
+            turtles_version: "0.5.3".to_owned(),
             rustc_version_verbose: "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             cargo_profile: "test".to_owned(),
@@ -1810,6 +1835,7 @@ tags = ["x", 1, false]
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -1818,6 +1844,7 @@ tags = ["x", 1, false]
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -1919,6 +1946,57 @@ tags = ["x", 1, false]
         assert_eq!(
             base_basis.classify_diff(&decoded_041),
             Some(CacheInvalidationReason::VersionChanged)
+        );
+    }
+
+    #[test]
+    fn v5_lib_target_selection_isolates_cache_key_v2_and_basis_scope_changed() {
+        let dummy = CacheKey::try_from("1".repeat(64)).unwrap();
+        let fp = Fingerprint::try_from("2".repeat(64)).unwrap();
+        let base_env = CacheKeyEnvironment {
+            cache_format_version: CACHE_FORMAT_VERSION,
+            turtles_version: "0.5.3".to_owned(),
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            cargo_profile: "test".to_owned(),
+            sorted_cargo_features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: dummy.clone(),
+            cargo_lock_blake3: dummy.clone(),
+            source_snapshot: WorkspaceSourceSnapshot {
+                combined_sources_blake3: dummy.clone(),
+                workspace_file_hashes: BTreeMap::new(),
+                sibling_file_hashes: BTreeMap::new(),
+                category_digests: SourceCategoryDigests::default(),
+            },
+            member_dir_prefixes: BTreeMap::new(),
+            build_packages: Vec::new(),
+            test_packages: Vec::new(),
+            test_workspace: false,
+            exclude_files: Vec::new(),
+            include_re: Vec::new(),
+            exclude_re: Vec::new(),
+            test_filters: Vec::new(),
+            exclude_tests: Vec::new(),
+            operators: Vec::new(),
+            exclude_operators: Vec::new(),
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            weak_mutation_enabled: true,
+            test_targets: vec!["it_a".to_owned()],
+            test_lib: false,
+            manifest_path: None,
+            mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
+        };
+        let mut with_lib = base_env.clone();
+        with_lib.test_lib = true;
+        assert_ne!(
+            compute_verdict_cache_key(&base_env, &fp, "+", "-", &dummy, &dummy),
+            compute_verdict_cache_key(&with_lib, &fp, "+", "-", &dummy, &dummy)
+        );
+        assert_eq!(
+            CacheKeyBasis::from_env(&with_lib).classify_diff(&CacheKeyBasis::from_env(&base_env)),
+            Some(CacheInvalidationReason::ScopeChanged)
         );
     }
 }

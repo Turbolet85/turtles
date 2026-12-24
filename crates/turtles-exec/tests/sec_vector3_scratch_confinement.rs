@@ -13,7 +13,6 @@ use turtles_exec::{
     DiscoverOptions, ExecError, ScratchMetrics, ScratchOptions, SiblingAssetCaps,
     discover_workspace, prepare_scratch, validate_and_collect_sibling_assets,
 };
-#[cfg(unix)]
 use turtles_model::WorkspaceRelPath;
 
 fn write_minimal_crate(dir: &Path, name: &str, extra_toml: &str) {
@@ -640,4 +639,369 @@ fn vector3_sibling_assets_reject_traversal_out_of_ceiling_caps_and_runtime_symli
 
     assert_eq!(before_ceiling, hash_regular_files_blake3(&ceiling));
     assert_eq!(before_outside, hash_regular_files_blake3(&outside));
+}
+
+#[test]
+fn v5_11_12_vector3_filtered_dirs_and_symlinked_ignore_confinement() {
+    let base = tempfile::tempdir().unwrap();
+    let ws = base.path().join("ws");
+    let outside = base.path().join("outside");
+    let scratch_parent = base.path().join("scratch_parent");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&scratch_parent).unwrap();
+    write_file(&outside.join("secret.txt"), "top-secret\n");
+
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nexclude = [\"sub_ws\", \"deps/local\"]\n[package]\nname = \"vec3_filt\"\nversion = \"0.1.0\"\nedition = \"2021\"\npublish = false\n\n[dependencies]\nlocal = { path = \"deps/local\" }\n",
+    );
+    write_file(
+        &ws.join("src/lib.rs"),
+        "pub mod target;\npub fn ok() -> i32 { local::val() + target::one() }\n",
+    );
+    write_file(&ws.join("src/target/mod.rs"), "pub fn one() -> i32 { 1 }\n");
+    write_file(
+        &ws.join("deps/local/Cargo.toml"),
+        "[package]\nname = \"local\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &ws.join("deps/local/src/lib.rs"),
+        "pub fn val() -> i32 { 2 }\n",
+    );
+    write_file(
+        &ws.join("sub_ws/Cargo.toml"),
+        "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&ws.join("sub_ws/src/lib.rs"), "pub fn s() -> i32 { 3 }\n");
+    fs::create_dir_all(ws.join("sub_ws/target/debug")).unwrap();
+    fs::create_dir_all(ws.join("training/.venv/lib")).unwrap();
+    fs::create_dir_all(ws.join("frontend/node_modules")).unwrap();
+    fs::create_dir_all(ws.join("scripts/__pycache__")).unwrap();
+    fs::create_dir_all(ws.join(".mypy_cache")).unwrap();
+    fs::create_dir_all(ws.join("generated_artifacts")).unwrap();
+    write_file(&ws.join("training/.venv/lib/mod.py"), "x = 1\n");
+    write_file(
+        &ws.join("frontend/node_modules/pkg.js"),
+        "module.exports={};\n",
+    );
+    write_file(&ws.join("scripts/__pycache__/a.pyc"), "pyc");
+    write_file(&ws.join(".mypy_cache/cache.json"), "{}\n");
+    write_file(&ws.join("generated_artifacts/blob.bin"), "gen");
+    write_file(&ws.join("sub_ws/target/debug/huge.rlib"), &"z".repeat(4096));
+    write_file(
+        &ws.join(".gitignore"),
+        ".*\ntarget/\ngenerated_artifacts/\n",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("lib", ws.join("training/.venv/lib64")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("training/.venv/ext")).unwrap();
+        symlink(
+            outside.join("secret.txt"),
+            ws.join("frontend/node_modules/ext"),
+        )
+        .unwrap();
+        symlink(
+            outside.join("secret.txt"),
+            ws.join("generated_artifacts/ext"),
+        )
+        .unwrap();
+        symlink(
+            outside.join("secret.txt"),
+            ws.join("sub_ws/target/debug/ext"),
+        )
+        .unwrap();
+    }
+
+    let before_ws = hash_regular_files_blake3(&ws);
+    let before_outside = hash_regular_files_blake3(&outside);
+
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let meter = provider.meter("turtles-sec-filt-test");
+    let metrics = ScratchMetrics::new(&meter);
+
+    let discovered = discover_workspace(&ws, &DiscoverOptions::default()).unwrap();
+    let scratch = prepare_scratch(
+        &discovered,
+        &ScratchOptions {
+            parent_dir: Some(scratch_parent.clone()),
+            ..ScratchOptions::default()
+        },
+        Some(&metrics),
+    )
+    .unwrap();
+    assert!(scratch.stats().disk_ratio() <= 1.0);
+    assert!(scratch.workspace_root().join(".gitignore").is_file());
+    assert!(scratch.workspace_root().join("src/target/mod.rs").is_file());
+    assert!(!scratch.workspace_root().join("training/.venv").exists());
+    assert!(
+        !scratch
+            .workspace_root()
+            .join("frontend/node_modules")
+            .exists()
+    );
+    assert!(
+        !scratch
+            .workspace_root()
+            .join("scripts/__pycache__")
+            .exists()
+    );
+    assert!(!scratch.workspace_root().join(".mypy_cache").exists());
+    assert!(
+        !scratch
+            .workspace_root()
+            .join("generated_artifacts")
+            .exists()
+    );
+    assert!(!scratch.workspace_root().join("sub_ws/target").exists());
+    drop(scratch);
+    assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let orig_gi = fs::read_to_string(ws.join(".gitignore")).unwrap();
+        write_file(&ws.join("real_ignore"), "target/\n");
+
+        // Escaping root .gitignore symlink fails closed.
+        fs::remove_file(ws.join(".gitignore")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join(".gitignore")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+
+        // Intra-workspace relative root .gitignore symlink fails closed.
+        fs::remove_file(ws.join(".gitignore")).unwrap();
+        symlink("real_ignore", ws.join(".gitignore")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+        fs::remove_file(ws.join(".gitignore")).unwrap();
+        fs::remove_file(ws.join("real_ignore")).unwrap();
+        write_file(&ws.join(".gitignore"), &orig_gi);
+
+        // Symlinked nested .gitignore fails closed.
+        fs::create_dir_all(ws.join("nested")).unwrap();
+        symlink(outside.join("secret.txt"), ws.join("nested/.gitignore")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+        fs::remove_dir_all(ws.join("nested")).unwrap();
+
+        // Escaping symlink in src/target/ fails closed even with target/ in root .gitignore.
+        symlink(outside.join("secret.txt"), ws.join("src/target/esc.rs")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+        fs::remove_file(ws.join("src/target/esc.rs")).unwrap();
+
+        // Escaping symlink inside in-workspace path dependency fails closed.
+        symlink(outside.join("secret.txt"), ws.join("deps/local/src/esc.rs")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+        fs::remove_file(ws.join("deps/local/src/esc.rs")).unwrap();
+
+        // Cyclic directory symlink inside src/target/ fails closed.
+        symlink("../target", ws.join("src/target/loop")).unwrap();
+        let before_count = read_confinement_rejected_total(&reader);
+        assert!(matches!(
+            prepare_scratch(
+                &discovered,
+                &ScratchOptions {
+                    parent_dir: Some(scratch_parent.clone()),
+                    ..ScratchOptions::default()
+                },
+                Some(&metrics),
+            ),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        assert!(read_confinement_rejected_total(&reader) > before_count);
+        assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
+        fs::remove_file(ws.join("src/target/loop")).unwrap();
+    }
+
+    assert_eq!(before_ws, hash_regular_files_blake3(&ws));
+    assert_eq!(before_outside, hash_regular_files_blake3(&outside));
+}
+
+#[test]
+fn v5_13_vector3_enclosing_toolchain_reserved_dir_and_overlap_confinement() {
+    let base = tempfile::tempdir().unwrap();
+    let ceiling = base.path().join("repo");
+    let outside = base.path().join("outside");
+    let nested = ceiling.join("apps/svc");
+    let schemas = ceiling.join("schemas");
+    let scratch_parent = base.path().join("scratch_parent");
+    for d in [
+        nested.join("src"),
+        schemas.clone(),
+        outside.clone(),
+        scratch_parent.clone(),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nschemas = { path = \"../../schemas\" }\n",
+    )
+    .unwrap();
+    fs::write(nested.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        schemas.join("Cargo.toml"),
+        "[package]\nname = \"schemas\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(schemas.join("src")).unwrap();
+    fs::write(schemas.join("src/lib.rs"), "pub fn s() -> i32 { 2 }\n").unwrap();
+    fs::write(schemas.join("data.json"), "{}\n").unwrap();
+    fs::write(
+        outside.join("secret.toml"),
+        "[toolchain]\nchannel = \"nightly\"\n",
+    )
+    .unwrap();
+
+    // 1. Reserved nested workspace directory name fails closed pre-metadata.
+    fs::create_dir_all(ceiling.join("enclosing")).unwrap();
+    fs::write(ceiling.join("enclosing/Cargo.toml"), "").unwrap();
+    assert!(matches!(
+        turtles_exec::validate_manifest_path_no_follow(
+            &ceiling,
+            &WorkspaceRelPath::try_from("enclosing/Cargo.toml").unwrap()
+        ),
+        Err(ExecError::WorkspaceDiscovery { .. })
+    ));
+
+    // 2. Directory masquerading as rust-toolchain.toml fails closed pre-metadata.
+    let nested_rel = WorkspaceRelPath::try_from("apps/svc/Cargo.toml").unwrap();
+    fs::create_dir_all(ceiling.join("rust-toolchain.toml")).unwrap();
+    assert!(matches!(
+        turtles_exec::validate_manifest_path_no_follow(&ceiling, &nested_rel),
+        Err(ExecError::ScratchMirror { .. })
+    ));
+    fs::remove_dir(ceiling.join("rust-toolchain.toml")).unwrap();
+
+    // 3. Oversized enclosing rust-toolchain.toml fails closed pre-metadata.
+    fs::write(
+        ceiling.join("rust-toolchain.toml"),
+        vec![b'a'; turtles_model::MAX_CONFIG_BYTES + 1],
+    )
+    .unwrap();
+    assert!(matches!(
+        turtles_exec::validate_manifest_path_no_follow(&ceiling, &nested_rel),
+        Err(ExecError::ScratchMirror { .. })
+    ));
+    fs::remove_file(ceiling.join("rust-toolchain.toml")).unwrap();
+
+    // 4. Symlinked enclosing rust-toolchain.toml fails closed pre-metadata.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            outside.join("secret.toml"),
+            ceiling.join("rust-toolchain.toml"),
+        )
+        .unwrap();
+        assert!(matches!(
+            turtles_exec::validate_manifest_path_no_follow(&ceiling, &nested_rel),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        fs::remove_file(ceiling.join("rust-toolchain.toml")).unwrap();
+    }
+
+    // 5. Enclosing sibling overlapping declared extra_sibling_asset fails closed.
+    let ws = discover_workspace(
+        &ceiling,
+        &DiscoverOptions {
+            manifest_path: Some(nested_rel),
+            ..DiscoverOptions::default()
+        },
+    )
+    .unwrap();
+    let asset_plan = validate_and_collect_sibling_assets(
+        &ceiling,
+        &nested,
+        &["../../schemas/data.json".to_owned()],
+        SiblingAssetCaps::default(),
+        None,
+    )
+    .unwrap();
+    let reader = TestManualReader::new();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader.clone())
+        .build();
+    let metrics = ScratchMetrics::new(&provider.meter("turtles-exec-v5-13-confinement"));
+    let err = prepare_scratch(
+        &ws,
+        &ScratchOptions {
+            parent_dir: Some(scratch_parent.clone()),
+            sibling_assets: asset_plan,
+            ..ScratchOptions::default()
+        },
+        Some(&metrics),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ExecError::ScratchMirror { .. }));
+    assert!(read_confinement_rejected_total(&reader) >= 1);
+    assert_eq!(fs::read_dir(&scratch_parent).unwrap().count(), 0);
 }

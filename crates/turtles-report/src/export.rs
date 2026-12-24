@@ -31,7 +31,7 @@ pub const CARGO_MUTANTS_DIFF_SCHEMA_VERSION: u32 = 1;
 pub const CARGO_MUTANTS_COMPAT_VERSION: &str = "27.1.0";
 
 /// Operator score-series notice recorded alongside `cargo-mutants` diff exports.
-pub const CARGO_MUTANTS_SCORE_SERIES_NOTE: &str = "turtles 0.5.2 uses single-build switch-native schemata across 13 operator families (arithmetic, comparison, logical, bitwise, compound_assign, unary, bool_literal, fn_value, match_arm, match_arm_guard, condition_negation, method_swap, and select_arm) with two-stage const fn mutation (E0015 restoration and isolated Stage-2 E0080 CTFE classification) and baseline weak-mutation local-divergence pre-filtering. Remaining differences vs cargo-mutants 27.1.0 include -> impl Trait skips in fn_value, disjoint_bitflag suppression, and single-build vs per-mutant-build score series. Cross-tool percentages are not directly comparable; parity checks verify zero false-caught verdicts on shared operator mutations.";
+pub const CARGO_MUTANTS_SCORE_SERIES_NOTE: &str = "turtles 0.5.3 uses single-build switch-native schemata across 13 operator families (arithmetic, comparison, logical, bitwise, compound_assign, unary, bool_literal, fn_value, match_arm, match_arm_guard, condition_negation, method_swap, and select_arm) with two-stage const fn mutation (E0015 restoration and isolated Stage-2 E0080 CTFE classification) and baseline weak-mutation local-divergence pre-filtering. Remaining differences vs cargo-mutants 27.1.0 include -> impl Trait skips in fn_value, disjoint_bitflag suppression, and single-build vs per-mutant-build score series. Cross-tool percentages are not directly comparable; parity checks verify zero false-caught verdicts on shared operator mutations.";
 
 /// Official Stryker v2.0 `MutantStatus` enumeration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +149,8 @@ pub struct V2ReportConfig {
     pub weak_mutation: Option<WeakMutationSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification_gate: Option<VerificationGate>,
+    #[serde(default)]
+    pub timeout_as_caught: bool,
 }
 
 /// Top-level `mutation-testing-report-schema` v2.0 JSON report.
@@ -389,6 +391,7 @@ pub fn build_v2_report(
             const_fallback: Some(report.const_fallback),
             weak_mutation: Some(report.weak_mutation),
             verification_gate: report.verification_gate,
+            timeout_as_caught: report.scope.timeout_as_caught,
         },
     })
 }
@@ -996,6 +999,7 @@ mod tests {
                 no_default_features: false,
                 files: vec![],
                 exclude_files: vec![],
+                include_re: vec![],
                 exclude_re: vec![],
                 test_filters: vec![],
                 exclude_tests: vec![],
@@ -1003,8 +1007,10 @@ mod tests {
                 exclude_operators: vec![],
                 diff_scoped: false,
                 test_targets: vec![],
+                test_lib: false,
                 weak_mutation_enabled: true,
                 min_score: None,
+                timeout_as_caught: false,
                 manifest_path: None,
                 extra_sibling_assets: vec![],
             },

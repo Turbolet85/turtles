@@ -15,6 +15,7 @@ use turtles_model::{
 
 use crate::ExecError;
 use crate::cache::{CacheMetrics, WorkspaceSourceSnapshot};
+use crate::mirror_filter::{EntryAction, MirrorFilterError, WorkspaceMirrorFilter};
 use crate::scratch::DEFAULT_MAX_DIR_DEPTH;
 use crate::workspace::{
     MAX_SIBLING_MANIFEST_DEPTH, TargetWorkspace, WorkspaceMember, lexical_is_under,
@@ -93,6 +94,19 @@ fn reject_symlink(rel: &str, m: Option<&CacheMetrics>) -> ExecError {
     reject_conf(PathContainmentError::SymlinkDetected { path }, m)
 }
 
+fn map_filter_err(err: MirrorFilterError, m: Option<&CacheMetrics>) -> ExecError {
+    match err {
+        MirrorFilterError::SymlinkDetected { path } => reject_symlink(&path, m),
+        MirrorFilterError::InvalidIgnoreFile { path, detail } => reject_conf(
+            PathContainmentError::InvalidRelativePath {
+                reason: format!("{path}: {detail}"),
+            },
+            m,
+        ),
+        MirrorFilterError::Io { path, kind } => ExecError::ScratchIo { path, kind },
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WalkCtx<'a> {
     root: &'a Path,
@@ -130,8 +144,10 @@ impl WalkCtx<'_> {
         self,
         dir: &Path,
         rel: &str,
+        scope_id: usize,
+        filter: Option<&mut WorkspaceMirrorFilter>,
         entry: io::Result<fs::DirEntry>,
-    ) -> Result<Option<(PathBuf, String, bool)>, ExecError> {
+    ) -> Result<Option<(PathBuf, String, bool, usize)>, ExecError> {
         let entry = entry.map_err(|e| self.io_err(dir, e))?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             let reason = "non-UTF-8 path entry rejected during source hashing".to_owned();
@@ -143,10 +159,47 @@ impl WalkCtx<'_> {
         let full = dir.join(&name);
         let meta = fs::symlink_metadata(&full).map_err(|e| self.io_err(&full, e))?;
         let child = if rel.is_empty() {
-            name
+            name.clone()
         } else {
             format!("{rel}/{name}")
         };
+        if let Some(ws_filter) = filter {
+            match ws_filter
+                .check_entry(dir, rel, &name, &child, &meta, scope_id)
+                .map_err(|e| map_filter_err(e, self.m))?
+            {
+                EntryAction::Keep => {}
+                EntryAction::SkipDir | EntryAction::SkipEntry => return Ok(None),
+            }
+            if is_symlink_or_reparse(&meta) {
+                if !self.allow_confined_file_symlinks {
+                    return Err(reject_symlink(&child, self.m));
+                }
+                let link_rel = WorkspaceRelPath::try_from(child.as_str())
+                    .map_err(|e| reject_conf(e, self.m))?;
+                crate::confined_symlink::resolve_confined_workspace_file_symlink(
+                    self.root, &link_rel,
+                )
+                .map_err(|_| reject_symlink(&child, self.m))?;
+                return Ok(Some((full, child, false, scope_id)));
+            }
+            if meta.file_type().is_dir() {
+                if child.split('/').count() > DEFAULT_MAX_DIR_DEPTH {
+                    let reason = format!("source directory depth exceeded {DEFAULT_MAX_DIR_DEPTH}");
+                    return Err(ExecError::Model(TurtlesError::PathContainment(
+                        PathContainmentError::InvalidRelativePath { reason },
+                    )));
+                }
+                let child_scope = ws_filter
+                    .enter_dir(&full, &child, scope_id)
+                    .map_err(|e| map_filter_err(e, self.m))?;
+                return Ok(Some((full, child, true, child_scope)));
+            }
+            return Ok(meta
+                .file_type()
+                .is_file()
+                .then_some((full, child, false, scope_id)));
+        }
         if is_symlink_or_reparse(&meta) {
             if !self.allow_confined_file_symlinks {
                 return Err(reject_symlink(&child, self.m));
@@ -155,7 +208,7 @@ impl WalkCtx<'_> {
                 WorkspaceRelPath::try_from(child.as_str()).map_err(|e| reject_conf(e, self.m))?;
             crate::confined_symlink::resolve_confined_workspace_file_symlink(self.root, &link_rel)
                 .map_err(|_| reject_symlink(&child, self.m))?;
-            return Ok(Some((full, child, false)));
+            return Ok(Some((full, child, false, scope_id)));
         }
         if meta.file_type().is_dir() {
             if self.is_excluded(&child) {
@@ -167,25 +220,38 @@ impl WalkCtx<'_> {
                     PathContainmentError::InvalidRelativePath { reason },
                 )));
             }
-            return Ok(Some((full, child, true)));
+            return Ok(Some((full, child, true, scope_id)));
         }
-        Ok(meta.file_type().is_file().then_some((full, child, false)))
+        Ok(meta
+            .file_type()
+            .is_file()
+            .then_some((full, child, false, scope_id)))
     }
 
     fn walk(
         self,
         start_dir: PathBuf,
         start_rel: String,
+        mut filter: Option<&mut WorkspaceMirrorFilter>,
         mut on_file: impl FnMut(WorkspaceRelPath) -> Result<(), ExecError>,
     ) -> Result<(), ExecError> {
-        let mut stack = vec![(start_dir, start_rel)];
-        while let Some((dir, rel)) = stack.pop() {
+        let start_scope = if let Some(ws_filter) = filter.as_deref_mut() {
+            ws_filter
+                .scope_for_dir(self.root, &start_rel)
+                .map_err(|e| map_filter_err(e, self.m))?
+        } else {
+            0
+        };
+        let mut stack = vec![(start_dir, start_rel, start_scope)];
+        while let Some((dir, rel, scope_id)) = stack.pop() {
             for entry in fs::read_dir(&dir).map_err(|e| self.io_err(&dir, e))? {
-                let Some((full, child, is_dir)) = self.inspect(&dir, &rel, entry)? else {
+                let Some((full, child, is_dir, child_scope)) =
+                    self.inspect(&dir, &rel, scope_id, filter.as_deref_mut(), entry)?
+                else {
                     continue;
                 };
                 if is_dir {
-                    stack.push((full, child));
+                    stack.push((full, child, child_scope));
                 } else {
                     let p = WorkspaceRelPath::try_from(child.as_str())
                         .map_err(|e| ExecError::Model(TurtlesError::PathContainment(e)))?;
@@ -201,11 +267,12 @@ impl WalkCtx<'_> {
         rel: &WorkspaceRelPath,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, ExecError> {
+        let is_ignore_file = rel.as_str().rsplit('/').next() == Some(".gitignore");
         let mut file = match open_confined_readonly(self.root, rel) {
             Ok(f) => f,
             Err(PathContainmentError::NotFound { .. }) => return Ok(None),
             Err(PathContainmentError::SymlinkDetected { .. })
-                if self.allow_confined_file_symlinks =>
+                if self.allow_confined_file_symlinks && !is_ignore_file =>
             {
                 crate::confined_symlink::resolve_confined_workspace_file_symlink(self.root, rel)
                     .map_err(|_| reject_symlink(rel.as_str(), self.m))?
@@ -253,6 +320,7 @@ struct State {
 struct Collector<'a> {
     ws: &'a TargetWorkspace,
     ctx: WalkCtx<'a>,
+    filter: &'a mut WorkspaceMirrorFilter,
     st: State,
 }
 
@@ -277,6 +345,7 @@ impl Collector<'_> {
 
     fn include(&mut self, rel: &WorkspaceRelPath, allow_dir: bool) -> Result<bool, ExecError> {
         let r = rel.as_str();
+        let is_ignore_file = r.rsplit('/').next() == Some(".gitignore");
         if self.ctx.is_excluded(r) || (!allow_dir && self.st.files.contains_key(r)) {
             return Ok(self.st.files.contains_key(r));
         }
@@ -287,7 +356,7 @@ impl Collector<'_> {
             Err(e) => return Err(self.ctx.io_err(&full, e)),
         };
         if is_symlink_or_reparse(&meta) {
-            if !self.ctx.allow_confined_file_symlinks {
+            if !self.ctx.allow_confined_file_symlinks || is_ignore_file {
                 return Err(reject_symlink(r, self.ctx.m));
             }
             crate::confined_symlink::resolve_confined_workspace_file_symlink(self.ctx.root, rel)
@@ -301,7 +370,7 @@ impl Collector<'_> {
         }
         if allow_dir && meta.file_type().is_dir() {
             let mut found = Vec::new();
-            self.ctx.walk(full, r.to_owned(), |f| {
+            self.ctx.walk(full, r.to_owned(), Some(self.filter), |f| {
                 found.push(f);
                 Ok(())
             })?;
@@ -335,7 +404,7 @@ impl Collector<'_> {
     }
 
     fn collect_configs(&mut self) -> Result<(), ExecError> {
-        for raw in ["Cargo.toml", "Cargo.lock"]
+        for raw in ["Cargo.toml", "Cargo.lock", ".gitignore"]
             .into_iter()
             .chain(CFG_FILES.iter().copied())
         {
@@ -606,19 +675,59 @@ pub(crate) fn collect_workspace_source_snapshot(
     metrics: Option<&CacheMetrics>,
 ) -> Result<WorkspaceSourceSnapshot, ExecError> {
     validate_confined_dir_root(&ws.root).map_err(|e| reject_conf(e, metrics))?;
+    let mut ws_filter = WorkspaceMirrorFilter::new(
+        ws,
+        &[
+            cache_dir.as_str(),
+            DEFAULT_CACHE_DIR,
+            output_dir.as_str(),
+            DEFAULT_OUTPUT_DIR,
+            DEFAULT_OUTPUT_ALT_REL,
+        ],
+    )
+    .map_err(|e| map_filter_err(e, metrics))?;
     let ctx = WalkCtx {
         root: &ws.root,
         ex: Some((cache_dir, output_dir)),
         m: metrics,
         allow_confined_file_symlinks: true,
     };
-    ctx.walk(ws.root.clone(), String::new(), |_| Ok(()))?;
+    ctx.walk(ws.root.clone(), String::new(), Some(&mut ws_filter), |_| {
+        Ok(())
+    })?;
     let mut c = Collector {
         ws,
         ctx,
+        filter: &mut ws_filter,
         st: State::default(),
     };
     c.collect_configs()?;
+    if let Some(ceiling) = ws.enclosing_ceiling.as_deref()
+        && let Some(rel_raw) = lexical_relative(ceiling, &ws.root)
+        && rel_raw != "."
+        && rel_raw != ".."
+        && !rel_raw.starts_with("../")
+        && let Ok(ws_rel) = WorkspaceRelPath::try_from(rel_raw.as_str())
+    {
+        let tc_files = crate::enclosing::discover_enclosing_toolchain_files(ceiling, &ws_rel, None)
+            .map_err(|err| reject_symlink(&err.to_string(), metrics))?;
+        for entry in tc_files {
+            let mut file = open_confined_readonly(ceiling, &entry.rel_in_ceiling)
+                .map_err(|e| reject_conf(e, metrics))?;
+            let bytes = read_bounded(&mut file, MAX_CONFIG_BYTES).map_err(|err| {
+                let kind = match err {
+                    ReadBoundedError::Io { kind } => kind,
+                    _ => io::ErrorKind::InvalidData,
+                };
+                ExecError::ScratchIo {
+                    path: entry.rel_in_ceiling.as_str().to_owned(),
+                    kind,
+                }
+            })?;
+            let key = format!("__enclosing__/{}", entry.rel_in_ceiling.as_str());
+            c.st.files.insert(key.clone(), hash_file(&key, &bytes));
+        }
+    }
     for m in &ws.members {
         c.collect_member(m)?;
     }
@@ -636,7 +745,7 @@ pub(crate) fn collect_workspace_source_snapshot(
             m: metrics,
             allow_confined_file_symlinks: false,
         };
-        sctx.walk(sib.source_root.clone(), String::new(), |rel| {
+        sctx.walk(sib.source_root.clone(), String::new(), None, |rel| {
             if let Some(bytes) = sctx.read_limited(&rel, MAX_CACHE_SHARD_BYTES)? {
                 sib_hashes.insert(
                     format!("{}/{}", sib.slug, rel.as_str()),
@@ -919,9 +1028,7 @@ fn scan_rs_static_refs(source: &str, is_build: bool) -> Vec<(bool, String, bool)
 mod tests {
     use std::fs;
     use std::path::Path;
-    use turtles_model::WorkspaceRelPath;
-    #[cfg(unix)]
-    use turtles_model::{PathContainmentError, TurtlesError};
+    use turtles_model::{PathContainmentError, TurtlesError, WorkspaceRelPath};
 
     use super::{
         SourceCategoryDigests, collect_workspace_source_snapshot, scan_rs_static_refs,
@@ -1146,5 +1253,256 @@ mod tests {
             p2.category_digests.path_deps_blake3
         );
         assert_ne!(p1.combined_sources_blake3, p2.combined_sources_blake3);
+    }
+
+    #[test]
+    fn v5_11_12_cache_inputs_filtering_and_root_ignore_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        wf(
+            root,
+            "Cargo.toml",
+            "[workspace]\nexclude = [\"sub_ws\"]\n[package]\nname = \"ci_filt\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        wf(
+            root,
+            "src/lib.rs",
+            "pub mod target;\npub fn f() -> i32 { 1 }\n",
+        );
+        wf(root, "src/target/mod.rs", "pub fn ok() -> i32 { 2 }\n");
+        wf(
+            root,
+            "sub_ws/Cargo.toml",
+            "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        wf(root, "sub_ws/target/debug/blob", "big");
+        wf(root, "tools/.venv/py", "py");
+        wf(root, "web/node_modules/js", "js");
+        wf(root, "scripts/__pycache__/x.pyc", "pyc");
+        wf(root, "checks/.mypy_cache/y", "y");
+        wf(root, "ignored_gen/out.dat", "gen");
+        wf(root, "sibling_a/.gitignore", "local.txt\n");
+        wf(root, "sibling_a/local.txt", "a");
+        wf(root, "sibling_b/local.txt", "b");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/nonexistent/outside", root.join("tools/.venv/link")).unwrap();
+            symlink("/nonexistent/outside", root.join("web/node_modules/link")).unwrap();
+            symlink(
+                "/nonexistent/outside",
+                root.join("sub_ws/target/debug/link"),
+            )
+            .unwrap();
+        }
+
+        // Absent root .gitignore succeeds cleanly and omits `.gitignore` key.
+        let s_none = snap(root).unwrap();
+        assert!(s_none.workspace_file_hash(".gitignore").is_none());
+
+        // Adding root .gitignore skips ignored_gen/ even when it contains an escaping symlink
+        // and hashes root .gitignore into assets_blake3 and combined_sources_blake3.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/nonexistent/outside", root.join("ignored_gen/link")).unwrap();
+        }
+        wf(root, ".gitignore", "target/\nignored_gen/\n");
+        let s_v1 = snap(root).unwrap();
+        assert!(s_v1.workspace_file_hash(".gitignore").is_some());
+        assert_ne!(
+            s_none.category_digests.assets_blake3,
+            s_v1.category_digests.assets_blake3
+        );
+        assert_ne!(s_none.combined_sources_blake3, s_v1.combined_sources_blake3);
+
+        // Editing root .gitignore invalidates assets_blake3 and combined_sources_blake3.
+        wf(root, ".gitignore", "target/\nignored_gen/\n*.tmp\n");
+        let s_v2 = snap(root).unwrap();
+        assert_ne!(
+            s_v1.workspace_file_hash(".gitignore"),
+            s_v2.workspace_file_hash(".gitignore")
+        );
+        assert_ne!(
+            s_v1.category_digests.assets_blake3,
+            s_v2.category_digests.assets_blake3
+        );
+        assert_ne!(s_v1.combined_sources_blake3, s_v2.combined_sources_blake3);
+
+        // Deleting root .gitignore exposes ignored_gen/link (fail-closed) and restores
+        // absent snapshot hash once removed.
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                snap(root),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+            fs::remove_file(root.join("ignored_gen/link")).unwrap();
+        }
+        let s_del = snap(root).unwrap();
+        assert_eq!(
+            s_del.combined_sources_blake3,
+            s_none.combined_sources_blake3
+        );
+
+        // Oversized and directory root .gitignore fail closed.
+        wf(root, ".gitignore", "target/\n");
+        fs::write(
+            root.join(".gitignore"),
+            vec![b'a'; turtles_model::MAX_CONFIG_BYTES + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            snap(root),
+            Err(ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::InvalidRelativePath { .. }
+            )))
+        ));
+        fs::remove_file(root.join(".gitignore")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let meter = opentelemetry::global::meter("cache-inputs-filt-test");
+            let metrics = crate::cache::CacheMetrics::new(&meter);
+            let ws = discover_workspace(root, &DiscoverOptions::default()).unwrap();
+            let c = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+            let o = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+            // Symlinked root .gitignore fails closed (even intra-workspace relative symlink).
+            wf(root, "real_gi", "target/\n");
+            symlink("real_gi", root.join(".gitignore")).unwrap();
+            assert!(matches!(
+                collect_workspace_source_snapshot(&ws, &c, &o, Some(&metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+            fs::remove_file(root.join(".gitignore")).unwrap();
+
+            // Escaping symlink in src/target/ fails closed even when target/ is ignored.
+            wf(root, ".gitignore", "target/\n");
+            symlink("/nonexistent/escape", root.join("src/target/esc.rs")).unwrap();
+            assert!(matches!(
+                collect_workspace_source_snapshot(&ws, &c, &o, Some(&metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+            fs::remove_file(root.join("src/target/esc.rs")).unwrap();
+
+            // Symlinked nested .gitignore fails closed during walk.
+            fs::create_dir_all(root.join("nested")).unwrap();
+            symlink("../real_gi", root.join("nested/.gitignore")).unwrap();
+            assert!(matches!(
+                collect_workspace_source_snapshot(&ws, &c, &o, Some(&metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+            fs::remove_file(root.join("nested/.gitignore")).unwrap();
+        }
+    }
+
+    #[test]
+    fn enclosing_toolchain_pins_hash_invalidate_and_reject_symlinks() {
+        use crate::workspace::DiscoverOptions;
+        use crate::workspace::discover_workspace;
+
+        let base = tempfile::tempdir().unwrap();
+        let ceiling = base.path().join("repo");
+        let nested = ceiling.join("apps/svc");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname = \"svc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("src/lib.rs"),
+            "pub fn f(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.89.0\"\n",
+        )
+        .unwrap();
+
+        let ws = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(WorkspaceRelPath::try_from("apps/svc/Cargo.toml").unwrap()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let c = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let o = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+        let s1 = collect_workspace_source_snapshot(&ws, &c, &o, None).unwrap();
+        assert!(
+            s1.workspace_file_hashes
+                .contains_key("__enclosing__/rust-toolchain.toml")
+        );
+
+        // Edit enclosing toolchain pin -> toolchain_files_blake3 and combined digest change.
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.0\"\n",
+        )
+        .unwrap();
+        let s2 = collect_workspace_source_snapshot(&ws, &c, &o, None).unwrap();
+        assert_ne!(
+            s1.category_digests.toolchain_files_blake3,
+            s2.category_digests.toolchain_files_blake3
+        );
+        assert_ne!(s1.combined_sources_blake3, s2.combined_sources_blake3);
+
+        // Add intermediate parent rust-toolchain -> changes digest again.
+        fs::write(ceiling.join("apps/rust-toolchain"), "1.100.0\n").unwrap();
+        let s3 = collect_workspace_source_snapshot(&ws, &c, &o, None).unwrap();
+        assert_ne!(
+            s2.category_digests.toolchain_files_blake3,
+            s3.category_digests.toolchain_files_blake3
+        );
+        assert!(
+            s3.workspace_file_hashes
+                .contains_key("__enclosing__/apps/rust-toolchain")
+        );
+
+        // Delete enclosing pins -> changes digest again.
+        fs::remove_file(ceiling.join("apps/rust-toolchain")).unwrap();
+        fs::remove_file(ceiling.join("rust-toolchain.toml")).unwrap();
+        let s4 = collect_workspace_source_snapshot(&ws, &c, &o, None).unwrap();
+        assert_ne!(
+            s3.category_digests.toolchain_files_blake3,
+            s4.category_digests.toolchain_files_blake3
+        );
+        assert!(
+            !s4.workspace_file_hashes
+                .contains_key("__enclosing__/rust-toolchain.toml")
+        );
+
+        // Symlinked enclosing toolchain pin fails closed with storage.confinement.rejected_total.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let reader_meter = opentelemetry::global::meter("cache-inputs-enclosing-tc-test");
+            let metrics = crate::cache::CacheMetrics::new(&reader_meter);
+            let outside = base.path().join("outside_tc");
+            fs::write(&outside, "[toolchain]\nchannel = \"stable\"\n").unwrap();
+            symlink(&outside, ceiling.join("rust-toolchain.toml")).unwrap();
+            assert!(matches!(
+                collect_workspace_source_snapshot(&ws, &c, &o, Some(&metrics)),
+                Err(ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                )))
+            ));
+        }
     }
 }

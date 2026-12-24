@@ -1588,4 +1588,18 @@ mod tests {
             BitOrChainDecision::RejectTypedPathChain
         );
     }
+
+    #[test]
+    fn push_module_scope_isolates_child_const_bindings_from_parent() {
+        let mut env = ConstBitflagEnv::new();
+        env.register_const_item(&parse_const("const A: u32 = 1;"));
+
+        env.push_module_scope();
+        env.register_const_item(&parse_const("const B: u32 = 2;"));
+        assert_eq!(eval_const_bitmask_in_env(&parse_expr("B"), &env), Some(2));
+        env.pop_scope();
+
+        assert_eq!(eval_const_bitmask_in_env(&parse_expr("B"), &env), None);
+        assert_eq!(eval_const_bitmask_in_env(&parse_expr("A"), &env), Some(1));
+    }
 }

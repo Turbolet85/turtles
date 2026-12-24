@@ -375,32 +375,55 @@ fn try_signal_b(
     }
     let callee_fn = callee_segs.last()?.as_str();
 
+    let callee_refs: Vec<&str> = callee_segs.iter().map(String::as_str).collect();
+
     let mut exact_full: Vec<&StrippedConstFnContext> = Vec::new();
     let mut exact_rel: Vec<&StrippedConstFnContext> = Vec::new();
     let mut suffix_matches: Vec<&StrippedConstFnContext> = Vec::new();
+    let mut crate_reexport_suffix: Vec<&StrippedConstFnContext> = Vec::new();
+    let mut crate_reexport_type_fn: Vec<&StrippedConstFnContext> = Vec::new();
 
     for ctx in attribution_map.all_stripped_const_fns() {
         if ctx.is_associated != expect_associated || ctx.fn_name != callee_fn {
             continue;
         }
 
-        let crate_ident = ctx.package_name.replace('-', "_");
+        let crate_idents = attribution_map.crate_idents_for(&ctx.package_name);
         let rel_segs: Vec<&str> = ctx
             .canonical_path
             .split("::")
             .filter(|s| !s.is_empty())
             .collect();
-        let mut full_segs: Vec<&str> = Vec::with_capacity(rel_segs.len() + 1);
-        full_segs.push(crate_ident.as_str());
-        full_segs.extend(rel_segs.iter().copied());
 
-        let callee_refs: Vec<&str> = callee_segs.iter().map(String::as_str).collect();
-        if callee_refs == full_segs {
+        let matches_exact_full = crate_idents.iter().any(|ident| {
+            callee_refs.len() == rel_segs.len() + 1
+                && callee_refs[0] == ident.as_str()
+                && callee_refs[1..] == rel_segs[..]
+        });
+        if matches_exact_full {
             exact_full.push(ctx);
-        } else if callee_refs == rel_segs {
+            continue;
+        }
+        if callee_refs == rel_segs {
             exact_rel.push(ctx);
-        } else if callee_refs.len() < full_segs.len() && full_segs.ends_with(&callee_refs) {
+            continue;
+        }
+        let matches_suffix =
+            callee_refs.len() <= rel_segs.len() && rel_segs.ends_with(&callee_refs);
+        if matches_suffix {
             suffix_matches.push(ctx);
+            continue;
+        }
+        if callee_refs.len() >= 2 && crate_idents.contains(callee_refs[0]) {
+            if rel_segs.ends_with(&callee_refs[1..]) {
+                crate_reexport_suffix.push(ctx);
+            } else if expect_associated
+                && callee_refs.len() >= 3
+                && rel_segs.len() >= 2
+                && rel_segs[rel_segs.len() - 2..] == callee_refs[callee_refs.len() - 2..]
+            {
+                crate_reexport_type_fn.push(ctx);
+            }
         }
     }
 
@@ -410,8 +433,14 @@ fn try_signal_b(
     if !exact_rel.is_empty() {
         return (exact_rel.len() == 1).then(|| vec![exact_rel[0].clone()]);
     }
-    if suffix_matches.len() == 1 {
-        return Some(vec![suffix_matches[0].clone()]);
+    if !suffix_matches.is_empty() {
+        return (suffix_matches.len() == 1).then(|| vec![suffix_matches[0].clone()]);
+    }
+    if !crate_reexport_suffix.is_empty() {
+        return (crate_reexport_suffix.len() == 1).then(|| vec![crate_reexport_suffix[0].clone()]);
+    }
+    if crate_reexport_type_fn.len() == 1 {
+        return Some(vec![crate_reexport_type_fn[0].clone()]);
     }
     None
 }

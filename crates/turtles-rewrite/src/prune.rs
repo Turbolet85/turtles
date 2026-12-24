@@ -10,9 +10,9 @@ use std::time::Instant;
 use tracing::info_span;
 use turtles_model::{
     EquivalentsLedger, ExcludeFilePattern, ExcludeRegexPattern, Fingerprint, HostCfg,
-    MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError, PreviewExclusionReason,
-    PruneResplicer, RespliceResult, SkipsByCategory, Stage2MutantPatch, StrippedConstFnKey,
-    TurtlesError, UnviableBuildError, UserExclusionKind, UserExclusionSummary,
+    IncludeRegexPattern, MAX_WORKSPACE_MUTANT_SITES, MutantId, PathContainmentError,
+    PreviewExclusionReason, PruneResplicer, RespliceResult, SkipsByCategory, Stage2MutantPatch,
+    StrippedConstFnKey, TurtlesError, UnviableBuildError, UserExclusionKind, UserExclusionSummary,
     WorkspaceAttributionMap, WorkspaceRelPath, is_symlink_or_reparse,
     validate_no_symlink_components,
 };
@@ -44,6 +44,8 @@ pub struct WorkspaceRewriteConfig {
     pub max_workspace_sites: u32,
     pub skip_rule_version: u32,
     pub host_cfg: Option<HostCfg>,
+    pub package_active_features: BTreeMap<String, BTreeSet<String>>,
+    pub package_crate_names: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for WorkspaceRewriteConfig {
@@ -55,6 +57,8 @@ impl Default for WorkspaceRewriteConfig {
             max_workspace_sites: MAX_WORKSPACE_MUTANT_SITES,
             skip_rule_version: SKIP_RULE_VERSION,
             host_cfg: None,
+            package_active_features: BTreeMap::new(),
+            package_crate_names: BTreeMap::new(),
         }
     }
 }
@@ -64,6 +68,7 @@ impl Default for WorkspaceRewriteConfig {
 pub struct WorkspaceFilter {
     pub files: Option<BTreeSet<WorkspaceRelPath>>,
     pub exclude_files: Vec<ExcludeFilePattern>,
+    pub include_re: Vec<IncludeRegexPattern>,
     pub exclude_re: Vec<ExcludeRegexPattern>,
     pub diff_scope: Option<DiffScope>,
     pub equivalents: Option<EquivalentsLedger>,
@@ -95,6 +100,7 @@ pub struct WorkspacePreviewSummary {
     pub skips_by_file: BTreeMap<WorkspaceRelPath, SkipsByCategory>,
     pub user_exclusions: UserExclusionSummary,
     pub excluded_inline_test_items: u64,
+    pub diff_matched_files: u64,
     pub would_decline: bool,
     pub declined_reason: Option<String>,
 }
@@ -112,6 +118,7 @@ pub struct WorkspaceRewriteSummary {
     pub attribution_map: WorkspaceAttributionMap,
     pub equivalent_matches: Vec<EquivalentSiteMatch>,
     pub out_of_diff_count: u64,
+    pub diff_matched_files: u64,
     pub const_fns_stripped: u64,
 }
 
@@ -190,6 +197,15 @@ fn plan_workspace_files(
 
         let started = Instant::now();
         let source = SourceFile::load_confined(workspace_root, rel_path.clone())?;
+        let host_cfg = match (
+            config.host_cfg.as_ref(),
+            config.package_active_features.get(&package_name),
+        ) {
+            (Some(host), Some(feats)) => Some(host.clone().with_active_features(feats.clone())),
+            (None, Some(feats)) => Some(HostCfg::default().with_active_features(feats.clone())),
+            (Some(host), None) => Some(host.clone()),
+            (None, None) => None,
+        };
         let file_cfg = RewriteConfig {
             package_name: package_name.clone(),
             registry: config.registry.clone(),
@@ -197,7 +213,7 @@ fn plan_workspace_files(
             allow_unsafe: config.allow_unsafe,
             weak_mutation_enabled: config.weak_mutation_enabled,
             skip_rule_version: config.skip_rule_version,
-            host_cfg: config.host_cfg.clone(),
+            host_cfg,
             file_module_path: file_module_path.clone(),
         };
 
@@ -303,8 +319,9 @@ struct FilteredWorkspacePlan {
     excluded_files: Vec<WorkspaceRelPath>,
     excluded_sites: Vec<PreviewSiteExclusion>,
     candidate_sites: Vec<MutantSite>,
-    equivalent_matches: Vec<EquivalentSiteMatch>,
-    out_of_diff_count: u64,
+    pub equivalent_matches: Vec<EquivalentSiteMatch>,
+    pub out_of_diff_count: u64,
+    pub diff_matched_files: u64,
     skips_by_category: SkipsByCategory,
     skips_by_file: BTreeMap<WorkspaceRelPath, SkipsByCategory>,
     excluded_inline_test_items: u64,
@@ -326,6 +343,7 @@ fn apply_workspace_filter(
     let mut excluded_inline_test_items = 0u64;
     let mut user_exclusions = UserExclusionSummary::default();
     let mut out_of_diff_count = 0u64;
+    let mut diff_matched_files = 0u64;
     let mut active_file_mask = vec![true; planned_files.len()];
 
     // Step 1: Positive `-f` file allowlist.
@@ -375,6 +393,7 @@ fn apply_workspace_filter(
                 }
                 continue;
             }
+            diff_matched_files = diff_matched_files.saturating_add(1);
             for site in entry.plan.sites() {
                 if disabled_ids.contains(&site.id) {
                     continue;
@@ -440,7 +459,45 @@ fn apply_workspace_filter(
         );
     }
 
-    // Step 4: Negative `--exclude-re` item/function path matching on remaining active sites.
+    // Step 4: Positive `--include-re` allowlist matching on remaining active sites.
+    if !filter.include_re.is_empty() {
+        let span = info_span!(
+            "rewrite.filter_include_re",
+            "otel.kind" = "internal",
+            count = tracing::field::Empty,
+        );
+        let _entered = span.enter();
+        for entry in planned_files {
+            for site in entry.plan.sites() {
+                if disabled_ids.contains(&site.id) {
+                    continue;
+                }
+                let qualified = format!("{}::{}", site.package, site.enclosing_item_path);
+                let matched = filter
+                    .include_re
+                    .iter()
+                    .any(|re| re.is_match(&site.enclosing_item_path) || re.is_match(&qualified));
+                if !matched {
+                    disabled_ids.insert(site.id);
+                    user_exclusions.include_re_sites_excluded =
+                        user_exclusions.include_re_sites_excluded.saturating_add(1);
+                    excluded_sites.push(PreviewSiteExclusion {
+                        site: site.clone(),
+                        reason: PreviewExclusionReason::IncludeRe,
+                    });
+                }
+            }
+        }
+        if let Some(metrics) = metrics {
+            metrics.record_user_exclusion(
+                UserExclusionKind::IncludeRe,
+                user_exclusions.include_re_sites_excluded,
+            );
+        }
+        span.record("count", user_exclusions.include_re_sites_excluded);
+    }
+
+    // Step 5: Negative `--exclude-re` item/function path matching on remaining active sites.
     if !filter.exclude_re.is_empty() {
         let span = info_span!(
             "rewrite.filter_exclude_re",
@@ -478,7 +535,7 @@ fn apply_workspace_filter(
         span.record("count", user_exclusions.regex_sites_excluded);
     }
 
-    // Step 5: `.turtles/equivalents.toml` fingerprint suppression.
+    // Step 6: `.turtles/equivalents.toml` fingerprint suppression.
     let mut equivalent_matches: Vec<EquivalentSiteMatch> = Vec::new();
     if let Some(equivalents) = &filter.equivalents {
         let span = info_span!(
@@ -508,7 +565,7 @@ fn apply_workspace_filter(
         span.record("count", equivalent_matches.len() as u64);
     }
 
-    // Step 6: Candidate sites and pre-splice `max_mutants` check.
+    // Step 7: Candidate sites and pre-splice `max_mutants` check.
     let candidate_sites: Vec<MutantSite> = planned_files
         .iter()
         .flat_map(|entry| entry.plan.sites().iter())
@@ -536,6 +593,7 @@ fn apply_workspace_filter(
         candidate_sites,
         equivalent_matches,
         out_of_diff_count,
+        diff_matched_files,
         skips_by_category,
         skips_by_file,
         excluded_inline_test_items,
@@ -568,6 +626,7 @@ pub fn preview_workspace_mutations(
         skips_by_file: filtered.skips_by_file,
         user_exclusions: filtered.user_exclusions,
         excluded_inline_test_items: filtered.excluded_inline_test_items,
+        diff_matched_files: filtered.diff_matched_files,
         would_decline,
         declined_reason,
     })
@@ -643,11 +702,13 @@ impl WorkspaceResplicer {
         let user_exclusions = filtered.user_exclusions;
         let equivalent_matches = filtered.equivalent_matches;
         let out_of_diff_count = filtered.out_of_diff_count;
+        let diff_matched_files = filtered.diff_matched_files;
 
         let mut sites: Vec<MutantSite> = Vec::new();
         let mut probed_mutant_ids: BTreeSet<MutantId> = BTreeSet::new();
         let mut rewritten_files: Vec<WorkspaceRelPath> = Vec::new();
         let mut attribution_map = WorkspaceAttributionMap::new();
+        attribution_map.insert_package_crate_names(config.package_crate_names.clone());
         let mut entries: Vec<PlannedFileEntry> = Vec::with_capacity(planned_files.len());
 
         for planned in planned_files {
@@ -689,7 +750,8 @@ impl WorkspaceResplicer {
                 .iter()
                 .map(|ctx| ctx.key.clone())
                 .collect();
-            attribution_map.insert_stripped_const_fns(rel_path, output.stripped_const_fns);
+            attribution_map.insert_stripped_const_fns(rel_path.clone(), output.stripped_const_fns);
+            attribution_map.insert_mutated_fn_scopes(rel_path, output.mutated_fn_scopes);
             let active_ids: Vec<MutantId> = output.active_sites.iter().map(|s| s.id).collect();
             probed_mutant_ids.extend(output.probed_mutant_ids);
             sites.extend(output.active_sites);
@@ -716,6 +778,7 @@ impl WorkspaceResplicer {
             attribution_map: attribution_map.clone(),
             equivalent_matches,
             out_of_diff_count,
+            diff_matched_files,
             const_fns_stripped,
         };
         let resplicer = Self {
@@ -909,6 +972,8 @@ impl PruneResplicer for WorkspaceResplicer {
             );
             self.attribution_map
                 .insert_stripped_const_fns(rel_path.clone(), output.stripped_const_fns);
+            self.attribution_map
+                .insert_mutated_fn_scopes(rel_path.clone(), output.mutated_fn_scopes);
             updated_files.push(rel_path);
         }
 
@@ -1053,7 +1118,7 @@ fn join_confined_rel(base: &[String], raw: &str) -> Result<WorkspaceRelPath, Rew
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
 
     use opentelemetry::metrics::MeterProvider as _;
@@ -1951,5 +2016,161 @@ pub const TABLE: i32 = compile_time(4);
         assert_eq!(orig_sib_out, orig_a_sib);
         assert!(stage1_sib_out.contains("__turtles_runtime"));
         assert!(!orig_sib_out.contains("__turtles_runtime"));
+    }
+
+    #[test]
+    fn include_re_allowlist_composes_with_exclude_re_and_tracks_diff_matched_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::create_dir_all(scratch.path().join("src")).unwrap();
+        let src = "\
+pub fn core_keep(a: i32, b: i32) -> i32 { a + b }
+pub fn core_skip(a: i32, b: i32) -> i32 { a - b }
+pub fn other_fn(a: i32, b: i32) -> i32 { a * b }
+";
+        fs::write(scratch.path().join("src/lib.rs"), src).unwrap();
+
+        let targets = vec![RewriteTargetRoot {
+            package_name: "demo".to_owned(),
+            root_file: rel("src/lib.rs"),
+        }];
+        let filter = WorkspaceFilter {
+            include_re: vec![turtles_model::IncludeRegexPattern::try_from("^demo::core_").unwrap()],
+            exclude_re: vec![turtles_model::ExcludeRegexPattern::try_from("core_skip$").unwrap()],
+            ..WorkspaceFilter::default()
+        };
+        let preview = super::preview_workspace_mutations(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            &filter,
+        )
+        .unwrap();
+        assert_eq!(preview.diff_matched_files, 0);
+        assert!(preview.user_exclusions.include_re_sites_excluded > 0);
+        assert!(preview.user_exclusions.regex_sites_excluded > 0);
+        assert!(!preview.candidate_sites.is_empty());
+        assert!(
+            preview
+                .candidate_sites
+                .iter()
+                .all(|s| s.enclosing_item_path == "core_keep")
+        );
+        assert!(preview.excluded_sites.iter().any(|s| s.reason
+            == turtles_model::PreviewExclusionReason::IncludeRe
+            && s.site.enclosing_item_path == "other_fn"));
+        assert!(preview.excluded_sites.iter().any(|s| s.reason
+            == turtles_model::PreviewExclusionReason::ExcludeRe
+            && s.site.enclosing_item_path == "core_skip"));
+
+        let zero_diff = DiffScope::parse_str(
+            "--- i/src/unrelated.rs\n+++ w/src/unrelated.rs\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
+        let zero_preview = super::preview_workspace_mutations(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            &WorkspaceFilter {
+                diff_scope: Some(zero_diff),
+                ..WorkspaceFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(zero_preview.diff_matched_files, 0);
+        assert!(zero_preview.candidate_sites.is_empty());
+
+        let matched_diff =
+            DiffScope::parse_str("--- i/src/lib.rs\n+++ w/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n")
+                .unwrap();
+        let matched_preview = super::preview_workspace_mutations(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+            &WorkspaceFilter {
+                diff_scope: Some(matched_diff),
+                ..WorkspaceFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(matched_preview.diff_matched_files, 1);
+    }
+
+    #[test]
+    fn workspace_rewrite_filters_feature_gated_mods_per_package_and_scan_fails_open() {
+        let scratch = tempfile::tempdir().unwrap();
+        fs::create_dir_all(scratch.path().join("pkg_a/src")).unwrap();
+        fs::create_dir_all(scratch.path().join("pkg_b/src")).unwrap();
+
+        fs::write(
+            scratch.path().join("pkg_a/src/lib.rs"),
+            "#[cfg(feature = \"alpha\")]\npub mod alpha_mod;\npub fn base_a(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.path().join("pkg_a/src/alpha_mod.rs"),
+            "pub fn alpha_fn(x: i32) -> i32 { x * 2 }\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.path().join("pkg_b/src/lib.rs"),
+            "#[cfg(feature = \"alpha\")]\npub mod alpha_mod;\npub fn base_b(x: i32) -> i32 { x + 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            scratch.path().join("pkg_b/src/alpha_mod.rs"),
+            "pub fn alpha_b(x: i32) -> i32 { x - 2 }\n",
+        )
+        .unwrap();
+
+        let targets = vec![
+            RewriteTargetRoot {
+                package_name: "pkg_a".to_owned(),
+                root_file: rel("pkg_a/src/lib.rs"),
+            },
+            RewriteTargetRoot {
+                package_name: "pkg_b".to_owned(),
+                root_file: rel("pkg_b/src/lib.rs"),
+            },
+        ];
+
+        // pkg_a has feature "alpha" enabled; pkg_b has an empty closed feature set.
+        let mut package_active_features = BTreeMap::new();
+        package_active_features.insert("pkg_a".to_owned(), BTreeSet::from(["alpha".to_owned()]));
+        package_active_features.insert("pkg_b".to_owned(), BTreeSet::new());
+
+        let preview = super::preview_workspace_mutations(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig {
+                package_active_features,
+                ..WorkspaceRewriteConfig::default()
+            },
+            &WorkspaceFilter::default(),
+        )
+        .unwrap();
+        assert!(preview.in_scope_files.contains(&rel("pkg_a/src/lib.rs")));
+        assert!(
+            preview
+                .in_scope_files
+                .contains(&rel("pkg_a/src/alpha_mod.rs"))
+        );
+        assert!(preview.in_scope_files.contains(&rel("pkg_b/src/lib.rs")));
+        assert!(
+            !preview
+                .in_scope_files
+                .contains(&rel("pkg_b/src/alpha_mod.rs"))
+        );
+        assert_eq!(preview.skips_by_category.inactive_cfg, 1);
+
+        // Fail-open scan_workspace_active_sites with default config visits both alpha_mod files.
+        let scan = super::scan_workspace_active_sites(
+            scratch.path(),
+            &targets,
+            &WorkspaceRewriteConfig::default(),
+        )
+        .unwrap();
+        assert!(scan.scanned_files.contains(&rel("pkg_a/src/alpha_mod.rs")));
+        assert!(scan.scanned_files.contains(&rel("pkg_b/src/alpha_mod.rs")));
+        assert_eq!(scan.skips_by_category.inactive_cfg, 0);
     }
 }

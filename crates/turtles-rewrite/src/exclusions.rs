@@ -10,7 +10,7 @@ use turtles_model::{
 use crate::operators::{OperatorRegistry, operator_pairs_digest};
 
 /// Version of the AST exclusion ruleset contributing to the score-series identity.
-pub const SKIP_RULE_VERSION: u32 = 8;
+pub const SKIP_RULE_VERSION: u32 = 9;
 
 /// Fine-grained per-file or aggregated skip counts keyed by the 15 closed OTel metric labels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn v5_skip_rule_version_tuple_cap_folding_and_upgrade_score_series_break() {
-        assert_eq!(SKIP_RULE_VERSION, 8);
+        assert_eq!(SKIP_RULE_VERSION, 9);
 
         let mut left = SkipBreakdown::default();
         left.record(SkipMetricCategory::FnTupleCartesianCap);
@@ -685,5 +685,14 @@ mod tests {
             ]
         );
         detected.validate().unwrap();
+
+        let prev_052 = ScoreSeriesDescriptor::new(REPORT_SCHEMA_VERSION, 8, false, &registry);
+        let break_053 =
+            detect_score_series_breaks(&prev_052, &curr_050).expect("0.5.2 -> 0.5.3 break");
+        assert_eq!(
+            break_053.reasons,
+            vec![ScoreSeriesBreakReason::SkipRuleChanged]
+        );
+        break_053.validate().unwrap();
     }
 }

@@ -16,7 +16,8 @@ use crate::limits::{
 };
 use crate::path::{WorkspaceRelPath, open_confined_readonly};
 use crate::patterns::{
-    ExcludeFilePattern, ExcludeRegexPattern, MAX_EXCLUDE_PATTERNS, TestFilterPattern,
+    ExcludeFilePattern, ExcludeRegexPattern, IncludeRegexPattern, MAX_EXCLUDE_PATTERNS,
+    TestFilterPattern,
 };
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -78,6 +79,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub exclude_files: Option<Vec<ExcludeFilePattern>>,
     #[serde(default)]
+    pub include_re: Option<Vec<IncludeRegexPattern>>,
+    #[serde(default)]
     pub exclude_re: Option<Vec<ExcludeRegexPattern>>,
     #[serde(default)]
     pub tests: Option<Vec<TestFilterPattern>>,
@@ -90,9 +93,13 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub test_targets: Option<Vec<String>>,
     #[serde(default)]
+    pub test_lib: Option<bool>,
+    #[serde(default)]
     pub weak_mutation: Option<bool>,
     #[serde(default)]
     pub min_score: Option<ScoreThreshold>,
+    #[serde(default)]
+    pub timeout_as_caught: Option<bool>,
     #[serde(default)]
     pub extra_sibling_assets: Option<Vec<String>>,
 }
@@ -165,6 +172,9 @@ impl ProjectConfig {
         if let Some(exclude_files) = &self.exclude_files {
             validate_pattern_list("exclude_files", exclude_files)?;
         }
+        if let Some(include_re) = &self.include_re {
+            validate_pattern_list("include_re", include_re)?;
+        }
         if let Some(exclude_re) = &self.exclude_re {
             validate_pattern_list("exclude_re", exclude_re)?;
         }
@@ -218,14 +228,17 @@ pub struct CliConfigOverrides {
     pub locked: Option<bool>,
     pub files: Option<Vec<WorkspaceRelPath>>,
     pub exclude_files: Option<Vec<ExcludeFilePattern>>,
+    pub include_re: Option<Vec<IncludeRegexPattern>>,
     pub exclude_re: Option<Vec<ExcludeRegexPattern>>,
     pub tests: Option<Vec<TestFilterPattern>>,
     pub exclude_tests: Option<Vec<TestFilterPattern>>,
     pub operators: Option<Vec<OperatorFamily>>,
     pub exclude_operators: Option<Vec<OperatorFamily>>,
     pub test_targets: Option<Vec<String>>,
+    pub test_lib: Option<bool>,
     pub weak_mutation: Option<bool>,
     pub min_score: Option<ScoreThreshold>,
+    pub timeout_as_caught: Option<bool>,
     pub extra_sibling_assets: Option<Vec<String>>,
 }
 
@@ -250,14 +263,17 @@ pub struct ResolvedRunConfig {
     pub locked: bool,
     pub files: Vec<WorkspaceRelPath>,
     pub exclude_files: Vec<ExcludeFilePattern>,
+    pub include_re: Vec<IncludeRegexPattern>,
     pub exclude_re: Vec<ExcludeRegexPattern>,
     pub test_filters: Vec<TestFilterPattern>,
     pub exclude_tests: Vec<TestFilterPattern>,
     pub operators: Vec<OperatorFamily>,
     pub exclude_operators: Vec<OperatorFamily>,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub weak_mutation_enabled: bool,
     pub min_score: Option<ScoreThreshold>,
+    pub timeout_as_caught: bool,
     pub extra_sibling_assets: Vec<String>,
 }
 
@@ -439,6 +455,12 @@ impl ResolvedRunConfig {
             file_cfg.and_then(|c| c.exclude_files.as_deref()),
         )?;
 
+        let include_re = resolve_pattern_list(
+            "include_re",
+            cli.include_re.as_deref(),
+            file_cfg.and_then(|c| c.include_re.as_deref()),
+        )?;
+
         let exclude_re = resolve_pattern_list(
             "exclude_re",
             cli.exclude_re.as_deref(),
@@ -508,12 +530,22 @@ impl ResolvedRunConfig {
             None => Vec::new(),
         };
 
+        let test_lib = cli
+            .test_lib
+            .or_else(|| file_cfg.and_then(|c| c.test_lib))
+            .unwrap_or(false);
+
         let weak_mutation_enabled = cli
             .weak_mutation
             .or_else(|| file_cfg.and_then(|c| c.weak_mutation))
             .unwrap_or(true);
 
         let min_score = cli.min_score.or_else(|| file_cfg.and_then(|c| c.min_score));
+
+        let timeout_as_caught = cli
+            .timeout_as_caught
+            .or_else(|| file_cfg.and_then(|c| c.timeout_as_caught))
+            .unwrap_or(false);
 
         let extra_sibling_assets = match cli
             .extra_sibling_assets
@@ -548,14 +580,17 @@ impl ResolvedRunConfig {
             locked,
             files,
             exclude_files,
+            include_re,
             exclude_re,
             test_filters,
             exclude_tests,
             operators,
             exclude_operators,
             test_targets,
+            test_lib,
             weak_mutation_enabled,
             min_score,
+            timeout_as_caught,
             extra_sibling_assets,
         })
     }

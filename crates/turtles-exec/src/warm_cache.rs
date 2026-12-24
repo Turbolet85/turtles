@@ -78,6 +78,7 @@ pub struct WarmScopeDescriptor {
     pub no_default_features: bool,
     pub selected_files: Vec<WorkspaceRelPath>,
     pub exclude_files: Vec<String>,
+    pub include_re: Vec<String>,
     pub exclude_re: Vec<String>,
     pub test_filters: Vec<String>,
     pub exclude_tests: Vec<String>,
@@ -96,6 +97,7 @@ pub struct WarmScopeDescriptor {
     pub execution_mode: ExecutionMode,
     pub weak_mutation_enabled: bool,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub manifest_path: Option<WorkspaceRelPath>,
     pub extra_sibling_assets: Vec<String>,
 }
@@ -121,6 +123,7 @@ impl WarmScopeDescriptor {
             .map(WorkspaceRelPath::as_str)
             .collect();
         let exclude_files: BTreeSet<&str> = self.exclude_files.iter().map(String::as_str).collect();
+        let include_re: BTreeSet<&str> = self.include_re.iter().map(String::as_str).collect();
         let exclude_re: BTreeSet<&str> = self.exclude_re.iter().map(String::as_str).collect();
         let test_filters: BTreeSet<&str> = self.test_filters.iter().map(String::as_str).collect();
         let exclude_tests: BTreeSet<&str> = self.exclude_tests.iter().map(String::as_str).collect();
@@ -142,6 +145,7 @@ impl WarmScopeDescriptor {
         }
         hasher
             .update_u32(u32::from(self.test_workspace))
+            .update_u32(u32::from(self.test_lib))
             .update_u64(test_packages.len() as u64);
         for pkg in test_packages {
             hasher.update_str(pkg);
@@ -169,6 +173,10 @@ impl WarmScopeDescriptor {
         }
         hasher.update_u64(exclude_files.len() as u64);
         for pat in exclude_files {
+            hasher.update_str(pat);
+        }
+        hasher.update_u64(include_re.len() as u64);
+        for pat in include_re {
             hasher.update_str(pat);
         }
         hasher.update_u64(exclude_re.len() as u64);
@@ -489,6 +497,7 @@ pub struct WarmRunSnapshot {
     pub execution_mode: ExecutionMode,
     pub weak_mutation_enabled: bool,
     pub test_targets: Vec<String>,
+    pub test_lib: bool,
     pub manifest_path: Option<WorkspaceRelPath>,
     pub extra_sibling_assets: Vec<String>,
     pub mirrored_sibling_assets_blake3: CacheKey,
@@ -606,6 +615,7 @@ impl WarmRunSnapshot {
                     .collect(),
             ),
         );
+        map.insert("test_lib".to_owned(), JsonValue::Bool(self.test_lib));
         map.insert(
             "manifest_path".to_owned(),
             self.manifest_path.as_ref().map_or(JsonValue::Null, |p| {
@@ -663,6 +673,12 @@ impl WarmRunSnapshot {
             "file_sites_excluded".to_owned(),
             JsonValue::from(self.user_exclusions.file_sites_excluded),
         );
+        if self.user_exclusions.include_re_sites_excluded > 0 {
+            ux_map.insert(
+                "include_re_sites_excluded".to_owned(),
+                JsonValue::from(self.user_exclusions.include_re_sites_excluded),
+            );
+        }
         ux_map.insert(
             "regex_sites_excluded".to_owned(),
             JsonValue::from(self.user_exclusions.regex_sites_excluded),
@@ -744,6 +760,11 @@ impl WarmRunSnapshot {
         let execution_mode = take_execution_mode(&mut map, "execution_mode")?;
         let weak_mutation_enabled = take_bool(&mut map, "weak_mutation_enabled")?;
         let test_targets = take_string_vec(&mut map, "test_targets")?;
+        let test_lib = match map.remove("test_lib") {
+            Some(JsonValue::Bool(b)) => b,
+            Some(_) => return Err("invalid_field"),
+            None => false,
+        };
         let manifest_path = take_opt_workspace_rel_path(&mut map, "manifest_path")?;
         let extra_sibling_assets = take_string_vec(&mut map, "extra_sibling_assets")?;
         let mirrored_sibling_assets_blake3 =
@@ -765,6 +786,10 @@ impl WarmRunSnapshot {
             Some(JsonValue::Object(mut ux_map)) => {
                 let files_excluded = take_u64(&mut ux_map, "files_excluded")?;
                 let file_sites_excluded = take_u64(&mut ux_map, "file_sites_excluded")?;
+                let include_re_sites_excluded = match ux_map.remove("include_re_sites_excluded") {
+                    Some(v) => v.as_u64().ok_or("invalid_field")?,
+                    None => 0,
+                };
                 let regex_sites_excluded = take_u64(&mut ux_map, "regex_sites_excluded")?;
                 if !ux_map.is_empty() {
                     return Err("unknown_field");
@@ -772,6 +797,7 @@ impl WarmRunSnapshot {
                 UserExclusionSummary {
                     files_excluded,
                     file_sites_excluded,
+                    include_re_sites_excluded,
                     regex_sites_excluded,
                 }
             }
@@ -840,6 +866,7 @@ impl WarmRunSnapshot {
             execution_mode,
             weak_mutation_enabled,
             test_targets,
+            test_lib,
             manifest_path,
             extra_sibling_assets,
             mirrored_sibling_assets_blake3,
@@ -1089,6 +1116,14 @@ pub fn resolve_warm_cache_prebuild(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
+        include_re: req
+            .scope
+            .include_re
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
         test_filters: req
             .scope
             .test_filters
@@ -1131,6 +1166,7 @@ pub fn resolve_warm_cache_prebuild(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect(),
+        test_lib: req.scope.test_lib,
         manifest_path: req.scope.manifest_path.clone(),
         mirrored_sibling_assets_blake3: req.mirrored_sibling_assets_blake3.clone(),
     };
@@ -1337,6 +1373,7 @@ fn snapshot_matches_metadata(snapshot: &WarmRunSnapshot, req: &WarmProbeRequest<
         && snapshot.execution_mode == req.scope.execution_mode
         && snapshot.weak_mutation_enabled == req.scope.weak_mutation_enabled
         && snapshot_test_targets == expected_test_targets
+        && snapshot.test_lib == req.scope.test_lib
         && snapshot.manifest_path == req.scope.manifest_path
         && snapshot_extra_sibling_assets == expected_extra_sibling_assets
         && snapshot.mirrored_sibling_assets_blake3 == *req.mirrored_sibling_assets_blake3
@@ -1843,6 +1880,7 @@ mod tests {
         }
         TargetWorkspace {
             root: root.to_path_buf(),
+            enclosing_ceiling: None,
             has_lockfile,
             members: vec![WorkspaceMember {
                 name: "warm_demo".to_owned(),
@@ -1857,6 +1895,7 @@ mod tests {
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
+                active_features: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -1873,6 +1912,7 @@ mod tests {
             no_default_features: false,
             selected_files: Vec::new(),
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -1891,6 +1931,7 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             extra_sibling_assets: Vec::new(),
         }
@@ -1989,6 +2030,7 @@ mod tests {
             test_packages: sorted_test_packages.clone(),
             test_workspace: scope.test_workspace,
             exclude_files: scope.exclude_files.clone(),
+            include_re: scope.include_re.clone(),
             exclude_re: scope.exclude_re.clone(),
             test_filters: scope.test_filters.clone(),
             exclude_tests: scope.exclude_tests.clone(),
@@ -2003,6 +2045,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
+            test_lib: scope.test_lib,
             manifest_path: scope.manifest_path.clone(),
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -2051,6 +2094,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
+            test_lib: scope.test_lib,
             manifest_path: scope.manifest_path.clone(),
             extra_sibling_assets: scope
                 .extra_sibling_assets
@@ -2575,6 +2619,7 @@ mod tests {
         snapshot.user_exclusions = UserExclusionSummary {
             files_excluded: 2,
             file_sites_excluded: 5,
+            include_re_sites_excluded: 0,
             regex_sites_excluded: 3,
         };
         let bytes = snapshot.to_json_bytes().unwrap();
@@ -3102,6 +3147,7 @@ mod tests {
         .unwrap();
         let nested_ws = TargetWorkspace {
             root: dir.path().to_path_buf(),
+            enclosing_ceiling: None,
             has_lockfile: true,
             members: vec![WorkspaceMember {
                 name: "sub".to_owned(),
@@ -3116,6 +3162,7 @@ mod tests {
                 excluded: ExcludedTargets::default(),
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
+                active_features: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         };
@@ -3158,6 +3205,7 @@ mod tests {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -3166,6 +3214,7 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -3212,6 +3261,7 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             extra_sibling_assets: Vec::new(),
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
@@ -3712,7 +3762,7 @@ mod tests {
     #[test]
     fn warm_cache_v6_isolates_all_13_operator_families_and_rejects_030_upgrade() {
         assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.3");
         assert_eq!(OperatorFamily::ALL.len(), 13);
 
         // Every single-family include and exclude scope must produce a pairwise distinct v6 scope_key.
@@ -3801,7 +3851,7 @@ mod tests {
     #[test]
     fn v050_upgrade_cache_invalidation_warm_fallback() {
         assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.2");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.3");
 
         let dir = tempfile::tempdir().unwrap();
         let ws = seed_workspace(dir.path(), true);
@@ -3845,7 +3895,7 @@ mod tests {
             WarmProbeOutcome::Hit(_)
         ));
 
-        // 1. Simulated 0.4.1 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        // 1. Simulated 0.4.1 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
         let mut stale_041_version = snapshot.clone();
         stale_041_version.turtles_version = "0.4.1".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_041_version, None).unwrap();
@@ -3854,7 +3904,7 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 2. Simulated 0.5.0 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        // 2. Simulated 0.5.0 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
         let mut stale_050_version = snapshot.clone();
         stale_050_version.turtles_version = "0.5.0".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_050_version, None).unwrap();
@@ -3863,7 +3913,7 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 3. Simulated 0.5.1 turtles_version snapshot falls back fail-closed on 0.5.2 binary.
+        // 3. Simulated 0.5.1 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
         let mut stale_051_version = snapshot.clone();
         stale_051_version.turtles_version = "0.5.1".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_051_version, None).unwrap();
@@ -3872,12 +3922,30 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 4. Simulated 0.4.1 skip_rule_version = 7 snapshot falls back fail-closed on skip_rule_version = 8.
-        let mut stale_skip_v7 = snapshot;
+        // 4. Simulated 0.5.2 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
+        let mut stale_052_version = snapshot.clone();
+        stale_052_version.turtles_version = "0.5.2".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_052_version, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 5. Simulated 0.4.1 skip_rule_version = 7 snapshot falls back fail-closed on skip_rule_version = 8.
+        let mut stale_skip_v7 = snapshot.clone();
         stale_skip_v7.skip_rule_version = 7;
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_skip_v7, None).unwrap();
         assert!(matches!(
             resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 6. Simulated 0.5.2 skip_rule_version = 8 snapshot falls back fail-closed on skip_rule_version = 9.
+        let mut probe_053 = probe_050;
+        probe_053.skip_rule_version = 9;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_053).unwrap(),
             WarmProbeOutcome::Fallback
         ));
     }
@@ -4198,6 +4266,7 @@ mod tests {
             test_packages: Vec::new(),
             test_workspace: false,
             exclude_files: Vec::new(),
+            include_re: Vec::new(),
             exclude_re: Vec::new(),
             test_filters: Vec::new(),
             exclude_tests: Vec::new(),
@@ -4206,6 +4275,7 @@ mod tests {
             execution_mode: ExecutionMode::TwoStageHybrid,
             weak_mutation_enabled: true,
             test_targets: Vec::new(),
+            test_lib: false,
             manifest_path: None,
             mirrored_sibling_assets_blake3: empty_mirrored_sibling_assets_blake3(),
         };
@@ -4281,5 +4351,346 @@ mod tests {
         assert_eq!(by_id[&4].execution_mode, ExecutionMode::ConstFnFallback);
         assert_eq!(by_id[&4].verdict, Verdict::Missed);
         assert_eq!(by_id[&4].status_reason, None);
+    }
+
+    #[test]
+    fn include_re_isolates_warm_scope_and_roundtrips_manual_v7_codec() {
+        let base = sample_scope();
+        let mut with_inc = base.clone();
+        with_inc.include_re = vec![
+            "z_core".to_owned(),
+            "a_core".to_owned(),
+            "a_core".to_owned(),
+        ];
+        let mut with_inc_sorted = base.clone();
+        with_inc_sorted.include_re = vec!["a_core".to_owned(), "z_core".to_owned()];
+
+        assert_ne!(base.scope_key(), with_inc.scope_key());
+        assert_eq!(with_inc.scope_key(), with_inc_sorted.scope_key());
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(root.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let m1 = sample_mutant(1, vec!["warm_demo::tests::ok"]);
+        let (mut snap, _) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &with_inc_sorted,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+
+        // Zero include_re_sites_excluded is omitted and decodes back to 0.
+        snap.user_exclusions = UserExclusionSummary {
+            files_excluded: 0,
+            file_sites_excluded: 0,
+            include_re_sites_excluded: 0,
+            regex_sites_excluded: 1,
+        };
+        let zero_bytes = snap.to_json_bytes().unwrap();
+        let zero_text = std::str::from_utf8(&zero_bytes).unwrap();
+        assert!(!zero_text.contains("include_re_sites_excluded"));
+        let decoded_zero = WarmRunSnapshot::from_json_bytes(&zero_bytes).unwrap();
+        assert_eq!(decoded_zero.user_exclusions.include_re_sites_excluded, 0);
+
+        // Non-zero include_re_sites_excluded round-trips cleanly.
+        snap.user_exclusions.include_re_sites_excluded = 7;
+        let nonzero_bytes = snap.to_json_bytes().unwrap();
+        assert!(
+            std::str::from_utf8(&nonzero_bytes)
+                .unwrap()
+                .contains("\"include_re_sites_excluded\":7")
+        );
+        let decoded_nonzero = WarmRunSnapshot::from_json_bytes(&nonzero_bytes).unwrap();
+        assert_eq!(decoded_nonzero.user_exclusions.include_re_sites_excluded, 7);
+
+        // Unknown field inside user_exclusions still fails closed.
+        let mut bad: serde_json::Value = serde_json::from_slice(&nonzero_bytes).unwrap();
+        bad["user_exclusions"]
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_ux".to_owned(), serde_json::Value::from(1_u64));
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad).unwrap()),
+            Err("unknown_field")
+        );
+    }
+
+    #[test]
+    fn v5_lib_target_selection_isolates_warm_scope_and_roundtrips_manual_v7_codec() {
+        let base = sample_scope();
+        let mut with_lib = base.clone();
+        with_lib.test_lib = true;
+        assert_ne!(base.scope_key(), with_lib.scope_key());
+
+        let root = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(root.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let m1 = sample_mutant(1, vec!["warm_demo::tests::ok"]);
+        let (snap, _) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &with_lib,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+
+        let encoded = snap.to_json_bytes().unwrap();
+        let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
+        assert!(decoded.test_lib);
+
+        // Omitted test_lib defaults to false for v7 backward compatibility.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        legacy.as_object_mut().unwrap().remove("test_lib");
+        let decoded_legacy =
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(!decoded_legacy.test_lib);
+
+        // Non-bool test_lib fails closed.
+        let mut bad_type: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        bad_type["test_lib"] = serde_json::Value::from("true");
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_type).unwrap()),
+            Err("invalid_field")
+        );
+
+        // snapshot_matches_metadata rejects mismatched test_lib.
+        let dummy_key = CacheKey::try_from("a".repeat(64)).unwrap();
+        let req_mismatch = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &base,
+            shard: None,
+            rustc_version_verbose: &snap.rustc_version_verbose,
+            target_triple: &snap.target_triple,
+            cargo_profile: &snap.cargo_profile,
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &dummy_key,
+            mirrored_sibling_assets_blake3: &snap.mirrored_sibling_assets_blake3,
+            skip_rule_version: snap.skip_rule_version,
+            report_schema_version: snap.report_schema_version,
+            metrics: None,
+        };
+        assert!(!super::snapshot_matches_metadata(&decoded, &req_mismatch));
+    }
+
+    #[test]
+    fn v5_11_12_warm_cache_filtering_and_root_ignore_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(root.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let scope = sample_scope();
+
+        // Seed skipped dirs and root .gitignore before recording warm snapshot.
+        fs::create_dir_all(ws.root.join("tools/.venv")).unwrap();
+        fs::create_dir_all(ws.root.join("web/node_modules")).unwrap();
+        fs::create_dir_all(ws.root.join("scripts/__pycache__")).unwrap();
+        fs::create_dir_all(ws.root.join("checks/.mypy_cache")).unwrap();
+        fs::create_dir_all(ws.root.join("ignored_gen")).unwrap();
+        fs::create_dir_all(ws.root.join("sub_ws/target/debug")).unwrap();
+        fs::write(
+            ws.root.join("sub_ws/Cargo.toml"),
+            "[package]\nname = \"sub_ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.root.join("tools/.venv/a"), "v1").unwrap();
+        fs::write(ws.root.join("web/node_modules/b"), "v1").unwrap();
+        fs::write(ws.root.join("scripts/__pycache__/c"), "v1").unwrap();
+        fs::write(ws.root.join("checks/.mypy_cache/d"), "v1").unwrap();
+        fs::write(ws.root.join("ignored_gen/e"), "v1").unwrap();
+        fs::write(ws.root.join("sub_ws/target/debug/f"), "v1").unwrap();
+        fs::write(ws.root.join(".gitignore"), "target/\nignored_gen/\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("/nonexistent/outside", ws.root.join("tools/.venv/link")).unwrap();
+            symlink(
+                "/nonexistent/outside",
+                ws.root.join("web/node_modules/link"),
+            )
+            .unwrap();
+            symlink("/nonexistent/outside", ws.root.join("ignored_gen/link")).unwrap();
+            symlink(
+                "/nonexistent/outside",
+                ws.root.join("sub_ws/target/debug/link"),
+            )
+            .unwrap();
+        }
+
+        let m1 = sample_mutant(1, vec!["warm_demo::tests::ok"]);
+        let (snap, rf) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        super::persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snap, None).unwrap();
+
+        // Mutating contents inside skipped dirs preserves WarmProbeOutcome::Hit.
+        fs::write(ws.root.join("tools/.venv/a"), "v2").unwrap();
+        fs::write(ws.root.join("web/node_modules/b"), "v2").unwrap();
+        fs::write(ws.root.join("scripts/__pycache__/c"), "v2").unwrap();
+        fs::write(ws.root.join("checks/.mypy_cache/d"), "v2").unwrap();
+        fs::write(ws.root.join("ignored_gen/e"), "v2").unwrap();
+        fs::write(ws.root.join("sub_ws/target/debug/f"), "v2").unwrap();
+
+        let make_req = || WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: &snap.rustc_version_verbose,
+            target_triple: &snap.target_triple,
+            cargo_profile: &snap.cargo_profile,
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rf,
+            mirrored_sibling_assets_blake3: &snap.mirrored_sibling_assets_blake3,
+            skip_rule_version: snap.skip_rule_version,
+            report_schema_version: snap.report_schema_version,
+            metrics: None,
+        };
+
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&make_req()).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+
+        // Editing root .gitignore invalidates warm cache snapshot -> Fallback.
+        fs::write(ws.root.join(".gitignore"), "target/\nignored_gen/\n*.tmp\n").unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&make_req()).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Deleting root .gitignore exposes ignored_gen/link (fail-closed) and falls back
+        // once removed.
+        fs::remove_file(ws.root.join(".gitignore")).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(resolve_warm_cache_prebuild(&make_req()).is_err());
+            fs::remove_file(ws.root.join("ignored_gen/link")).unwrap();
+        }
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&make_req()).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlinked root .gitignore fails closed.
+            fs::write(ws.root.join("real_gi"), "target/\n").unwrap();
+            symlink("real_gi", ws.root.join(".gitignore")).unwrap();
+            assert!(resolve_warm_cache_prebuild(&make_req()).is_err());
+            fs::remove_file(ws.root.join(".gitignore")).unwrap();
+
+            // Escaping symlink in src/target/ fails closed even when target/ is ignored.
+            fs::write(ws.root.join(".gitignore"), "target/\n").unwrap();
+            fs::create_dir_all(ws.root.join("src/target")).unwrap();
+            symlink("/nonexistent/escape", ws.root.join("src/target/esc.rs")).unwrap();
+            assert!(resolve_warm_cache_prebuild(&make_req()).is_err());
+        }
+    }
+
+    #[test]
+    fn enclosing_toolchain_edit_invalidates_warm_prebuild_cache() {
+        use crate::workspace::{DiscoverOptions, discover_workspace};
+
+        let base = tempfile::tempdir().unwrap();
+        let ceiling = base.path().join("repo");
+        let nested = ceiling.join("apps/svc");
+        fs::create_dir_all(nested.join("src")).unwrap();
+        fs::write(
+            nested.join("Cargo.toml"),
+            "[package]\nname = \"warm_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"warm_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            nested.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.89.0\"\n",
+        )
+        .unwrap();
+
+        let manifest_rel = WorkspaceRelPath::try_from("apps/svc/Cargo.toml").unwrap();
+        let ws = discover_workspace(
+            &ceiling,
+            &DiscoverOptions {
+                manifest_path: Some(manifest_rel.clone()),
+                ..DiscoverOptions::default()
+            },
+        )
+        .unwrap();
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let mut scope = sample_scope();
+        scope.manifest_path = Some(manifest_rel);
+        let m1 = sample_mutant(1, vec!["warm_demo::tests::ok"]);
+        let (snap, rf) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snap, None).unwrap();
+
+        let make_req = || WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: &snap.rustc_version_verbose,
+            target_triple: &snap.target_triple,
+            cargo_profile: &snap.cargo_profile,
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rf,
+            mirrored_sibling_assets_blake3: &snap.mirrored_sibling_assets_blake3,
+            skip_rule_version: snap.skip_rule_version,
+            report_schema_version: snap.report_schema_version,
+            metrics: None,
+        };
+
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&make_req()).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+
+        fs::write(
+            ceiling.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.100.0\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&make_req()).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
     }
 }

@@ -639,3 +639,167 @@ fn signal_b_qualified_inherent_impl_disambiguates_duplicate_methods_and_fails_cl
     // Unqualified `builder::<impl Item>::from_fields` now matches both `app` and `dep-crate` -> fail closed.
     assert_eq!(attribute_e0015_diagnostic(ws, &d_item_ff, &map), None);
 }
+
+#[test]
+fn signal_b_cross_crate_reexports_and_custom_lib_names_attribute_and_fail_closed() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let ws = Path::new("/tmp/ws");
+    let mut map = WorkspaceAttributionMap::new();
+
+    let edge_as_u16 = make_ctx(
+        "crates/demo-proto/src/swarm.rs",
+        "demo-proto",
+        "swarm::EdgeId::as_u16",
+        "as_u16",
+        true,
+        4,
+        0,
+        42,
+        &[41, 42],
+    );
+    let free_helper = make_ctx(
+        "crates/demo-proto/src/swarm.rs",
+        "demo-proto",
+        "swarm::free_helper",
+        "free_helper",
+        false,
+        54,
+        50,
+        90,
+        &[43],
+    );
+    let custom_lib_fn = make_ctx(
+        "crates/custom-pkg/src/wire.rs",
+        "custom-pkg",
+        "wire::Packet::tag",
+        "tag",
+        true,
+        4,
+        0,
+        38,
+        &[44],
+    );
+
+    map.insert_stripped_const_fns(
+        rel("crates/demo-proto/src/swarm.rs"),
+        vec![edge_as_u16.clone(), free_helper.clone()],
+    );
+    map.insert_stripped_const_fns(
+        rel("crates/custom-pkg/src/wire.rs"),
+        vec![custom_lib_fn.clone()],
+    );
+    let mut crate_names = BTreeMap::new();
+    crate_names.insert(
+        "custom-pkg".to_owned(),
+        BTreeSet::from(["wire_rt".to_owned()]),
+    );
+    map.insert_package_crate_names(crate_names);
+
+    // Tier 4a: crate-root re-export `demo_proto::EdgeId::as_u16` and `<impl EdgeId>`
+    for msg in [
+        "cannot call non-const method `demo_proto::EdgeId::as_u16` in constants",
+        "cannot call non-const method `demo_proto::<impl EdgeId>::as_u16` in constants",
+        "cannot call non-const associated function `demo_proto::EdgeId::as_u16` in constants",
+    ] {
+        let d = make_e0015_diag(
+            msg,
+            make_span_json("crates/app/src/lib.rs", 1, 10, true),
+            vec![],
+        );
+        assert_eq!(
+            attribute_e0015_diagnostic(ws, &d, &map),
+            Some(vec![edge_as_u16.clone()]),
+            "msg: {msg}"
+        );
+    }
+
+    // Tier 4a: crate-root re-exported free function `demo_proto::free_helper`
+    let d_free = make_e0015_diag(
+        "cannot call non-const function `demo_proto::free_helper` in constants",
+        make_span_json("crates/app/src/lib.rs", 1, 10, true),
+        vec![],
+    );
+    assert_eq!(
+        attribute_e0015_diagnostic(ws, &d_free, &map),
+        Some(vec![free_helper])
+    );
+
+    // Tier 4b: secondary re-export module `demo_proto::api::EdgeId::as_u16`
+    let d_secondary_reexport = make_e0015_diag(
+        "cannot call non-const method `demo_proto::api::EdgeId::as_u16` in constants",
+        make_span_json("crates/app/src/lib.rs", 1, 10, true),
+        vec![],
+    );
+    assert_eq!(
+        attribute_e0015_diagnostic(ws, &d_secondary_reexport, &map),
+        Some(vec![edge_as_u16.clone()])
+    );
+
+    // Custom `[lib] name` crate identifier (both exact, root re-export, and secondary re-export)
+    for msg in [
+        "cannot call non-const method `wire_rt::wire::Packet::tag` in constants",
+        "cannot call non-const method `wire_rt::Packet::tag` in constants",
+        "cannot call non-const method `wire_rt::prelude::Packet::tag` in constants",
+    ] {
+        let d = make_e0015_diag(
+            msg,
+            make_span_json("crates/app/src/lib.rs", 1, 10, true),
+            vec![],
+        );
+        assert_eq!(
+            attribute_e0015_diagnostic(ws, &d, &map),
+            Some(vec![custom_lib_fn.clone()]),
+            "msg: {msg}"
+        );
+    }
+
+    // Trait-qualified path and unstripped function fail closed.
+    for msg in [
+        "cannot call non-const method `demo_proto::<EdgeId as core::fmt::Debug>::as_u16` in constants",
+        "cannot call non-const method `demo_proto::Other::as_u16` in constants",
+        "cannot call non-const method `unknown_crate::EdgeId::as_u16` in constants",
+    ] {
+        let d = make_e0015_diag(
+            msg,
+            make_span_json("crates/app/src/lib.rs", 1, 10, true),
+            vec![],
+        );
+        assert_eq!(attribute_e0015_diagnostic(ws, &d, &map), None, "msg: {msg}");
+    }
+
+    // Duplicate `EdgeId::as_u16` inside the same crate makes re-export ambiguous -> fail closed.
+    let dup_edge = make_ctx(
+        "crates/demo-proto/src/alt.rs",
+        "demo-proto",
+        "alt::EdgeId::as_u16",
+        "as_u16",
+        true,
+        4,
+        0,
+        42,
+        &[45],
+    );
+    map.insert_stripped_const_fns(rel("crates/demo-proto/src/alt.rs"), vec![dup_edge]);
+    let d_ambig_root = make_e0015_diag(
+        "cannot call non-const method `demo_proto::EdgeId::as_u16` in constants",
+        make_span_json("crates/app/src/lib.rs", 1, 10, true),
+        vec![],
+    );
+    assert_eq!(attribute_e0015_diagnostic(ws, &d_ambig_root, &map), None);
+    assert_eq!(
+        attribute_e0015_diagnostic(ws, &d_secondary_reexport, &map),
+        None
+    );
+
+    // Exact crate-qualified path still resolves uniquely despite the second module.
+    let d_exact_swarm = make_e0015_diag(
+        "cannot call non-const method `demo_proto::swarm::EdgeId::as_u16` in constants",
+        make_span_json("crates/app/src/lib.rs", 1, 10, true),
+        vec![],
+    );
+    assert_eq!(
+        attribute_e0015_diagnostic(ws, &d_exact_swarm, &map),
+        Some(vec![edge_as_u16])
+    );
+}

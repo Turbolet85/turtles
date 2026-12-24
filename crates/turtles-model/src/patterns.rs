@@ -536,6 +536,97 @@ impl fmt::Display for ExcludeRegexPattern {
 #[serde(try_from = "String", into = "String")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(with = "String"))]
+pub struct IncludeRegexPattern {
+    raw: String,
+    compiled: Regex,
+}
+
+impl IncludeRegexPattern {
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn is_match(&self, haystack: &str) -> bool {
+        self.compiled.is_match(haystack)
+    }
+}
+
+impl PartialEq for IncludeRegexPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for IncludeRegexPattern {}
+
+impl PartialOrd for IncludeRegexPattern {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for IncludeRegexPattern {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.raw.cmp(&other.raw)
+    }
+}
+
+impl Hash for IncludeRegexPattern {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
+}
+
+impl TryFrom<&str> for IncludeRegexPattern {
+    type Error = ConfigError;
+
+    fn try_from(raw: &str) -> Result<Self, Self::Error> {
+        let compiled = validate_raw_regex_pattern("include_re", raw)?;
+        Ok(Self {
+            raw: raw.to_owned(),
+            compiled,
+        })
+    }
+}
+
+impl TryFrom<String> for IncludeRegexPattern {
+    type Error = ConfigError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::try_from(raw.as_str())
+    }
+}
+
+impl FromStr for IncludeRegexPattern {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s)
+    }
+}
+
+impl From<IncludeRegexPattern> for String {
+    fn from(value: IncludeRegexPattern) -> Self {
+        value.raw
+    }
+}
+
+impl AsRef<str> for IncludeRegexPattern {
+    fn as_ref(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Display for IncludeRegexPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "String"))]
 pub struct TestFilterPattern {
     raw: String,
     compiled: Regex,
@@ -630,8 +721,9 @@ mod tests {
     use std::str::FromStr;
 
     use super::{
-        ExcludeFilePattern, ExcludeRegexPattern, MAX_GLOB_WILDCARD_TOKENS, MAX_PATTERN_BYTES,
-        MAX_PATTERN_NEST_LIMIT, TestFilterPattern, validate_exclude_file_confinement,
+        ExcludeFilePattern, ExcludeRegexPattern, IncludeRegexPattern, MAX_GLOB_WILDCARD_TOKENS,
+        MAX_PATTERN_BYTES, MAX_PATTERN_NEST_LIMIT, TestFilterPattern,
+        validate_exclude_file_confinement,
     };
     use crate::error::ConfigError;
     #[cfg(unix)]
@@ -881,5 +973,97 @@ mod tests {
                 "expected TestFilterPattern rejection for {bad_tf:?}"
             );
         }
+    }
+
+    #[test]
+    fn include_regex_pattern_validates_bounds_matching_and_ordering() {
+        let re = IncludeRegexPattern::from_str("^demo::core_.*$").unwrap();
+        assert_eq!(re.as_str(), "^demo::core_.*$");
+        assert_eq!(re.to_string(), "^demo::core_.*$");
+        assert_eq!(re.as_ref(), "^demo::core_.*$");
+        assert_eq!(String::from(re.clone()), "^demo::core_.*$");
+        assert!(re.is_match("demo::core_add"));
+        assert!(!re.is_match("demo::legacy_add"));
+
+        let mut list = vec![
+            IncludeRegexPattern::try_from("z_fn").unwrap(),
+            IncludeRegexPattern::try_from("a_fn").unwrap(),
+            IncludeRegexPattern::try_from("a_fn").unwrap(),
+        ];
+        list.sort();
+        list.dedup();
+        let ordered: Vec<&str> = list.iter().map(IncludeRegexPattern::as_str).collect();
+        assert_eq!(ordered, vec!["a_fn", "z_fn"]);
+
+        let oversized = "a".repeat(MAX_PATTERN_BYTES + 1);
+        let deep_nest = format!(
+            "{}a{}",
+            "(".repeat((MAX_PATTERN_NEST_LIMIT as usize) + 4),
+            ")".repeat((MAX_PATTERN_NEST_LIMIT as usize) + 4)
+        );
+        let huge_repeat = "a{100000}".to_owned();
+        for bad_re in [
+            "",
+            "   ",
+            "[unclosed",
+            "(a+)+\\1",
+            "foo\x1b[31mbar",
+            "foo\0bar",
+            "foo\u{0085}bar",
+            oversized.as_str(),
+            deep_nest.as_str(),
+            huge_repeat.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    IncludeRegexPattern::try_from(bad_re),
+                    Err(ConfigError::InvalidField {
+                        field: "include_re",
+                        ..
+                    })
+                ),
+                "expected IncludeRegexPattern rejection for {bad_re:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_types_hash_consistently_with_equality() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_of<T: Hash>(value: &T) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+
+        let ef1 = ExcludeFilePattern::try_from("src/gen/*.rs").unwrap();
+        let ef2 = ExcludeFilePattern::try_from("src/gen/*.rs").unwrap();
+        let ef3 = ExcludeFilePattern::try_from("src/other.rs").unwrap();
+        assert_eq!(hash_of(&ef1), hash_of(&ef2));
+        assert_ne!(ef1, ef3);
+        let _ = hash_of(&ef3);
+
+        let er1 = ExcludeRegexPattern::try_from("alpha_fn").unwrap();
+        let er2 = ExcludeRegexPattern::try_from("alpha_fn").unwrap();
+        let er3 = ExcludeRegexPattern::try_from("beta_fn").unwrap();
+        assert_eq!(hash_of(&er1), hash_of(&er2));
+        assert_ne!(er1, er3);
+        let _ = hash_of(&er3);
+
+        let ir1 = IncludeRegexPattern::try_from("core::").unwrap();
+        let ir2 = IncludeRegexPattern::try_from("core::").unwrap();
+        let ir3 = IncludeRegexPattern::try_from("util::").unwrap();
+        assert_eq!(hash_of(&ir1), hash_of(&ir2));
+        assert_ne!(ir1, ir3);
+        let _ = hash_of(&ir3);
+
+        let tf1 = TestFilterPattern::try_from("tests::fast").unwrap();
+        let tf2 = TestFilterPattern::try_from("tests::fast").unwrap();
+        let tf3 = TestFilterPattern::try_from("tests::slow").unwrap();
+        assert_eq!(hash_of(&tf1), hash_of(&tf2));
+        assert_ne!(tf1, tf3);
+        let _ = hash_of(&tf3);
     }
 }

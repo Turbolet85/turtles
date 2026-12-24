@@ -5,8 +5,9 @@ use std::path::Path;
 
 use cargo_metadata::diagnostic::{Diagnostic, DiagnosticSpan};
 use turtles_model::{
-    AttributionSpan, FnValuePrologueContext, MutantId, MutantSpanKind, WorkspaceAttributionMap,
-    WorkspaceRelPath,
+    AttributionSpan, DEFAULT_MAX_DIAGNOSTIC_BYTES, FnValuePrologueContext, MutantId,
+    MutantSpanKind, REDACTED_EXTERNAL_PATH, WorkspaceAttributionMap, WorkspaceRelPath,
+    sanitize_diagnostic_with_paths, strip_backtrace_lines,
 };
 
 use super::{MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH};
@@ -507,4 +508,281 @@ pub(crate) fn normalize_diagnostic_file_path(
     }
     let normalized = normalize_lexical_rel_posix(&posix)?;
     WorkspaceRelPath::try_from(normalized).ok()
+}
+
+fn is_escaping_non_placeholder_path(raw_file_name: &str) -> bool {
+    let trimmed = raw_file_name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('<') {
+        return false;
+    }
+    let posix = trimmed.replace('\\', "/");
+    posix.starts_with('/')
+        || (posix.len() >= 2
+            && posix.as_bytes()[0].is_ascii_alphabetic()
+            && posix.as_bytes()[1] == b':')
+        || posix.split('/').any(|seg| seg == "..")
+}
+
+fn format_span_source_loc(workspace_root: &Path, span: &DiagnosticSpan) -> Option<String> {
+    let mut current = span;
+    let mut depth = 0usize;
+    let mut fallback_external = false;
+    loop {
+        if !current.file_name.starts_with('<') {
+            if let Some(rel) = normalize_diagnostic_file_path(workspace_root, &current.file_name) {
+                return if current.line_start > 0 {
+                    Some(format!(
+                        "{}:{line}",
+                        rel.as_str(),
+                        line = current.line_start
+                    ))
+                } else {
+                    Some(rel.as_str().to_owned())
+                };
+            }
+            if is_escaping_non_placeholder_path(&current.file_name) {
+                fallback_external = true;
+            }
+        }
+        if depth >= MAX_MACRO_EXPANSION_DEPTH {
+            break;
+        }
+        let Some(expansion) = &current.expansion else {
+            break;
+        };
+        current = &expansion.span;
+        depth += 1;
+    }
+    fallback_external.then(|| REDACTED_EXTERNAL_PATH.to_owned())
+}
+
+fn best_diagnostic_source_loc(workspace_root: &Path, diag: &Diagnostic) -> Option<String> {
+    let mut fallback_external: Option<String> = None;
+    for span in diag
+        .spans
+        .iter()
+        .filter(|s| s.is_primary)
+        .chain(diag.spans.iter().filter(|s| !s.is_primary))
+    {
+        if let Some(loc) = format_span_source_loc(workspace_root, span) {
+            if loc == REDACTED_EXTERNAL_PATH {
+                if fallback_external.is_none() {
+                    fallback_external = Some(loc);
+                }
+            } else {
+                return Some(loc);
+            }
+        }
+    }
+    fallback_external
+}
+
+/// Formats an unattributable compile-error diagnostic with sanitized crate target and
+/// POSIX workspace-relative `file:line` attribution placed strictly ahead of
+/// `DEFAULT_MAX_DIAGNOSTIC_BYTES`, while scrubbing escaping paths, secrets, control
+/// sequences, and backtraces.
+pub(crate) fn format_unattributable_diagnostic_detail(
+    workspace_root: &Path,
+    diag: &Diagnostic,
+    crate_target: Option<&str>,
+) -> String {
+    let clean_crate = crate_target
+        .map(|t| sanitize_diagnostic_with_paths(t, Some(workspace_root), 64))
+        .filter(|s| !s.is_empty());
+    let source_loc = best_diagnostic_source_loc(workspace_root, diag);
+    let no_bt = strip_backtrace_lines(&diag.message);
+    let clean_msg =
+        sanitize_diagnostic_with_paths(&no_bt, Some(workspace_root), DEFAULT_MAX_DIAGNOSTIC_BYTES);
+
+    let combined = match (clean_crate.as_deref(), source_loc.as_deref()) {
+        (Some(crate_name), Some(loc)) if !clean_msg.is_empty() => {
+            format!("{crate_name} ({loc}): {clean_msg}")
+        }
+        (Some(crate_name), Some(loc)) => format!("{crate_name} ({loc})"),
+        (None, Some(loc)) if !clean_msg.is_empty() => format!("{loc}: {clean_msg}"),
+        (None, Some(loc)) => loc.to_owned(),
+        (Some(crate_name), None) if !clean_msg.is_empty() => format!("{crate_name}: {clean_msg}"),
+        (Some(crate_name), None) => crate_name.to_owned(),
+        (None, None) => clean_msg,
+    };
+
+    sanitize_diagnostic_with_paths(
+        &combined,
+        Some(workspace_root),
+        DEFAULT_MAX_DIAGNOSTIC_BYTES,
+    )
+}
+
+fn span_is_include_asset_macro(span: &DiagnosticSpan) -> bool {
+    let mut current = span;
+    let mut depth = 0usize;
+    while let Some(expansion) = &current.expansion {
+        let name = expansion.macro_decl_name.as_str();
+        if matches!(name, "include_str!" | "include_bytes!" | "include!")
+            || name.starts_with("include_str")
+            || name.starts_with("include_bytes")
+        {
+            return true;
+        }
+        if depth >= MAX_MACRO_EXPANSION_DEPTH {
+            break;
+        }
+        current = &expansion.span;
+        depth += 1;
+    }
+    false
+}
+
+/// Returns `true` when an unattributable diagnostic is eligible for bounded
+/// innermost-`MutatedFnScope` isolation. Excludes `E0015` and missing compile-time
+/// asset inclusions (`include_str!`/`include_bytes!` `"couldn't read "`) so baseline
+/// errors abort fail-closed immediately on iteration 0.
+pub(super) fn is_isolatable_unattributable_diagnostic(diag: &Diagnostic) -> bool {
+    if diag_code_str(diag) == Some("E0015") {
+        return false;
+    }
+    if diag.code.is_none()
+        && (diag.message.starts_with("couldn't read ")
+            || diag.spans.iter().any(span_is_include_asset_macro))
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn resolve_workspace_span_for_fn_scope(
+    workspace_root: &Path,
+    span: &DiagnosticSpan,
+    attribution_map: &WorkspaceAttributionMap,
+) -> Option<(WorkspaceRelPath, usize, usize)> {
+    let mut current = span;
+    let mut depth = 0usize;
+    let mut fallback_ws: Option<(WorkspaceRelPath, usize, usize)> = None;
+    loop {
+        if !current.file_name.starts_with('<')
+            && let Some(rel) = normalize_diagnostic_file_path(workspace_root, &current.file_name)
+        {
+            let start = current.byte_start as usize;
+            let end = current.byte_end as usize;
+            if !attribution_map
+                .enclosing_mutated_fn_scopes(&rel, start, end)
+                .is_empty()
+            {
+                return Some((rel, start, end));
+            }
+            if fallback_ws.is_none() {
+                fallback_ws = Some((rel, start, end));
+            }
+        }
+        if depth >= MAX_MACRO_EXPANSION_DEPTH {
+            return fallback_ws;
+        }
+        let Some(expansion) = &current.expansion else {
+            return fallback_ws;
+        };
+        current = &expansion.span;
+        depth += 1;
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use cargo_metadata::diagnostic::{Diagnostic, DiagnosticSpan};
+    use serde_json::json;
+
+    use super::{MAX_MACRO_EXPANSION_DEPTH, is_isolatable_unattributable_diagnostic};
+
+    fn make_span_with_macro(macro_name: &str, nested: Option<DiagnosticSpan>) -> DiagnosticSpan {
+        let base_json = json!({
+            "file_name": "src/lib.rs",
+            "byte_start": 0,
+            "byte_end": 10,
+            "line_start": 1,
+            "line_end": 1,
+            "column_start": 1,
+            "column_end": 11,
+            "is_primary": true,
+            "text": [],
+            "label": null,
+            "suggested_replacement": null,
+            "suggestion_applicability": null,
+            "expansion": {
+                "span": {
+                    "file_name": "src/lib.rs",
+                    "byte_start": 0,
+                    "byte_end": 10,
+                    "line_start": 1,
+                    "line_end": 1,
+                    "column_start": 1,
+                    "column_end": 11,
+                    "is_primary": true,
+                    "text": [],
+                    "label": null,
+                    "suggested_replacement": null,
+                    "suggestion_applicability": null,
+                    "expansion": null
+                },
+                "macro_decl_name": macro_name,
+                "def_site_span": null
+            }
+        });
+        let mut span: DiagnosticSpan = serde_json::from_value(base_json).unwrap();
+        if let (Some(inner), Some(exp)) = (nested, span.expansion.as_deref_mut()) {
+            exp.span = inner;
+        }
+        span
+    }
+
+    #[test]
+    fn is_isolatable_excludes_include_asset_macros_and_bounds_expansion_depth() {
+        for macro_name in [
+            "include_str!",
+            "include_bytes!",
+            "include!",
+            "include_str",
+            "include_bytes",
+        ] {
+            let diag: Diagnostic = serde_json::from_value(json!({
+                "message": "missing asset",
+                "code": null,
+                "level": "error",
+                "spans": [serde_json::to_value(make_span_with_macro(macro_name, None)).unwrap()],
+                "children": [],
+                "rendered": null
+            }))
+            .unwrap();
+            assert!(
+                !is_isolatable_unattributable_diagnostic(&diag),
+                "{macro_name} must not be isolatable"
+            );
+        }
+
+        let benign: Diagnostic = serde_json::from_value(json!({
+            "message": "type mismatch",
+            "code": null,
+            "level": "error",
+            "spans": [serde_json::to_value(make_span_with_macro("custom_macro!", None)).unwrap()],
+            "children": [],
+            "rendered": null
+        }))
+        .unwrap();
+        assert!(is_isolatable_unattributable_diagnostic(&benign));
+
+        // Build an expansion chain exceeding MAX_MACRO_EXPANSION_DEPTH without an include macro.
+        let mut deep = make_span_with_macro("custom_macro!", None);
+        for _ in 0..=MAX_MACRO_EXPANSION_DEPTH {
+            deep = make_span_with_macro("custom_macro!", Some(deep));
+        }
+        let deep_diag: Diagnostic = serde_json::from_value(json!({
+            "message": "deep macro error",
+            "code": null,
+            "level": "error",
+            "spans": [serde_json::to_value(deep).unwrap()],
+            "children": [],
+            "rendered": null
+        }))
+        .unwrap();
+        assert!(is_isolatable_unattributable_diagnostic(&deep_diag));
+    }
 }

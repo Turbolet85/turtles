@@ -335,10 +335,14 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
     fn visit_control_flow_expr(&mut self, expr: &'a syn::Expr, ctx: ExprCtx) {
         match expr {
             syn::Expr::Async(e) => self.worklist.push(WorkItem::Block(&e.block)),
-            syn::Expr::Await(e) => self.worklist.push(WorkItem::Expr(&e.base, ExprCtx::NONE)),
+            syn::Expr::Await(e) => self
+                .worklist
+                .push(WorkItem::Expr(&e.base, ctx.left_continuation())),
             syn::Expr::Block(e) => self.worklist.push(WorkItem::Block(&e.block)),
             syn::Expr::Break(e) => self.push_opt_expr(e.expr.as_deref()),
-            syn::Expr::Field(e) => self.worklist.push(WorkItem::Expr(&e.base, ExprCtx::NONE)),
+            syn::Expr::Field(e) => self
+                .worklist
+                .push(WorkItem::Expr(&e.base, ctx.left_continuation())),
             syn::Expr::ForLoop(e) => {
                 self.worklist.push(WorkItem::PopPrimitiveScope);
                 self.worklist.push(WorkItem::PopConstScope);
@@ -358,14 +362,16 @@ impl<'a, 'src> PlanCollector<'a, 'src> {
             syn::Expr::Paren(e) => self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE)),
             syn::Expr::Range(e) => {
                 self.record_skip(SkipMetricCategory::NonSwitchable, e.span());
-                self.push_opt_expr_ctx(e.end.as_deref(), ctx.right_edge());
+                self.push_opt_expr_ctx(e.end.as_deref(), ctx.range_end());
                 self.push_opt_expr_ctx(e.start.as_deref(), ctx.left_continuation());
             }
             syn::Expr::Reference(e) => self
                 .worklist
                 .push(WorkItem::Expr(&e.expr, ctx.right_edge())),
             syn::Expr::Return(e) => self.push_opt_expr(e.expr.as_deref()),
-            syn::Expr::Try(e) => self.worklist.push(WorkItem::Expr(&e.expr, ExprCtx::NONE)),
+            syn::Expr::Try(e) => self
+                .worklist
+                .push(WorkItem::Expr(&e.expr, ctx.left_continuation())),
             syn::Expr::TryBlock(e) => self.worklist.push(WorkItem::Block(&e.block)),
             syn::Expr::Yield(e) => self.push_opt_expr(e.expr.as_deref()),
             _ => {}

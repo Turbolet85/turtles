@@ -1336,7 +1336,7 @@ fn main() {
 "#;
 
     let (source, out) = rewrite_code(code);
-    assert_eq!(turtles_rewrite::SKIP_RULE_VERSION, 8);
+    assert_eq!(turtles_rewrite::SKIP_RULE_VERSION, 9);
 
     // `OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW` has 2 `|` ops -> 2 skips.
     // `libc::O_RDONLY | libc::O_CLOEXEC` has 1 `|` op -> 1 skip.

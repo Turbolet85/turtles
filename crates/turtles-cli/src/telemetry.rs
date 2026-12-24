@@ -149,9 +149,11 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "scope.operators",
     "scope.packages",
     "scope.shard",
+    "scope.test_lib",
     "scope.test_packages",
     "scope.test_targets",
     "scope.test_workspace",
+    "scope.timeout_as_caught",
     "scope.weak_mutation_enabled",
     "score_series_break",
     "score_series_break_reason",
@@ -165,6 +167,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "stage",
     "status",
     "subcommand",
+    "subreaper_status",
     "tail_parallel_slots",
     "termination_mechanism",
     "test_key",
@@ -979,6 +982,7 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::confined_symlink", LevelFilter::OFF)
         .with_target("turtles_exec::const_fn_attr", LevelFilter::OFF)
         .with_target("turtles_exec::const_fn_fallback", LevelFilter::OFF)
+        .with_target("turtles_exec::enclosing", LevelFilter::OFF)
         .with_target("turtles_exec::execute", LevelFilter::OFF)
         .with_target("turtles_exec::heartbeat", LevelFilter::OFF)
         .with_target("turtles_exec::host_cfg", LevelFilter::OFF)
@@ -1365,6 +1369,7 @@ mod tests {
         assert!(is_allowed_telemetry_key("scope.operators"));
         assert!(is_allowed_telemetry_key("scope.test_packages"));
         assert!(is_allowed_telemetry_key("scope.test_workspace"));
+        assert!(is_allowed_telemetry_key("subreaper_status"));
         assert!(is_allowed_telemetry_key("command"));
         assert!(is_allowed_telemetry_key("category"));
         assert!(is_allowed_telemetry_key("score_series_break"));
@@ -1940,11 +1945,14 @@ mod tests {
             assert!(stderr_quiet.would_enable(target, &tracing::Level::ERROR));
         }
 
-        // turtles_exec::sibling_assets is silenced on CLI stderr while captured in diagnostics.jsonl.
-        assert!(is_admitted_workspace_target("turtles_exec::sibling_assets"));
-        assert!(diag_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::WARN));
-        assert!(!stderr_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::WARN));
-        assert!(!stderr_info.would_enable("turtles_exec::sibling_assets", &tracing::Level::ERROR));
+        // turtles_exec::sibling_assets and turtles_exec::enclosing are silenced on CLI stderr
+        // while captured in diagnostics.jsonl.
+        for silenced in ["turtles_exec::sibling_assets", "turtles_exec::enclosing"] {
+            assert!(is_admitted_workspace_target(silenced));
+            assert!(diag_info.would_enable(silenced, &tracing::Level::WARN));
+            assert!(!stderr_info.would_enable(silenced, &tracing::Level::WARN));
+            assert!(!stderr_info.would_enable(silenced, &tracing::Level::ERROR));
+        }
 
         let merge_submodules = [
             "turtles_report::merge",

@@ -8,13 +8,14 @@ use turtles_model::{
     BaselineSummary, CONFIG_SCHEMA_VERSION, CacheKey, CanonicalTestKey, CliConfigOverrides,
     ConfigError, ConstFallbackSummary, DEFAULT_SCORE_FORMULA, DryRunPreview,
     EQUIVALENTS_SCHEMA_VERSION, ExcludedTargetsSummary, ExecutionMode, ExitCode, Fingerprint,
-    GateStatus, IdValidationError, MAX_EXTRA_SIBLING_ASSETS, MAX_SIBLING_ASSET_PATH_BYTES,
-    MAX_TEST_TARGET_NAME_BYTES, MAX_TEST_TARGETS, MutantId, OUTCOME_SCHEMA_VERSION, OutcomeRecord,
-    ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreThreshold, SkipCategory, SkipMetricCategory,
-    SkipsByCategory, UserExclusionSummary, Verdict, VerdictSummary, VerificationGate,
-    WeakMutationSummary, WorkspaceRelPath, evaluate_run_exit_code,
-    validate_extra_sibling_asset_list, validate_extra_sibling_asset_path,
+    GateStatus, IdValidationError, IncludeRegexPattern, MAX_EXTRA_SIBLING_ASSETS,
+    MAX_SIBLING_ASSET_PATH_BYTES, MAX_TEST_TARGET_NAME_BYTES, MAX_TEST_TARGETS, MutantId,
+    OUTCOME_SCHEMA_VERSION, OutcomeRecord, ProjectConfig, REPORT_SCHEMA_VERSION, ResolvedRunConfig,
+    Rfc3339Utc, RunReport, RunScope, SCORE_SERIES_SCHEMA_VERSION, SchemaError, ScoreThreshold,
+    SkipCategory, SkipMetricCategory, SkipsByCategory, TIMEOUT_AS_CAUGHT_SCORE_FORMULA,
+    UserExclusionSummary, Verdict, VerdictSummary, VerificationGate, WeakMutationSummary,
+    WorkspaceRelPath, evaluate_run_exit_code, evaluate_run_exit_code_with_policy,
+    score_formula_for_policy, validate_extra_sibling_asset_list, validate_extra_sibling_asset_path,
     validate_test_target_list, validate_test_target_name,
 };
 
@@ -51,6 +52,7 @@ fn sample_scope() -> RunScope {
         no_default_features: false,
         files: Vec::new(),
         exclude_files: Vec::new(),
+        include_re: Vec::new(),
         exclude_re: Vec::new(),
         test_filters: Vec::new(),
         exclude_tests: Vec::new(),
@@ -58,9 +60,11 @@ fn sample_scope() -> RunScope {
         exclude_operators: Vec::new(),
         diff_scoped: false,
         test_targets: vec!["int_suite".to_owned(), "lib".to_owned()],
+        test_lib: false,
         manifest_path: Some(WorkspaceRelPath::try_from("crates/demo/Cargo.toml").unwrap()),
         weak_mutation_enabled: true,
         min_score: Some(ScoreThreshold::try_from(80.0).unwrap()),
+        timeout_as_caught: false,
         extra_sibling_assets: vec!["fixtures/data.json".to_owned()],
     }
 }
@@ -996,4 +1000,322 @@ fn v5_15_offline_draft_2020_12_schemas_cover_all_gate_states_catalog_and_outcome
             "OutcomeRecord::from_json_line must reject observability field {obs_field}"
         );
     }
+}
+
+#[test]
+fn include_re_config_precedence_backward_compat_and_summary_merge() {
+    let toml = r#"
+schema_version = 1
+include_re = ["z_core", "a_core", "a_core"]
+"#;
+    let file_cfg = ProjectConfig::from_toml_reader(toml.as_bytes()).unwrap();
+    let resolved_file =
+        ResolvedRunConfig::resolve(Some(&file_cfg), &CliConfigOverrides::default()).unwrap();
+    let file_strs: Vec<&str> = resolved_file
+        .include_re
+        .iter()
+        .map(IncludeRegexPattern::as_str)
+        .collect();
+    assert_eq!(file_strs, vec!["a_core", "z_core"]);
+
+    let cli = CliConfigOverrides {
+        include_re: Some(vec![
+            IncludeRegexPattern::try_from("cli_only").unwrap(),
+            IncludeRegexPattern::try_from("alpha").unwrap(),
+        ]),
+        ..CliConfigOverrides::default()
+    };
+    let resolved_cli = ResolvedRunConfig::resolve(Some(&file_cfg), &cli).unwrap();
+    let cli_strs: Vec<&str> = resolved_cli
+        .include_re
+        .iter()
+        .map(IncludeRegexPattern::as_str)
+        .collect();
+    assert_eq!(cli_strs, vec!["alpha", "cli_only"]);
+
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(b"schema_version = 1\ninclude_re = []\n" as &[u8]),
+        Err(ConfigError::InvalidField {
+            field: "include_re",
+            ..
+        })
+    ));
+
+    // Zero include_re_sites_excluded is omitted on serialization and defaults to 0 on deserialization.
+    let zero_ux = UserExclusionSummary {
+        files_excluded: 1,
+        file_sites_excluded: 2,
+        include_re_sites_excluded: 0,
+        regex_sites_excluded: 3,
+    };
+    let zero_json = serde_json::to_string(&zero_ux).unwrap();
+    assert!(!zero_json.contains("include_re_sites_excluded"));
+    let parsed_legacy_ux: UserExclusionSummary = serde_json::from_str(&zero_json).unwrap();
+    assert_eq!(parsed_legacy_ux.include_re_sites_excluded, 0);
+    assert_eq!(parsed_legacy_ux.total_sites(), 5);
+
+    let mut merged = zero_ux;
+    merged.merge(&UserExclusionSummary {
+        files_excluded: 0,
+        file_sites_excluded: 1,
+        include_re_sites_excluded: 4,
+        regex_sites_excluded: 0,
+    });
+    assert_eq!(merged.include_re_sites_excluded, 4);
+    assert_eq!(merged.total_sites(), 10);
+    assert!(
+        serde_json::to_string(&merged)
+            .unwrap()
+            .contains("\"include_re_sites_excluded\":4")
+    );
+
+    // Legacy v4 report JSON without scope.include_re or user_exclusions.include_re_sites_excluded deserializes cleanly.
+    let report = sample_report();
+    let mut legacy_val = serde_json::to_value(&report).unwrap();
+    legacy_val["scope"]
+        .as_object_mut()
+        .unwrap()
+        .remove("include_re");
+    legacy_val["user_exclusions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("include_re_sites_excluded");
+    let legacy_json = serde_json::to_vec(&legacy_val).unwrap();
+    let parsed_legacy = RunReport::from_json_reader(legacy_json.as_slice()).unwrap();
+    assert!(parsed_legacy.scope.include_re.is_empty());
+    assert_eq!(parsed_legacy.user_exclusions.include_re_sites_excluded, 0);
+
+    // Unsorted scope.include_re fails closed on both RunReport and DryRunPreview.
+    let mut unsorted = report;
+    unsorted.scope.include_re = vec![
+        IncludeRegexPattern::try_from("z_fn").unwrap(),
+        IncludeRegexPattern::try_from("a_fn").unwrap(),
+    ];
+    assert!(matches!(
+        unsorted.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: unsorted.scope,
+        in_scope_files: Vec::new(),
+        excluded_files: Vec::new(),
+        excluded_sites: Vec::new(),
+        candidate_mutants: Vec::new(),
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    assert!(matches!(
+        preview.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+}
+
+#[test]
+fn v5_lib_and_timeout_policy_config_exit_table_and_report_validation() {
+    let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
+    assert!(!defaults.test_lib);
+    assert!(!defaults.timeout_as_caught);
+
+    let toml_cfg = ProjectConfig::from_toml_reader(
+        b"schema_version = 1\ntest_lib = true\ntimeout_as_caught = true\n" as &[u8],
+    )
+    .unwrap();
+    let from_file =
+        ResolvedRunConfig::resolve(Some(&toml_cfg), &CliConfigOverrides::default()).unwrap();
+    assert!(from_file.test_lib);
+    assert!(from_file.timeout_as_caught);
+
+    let cli_override = CliConfigOverrides {
+        test_lib: Some(false),
+        timeout_as_caught: Some(false),
+        ..CliConfigOverrides::default()
+    };
+    let overridden = ResolvedRunConfig::resolve(Some(&toml_cfg), &cli_override).unwrap();
+    assert!(!overridden.test_lib);
+    assert!(!overridden.timeout_as_caught);
+
+    assert_eq!(score_formula_for_policy(false), DEFAULT_SCORE_FORMULA);
+    assert_eq!(
+        score_formula_for_policy(true),
+        TIMEOUT_AS_CAUGHT_SCORE_FORMULA
+    );
+    assert_eq!(
+        TIMEOUT_AS_CAUGHT_SCORE_FORMULA,
+        "(caught + timeout) / viable"
+    );
+
+    let v_timeout_only = VerdictSummary {
+        caught: 3,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    assert_eq!(v_timeout_only.effective_mutation_score(false), Some(75.0));
+    assert_eq!(v_timeout_only.effective_mutation_score(true), Some(100.0));
+
+    let (code_default, gate_default) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout_only, None, false);
+    assert_eq!(code_default, ExitCode::Timeout);
+    assert_eq!(gate_default, None);
+
+    let (code_opt_in, gate_opt_in) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout_only, None, true);
+    assert_eq!(code_opt_in, ExitCode::Success);
+    assert_eq!(gate_opt_in, None);
+
+    let t80 = Some(ScoreThreshold::try_from(80.0).unwrap());
+    let (code_g_def, gate_g_def) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout_only, t80, false);
+    assert_eq!(code_g_def, ExitCode::MissedMutant);
+    assert_eq!(gate_g_def.unwrap().status, GateStatus::Failed);
+    assert_eq!(gate_g_def.unwrap().actual_score, Some(75.0));
+
+    let (code_g_opt, gate_g_opt) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout_only, t80, true);
+    assert_eq!(code_g_opt, ExitCode::Success);
+    assert_eq!(gate_g_opt.unwrap().status, GateStatus::Passed);
+    assert_eq!(gate_g_opt.unwrap().actual_score, Some(100.0));
+
+    let v_missed_and_timeout = VerdictSummary {
+        caught: 4,
+        missed: 1,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let (code_missed, _) =
+        evaluate_run_exit_code_with_policy(false, false, &v_missed_and_timeout, None, true);
+    assert_eq!(code_missed, ExitCode::MissedMutant);
+
+    let v_nocov_and_timeout = VerdictSummary {
+        caught: 4,
+        no_coverage: 1,
+        timeout: 1,
+        ..VerdictSummary::default()
+    };
+    let (code_nocov, _) =
+        evaluate_run_exit_code_with_policy(false, false, &v_nocov_and_timeout, None, true);
+    assert_eq!(code_nocov, ExitCode::MissedMutant);
+
+    let (code_declined, gate_declined) =
+        evaluate_run_exit_code_with_policy(false, true, &v_timeout_only, t80, true);
+    assert_eq!(code_declined, ExitCode::Declined);
+    assert_eq!(gate_declined.unwrap().status, GateStatus::NotEvaluated);
+
+    let (code_base, gate_base) =
+        evaluate_run_exit_code_with_policy(true, true, &v_timeout_only, t80, true);
+    assert_eq!(code_base, ExitCode::BaselineFailure);
+    assert_eq!(gate_base.unwrap().status, GateStatus::NotEvaluated);
+
+    let mut report = sample_report();
+    report.scope.test_lib = true;
+    report.scope.timeout_as_caught = true;
+    report.verdicts = v_timeout_only;
+    report.total = v_timeout_only.total();
+    report.score_formula = TIMEOUT_AS_CAUGHT_SCORE_FORMULA.to_owned();
+    report.mutation_score = v_timeout_only.effective_mutation_score(true);
+    report.killed_including_timeout = v_timeout_only.killed_including_timeout_score();
+    report.caught_over_tested = v_timeout_only.caught_over_tested_score();
+    let (expected_exit, expected_gate) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout_only, t80, true);
+    report.exit_code = expected_exit;
+    report.verification_gate = expected_gate;
+    report.validate().unwrap();
+
+    let mut legacy_val = serde_json::to_value(sample_report()).unwrap();
+    legacy_val["scope"]
+        .as_object_mut()
+        .unwrap()
+        .remove("test_lib");
+    legacy_val["scope"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_as_caught");
+    let legacy_parsed =
+        RunReport::from_json_reader(serde_json::to_vec(&legacy_val).unwrap().as_slice()).unwrap();
+    assert!(!legacy_parsed.scope.test_lib);
+    assert!(!legacy_parsed.scope.timeout_as_caught);
+
+    let mut bad_formula = report.clone();
+    bad_formula.score_formula = DEFAULT_SCORE_FORMULA.to_owned();
+    assert!(matches!(
+        bad_formula.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+
+    let mut bad_score = report.clone();
+    bad_score.mutation_score = v_timeout_only.effective_mutation_score(false);
+    assert!(matches!(
+        bad_score.validate(),
+        Err(SchemaError::InvariantViolation { .. })
+    ));
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn v5_lib_and_timeout_policy_offline_draft_2020_12_schema() {
+    let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+    let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
+    let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+    let cfg_props = cfg_schema["properties"].as_object().unwrap();
+    assert!(cfg_props.contains_key("test_lib"));
+    assert!(cfg_props.contains_key("timeout_as_caught"));
+
+    let cfg = ProjectConfig::from_toml_reader(
+        b"schema_version = 1\ntest_lib = true\ntimeout_as_caught = true\n" as &[u8],
+    )
+    .unwrap();
+    let cfg_validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
+    assert!(cfg_validator.is_valid(&serde_json::to_value(&cfg).unwrap()));
+    assert!(!cfg_validator.is_valid(&serde_json::json!({
+        "schema_version": 1,
+        "test_lib": "yes"
+    })));
+    assert!(!cfg_validator.is_valid(&serde_json::json!({
+        "schema_version": 1,
+        "timeout_as_caught": 1
+    })));
+
+    let v_timeout = VerdictSummary {
+        caught: 2,
+        timeout: 2,
+        ..VerdictSummary::default()
+    };
+    let mut report = sample_report();
+    report.scope.test_lib = true;
+    report.scope.timeout_as_caught = true;
+    report.verdicts = v_timeout;
+    report.total = v_timeout.total();
+    report.score_formula = TIMEOUT_AS_CAUGHT_SCORE_FORMULA.to_owned();
+    report.mutation_score = v_timeout.effective_mutation_score(true);
+    report.killed_including_timeout = v_timeout.killed_including_timeout_score();
+    report.caught_over_tested = v_timeout.caught_over_tested_score();
+    let (ec, gate) =
+        evaluate_run_exit_code_with_policy(false, false, &v_timeout, report.scope.min_score, true);
+    report.exit_code = ec;
+    report.verification_gate = gate;
+
+    let report_validator = jsonschema::draft202012::new(&report_schema).unwrap();
+    assert!(report_validator.is_valid(&serde_json::to_value(&report).unwrap()));
+
+    let preview = DryRunPreview {
+        schema_version: REPORT_SCHEMA_VERSION,
+        scope: report.scope,
+        in_scope_files: Vec::new(),
+        excluded_files: Vec::new(),
+        excluded_sites: Vec::new(),
+        candidate_mutants: Vec::new(),
+        skips_by_category: SkipsByCategory::default(),
+        skips_by_file: BTreeMap::new(),
+        excluded_targets: ExcludedTargetsSummary::default(),
+        user_exclusions: UserExclusionSummary::default(),
+        would_decline: false,
+        declined_reason: None,
+    };
+    let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
+    assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
 }

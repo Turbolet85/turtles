@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use turtles_model::{
-    ExcludeFilePattern, ExcludeRegexPattern, Fingerprint, OperatorFamily, ScoreThreshold,
-    ShardSpec, TestFilterPattern, TimeoutMultiplier, WorkspaceRelPath, parse_feature_list_arg,
-    parse_operator_family_list_arg, validate_extra_sibling_asset_path, validate_package_name,
-    validate_test_package_name, validate_test_target_name,
+    ExcludeFilePattern, ExcludeRegexPattern, Fingerprint, IncludeRegexPattern, OperatorFamily,
+    ScoreThreshold, ShardSpec, TestFilterPattern, TimeoutMultiplier, WorkspaceRelPath,
+    parse_feature_list_arg, parse_operator_family_list_arg, validate_extra_sibling_asset_path,
+    validate_package_name, validate_test_package_name, validate_test_target_name,
 };
 
 use crate::telemetry::DeploymentEnvironment;
@@ -29,10 +29,10 @@ pub struct Cli {
 /// Plain-text exit-code summary appended to `turtles run --help` and `cargo turtles run --help`.
 pub const RUN_EXIT_CODES_HELP: &str = "\
 Exit codes (precedence: 1 > 4 > 5 > 2 > 3 > 0):
-  0  All viable mutants caught (or equivalent / zero mutants in scope, or --min-score met with no timeouts)
+  0  All viable mutants caught (or equivalent / zero mutants in scope, or --min-score met with no timeouts, or timeouts counted as caught via --timeout-as-caught with zero missed/uncovered)
   1  Internal error, invalid CLI usage/config, or I/O/IPC/confinement failure
   2  One or more viable mutants missed/uncovered (no_coverage), or score below --min-score
-  3  One or more viable mutants timed out (and none missed/uncovered, or --min-score met with timeouts)
+  3  One or more viable mutants timed out (and none missed/uncovered, or --min-score met with timeouts; disabled when --timeout-as-caught is set)
   4  Baseline test suite failed (exclude_flaky = false)
   5  Run declined pre-splice (e.g. candidate mutants exceeded --max-mutants)";
 
@@ -90,6 +90,10 @@ pub struct RunArgs {
     #[arg(long = "test-workspace", conflicts_with = "test_package")]
     pub test_workspace: bool,
 
+    /// Explicitly include library unit test targets (standalone or alongside --test-target; overrides .turtles.toml)
+    #[arg(long = "lib")]
+    pub lib: bool,
+
     /// Target one or more Cargo integration test binaries by target name (repeatable; overrides .turtles.toml)
     #[arg(
         long = "test-target",
@@ -114,7 +118,7 @@ pub struct RunArgs {
     #[arg(long = "locked")]
     pub locked: bool,
 
-    /// Workspace-relative path (from invocation root) to a nested workspace root Cargo.toml
+    /// Workspace-relative path (from invocation root) to a nested workspace root Cargo.toml (preserves directory layout, enclosing rust-toolchain* pins, and in-ceiling sibling geometry)
     #[arg(long = "manifest-path", value_name = "PATH", value_parser = parse_manifest_path)]
     pub manifest_path: Option<WorkspaceRelPath>,
 
@@ -133,6 +137,10 @@ pub struct RunArgs {
     /// Exclude workspace-relative Rust source paths or globs (repeatable; overrides .turtles.toml)
     #[arg(long = "exclude-file", value_name = "GLOB", value_parser = parse_exclude_file_pattern)]
     pub exclude_file: Vec<ExcludeFilePattern>,
+
+    /// Include only mutant sites whose item/function path matches this linear-time regex (repeatable; overrides .turtles.toml)
+    #[arg(long = "include-re", value_name = "REGEX", value_parser = parse_include_regex_pattern)]
+    pub include_re: Vec<IncludeRegexPattern>,
 
     /// Exclude mutant sites whose item/function path matches this linear-time regex (repeatable; overrides .turtles.toml)
     #[arg(long = "exclude-re", value_name = "REGEX", value_parser = parse_exclude_regex_pattern)]
@@ -196,6 +204,10 @@ pub struct RunArgs {
     #[arg(long = "min-score", value_name = "PERCENT", value_parser = parse_score_threshold)]
     pub min_score: Option<ScoreThreshold>,
 
+    /// Count mutant timeouts as caught in mutation_score, --min-score gating, and exit-code evaluation (overrides .turtles.toml)
+    #[arg(long = "timeout-as-caught")]
+    pub timeout_as_caught: bool,
+
     /// Unified diff file path (workspace-relative or workspace-internal absolute), or '-' to read from stdin
     #[arg(long, value_parser = parse_in_diff_arg)]
     pub in_diff: Option<InDiffArg>,
@@ -223,7 +235,7 @@ pub struct RunArgs {
     #[arg(long, value_parser = parse_workspace_rel_path)]
     pub cache_dir: Option<WorkspaceRelPath>,
 
-    /// Workspace-relative directory for reports and outcomes
+    /// Output directory for reports, outcomes, and diagnostics (CLI relative paths resolve from invocation root; .turtles.toml/default resolves from target workspace root)
     #[arg(long, value_parser = parse_workspace_rel_path)]
     pub output_dir: Option<WorkspaceRelPath>,
 
@@ -366,6 +378,11 @@ pub(crate) fn parse_workspace_rel_path(raw: &str) -> Result<WorkspaceRelPath, St
 
 fn parse_exclude_file_pattern(raw: &str) -> Result<ExcludeFilePattern, String> {
     raw.parse::<ExcludeFilePattern>()
+        .map_err(|err| err.to_string())
+}
+
+fn parse_include_regex_pattern(raw: &str) -> Result<IncludeRegexPattern, String> {
+    raw.parse::<IncludeRegexPattern>()
         .map_err(|err| err.to_string())
 }
 
@@ -777,6 +794,82 @@ mod tests {
                     .is_err(),
                 "expected clap rejection for --extra-sibling-asset {bad_asset:?}"
             );
+        }
+    }
+
+    #[test]
+    fn include_re_cli_parser_accepts_repeatable_and_rejects_invalid_patterns() {
+        use clap::Parser;
+        use turtles_model::MAX_PATTERN_BYTES;
+
+        use super::{Cli, Command};
+
+        let cli = Cli::try_parse_from([
+            "turtles",
+            "run",
+            "--include-re",
+            "^demo::core_",
+            "--include-re",
+            "math_add$",
+        ])
+        .unwrap();
+        let Command::Run(run_args) = cli.command else {
+            panic!("expected Run command");
+        };
+        assert_eq!(run_args.include_re.len(), 2);
+        assert_eq!(run_args.include_re[0].as_str(), "^demo::core_");
+        assert_eq!(run_args.include_re[1].as_str(), "math_add$");
+
+        let oversized = "a".repeat(MAX_PATTERN_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "[unclosed",
+            "a\x1b[31mb",
+            "a\0b",
+            oversized.as_str(),
+        ] {
+            assert!(
+                Cli::try_parse_from(["turtles", "run", "--include-re", bad]).is_err(),
+                "expected clap rejection for --include-re {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_lib_and_timeout_as_caught_flags_parse_and_document_exit_precedence() {
+        use clap::Parser;
+
+        use super::{Cli, Command, RUN_EXIT_CODES_HELP};
+
+        let defaults = Cli::try_parse_from(["turtles", "run"]).unwrap();
+        let Command::Run(def_args) = defaults.command else {
+            panic!("expected Run command");
+        };
+        assert!(!def_args.lib);
+        assert!(!def_args.timeout_as_caught);
+
+        let enabled = Cli::try_parse_from([
+            "turtles",
+            "run",
+            "--lib",
+            "--test-target",
+            "int_a",
+            "--timeout-as-caught",
+        ])
+        .unwrap();
+        let Command::Run(en_args) = enabled.command else {
+            panic!("expected Run command");
+        };
+        assert!(en_args.lib);
+        assert!(en_args.timeout_as_caught);
+        assert_eq!(en_args.test_target, vec!["int_a"]);
+
+        assert!(RUN_EXIT_CODES_HELP.contains("1 > 4 > 5 > 2 > 3 > 0"));
+        assert!(RUN_EXIT_CODES_HELP.contains("--timeout-as-caught"));
+        assert!(RUN_EXIT_CODES_HELP.contains("--min-score"));
+        for code in 0..=5 {
+            assert!(RUN_EXIT_CODES_HELP.contains(&format!("  {code}  ")));
         }
     }
 }

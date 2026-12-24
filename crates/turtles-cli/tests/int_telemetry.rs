@@ -29,7 +29,7 @@ fn telemetry_stage0_errors_and_version_produce_zero_external_writes_and_pure_std
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
     assert!(
         !workspace.path().join("target").exists(),
@@ -995,7 +995,7 @@ mod tests {{
 }
 
 #[test]
-fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
+fn telemetry_version_reports_0_5_3_across_cli_and_diagnostics() {
     let workspace = tempfile::tempdir().unwrap();
 
     turtles_bin()
@@ -1003,7 +1003,7 @@ fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
         .arg("--version")
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
 
     cargo_turtles_bin()
@@ -1011,7 +1011,7 @@ fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
         .args(["turtles", "--version"])
         .assert()
         .success()
-        .stdout(predicate::eq("turtles 0.5.2\n"))
+        .stdout(predicate::eq("turtles 0.5.3\n"))
         .stderr(predicate::str::is_empty());
 
     let out = turtles_bin()
@@ -1028,7 +1028,7 @@ fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
         .iter()
         .find(|r| r.get("span_name").and_then(JsonValue::as_str) == Some("cli.run"))
         .expect("NDJSON log record inside cli.run span");
-    assert_eq!(log_record["service.version"], "0.5.2");
+    assert_eq!(log_record["service.version"], "0.5.3");
 
     let trace_record = records
         .iter()
@@ -1036,8 +1036,8 @@ fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
         .expect("OTLP/JSON resourceSpans record");
     assert!(
         trace_record.to_string().contains("\"service.version\"")
-            && trace_record.to_string().contains("\"0.5.2\""),
-        "resourceSpans must carry service.version 0.5.2: {trace_record}"
+            && trace_record.to_string().contains("\"0.5.3\""),
+        "resourceSpans must carry service.version 0.5.3: {trace_record}"
     );
 
     let metrics_record = records
@@ -1046,8 +1046,8 @@ fn telemetry_version_reports_0_5_2_across_cli_and_diagnostics() {
         .expect("OTLP/JSON resourceMetrics record");
     assert!(
         metrics_record.to_string().contains("\"service.version\"")
-            && metrics_record.to_string().contains("\"0.5.2\""),
-        "resourceMetrics must carry service.version 0.5.2: {metrics_record}"
+            && metrics_record.to_string().contains("\"0.5.3\""),
+        "resourceMetrics must carry service.version 0.5.3: {metrics_record}"
     );
 }
 
