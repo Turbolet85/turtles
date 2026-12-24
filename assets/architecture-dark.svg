@@ -1,53 +1,60 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="310" viewBox="0 0 960 310" role="img">
-<rect x="0.5" y="0.5" width="959" height="309" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
-<text x="28" y="38" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#f0f6fc">How turtles Works: Single-Build Mutant Schemata Pipeline</text>
-<text x="28" y="59" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#9da7b3">Compile once on stable Rust · Capture exact per-test reach lock-free · Run only reaching tests directly</text>
-<rect x="28" y="84" width="204" height="166" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-<rect x="28" y="84" width="204" height="5" rx="2.5" fill="#38bdf8"/>
-<text x="42" y="112" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">01 · ISOLATE</text>
-<text x="42" y="136" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f0f6fc">Symlink-Safe Scratch</text>
-<circle cx="46" cy="162" r="2.6" fill="#38bdf8"/>
-<text x="56" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">O_NOFOLLOW mirror (0700)</text>
-<circle cx="46" cy="188" r="2.6" fill="#38bdf8"/>
-<text x="56" y="192" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Never mutates target repo</text>
-<circle cx="46" cy="214" r="2.6" fill="#38bdf8"/>
-<text x="56" y="218" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Pure-Rust --in-diff filter</text>
-<line x1="236" y1="167.0" x2="256" y2="167.0" stroke="#484f58" stroke-width="2"/>
-<polygon points="256,162.0 262,167.0 256,172.0" fill="#484f58"/>
-<rect x="262" y="84" width="204" height="166" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-<rect x="262" y="84" width="204" height="5" rx="2.5" fill="#fb923c"/>
-<text x="276" y="112" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#fb923c">02 · SINGLE BUILD</text>
-<text x="276" y="136" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f0f6fc">syn AST Schemata</text>
-<circle cx="280" cy="162" r="2.6" fill="#fb923c"/>
-<text x="290" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Line-preserving span splice</text>
-<circle cx="280" cy="188" r="2.6" fill="#fb923c"/>
-<text x="290" y="192" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">TURTLES_MUTANT_ID switch</text>
-<circle cx="280" cy="214" r="2.6" fill="#fb923c"/>
-<text x="290" y="218" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Batch rustc JSON pruning</text>
-<line x1="470" y1="167.0" x2="490" y2="167.0" stroke="#484f58" stroke-width="2"/>
-<polygon points="490,162.0 496,167.0 490,172.0" fill="#484f58"/>
-<rect x="496" y="84" width="204" height="166" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-<rect x="496" y="84" width="204" height="5" rx="2.5" fill="#818cf8"/>
-<text x="510" y="112" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#818cf8">03 · REACH MAP</text>
-<text x="510" y="136" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f0f6fc">AtomicU64 Bitsets</text>
-<circle cx="514" cy="162" r="2.6" fill="#818cf8"/>
-<text x="524" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">std-only injected runtime</text>
-<circle cx="514" cy="188" r="2.6" fill="#818cf8"/>
-<text x="524" y="192" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Cross-crate reach capture</text>
-<circle cx="514" cy="214" r="2.6" fill="#818cf8"/>
-<text x="524" y="218" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">0 ms no_coverage verdicts</text>
-<line x1="704" y1="167.0" x2="724" y2="167.0" stroke="#484f58" stroke-width="2"/>
-<polygon points="724,162.0 730,167.0 724,172.0" fill="#484f58"/>
-<rect x="730" y="84" width="204" height="166" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-<rect x="730" y="84" width="204" height="5" rx="2.5" fill="#34d399"/>
-<text x="744" y="112" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#34d399">04 · EXECUTE</text>
-<text x="744" y="136" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#f0f6fc">Direct --exact Workers</text>
-<circle cx="748" cy="162" r="2.6" fill="#34d399"/>
-<text x="758" y="166" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Zero per-mutant cargo run</text>
-<circle cx="748" cy="188" r="2.6" fill="#34d399"/>
-<text x="758" y="192" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Fail-fast + OS group reap</text>
-<circle cx="748" cy="214" r="2.6" fill="#34d399"/>
-<text x="758" y="218" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" fill="#9da7b3">Sound BLAKE3 verdict cache</text>
-<rect x="28" y="268" width="904" height="26" rx="7" fill="#064e3b"/>
-<text x="480.0" y="285" text-anchor="middle" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#6ee7b7">Stable Rust (MSRV 1.89)  ·  #![forbid(unsafe_code)]  ·  Zero nightly plugins  ·  Zero external binaries  ·  Zero runtime network I/O</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="344" viewBox="0 0 1080 344" role="img">
+<rect x="0.5" y="0.5" width="1079" height="343" fill="#161616" stroke="#393939" stroke-width="1"/>
+<rect x="0" y="0" width="1080" height="3" fill="#4589ff"/>
+<text x="32" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10" font-weight="600" letter-spacing="1.1" fill="#8d8d8d">ARCHITECTURE  /  EXECUTION PIPELINE</text>
+<text x="32" y="52" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="19" font-weight="600" fill="#f4f4f4">How turtles Works: Four-Stage Single-Build Mutant Schemata</text>
+<text x="32" y="72" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">Compile once on stable Rust, capture exact per-test reach lock-free, and execute only reaching tests directly.</text>
+<line x1="32" y1="88" x2="1048" y2="88" stroke="#393939" stroke-width="1"/>
+<rect x="32" y="106" width="234" height="178" fill="#262626" stroke="#393939" stroke-width="1"/>
+<rect x="32" y="106" width="234" height="3" fill="#4589ff"/>
+<text x="48" y="134" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.8" font-weight="600" letter-spacing="0.6" fill="#4589ff">STAGE 01  /  ISOLATE</text>
+<text x="48" y="158" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="14.5" font-weight="600" fill="#f4f4f4">Confined Scratch Mirror</text>
+<line x1="48" y1="172" x2="250" y2="172" stroke="#393939" stroke-width="1"/>
+<rect x="48" y="192" width="4" height="4" fill="#4589ff"/>
+<text x="60" y="198" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">O_NOFOLLOW 0700 mirror</text>
+<rect x="48" y="220" width="4" height="4" fill="#4589ff"/>
+<text x="60" y="226" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">WorkspaceMirrorFilter + .gitignore</text>
+<rect x="48" y="248" width="4" height="4" fill="#4589ff"/>
+<text x="60" y="254" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Pure-Rust --in-diff parser</text>
+<line x1="270" y1="195.0" x2="284" y2="195.0" stroke="#6f6f6f" stroke-width="1.5"/>
+<polygon points="284,191.0 290,195.0 284,199.0" fill="#6f6f6f"/>
+<rect x="292" y="106" width="234" height="178" fill="#262626" stroke="#393939" stroke-width="1"/>
+<rect x="292" y="106" width="234" height="3" fill="#a56eff"/>
+<text x="308" y="134" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.8" font-weight="600" letter-spacing="0.6" fill="#a56eff">STAGE 02  /  SINGLE BUILD</text>
+<text x="308" y="158" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="14.5" font-weight="600" fill="#f4f4f4">syn AST Mutant Schemata</text>
+<line x1="308" y1="172" x2="510" y2="172" stroke="#393939" stroke-width="1"/>
+<rect x="308" y="192" width="4" height="4" fill="#a56eff"/>
+<text x="320" y="198" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Line-preserving byte-span splice</text>
+<rect x="308" y="220" width="4" height="4" fill="#a56eff"/>
+<text x="320" y="226" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Batch rustc JSON error pruning</text>
+<rect x="308" y="248" width="4" height="4" fill="#a56eff"/>
+<text x="320" y="254" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Two-stage const fn (E0015/E0080)</text>
+<line x1="530" y1="195.0" x2="544" y2="195.0" stroke="#6f6f6f" stroke-width="1.5"/>
+<polygon points="544,191.0 550,195.0 544,199.0" fill="#6f6f6f"/>
+<rect x="552" y="106" width="234" height="178" fill="#262626" stroke="#393939" stroke-width="1"/>
+<rect x="552" y="106" width="234" height="3" fill="#08bdba"/>
+<text x="568" y="134" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.8" font-weight="600" letter-spacing="0.6" fill="#08bdba">STAGE 03  /  REACH MAP</text>
+<text x="568" y="158" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="14.5" font-weight="600" fill="#f4f4f4">AtomicU64 Bitset Runtime</text>
+<line x1="568" y1="172" x2="770" y2="172" stroke="#393939" stroke-width="1"/>
+<rect x="568" y="192" width="4" height="4" fill="#08bdba"/>
+<text x="580" y="198" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Zero-dep std-only injected crate</text>
+<rect x="568" y="220" width="4" height="4" fill="#08bdba"/>
+<text x="580" y="226" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Cross-crate reach + weak-mut probe</text>
+<rect x="568" y="248" width="4" height="4" fill="#08bdba"/>
+<text x="580" y="254" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">0 ms no_coverage classification</text>
+<line x1="790" y1="195.0" x2="804" y2="195.0" stroke="#6f6f6f" stroke-width="1.5"/>
+<polygon points="804,191.0 810,195.0 804,199.0" fill="#6f6f6f"/>
+<rect x="812" y="106" width="234" height="178" fill="#262626" stroke="#393939" stroke-width="1"/>
+<rect x="812" y="106" width="234" height="3" fill="#878d96"/>
+<text x="828" y="134" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="9.8" font-weight="600" letter-spacing="0.6" fill="#878d96">STAGE 04  /  EXECUTE</text>
+<text x="828" y="158" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="14.5" font-weight="600" fill="#f4f4f4">Direct --exact Workers</text>
+<line x1="828" y1="172" x2="1030" y2="172" stroke="#393939" stroke-width="1"/>
+<rect x="828" y="192" width="4" height="4" fill="#878d96"/>
+<text x="840" y="198" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Fastest-first tail parallelism</text>
+<rect x="828" y="220" width="4" height="4" fill="#878d96"/>
+<text x="840" y="226" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Process groups + Linux subreaper</text>
+<rect x="828" y="248" width="4" height="4" fill="#878d96"/>
+<text x="840" y="254" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="11.2" fill="#c6c6c6">Sound BLAKE3 verdict cache</text>
+<rect x="32" y="302" width="1016" height="26" fill="#262626" stroke="#393939" stroke-width="1"/>
+<text x="540.0" y="319" text-anchor="middle" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="500" fill="#c6c6c6">Stable Rust (Edition 2024, MSRV 1.89.0)   |   #![forbid(unsafe_code)]   |   Zero nightly plugins   |   Zero external binaries   |   Zero runtime network I/O</text>
 </svg>

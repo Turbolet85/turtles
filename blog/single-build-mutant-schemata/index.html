@@ -4,243 +4,342 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Single-Build Mutant Schemata and Lock-Free Reach Bitsets in Stable Rust</title>
-<meta name="description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time by 3.8x-84x.">
+<meta name="description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time up to 23.8x.">
 <link rel="icon" type="image/svg+xml" href="../../assets/favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="../../assets/favicon-32.png">
 <link rel="apple-touch-icon" sizes="180x180" href="../../assets/apple-touch-icon.png">
 <link rel="canonical" href="https://turbolet85.github.io/turtles/blog/single-build-mutant-schemata/">
 <meta property="og:type" content="article">
 <meta property="og:title" content="Single-Build Mutant Schemata and Lock-Free Reach Bitsets in Stable Rust">
-<meta property="og:description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time by 3.8x-84x.">
+<meta property="og:description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time up to 23.8x.">
 <meta property="og:url" content="https://turbolet85.github.io/turtles/blog/single-build-mutant-schemata/">
 <meta property="og:image" content="https://turbolet85.github.io/turtles/assets/social-preview.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Single-Build Mutant Schemata and Lock-Free Reach Bitsets in Stable Rust">
-<meta name="twitter:description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time by 3.8x-84x.">
+<meta name="twitter:description" content="How turtles compiles stable Rust workspaces once into switch-selectable AST mutant schemata, captures lock-free cross-crate AtomicU64 reach bitsets, and cuts mutation-testing wall time up to 23.8x.">
 <meta name="twitter:image" content="https://turbolet85.github.io/turtles/assets/social-preview.png">
 <style>
+
 :root {
   --bg: #ffffff;
-  --surface: #f8fafc;
-  --ink: #0f172a;
-  --ink-2: #334155;
-  --muted: #64748b;
-  --border: #e2e8f0;
-  --accent: #059669;
-  --accent-bg: #ecfdf5;
-  --code-bg: #f1f5f9;
-  --pre-bg: #0f172a;
-  --pre-ink: #e2e8f0;
-  --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --surface: #f4f4f4;
+  --surface-hover: #e8e8e8;
+  --shell-bg: #161616;
+  --shell-ink: #f4f4f4;
+  --shell-muted: #c6c6c6;
+  --shell-border: #393939;
+  --ink: #161616;
+  --ink-2: #525252;
+  --muted: #6f6f6f;
+  --border: #e0e0e0;
+  --divider: #c6c6c6;
+  --accent: #0f62fe;
+  --accent-hover: #0353e9;
+  --accent-subtle: #edf5ff;
+  --accent-text: #0043ce;
+  --teal: #007d79;
+  --teal-subtle: #d9fbfb;
+  --teal-text: #005d5d;
+  --purple: #6929c4;
+  --code-bg: #f4f4f4;
+  --pre-bg: #161616;
+  --pre-ink: #f4f4f4;
+  --sans: "IBM Plex Sans", "Noto Sans", "Liberation Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", "Liberation Mono", "JetBrainsMono NF", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0d1117;
-    --surface: #161b22;
-    --ink: #f0f6fc;
-    --ink-2: #c9d1d9;
-    --muted: #8b949e;
-    --border: #30363d;
-    --accent: #34d399;
-    --accent-bg: #064e3b;
-    --code-bg: #1f2937;
-    --pre-bg: #161b22;
-    --pre-ink: #e6edf3;
+    --bg: #161616;
+    --surface: #262626;
+    --surface-hover: #353535;
+    --shell-bg: #161616;
+    --shell-ink: #f4f4f4;
+    --shell-muted: #c6c6c6;
+    --shell-border: #393939;
+    --ink: #f4f4f4;
+    --ink-2: #c6c6c6;
+    --muted: #8d8d8d;
+    --border: #393939;
+    --divider: #525252;
+    --accent: #4589ff;
+    --accent-hover: #78a9ff;
+    --accent-subtle: #1c2d4a;
+    --accent-text: #a6c8ff;
+    --teal: #08bdba;
+    --teal-subtle: #113333;
+    --teal-text: #9ef0f0;
+    --purple: #a56eff;
+    --code-bg: #262626;
+    --pre-bg: #262626;
+    --pre-ink: #f4f4f4;
   }
 }
 * { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font: 17px/1.72 var(--sans);
+  font: 16px/1.62 var(--sans);
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
-.topbar {
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-  padding: 14px 20px;
+.shell {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--shell-bg);
+  border-bottom: 1px solid var(--shell-border);
+  border-top: 3px solid #0f62fe;
 }
-.topbar-in {
-  max-width: 840px;
+.shell-in {
+  max-width: 1120px;
   margin: 0 auto;
+  height: 48px;
+  padding: 0 24px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  font-size: 14px;
+  gap: 20px;
 }
 .brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   font-family: var(--mono);
-  font-weight: 800;
-  color: var(--ink);
-  text-decoration: none;
-  letter-spacing: -0.02em;
-}
-.brand span { color: var(--accent); }
-.nav { display: flex; gap: 18px; flex-wrap: wrap; }
-.nav a { color: var(--muted); text-decoration: none; font-weight: 500; }
-.nav a:hover { color: var(--accent); }
-main {
-  max-width: 840px;
-  margin: 0 auto;
-  padding: 40px 20px 80px;
-}
-.meta {
-  font-family: var(--mono);
-  font-size: 13px;
-  color: var(--muted);
-  margin-bottom: 14px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 18px;
-}
-.meta .tag {
-  background: var(--accent-bg);
-  color: var(--accent);
-  padding: 2px 8px;
-  border-radius: 999px;
+  font-size: 14px;
   font-weight: 600;
+  color: var(--shell-ink);
+  text-decoration: none;
+  letter-spacing: 0.01em;
 }
-h1 {
-  font-size: clamp(28px, 4.2vw, 40px);
-  line-height: 1.18;
-  letter-spacing: -0.025em;
-  margin: 0 0 24px;
+.brand-ver {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  background: #262626;
+  border: 1px solid #393939;
+  color: #a6c8ff;
 }
-h2 {
-  font-size: 25px;
-  line-height: 1.28;
-  letter-spacing: -0.015em;
-  margin: 44px 0 14px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
 }
-h3 { font-size: 19px; margin: 28px 0 10px; }
-h4 { font-size: 16px; margin: 22px 0 10px; color: var(--ink-2); }
-p { margin: 0 0 16px; color: var(--ink-2); }
-ul, ol { margin: 0 0 18px; padding-left: 24px; color: var(--ink-2); }
-li { margin: 6px 0; }
-a { color: var(--accent); text-underline-offset: 3px; }
-hr { border: 0; border-top: 1px solid var(--border); margin: 36px 0; }
-blockquote {
-  margin: 22px 0;
-  padding: 14px 18px;
-  border-left: 4px solid var(--accent);
-  background: var(--surface);
-  border-radius: 0 8px 8px 0;
+.nav a {
+  color: var(--shell-muted);
+  text-decoration: none;
+  font-size: 13.5px;
+  font-weight: 500;
 }
-blockquote p { margin: 0; color: var(--ink); }
+.nav a:hover, .nav a.active {
+  color: #ffffff;
+}
+.eyebrow {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 10px;
+}
+a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+}
+a:hover {
+  color: var(--accent-hover);
+}
 code {
   font-family: var(--mono);
   font-size: 0.87em;
   background: var(--code-bg);
-  padding: 2px 6px;
-  border-radius: 5px;
+  border: 1px solid var(--border);
+  padding: 1px 5px;
 }
 pre {
   background: var(--pre-bg);
   color: var(--pre-ink);
   border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
+  border-left: 3px solid var(--accent);
+  padding: 16px 20px;
   overflow-x: auto;
-  margin: 18px 0 22px;
+  margin: 16px 0 22px;
   line-height: 1.55;
 }
-pre code { background: transparent; padding: 0; font-size: 13.5px; color: inherit; }
-.toc {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 20px;
-  margin: 0 0 28px;
-  font-size: 14.5px;
-}
-.toc strong { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; font-family: var(--mono); }
-.toc ul { margin: 0; padding-left: 18px; }
-.toc li { margin: 4px 0; }
-.chart-fig {
-  margin: 26px 0;
-  text-align: center;
-}
-.chart-fig img {
-  max-width: 100%;
-  height: auto;
-  border-radius: 10px;
-}
-.chart-fig figcaption {
-  margin-top: 8px;
-  font-size: 13px;
-  color: var(--muted);
-  font-family: var(--mono);
+pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-size: 13.5px;
+  color: inherit;
 }
 .table-wrap {
   overflow-x: auto;
-  margin: 20px 0 26px;
+  margin: 18px 0 26px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  background: var(--bg);
 }
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
 }
 th, td {
-  padding: 10px 12px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   text-align: left;
   vertical-align: top;
 }
 th {
   background: var(--surface);
-  font-weight: 700;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
   color: var(--ink);
-  font-size: 13px;
+  border-bottom: 1px solid var(--divider);
 }
 tr:last-child td { border-bottom: 0; }
+tbody tr:hover td { background: var(--surface); }
+.num {
+  font-family: var(--mono);
+  text-align: right;
+  white-space: nowrap;
+}
+.chart-fig {
+  margin: 22px 0;
+  padding: 0;
+}
+.chart-fig img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+}
+.chart-fig figcaption {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  font-family: var(--mono);
+}
 footer {
-  margin-top: 56px;
-  padding-top: 22px;
   border-top: 1px solid var(--border);
-  font-size: 14px;
+  margin-top: 64px;
+  padding: 24px 0 40px;
+  font-size: 13px;
   color: var(--muted);
   display: flex;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 12px;
 }
+
+main {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 40px 24px 64px;
+}
+.meta-bar {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  align-items: center;
+}
+.meta-tag {
+  background: var(--accent-subtle);
+  color: var(--accent-text);
+  border: 1px solid var(--accent);
+  padding: 2px 8px;
+  font-weight: 600;
+}
+h1 {
+  font-size: clamp(26px, 3.8vw, 38px);
+  line-height: 1.18;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 24px;
+}
+h2 {
+  font-size: 22px;
+  line-height: 1.28;
+  font-weight: 600;
+  margin: 44px 0 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+h3 { font-size: 17px; font-weight: 600; margin: 28px 0 10px; }
+h4 { font-size: 14.5px; font-weight: 600; margin: 22px 0 10px; color: var(--ink-2); font-family: var(--mono); text-transform: uppercase; letter-spacing: 0.04em; }
+p { margin: 0 0 16px; color: var(--ink-2); }
+ul, ol { margin: 0 0 18px; padding-left: 22px; color: var(--ink-2); }
+li { margin: 6px 0; }
+hr { border: 0; border-top: 1px solid var(--border); margin: 36px 0; }
+blockquote {
+  margin: 22px 0;
+  padding: 14px 18px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+}
+blockquote p { margin: 0; color: var(--ink); }
+.toc {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  padding: 16px 20px;
+  margin: 0 0 28px;
+  font-size: 14px;
+}
+.toc strong {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 8px;
+  font-family: var(--mono);
+}
+.toc ul { margin: 0; padding-left: 18px; }
+.toc li { margin: 4px 0; }
 </style>
 </head>
 <body>
-<header class="topbar">
-  <div class="topbar-in">
-    <a class="brand" href="../../"><span>$</span> turtles <span>v0.5.2</span></a>
+<header class="shell">
+  <div class="shell-in">
+    <a class="brand" href="../../">turtles <span class="brand-ver">v0.5.3</span></a>
     <nav class="nav" aria-label="Site navigation">
-      <a href="../../">Interactive Terminal</a>
+      <a href="../../">Overview</a>
+      <a class="active" href="./">Deep-Dive Blog</a>
       <a href="https://github.com/Turbolet85/turtles">GitHub</a>
       <a href="https://crates.io/crates/turtles-cli">crates.io</a>
-      <a href="https://github.com/Turbolet85/turtles/tree/main/benchmarks">Benchmarks</a>
+      <a href="https://github.com/Turbolet85/turtles/releases/tag/v0.5.3">Releases</a>
     </nav>
   </div>
 </header>
 <main>
   <article>
-    <div class="meta">
-      <span class="tag">turtles v0.5.2</span>
+    <div class="meta-bar">
+      <span class="meta-tag">RELEASE v0.5.3</span>
       <span>December 2026</span>
       <span>~13 min read</span>
-      <span>Stable Rust · Edition 2024 · MIT / Apache-2.0</span>
+      <span>Stable Rust | Edition 2024 | MIT OR Apache-2.0</span>
     </div>
     <h1>Single-Build Mutant Schemata and Lock-Free Reach Bitsets in Stable Rust</h1>
-    <nav class="toc" aria-label="Contents"><strong>Contents</strong><ul><li><a href="#1-why-per-mutant-rebuilds-dominate-wall-time">1. Why Per-Mutant Rebuilds Dominate Wall Time</a></li><li><a href="#2-how-the-4-stage-pipeline-works">2. How the 4-Stage Pipeline Works</a></li><li><a href="#3-reproducible-public-benchmarks-turtles-052-vs-cargo-mutants-2710">3. Reproducible Public Benchmarks (turtles 0.5.2 vs. cargo-mutants 27.1.0)</a></li><li><a href="#4-where-cargo-mutants-is-still-the-better-choice">4. Where cargo-mutants Is Still the Better Choice</a></li><li><a href="#5-trying-it-out">5. Trying It Out</a></li></ul></nav>
+    <nav class="toc" aria-label="Contents"><strong>Contents</strong><ul><li><a href="#1-why-per-mutant-rebuilds-dominate-wall-time">1. Why Per-Mutant Rebuilds Dominate Wall Time</a></li><li><a href="#2-how-the-4-stage-pipeline-works">2. How the 4-Stage Pipeline Works</a></li><li><a href="#3-reproducible-public-benchmarks-turtles-053-vs-cargo-mutants-2710">3. Reproducible Public Benchmarks (turtles 0.5.3 vs. cargo-mutants 27.1.0)</a></li><li><a href="#4-where-cargo-mutants-is-still-the-better-choice">4. Where cargo-mutants Is Still the Better Choice</a></li><li><a href="#5-trying-it-out">5. Trying It Out</a></li></ul></nav>
 <p>Before I built <a href="https://github.com/Turbolet85/turtles"><code>turtles</code></a>, running mutation tests on my Rust workspaces meant scheduling my day around them. Either I kicked off an overnight run and checked the report the next morning, or I had to pause other projects because repeated <code>rustc</code> and linker runs pinned my entire machine.</p>
 <p>I want to be upfront about why this tool exists and how it was built. <code>turtles</code> is developed through a private autonomous Spec-Driven Development (SDD) workflow under strict specifications, security invariants, and verification gates rather than hand-typed syntax. When coding agents generate implementation and tests quickly, weak or tautological tests become the real failure mode: line coverage hits 95% while assertions verify nothing. Mutation testing is the verification gate that catches those hollow tests, and <code>turtles</code> makes it fast enough to run routinely after every feature or diff, the same way you run <code>cargo clippy</code>.</p>
 <p>If you have a dual-EPYC build cluster, maybe per-mutant rebuilds do not bother you. On a single workstation in a solo workflow, turning a 28-minute <code>serde_json</code> sweep into 77 seconds (and cached PR diff re-runs into under 0.25 seconds) changes mutation testing from an overnight chore into a normal part of the edit-test loop.</p>
 <p>The reason mutation testing in Rust is usually slow is compilation, not test execution. A crate with a 350 ms unit test suite and 2,300 mutation sites still has to rebuild and relink thousands of times when each mutant is compiled separately.</p>
-<p><code>turtles</code> (<code>turtles</code> / <code>cargo turtles</code>, now at <code>v0.5.2</code>) compiles the workspace once into switch-selectable AST mutant schemata across 13 operator families (49 operators, plus two-stage <code>const fn</code> mutation) on stable Rust, records per-test reach and pure-expression local divergence during baseline execution with a small <code>std</code>-only <code>AtomicU64</code> bitset runtime, and runs only the reaching tests directly via <code>--exact</code> with a persistent BLAKE3 verdict cache. It is written in safe stable Rust (<code>#![forbid(unsafe_code)]</code>, Edition 2024, MSRV <code>1.89.0</code>) with active <code>cargo-vet</code> supply-chain enforcement, no nightly compiler plugins, no <code>llvm-cov</code>, and no runtime network I/O.</p>
+<p><code>turtles</code> (<code>turtles</code> / <code>cargo turtles</code>, now at <code>v0.5.3</code>) compiles the workspace once into switch-selectable AST mutant schemata across 13 operator families (49 operators, plus two-stage <code>const fn</code> mutation) on stable Rust, records per-test reach and pure-expression local divergence during baseline execution with a small <code>std</code>-only <code>AtomicU64</code> bitset runtime, and runs only the reaching tests directly via <code>--exact</code> with a persistent BLAKE3 verdict cache. It is written in safe stable Rust (<code>#![forbid(unsafe_code)]</code>, Edition 2024, MSRV <code>1.89.0</code>) with active <code>cargo-vet</code> supply-chain enforcement, no nightly compiler plugins, no <code>llvm-cov</code>, and no runtime network I/O.</p>
 <hr>
 <h2 id="1-why-per-mutant-rebuilds-dominate-wall-time">1. Why Per-Mutant Rebuilds Dominate Wall Time</h2>
 <p>Martin Pool&#x27;s <a href="https://mutants.rs"><code>cargo-mutants</code></a> is the standard tool for mutation testing in Rust. It edits one site at a time, runs <code>cargo test</code> (or <code>cargo nextest</code>), and records the outcome. That architecture works well across macro-heavy crates and supports whole-function-body mutations (<code>Default::default()</code>, <code>Ok(...)</code>, custom error returns) without injecting any runtime crate.</p>
@@ -271,8 +370,8 @@ if match ::__turtles_runtime::active_mutant(42) {
 <ol><li>Run <code>cargo test --no-run --message-format=json</code>.</li><li>Parse <code>rustc</code> diagnostic spans (including <code>E0277</code>, <code>E0369</code>, <code>E0382</code>, and <code>E0015</code>) and map each failing span back to the mutant site(s) enclosing it.</li><li>Strip the unviable branches from the scratch files in one pass and mark them <code>unviable</code>.</li><li>Rebuild until clean (capped by <code>--max-prune-iterations</code>).</li></ol>
 <p>On <code>semver</code>, <code>csv-core</code>, and <code>url</code>, this converged in 1 prune round; on <code>uuid</code> and <code>toml_parser</code> in 2 rounds; and on <code>serde_json</code> (<code>2,430</code> candidates) in 4 rounds with <code>6.63s</code> total compile time and only <code>5.3%</code> unviable sites (compared to <code>14.9%</code> unviable in <code>cargo-mutants</code>).</p>
 <p><code>const fn</code> items are handled in two stages instead of being skipped silently:</p>
-<ol><li><strong>Stage 1 (Strip &amp; Selective Restore):</strong> Eligible <code>const fn</code> declarations have <code>const</code> stripped in scratch so runtime callers execute through normal single-build switch schemata. If compile-time callers emit <code>E0015</code>, <code>turtles</code> resolves the affected inherent or free function and restores <code>const</code> selectively.</li><li><strong>Stage 2 (Isolated CTFE Fallback):</strong> Restored compile-time <code>const fn</code> candidates run in isolated single-mutant builds, classifying <code>rustc</code> CTFE evaluation traps (<code>E0080</code>) cleanly as <code>caught</code> (<code>const_eval_trap</code>). On <code>uuid</code>, which is heavily <code>const fn</code>-driven, this lifted <code>turtles</code> from <code>185</code> viable mutants in <code>v0.3.0</code> to <code>848</code> viable mutants in <code>v0.5.2</code> (97.5% parity with <code>cargo-mutants</code>&#x27;s <code>870</code>).</li></ol>
-<p>Syntax that <code>turtles</code> intentionally refuses to mutate is counted explicitly in <code>skips_by_category</code> across 10 categories: <code>unsafe</code> blocks (unless <code>--allow-unsafe</code>), non-function <code>const</code>/<code>static</code> items and enum discriminants, match patterns, macro invocations, inactive <code>#[cfg]</code> items, <code>build.rs</code>, proc-macros, tests, <code>fn_value_excluded</code> (trivial/stub/unbounded-generic bodies), and equivalent multi-operand <code>disjoint_bitflag</code> (<code>| -&gt; ^</code>) chains.</p>
+<ol><li><strong>Stage 1 (Strip &amp; Selective Restore):</strong> Eligible <code>const fn</code> declarations have <code>const</code> stripped in scratch so runtime callers execute through normal single-build switch schemata. If compile-time callers emit <code>E0015</code>, <code>turtles</code> resolves the affected inherent or free function and restores <code>const</code> selectively.</li><li><strong>Stage 2 (Isolated CTFE Fallback):</strong> Restored compile-time <code>const fn</code> candidates run in isolated single-mutant builds, classifying <code>rustc</code> CTFE evaluation traps (<code>E0080</code>) cleanly as <code>caught</code> (<code>const_eval_trap</code>). On <code>uuid</code>, which is heavily <code>const fn</code>-driven, this lifted <code>turtles</code> from <code>185</code> viable mutants in <code>v0.3.0</code> to <code>848</code> viable mutants in <code>v0.5.3</code> (97.5% parity with <code>cargo-mutants</code>&#x27;s <code>870</code>).</li></ol>
+<p>Syntax that <code>turtles</code> intentionally refuses to mutate is counted explicitly in <code>skips_by_category</code> across 10 categories: <code>unsafe</code> blocks (unless <code>--allow-unsafe</code>), non-function <code>const</code>/<code>static</code> items and enum discriminants, match patterns, macro invocations, feature-aware inactive <code>#[cfg]</code> items, <code>build.rs</code>, proc-macros, tests, <code>fn_value_excluded</code> (trivial/stub/unbounded-generic bodies), and equivalent multi-operand <code>disjoint_bitflag</code> (<code>| -&gt; ^</code>) chains.</p>
 <h3 id="stage-3-lock-free-cross-crate-reach-capture-and-weak-mutation-pre-filtering">Stage 3: Lock-Free Cross-Crate Reach Capture and Weak-Mutation Pre-Filtering</h3>
 <p>Once the test binaries compile, <code>turtles</code> runs the baseline suite with <code>TURTLES_MUTANT_ID=0</code> to verify tests pass and measure per-test baseline durations for timeouts.</p>
 <p>During that same baseline pass, a source-bundled <code>std</code>-only crate (<code>turtles-runtime</code>, <code>publish = false</code>, <code>#![forbid(unsafe_code)]</code>) records both reach and pure-expression local divergence:</p>
@@ -280,11 +379,11 @@ if match ::__turtles_runtime::active_mutant(42) {
 <p>Because <code>turtles-runtime</code> depends only on <code>std</code>, it never triggers <code>Cargo.lock</code> dependency conflicts, tracks cross-crate calls automatically when an integration test exercises a library crate, and resolves unreached sites as <code>no_coverage</code> in 0 ms without requiring <code>llvm-cov</code> or <code>llvm-tools-preview</code>.</p>
 <h3 id="stage-4-direct-exact-workers-tail-parallelism-and-sound-blake3-caching">Stage 4: Direct <code>--exact</code> Workers, Tail Parallelism, and Sound BLAKE3 Caching</h3>
 <p>After baseline completes, <code>turtles</code> does not invoke <code>cargo</code> again for switch-native mutants. Worker threads (<code>-j</code>) execute the compiled test binaries directly with <code>TURTLES_MUTANT_ID=&lt;id&gt;</code> and <code>--exact &lt;test_name&gt;</code> in fastest-first order, stopping on the first failure. When a few straggler mutants remain at the tail of a sweep, idle worker slots split those mutants&#x27; remaining reaching tests in parallel (<code>TailScheduler</code>) with deterministic <code>Caught &gt; Timeout &gt; Missed</code> reduction and sibling cancellation.</p>
-<ul><li><strong>Process-tree cleanup and worker temp confinement:</strong> Raw <code>Command::spawn</code> is forbidden workspace-wide. Every test process runs via <code>process-wrap</code> inside an OS process group (Unix) or Windows Job Object (<code>KILL_ON_JOB_CLOSE</code>), with per-worker <code>0700</code> short-root temp directories (<code>&lt;= 48</code> bytes on Unix to preserve <code>AF_UNIX</code> <code>SUN_LEN</code> headroom) purged between runs.</li><li><strong>Sound verdict cache:</strong> Cache keys are length-framed BLAKE3 digests over toolchain version, operator-family filter, Cargo feature flags, mutant fingerprint, source/dependency inputs, and reaching test names. Only deterministic verdicts (<code>caught</code>, <code>missed</code>, <code>no_coverage</code>) are cached. <code>timeout</code> and <code>declined</code> verdicts are never cached, and shard updates write atomically via <code>NamedTempFile::persist()</code> under confined <code>.lock</code> files.</li><li><strong>CI gates and diff scoping:</strong> Pure-Rust <code>--in-diff</code> parses unified diffs without spawning <code>git</code> (supporting both relative and workspace-internal absolute paths). Runs support <code>--test-target</code>, <code>--min-score</code> CI thresholds, deterministic <code>--shard k/N</code> + <code>turtles merge</code>, and live non-mutating flake diagnostics.</li></ul>
+<ul><li><strong>Process-tree cleanup and worker temp confinement:</strong> Raw <code>Command::spawn</code> is forbidden workspace-wide. Every test process runs via <code>process-wrap</code> inside an OS process group (Unix) or Windows Job Object (<code>KILL_ON_JOB_CLOSE</code>), Linux runs reap orphaned grandchildren deterministically via <code>PR_SET_CHILD_SUBREAPER</code> with direct-child polling, and parallel workers receive per-worker <code>0700</code> short-root temp directories (<code>&lt;= 48</code> bytes on Unix to preserve <code>AF_UNIX</code> <code>SUN_LEN</code> headroom) purged between runs.</li><li><strong>Sound verdict cache:</strong> Cache keys are length-framed BLAKE3 digests over toolchain version, operator-family filter, Cargo feature flags, mutant fingerprint, source/dependency inputs, and reaching test names. Only deterministic verdicts (<code>caught</code>, <code>missed</code>, <code>no_coverage</code>) are cached. <code>timeout</code> and <code>declined</code> verdicts are never cached, and shard updates write atomically via <code>NamedTempFile::persist()</code> under confined <code>.lock</code> files.</li><li><strong>CI gates and diff scoping:</strong> Pure-Rust <code>--in-diff</code> parses unified diffs without spawning <code>git</code> (supporting relative, workspace-internal absolute, and git mnemonic <code>i/</code>/<code>w/</code>/<code>c/</code>/<code>o/</code> prefixes). Runs support <code>--lib</code> + <code>--test-target</code>, <code>--include-re</code> / <code>--exclude-re</code>, <code>--min-score</code>, opt-in <code>--timeout-as-caught</code>, deterministic <code>--shard k/N</code> + <code>turtles merge</code>, and live non-mutating flake diagnostics.</li></ul>
 <hr>
-<h2 id="3-reproducible-public-benchmarks-turtles-052-vs-cargo-mutants-2710">3. Reproducible Public Benchmarks (<code>turtles 0.5.2</code> vs. <code>cargo-mutants 27.1.0</code>)</h2>
-<p>All measurements below were collected on an <code>AMD Ryzen 9 5950X</code> (32 logical CPUs, 62.7 GiB RAM, Linux x86_64, <code>rustc 1.99.0</code>), comparing <code>turtles 0.5.1</code> (<code>-j 8</code>; engine and operator catalog identical in <code>0.5.2</code>) against <code>cargo-mutants 27.1.0</code> (both default <code>cargo test</code> and <code>--test-tool=nextest</code>).</p>
-<p>With the 13-family / 49-operator catalog and two-stage <code>const fn</code> pipeline in <code>v0.5.2</code>, the two tools now test comparable catalogs head-to-head: across all six crates, <code>turtles</code> evaluates <strong>5,925 viable mutants</strong> vs <strong>5,498</strong> for <code>cargo-mutants</code> (with <strong>4.9%</strong> vs <strong>16.8%</strong> unviable overhead). Every table still lists exact viable mutant counts, total wall time, and normalized seconds per viable mutant (<code>s/m</code>).</p>
+<h2 id="3-reproducible-public-benchmarks-turtles-053-vs-cargo-mutants-2710">3. Reproducible Public Benchmarks (<code>turtles 0.5.3</code> vs. <code>cargo-mutants 27.1.0</code>)</h2>
+<p>All measurements below were collected on an <code>AMD Ryzen 9 5950X</code> (32 logical CPUs, 62.7 GiB RAM, Linux x86_64, <code>rustc 1.99.0</code>), comparing <code>turtles 0.5.1</code> (<code>-j 8</code>; same single-build mutation engine and operator catalog in <code>0.5.3</code>) against <code>cargo-mutants 27.1.0</code> (both default <code>cargo test</code> and <code>--test-tool=nextest</code>).</p>
+<p>With the 13-family / 49-operator catalog and two-stage <code>const fn</code> pipeline in <code>v0.5.3</code>, the two tools now test comparable catalogs head-to-head: across all six crates, <code>turtles</code> evaluates <strong>5,925 viable mutants</strong> vs <strong>5,498</strong> for <code>cargo-mutants</code> (with <strong>4.9%</strong> vs <strong>16.8%</strong> unviable overhead). Every table still lists exact viable mutant counts, total wall time, and normalized seconds per viable mutant (<code>s/m</code>).</p>
 <p>On <code>toml_parser</code> and <code>url</code>, running <code>cargo-mutants</code> at <code>-j 8</code> triggered host OOM kills (one mutated parser loop in <code>toml_parser</code> allocated 21.3 GiB RSS). Those two <code>cargo-mutants</code> baselines were run at <code>-j 4 --timeout 15</code> with per-process heap isolation (<code>8 GiB</code> budget) and are labeled <code>-j 4</code> inline. On <code>serde_json</code>, both <code>turtles</code> and <code>cargo-mutants</code> ran at <code>-j 8</code> (<code>cargo-mutants</code> with <code>--timeout 15</code> and a <code>4 GiB</code> per-process memory cap to keep parallel parser loops within host RAM).</p>
 <figure class="chart-fig"><picture><source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/hero-cold-warm-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../../assets/charts/hero-cold-warm-light.svg"><img src="../../assets/charts/hero-cold-warm-dark.svg" alt="Wall-clock benchmark chart" loading="lazy"></picture><figcaption>Wall-clock benchmark chart</figcaption></figure>
 <div class="table-wrap"><table><thead><tr><th>Crate (Tier)</th><th><code>turtles</code> Cold (Wall · Viable · s/m)</th><th><code>turtles</code> Warm Cache</th><th><code>cargo-mutants</code> Fastest (Wall · Viable · s/m)</th><th>Cold Speedup (Wall · Per-Mutant)</th></tr></thead><tbody><tr><td><strong>semver</strong> (Small Library)</td><td><strong>18.2s</strong> · 389m · <code>0.047s/m</code></td><td>17.2s (384 hit, 5 uncached timeout)</td><td>99.7s (cargo test) · 333m · <code>0.299s/m</code></td><td><strong>5.49×</strong> wall · <strong>6.41×</strong> /mutant</td></tr><tr><td><strong>csv-core</strong> (Medium Parser)</td><td><strong>18.6s</strong> · 434m · <code>0.043s/m</code></td><td>12.4s (430 hit, 4 uncached timeout)</td><td>57.5s (cargo test) · 305m · <code>0.189s/m</code></td><td><strong>3.10×</strong> wall · <strong>4.41×</strong> /mutant</td></tr><tr><td><strong>uuid</strong> (Core Ecosystem Library)</td><td><strong>335.4s</strong> · 848m · <code>0.396s/m</code></td><td>103.2s (834 hit, 14 uncached timeout)</td><td>1021.0s (cargo test) · 870m · <code>1.173s/m</code></td><td><strong>3.04×</strong> wall · <strong>2.97×</strong> /mutant</td></tr><tr><td><strong>toml_parser</strong> (Multi-Crate Workspace)</td><td><strong>31.3s</strong> · 680m · <code>0.046s/m</code></td><td>29.0s (655 hit, 25 uncached timeout)</td><td>128.9s (cargo test, -j 4) · 555m · <code>0.232s/m</code></td><td><strong>4.11×</strong> wall · <strong>5.04×</strong> /mutant</td></tr><tr><td><strong>url</strong> (Large Ecosystem Crate)</td><td><strong>22.1s</strong> · 1274m · <code>0.017s/m</code></td><td>16.0s (1267 hit, 7 uncached timeout)</td><td>526.8s (cargo test, -j 4) · 1013m · <code>0.520s/m</code></td><td><strong>23.83×</strong> wall · <strong>29.89×</strong> /mutant</td></tr><tr><td><strong>serde_json</strong> (Complex Generic Parser)</td><td><strong>77.1s</strong> · 2300m · <code>0.034s/m</code></td><td>25.0s (2293 hit, 7 uncached timeout)</td><td>1713.2s (cargo test) · 2422m · <code>0.707s/m</code></td><td><strong>22.22×</strong> wall · <strong>21.11×</strong> /mutant</td></tr></tbody></table></div>
@@ -301,8 +400,8 @@ if match ::__turtles_runtime::active_mutant(42) {
 <p>The harness script, pinned commit SHAs, raw JSON outputs, and both mutation-score formulas (<code>caught / viable</code> vs <code>caught / (caught + missed)</code>) are in <a href="https://github.com/Turbolet85/turtles/tree/main/benchmarks"><code>benchmarks/</code></a>.</p>
 <hr>
 <h2 id="4-where-cargo-mutants-is-still-the-better-choice">4. Where <code>cargo-mutants</code> Is Still the Better Choice</h2>
-<p><code>turtles</code> is at <code>v0.5.2</code> and makes deliberate trade-offs. Use <strong><code>cargo-mutants</code></strong> today if you need:</p>
-<ul><li><strong><code>cargo-nextest</code> integration or GitHub Actions inline PR annotations</strong> (first-class in <code>cargo-mutants</code>; <code>turtles</code> currently executes compiled test binaries directly via <code>--exact</code> and outputs JSON / Stryker v2.0 / SARIF-friendly summaries).</li><li><strong>Specialized return templates (<code>NonZero&lt;T&gt;</code>, custom error/body templates) or years of ecosystem battle-testing</strong> across exotic macro-heavy workspaces.</li><li><strong>Heavily <code>const fn</code>-dominated crates where CTFE dominates runtime:</strong> While <code>turtles 0.5.2</code> achieves 97.5% mutant parity on <code>uuid</code> (<code>848</code> vs <code>870</code>) and still runs 3.04× faster than <code>cargo-mutants</code>, compile-time <code>const fn</code> fallbacks require isolated builds and narrow the single-build advantage compared to runtime-heavy crates like <code>url</code> (23.8×) or <code>serde_json</code> (22.2×).</li></ul>
+<p><code>turtles</code> is at <code>v0.5.3</code> and makes deliberate trade-offs. Use <strong><code>cargo-mutants</code></strong> today if you need:</p>
+<ul><li><strong><code>cargo-nextest</code> integration or GitHub Actions inline PR annotations</strong> (first-class in <code>cargo-mutants</code>; <code>turtles</code> currently executes compiled test binaries directly via <code>--exact</code> and outputs JSON / Stryker v2.0 / SARIF-friendly summaries).</li><li><strong>Specialized return templates (<code>NonZero&lt;T&gt;</code>, custom error/body templates) or years of ecosystem battle-testing</strong> across exotic macro-heavy workspaces.</li><li><strong>Heavily <code>const fn</code>-dominated crates where CTFE dominates runtime:</strong> While <code>turtles 0.5.3</code> achieves 97.5% mutant parity on <code>uuid</code> (<code>848</code> vs <code>870</code>) and still runs 3.04× faster than <code>cargo-mutants</code>, compile-time <code>const fn</code> fallbacks require isolated builds and narrow the single-build advantage compared to runtime-heavy crates like <code>url</code> (23.8×) or <code>serde_json</code> (22.2×).</li></ul>
 <p>Use <strong><code>turtles</code></strong> when per-mutant compilation dominates your wall time, when you want <code>no_coverage</code> verdicts without setting up <code>llvm-cov</code>, or when you want sound cached local and <code>--in-diff</code> PR runs with <code>--min-score</code> gating and strict fail-closed security boundaries.</p>
 <hr>
 <h2 id="5-trying-it-out">5. Trying It Out</h2>
@@ -321,8 +420,8 @@ cargo turtles run --format human</code></pre>
 <p>Bug reports and minimal reproducers for AST or pruning edge cases are welcome in <a href="https://github.com/Turbolet85/turtles/issues">GitHub Issues</a>.</p>
   </article>
   <footer>
-    <span>Written by <a href="https://github.com/Turbolet85">Turbolet85</a> · MIT OR Apache-2.0</span>
-    <span><a href="../../">← Interactive Shard Terminal</a> · <a href="https://github.com/Turbolet85/turtles">Star on GitHub</a></span>
+    <span>Written by <a href="https://github.com/Turbolet85">Turbolet85</a> | MIT OR Apache-2.0</span>
+    <span><a href="../../">Overview Dashboard</a> | <a href="https://github.com/Turbolet85/turtles">GitHub Repository</a></span>
   </footer>
 </main>
 </body>
