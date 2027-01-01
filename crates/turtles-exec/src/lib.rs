@@ -13,6 +13,7 @@ pub mod baseline;
 pub mod baseline_excerpt;
 pub mod cache;
 pub mod cache_inputs;
+pub mod cargo_runner;
 mod confined_symlink;
 mod const_fn_attr;
 pub mod const_fn_fallback;
@@ -57,6 +58,7 @@ pub use cache::{
     parse_rustc_host_triple, query_rustc_version_verbose, shard_for_workspace_file,
 };
 pub use cache_inputs::SourceCategoryDigests;
+pub use cargo_runner::CargoTestRunner;
 pub use const_fn_fallback::{
     CONST_EVAL_E0080_STATUS_REASON, ConstFnFallbackConfig, Stage2BuildClassification,
     Stage2ExecutionOutcome, Stage2MutantTask, classify_stage2_build_diagnostics,

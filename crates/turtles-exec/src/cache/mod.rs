@@ -18,7 +18,6 @@ use turtles_model::{
 use crate::cache_inputs::SourceCategoryDigests;
 use crate::workspace::{TargetKind, TargetWorkspace};
 
-pub(crate) use keys::hash_reaching_test_inputs_from_packages;
 pub use keys::{
     CacheKeyEnvironment, cargo_target_rustflags_env_name, compute_verdict_cache_key,
     empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
@@ -26,6 +25,7 @@ pub use keys::{
     hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
     parse_rustc_host_triple, query_rustc_version_verbose,
 };
+pub(crate) use keys::{cargo_target_env_name, hash_reaching_test_inputs_from_packages};
 pub use metrics::CacheMetrics;
 pub use session::VerdictCacheSession;
 pub(crate) use store::write_and_persist_bytes;

@@ -57,6 +57,11 @@ pub fn hash_effective_rustflags_values(
 }
 
 pub fn cargo_target_rustflags_env_name(target_triple: &str) -> String {
+    cargo_target_env_name(target_triple, "RUSTFLAGS")
+}
+
+/// Name of the environment variable that sets `target.<triple>.<setting>` for Cargo.
+pub(crate) fn cargo_target_env_name(target_triple: &str, setting: &str) -> String {
     let upper: String = target_triple
         .chars()
         .map(|ch| {
@@ -67,7 +72,7 @@ pub fn cargo_target_rustflags_env_name(target_triple: &str) -> String {
             }
         })
         .collect();
-    format!("CARGO_TARGET_{upper}_RUSTFLAGS")
+    format!("CARGO_TARGET_{upper}_{setting}")
 }
 
 fn read_optional_utf8_env(var_name: &str) -> Result<Option<String>, ExecError> {
@@ -456,6 +461,7 @@ pub struct CacheKeyEnvironment {
     pub sorted_cargo_features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
+    /// Covers Cargo's runner too if one is configured, see [`crate::CargoTestRunner::fold_into`].
     pub encoded_rustflags_blake3: CacheKey,
     pub cargo_lock_blake3: CacheKey,
     pub source_snapshot: WorkspaceSourceSnapshot,

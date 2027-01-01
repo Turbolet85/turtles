@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use turtles_exec::{
     BaselineCheckOutcome, BaselineRunConfig, CACHE_FORMAT_VERSION, CONST_EVAL_E0080_STATUS_REASON,
-    CacheMetrics, CacheShardDescriptor, CancellationToken, ConstFnFallbackConfig,
+    CacheMetrics, CacheShardDescriptor, CancellationToken, CargoTestRunner, ConstFnFallbackConfig,
     DEFAULT_HEARTBEAT_INTERVAL_SECS, DiscoverOptions, DiscoveredBaselineTest, ExecError,
     ExecMetrics, InjectedRuntime, MirroredSiblingAssetPlan, MutantRunConfig,
     ProcessBaselineCommandRunner, ProcessCargoBuildRunner, ProgressSink, ProgressSnapshot,
@@ -1377,7 +1377,8 @@ pub fn try_resolve_warm_run_prebuild(
 
     let (rustc_version_verbose, target_triple) =
         query_rustc_version_verbose(&workspace.root, cancel)?;
-    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
+    let test_runner = CargoTestRunner::resolve(&workspace, &target_triple)?;
+    let encoded_rustflags_blake3 = test_runner.fold_into(hash_effective_rustflags(&target_triple)?);
     check_cancelled(cancel)?;
 
     let resolution = {
@@ -1440,6 +1441,8 @@ pub fn try_resolve_warm_run_prebuild(
         match hit_resolution {
             Some(res) => {
                 warm_span.record("warm_fast_path", true);
+                // Without a hit, the full run warns.
+                test_runner.warn_unsupported();
                 res
             }
             None => {
@@ -1750,6 +1753,16 @@ pub fn execute_sharded_workspace_run_with_progress(
         }));
     }
 
+    let (rustc_version_verbose, target_triple) =
+        query_rustc_version_verbose(&pruned.workspace.root, cancel)?;
+    let test_runner = CargoTestRunner::resolve(&pruned.workspace, &target_triple)?;
+    test_runner.verify(
+        &pruned.workspace,
+        &pruned.scratch,
+        &pruned.prune.compiled_test_binaries,
+        cancel,
+    )?;
+
     let baseline_cfg = BaselineRunConfig::from_run_config(resolved);
     let clock = SystemClock::new();
     let baseline_result = match run_baseline_checked(
@@ -1757,7 +1770,7 @@ pub fn execute_sharded_workspace_run_with_progress(
         &pruned.scratch,
         &pruned.prune,
         pruned.rewrite.max_mutant_id,
-        &ProcessBaselineCommandRunner,
+        &test_runner,
         &clock,
         &baseline_cfg,
         cancel,
@@ -1822,10 +1835,7 @@ pub fn execute_sharded_workspace_run_with_progress(
     }
 
     check_cancelled(cancel)?;
-    let (rustc_version_verbose, target_triple) =
-        query_rustc_version_verbose(&pruned.workspace.root, cancel)?;
-    let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
-    check_cancelled(cancel)?;
+    let encoded_rustflags_blake3 = test_runner.fold_into(hash_effective_rustflags(&target_triple)?);
 
     let mut cache_session = VerdictCacheSession::open_for_workspace(
         &pruned.workspace,
@@ -1926,7 +1936,7 @@ pub fn execute_sharded_workspace_run_with_progress(
             &baseline_result.outcome.timings,
             &baseline_result.discovered_tests,
             &pruned.scratch.workspace_root(),
-            &ProcessBaselineCommandRunner,
+            &test_runner,
             &clock,
             &run_config,
             cancel,
@@ -2004,7 +2014,7 @@ pub fn execute_sharded_workspace_run_with_progress(
             &baseline_result.outcome.timings,
             &baseline_result.discovered_tests,
             &ProcessCargoBuildRunner,
-            &ProcessBaselineCommandRunner,
+            &test_runner,
             &clock,
             &stage2_cfg,
             cancel,

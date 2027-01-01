@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Cargo's runner:** Test programs now start through `target.<triple>.runner` from the Cargo configuration or `CARGO_TARGET_<TRIPLE>_RUNNER`, as under `cargo test` and `cargo nextest`, for example to limit the memory of each test. The configuration is looked up from the workspace upwards, also with `--manifest-path`. The runner has to replace itself by the test (`exec "$@"` in a shell script) and pass on its arguments, its `TURTLES_*` variables and its output; on Unix, a script started once per package before the baseline checks this, with a warning if the runner cannot start a script. If libtest does not announce the requested tests, the run ends with an error and no verdict. The command and the files it names as program, argument or `--option=file` are part of the verdict cache key, but not what a runner script reads itself. A runner from `target.'cfg(..)'` or for a `build.target` above the workspace is not used, and an `include` is not followed; each of them gives a warning.
+
 ### Fixed
 - **Deletions in `--in-diff`:** A deletion that no code replaces, only blank lines or `//` comments if anything, now selects the lines directly before and after it. Previously a diff that only deleted lines selected no mutation sites.
 - **Mutants reached by thousands of tests:** The lists of reaching tests no longer end a run with `schema input exceeded … byte limit`. A line of `outcomes.jsonl` may be longer than `64 KiB`. If the whole file would pass `128 MiB`, `turtles run` writes it with empty `reaching_tests` and warns; `turtles run --export-v2` still lists them as `coveredBy`, but a merge of such shards cannot. A warm-cache snapshot over `16 MiB` is not written, also with a warning.
