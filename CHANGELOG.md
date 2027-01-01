@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 - **Deletions in `--in-diff`:** A deletion that no code replaces, only blank lines or `//` comments if anything, now selects the lines directly before and after it. Previously a diff that only deleted lines selected no mutation sites.
 - **Mutants reached by thousands of tests:** The lists of reaching tests no longer end a run with `schema input exceeded … byte limit`. A line of `outcomes.jsonl` may be longer than `64 KiB`. If the whole file would pass `128 MiB`, `turtles run` writes it with empty `reaching_tests` and warns; `turtles run --export-v2` still lists them as `coveredBy`, but a merge of such shards cannot. A warm-cache snapshot over `16 MiB` is not written, also with a warning.
+- **Slow test runs without a reach file:** In the `const fn` fallback and in the retry of `--exclude-flaky`, each pass through an instrumented site asked the system for the process id. A test with a hot loop could run over its time in the fallback and turn a `missed` mutant into `timeout`. `record_reach` now returns early when there is no reach file.
 
 ## [0.5.3] - 2026-12-24
 

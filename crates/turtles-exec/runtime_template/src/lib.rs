@@ -335,6 +335,12 @@ pub fn record_reach(id: u32) {
         return;
     }
 
+    // Without a reach file no site is ever marked, so each pass would repeat the fork check.
+    #[cfg(not(loom))]
+    if matches!(REACH_PATH.get(), Some(None)) {
+        return;
+    }
+
     if is_forked_child_process() {
         return;
     }
@@ -1618,6 +1624,22 @@ mod tests {
                     );
                     return;
                 }
+                "no_reach_file" => {
+                    assert_eq!(active_mutant(), 0);
+                    record_reach(1);
+
+                    let calls_after_init = FORK_CHECK_CALLS.load(Ordering::Relaxed);
+                    for _ in 0..1_000 {
+                        record_reach(1);
+                        record_reach(MAX_MUTANT_ID);
+                    }
+                    assert_eq!(
+                        FORK_CHECK_CALLS.load(Ordering::Relaxed),
+                        calls_after_init,
+                        "record_reach without a reach file must not invoke fork check again"
+                    );
+                    return;
+                }
                 "warm_fork_cached" => {
                     assert_eq!(active_mutant(), 0);
                     record_reach(1);
@@ -1744,7 +1766,28 @@ mod tests {
             assert!(mut_out.stderr.is_empty());
         }
 
-        // 3. Warm fork cached-site & unreached-site safety while REACH_WRITE_LOCK is held.
+        // 3. Baseline without a reach file: no site is ever marked, yet none repeats the fork check.
+        let no_file_out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "tests::hot_path_skips_fork_check_after_init_and_first_hit",
+            ])
+            .env(MODE_ENV, "no_reach_file")
+            .env(MUTANT_ID_ENV, "0")
+            .env_remove(REACH_OUT_ENV)
+            .env_remove(REACH_RUNNER_PID_ENV)
+            .env_remove(REACH_TEST_EXE_ENV)
+            .output()
+            .expect("run hot-path subprocess without reach file");
+        assert!(
+            no_file_out.status.success(),
+            "hot-path subprocess without reach file failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&no_file_out.stdout),
+            String::from_utf8_lossy(&no_file_out.stderr),
+        );
+        assert!(no_file_out.stderr.is_empty());
+
+        // 4. Warm fork cached-site & unreached-site safety while REACH_WRITE_LOCK is held.
         let warm_dir = TempDirGuard::new("hot-path-warm-fork");
         let warm_reach = warm_dir.path.join("warm-fork.reach");
         fs::write(&warm_reach, b"").expect("create warm-fork reach file");
