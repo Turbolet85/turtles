@@ -13,6 +13,7 @@ pub mod baseline;
 pub mod baseline_excerpt;
 pub mod cache;
 pub mod cache_inputs;
+mod cache_inputs_parallel;
 mod confined_symlink;
 mod const_fn_attr;
 pub mod const_fn_fallback;
@@ -31,6 +32,7 @@ pub mod shard;
 pub mod sibling_assets;
 mod sibling_inherit;
 pub mod warm_cache;
+pub mod warm_compiled_scratch;
 pub mod worker_tmp;
 pub mod workspace;
 
@@ -54,13 +56,14 @@ pub use cache::{
     empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
     hash_effective_rustflags_values, hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
     hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
-    parse_rustc_host_triple, query_rustc_version_verbose, shard_for_workspace_file,
+    hash_workspace_and_sibling_sources_parallel, parse_rustc_host_triple,
+    query_rustc_version_verbose, shard_for_workspace_file,
 };
 pub use cache_inputs::SourceCategoryDigests;
 pub use const_fn_fallback::{
-    CONST_EVAL_E0080_STATUS_REASON, ConstFnFallbackConfig, Stage2BuildClassification,
-    Stage2ExecutionOutcome, Stage2MutantTask, classify_stage2_build_diagnostics,
-    execute_const_fn_fallback_mutants,
+    CONST_EVAL_E0080_STATUS_REASON, ConstFnFallbackConfig, STAGE2_SLOTS_DIR_REL,
+    Stage2BuildClassification, Stage2ExecutionOutcome, Stage2MutantTask,
+    classify_stage2_build_diagnostics, execute_const_fn_fallback_mutants,
 };
 pub use execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_PROGRESS_INTERVAL_SECS, ExecMetrics, MutantDescriptor,
@@ -85,8 +88,9 @@ pub use ipc::{
 };
 pub use process::{
     ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec,
-    LibtestEarlyStopPolicy, SubreaperTeardownStatus, classify_child_fault,
+    LibtestEarlyStopPolicy, PipeReaderSlot, SubreaperTeardownStatus, classify_child_fault,
     reap_owned_subreaper_descendants, run_isolated_command, run_isolated_command_with_early_stop,
+    run_isolated_command_with_early_stop_and_pipe_slot, run_isolated_command_with_pipe_slot,
     termination_mechanism_label,
 };
 pub use prune::{
@@ -94,15 +98,19 @@ pub use prune::{
     ParsedCargoBuildMessages, ProcessCargoBuildRunner, PruneBuildOutcome, PruneConfig,
     PruneMetrics, attribute_compile_errors, parse_cargo_build_messages, prune_and_build_workspace,
 };
-pub use scope::{ResolvedWorkspaceScope, find_member_for_file, resolve_workspace_scope};
+pub use scope::{
+    ResolvedWorkspaceScope, find_member_for_file, resolve_workspace_scope,
+    resolve_workspace_scope_with_diff, validate_diff_entries_no_follow,
+};
 pub use scratch::{
     InjectedRuntime, RUNTIME_CRATE_NAME, ScratchMetrics, ScratchOptions, ScratchStats,
     ScratchWorkspace, prepare_scratch,
 };
 pub use scratch_reuse::{
-    SCRATCH_SLOT_SCHEMA_VERSION, ScratchPoolCleanupStats, ScratchReuseFallbackReason,
+    DEFAULT_SCRATCH_POOL_MAX_BYTES, DEFAULT_SCRATCH_POOL_SUBDIR, SCRATCH_SLOT_SCHEMA_VERSION,
+    ScratchPoolCleanupStats, ScratchPoolEvictionStats, ScratchReuseFallbackReason,
     ScratchReuseOptions, ScratchReuseResult, cleanup_reusable_scratch_pool,
-    prepare_reusable_scratch,
+    ensure_confined_scratch_pool_dir, prepare_reusable_scratch,
 };
 pub use shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
 pub use sibling_assets::{
@@ -111,9 +119,14 @@ pub use sibling_assets::{
 };
 pub use turtles_model::ExcludedTargetsSummary;
 pub use warm_cache::{
-    WARM_INDEX_SCHEMA_VERSION, WarmCacheResolution, WarmProbeOutcome, WarmProbeRequest,
-    WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, hash_equivalents_ledger,
-    persist_warm_snapshot, resolve_warm_cache_prebuild,
+    WARM_INDEX_SCHEMA_VERSION, WarmCacheResolution, WarmPartialProbeContext, WarmPartialResolution,
+    WarmProbeOutcome, WarmProbeRequest, WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant,
+    hash_equivalents_ledger, persist_warm_snapshot, resolve_warm_cache_prebuild,
+    resolve_warm_cache_prebuild_with_compiled_scratch, resolve_warm_cache_prebuild_with_snapshot,
+};
+pub use warm_compiled_scratch::{
+    VerifiedCompiledScratchLease, WarmCompiledBinary, WarmCompiledScratch, WarmDiscoveredTest,
+    capture_compiled_scratch_metadata, verify_and_acquire_compiled_scratch,
 };
 pub use worker_tmp::{
     MAX_UNIX_WORKER_SLOT_PATH_BYTES, PREFERRED_UNIX_WORKER_SLOT_PATH_BYTES, TEMP_ENV, TMP_ENV,

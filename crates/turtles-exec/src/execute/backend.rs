@@ -15,6 +15,10 @@ use super::batch::{
     PlannedBatchTest, PlannedTestBatch, build_batch_args, parse_libtest_failed_tests,
     parse_libtest_passed_tests, plan_same_binary_batches, select_fastest_failing_test,
 };
+use super::bisect::{
+    BisectOps, BisectScheduleConfig, SubBatchProbe, confirm_unconfirmed_faster,
+    fallback_or_bisect_batch,
+};
 use super::prepare::build_outcome_record;
 use super::scheduler::{BatchDecision, BatchOutcome};
 use super::timeout_control::{
@@ -30,7 +34,7 @@ use crate::ipc::{
 };
 use crate::process::{
     ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec,
-    LibtestEarlyStopPolicy, classify_child_fault, termination_mechanism_label,
+    LibtestEarlyStopPolicy, PipeReaderSlot, classify_child_fault, termination_mechanism_label,
 };
 use crate::worker_tmp::WorkerTempSlot;
 use crate::{
@@ -196,6 +200,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 ordered_tests.len(),
                 index_helper_zero_fn_value,
                 None,
+                None,
                 cancel,
                 cancel,
             )?;
@@ -249,6 +254,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         total_ordered_tests: usize,
         index_helper_zero_fn_value: bool,
         worker_tmp: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         pool_cancel: &CancellationToken,
         batch_cancel: &CancellationToken,
     ) -> Result<BatchExecutionResult, ExecError> {
@@ -279,6 +285,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 remaining,
                 index_helper_zero_fn_value,
                 worker_tmp,
+                pipe_slot,
                 pool_cancel,
                 batch_cancel,
                 &mut tests_run,
@@ -293,6 +300,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
                 total_ordered_tests,
                 index_helper_zero_fn_value,
                 worker_tmp,
+                pipe_slot,
                 pool_cancel,
                 batch_cancel,
                 &mut tests_run,
@@ -327,6 +335,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         remaining: usize,
         index_helper_zero_fn_value: bool,
         worker_tmp: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         pool_cancel: &CancellationToken,
         batch_cancel: &CancellationToken,
         tests_run: &mut u64,
@@ -358,7 +367,9 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         self.verify_worker_tmp_slot(worker_tmp)?;
 
         let test_started_ms = self.clock.now_ms();
-        let run_res = self.runner.run_command(&spec, batch_cancel);
+        let run_res = self
+            .runner
+            .run_command_with_pipe_slot(&spec, batch_cancel, pipe_slot);
         if let Some(slot) = worker_tmp {
             slot.clean_contents();
         }
@@ -404,6 +415,7 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         total_ordered_tests: usize,
         index_helper_zero_fn_value: bool,
         worker_tmp: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         pool_cancel: &CancellationToken,
         batch_cancel: &CancellationToken,
         tests_run: &mut u64,
@@ -446,9 +458,12 @@ impl<'a> SingleBuildExecutionBackend<'a> {
         };
 
         let batch_started_ms = self.clock.now_ms();
-        let run_res = self
-            .runner
-            .run_command_with_early_stop(&spec, batch_cancel, &policy);
+        let run_res = self.runner.run_command_with_early_stop_and_pipe_slot(
+            &spec,
+            batch_cancel,
+            &policy,
+            pipe_slot,
+        );
         if let Some(slot) = worker_tmp {
             slot.clean_contents();
         }
@@ -517,20 +532,25 @@ impl<'a> SingleBuildExecutionBackend<'a> {
 
                 exec_span.record("status", "fallback");
                 drop(_entered);
-                return self.confirm_unconfirmed_faster_tests(
+                let mut ops = BackendBisectOps {
+                    backend: self,
                     mutant_id,
                     fingerprint_label,
                     worker_id,
-                    &unconfirmed_faster,
-                    winner_key,
-                    winner_ordered_index,
                     ipc_env,
                     total_ordered_tests,
                     index_helper_zero_fn_value,
                     worker_tmp,
+                    pipe_slot,
                     pool_cancel,
                     batch_cancel,
                     tests_run,
+                };
+                return confirm_unconfirmed_faster(
+                    &mut ops,
+                    &unconfirmed_faster,
+                    winner_key,
+                    winner_ordered_index,
                 );
             }
         } else {
@@ -581,115 +601,161 @@ impl<'a> SingleBuildExecutionBackend<'a> {
 
                     exec_span.record("status", "fallback");
                     drop(_entered);
-                    return self.confirm_unconfirmed_faster_tests(
+                    let mut ops = BackendBisectOps {
+                        backend: self,
                         mutant_id,
                         fingerprint_label,
                         worker_id,
-                        &unconfirmed_faster,
-                        winner_key,
-                        winner_ordered_index,
                         ipc_env,
                         total_ordered_tests,
                         index_helper_zero_fn_value,
                         worker_tmp,
+                        pipe_slot,
                         pool_cancel,
                         batch_cancel,
                         tests_run,
+                    };
+                    return confirm_unconfirmed_faster(
+                        &mut ops,
+                        &unconfirmed_faster,
+                        winner_key,
+                        winner_ordered_index,
                     );
                 }
             }
         }
 
         // Timeout, output-limit exceeded, signal crash, or unattributed failure:
-        // deterministically fall back to fastest-first single-test runs with each
-        // test's exact baseline-relative timeout budget.
+        // skip already-passed tests and bisect with adaptive soft-probe sub-batches
+        // down to isolated single-test confirmation at full `effective_timeout_ms`.
         exec_span.record("status", "fallback");
         drop(_entered);
 
-        for item in &batch.tests {
-            if pool_cancel.is_cancelled() {
-                return Err(ExecError::Cancelled);
-            }
-            if batch_cancel.is_cancelled() {
-                return Ok(BatchOutcome::SiblingCancelled);
-            }
-            let remaining = total_ordered_tests.saturating_sub(item.ordered_index + 1);
-            match self.run_single_test_item(
-                mutant_id,
-                fingerprint_label,
-                worker_id,
-                item,
-                ipc_env,
-                remaining,
-                index_helper_zero_fn_value,
-                worker_tmp,
-                pool_cancel,
-                batch_cancel,
-                tests_run,
-            )? {
-                BatchOutcome::Passed => {}
-                other => return Ok(other),
-            }
-        }
-
-        Ok(BatchOutcome::Passed)
+        let bisect_cfg = BisectScheduleConfig {
+            jobs: self.config.jobs.max(1),
+            effective_workers: self.effective_workers,
+            available_cpus: self.available_cpus,
+            timeout_multiplier: self.config.timeout_multiplier,
+            is_slow_tier: batch.is_slow_tier,
+        };
+        let mut ops = BackendBisectOps {
+            backend: self,
+            mutant_id,
+            fingerprint_label,
+            worker_id,
+            ipc_env,
+            total_ordered_tests,
+            index_helper_zero_fn_value,
+            worker_tmp,
+            pipe_slot,
+            pool_cancel,
+            batch_cancel,
+            tests_run,
+        };
+        fallback_or_bisect_batch(&mut ops, &batch.tests, &out, bisect_cfg)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn confirm_unconfirmed_faster_tests(
+    fn run_bisect_sub_batch(
         &self,
         mutant_id: MutantId,
         fingerprint_label: &str,
         worker_id: u64,
-        unconfirmed_faster: &[&PlannedBatchTest<'_>],
-        winner_key: &CanonicalTestKey,
-        winner_ordered_index: usize,
+        batch: &PlannedTestBatch<'_>,
         ipc_env: &ChildIpcEnv,
-        total_ordered_tests: usize,
-        index_helper_zero_fn_value: bool,
         worker_tmp: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         pool_cancel: &CancellationToken,
         batch_cancel: &CancellationToken,
         tests_run: &mut u64,
-    ) -> Result<BatchOutcome, ExecError> {
-        for item in unconfirmed_faster {
-            if pool_cancel.is_cancelled() {
-                return Err(ExecError::Cancelled);
-            }
-            if batch_cancel.is_cancelled() {
-                return Ok(BatchOutcome::SiblingCancelled);
-            }
-            let remaining = total_ordered_tests.saturating_sub(item.ordered_index + 1);
-            match self.run_single_test_item(
-                mutant_id,
-                fingerprint_label,
-                worker_id,
-                item,
-                ipc_env,
-                remaining,
-                index_helper_zero_fn_value,
-                worker_tmp,
-                pool_cancel,
-                batch_cancel,
-                tests_run,
-            )? {
-                BatchOutcome::SiblingCancelled => return Ok(BatchOutcome::SiblingCancelled),
-                BatchOutcome::Decided(BatchDecision::Caught {
-                    killing_test,
-                    ordered_test_index,
-                }) => {
-                    return Ok(BatchOutcome::Decided(BatchDecision::Caught {
-                        killing_test,
-                        ordered_test_index,
-                    }));
-                }
-                BatchOutcome::Passed | BatchOutcome::Decided(BatchDecision::Timeout { .. }) => {}
-            }
+    ) -> Result<SubBatchProbe, ExecError> {
+        let first_key = batch.tests[0].key;
+        let spec = self.build_batch_spec(batch, ipc_env);
+
+        let exec_span = info_span!(
+            "ipc.mutant_exec",
+            "otel.kind" = "client",
+            "os.type" = os_type_label(),
+            run_id = %self.config.run_id,
+            worker_id = worker_id,
+            mutant_id = u64::from(mutant_id.get()),
+            fingerprint = fingerprint_label,
+            test_key = %first_key,
+            baseline_duration_ms = batch.total_baseline_ms,
+            timeout_limit_ms = batch.total_timeout_ms,
+            termination_mechanism = termination_mechanism_label(),
+            worker_tmp_confined = worker_tmp.is_some(),
+            fault = tracing::field::Empty,
+            child_exit_signal = tracing::field::Empty,
+            duration_ms = tracing::field::Empty,
+            status = tracing::field::Empty,
+            cache_written = false,
+        );
+        let _entered = exec_span.enter();
+
+        self.verify_worker_tmp_slot(worker_tmp)?;
+
+        let policy = LibtestEarlyStopPolicy {
+            ordered_test_names: batch
+                .tests
+                .iter()
+                .map(|t| t.discovered.test_name.clone())
+                .collect(),
+            grace_after_non_first_failure: Duration::from_millis(
+                batch.total_baseline_ms.saturating_mul(2).max(50),
+            ),
+        };
+
+        let started_ms = self.clock.now_ms();
+        let run_res = self.runner.run_command_with_early_stop_and_pipe_slot(
+            &spec,
+            batch_cancel,
+            &policy,
+            pipe_slot,
+        );
+        if let Some(slot) = worker_tmp {
+            slot.clean_contents();
         }
-        Ok(BatchOutcome::Decided(BatchDecision::Caught {
-            killing_test: winner_key.clone(),
-            ordered_test_index: winner_ordered_index,
-        }))
+        let completed = match run_res {
+            Ok(out) => out,
+            Err(ExecError::Cancelled)
+                if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() =>
+            {
+                exec_span.record("status", "cancelled");
+                return Ok(SubBatchProbe::SiblingCancelled);
+            }
+            Err(err) => return Err(err),
+        };
+        let duration_ms = self.clock.now_ms().saturating_sub(started_ms);
+        *tests_run += 1;
+        exec_span.record("duration_ms", duration_ms);
+        if !completed.early_stopped
+            && let Some(sig) = completed.output.exit_signal
+        {
+            exec_span.record("child_exit_signal", i64::from(sig));
+        }
+
+        if completed.output.cancelled {
+            exec_span.record("status", "cancelled");
+            if batch_cancel.is_cancelled() && !pool_cancel.is_cancelled() {
+                return Ok(SubBatchProbe::SiblingCancelled);
+            }
+            return Err(ExecError::Cancelled);
+        }
+        if (completed.early_stopped && has_runtime_ipc_stderr(&completed.output.stderr))
+            || (!completed.early_stopped
+                && is_runtime_ipc_failure(completed.output.exit_code, &completed.output.stderr))
+        {
+            return Err(self.record_ipc_failure(
+                &exec_span,
+                &completed.output.stderr,
+                mutant_id,
+                worker_id,
+                first_key,
+            ));
+        }
+        exec_span.record("status", "fallback");
+        Ok(SubBatchProbe::Completed(completed))
     }
 
     fn build_batch_spec(
@@ -919,6 +985,99 @@ impl<'a> SingleBuildExecutionBackend<'a> {
             )
             .entered();
         }
+    }
+}
+
+struct BackendBisectOps<'b, 'a> {
+    backend: &'b SingleBuildExecutionBackend<'a>,
+    mutant_id: MutantId,
+    fingerprint_label: &'b str,
+    worker_id: u64,
+    ipc_env: &'b ChildIpcEnv,
+    total_ordered_tests: usize,
+    index_helper_zero_fn_value: bool,
+    worker_tmp: Option<&'b WorkerTempSlot>,
+    pipe_slot: Option<&'b PipeReaderSlot>,
+    pool_cancel: &'b CancellationToken,
+    batch_cancel: &'b CancellationToken,
+    tests_run: &'b mut u64,
+}
+
+impl BisectOps for BackendBisectOps<'_, '_> {
+    fn is_pool_cancelled(&self) -> bool {
+        self.pool_cancel.is_cancelled()
+    }
+
+    fn is_batch_cancelled(&self) -> bool {
+        self.batch_cancel.is_cancelled()
+    }
+
+    fn run_single_confirm(
+        &mut self,
+        item: &PlannedBatchTest<'_>,
+    ) -> Result<BatchOutcome, ExecError> {
+        let remaining = self
+            .total_ordered_tests
+            .saturating_sub(item.ordered_index + 1);
+        self.backend.run_single_test_item(
+            self.mutant_id,
+            self.fingerprint_label,
+            self.worker_id,
+            item,
+            self.ipc_env,
+            remaining,
+            self.index_helper_zero_fn_value,
+            self.worker_tmp,
+            self.pipe_slot,
+            self.pool_cancel,
+            self.batch_cancel,
+            self.tests_run,
+        )
+    }
+
+    fn run_sub_batch(&mut self, batch: &PlannedTestBatch<'_>) -> Result<SubBatchProbe, ExecError> {
+        self.backend.run_bisect_sub_batch(
+            self.mutant_id,
+            self.fingerprint_label,
+            self.worker_id,
+            batch,
+            self.ipc_env,
+            self.worker_tmp,
+            self.pipe_slot,
+            self.pool_cancel,
+            self.batch_cancel,
+            self.tests_run,
+        )
+    }
+
+    fn record_caught_without_fault(&mut self, winner_key: &CanonicalTestKey, ordered_index: usize) {
+        let remaining = self.total_ordered_tests.saturating_sub(ordered_index + 1);
+        let span = Span::current();
+        self.backend.record_caught_without_fault(
+            &span,
+            self.mutant_id,
+            self.worker_id,
+            winner_key,
+            remaining,
+        );
+    }
+
+    fn record_caught_with_output(
+        &mut self,
+        out: &IsolatedCommandOutput,
+        winner_key: &CanonicalTestKey,
+        ordered_index: usize,
+    ) {
+        let remaining = self.total_ordered_tests.saturating_sub(ordered_index + 1);
+        let span = Span::current();
+        self.backend.record_child_fault_and_cancel_siblings(
+            &span,
+            out,
+            self.mutant_id,
+            self.worker_id,
+            winner_key,
+            remaining,
+        );
     }
 }
 
@@ -1546,12 +1705,12 @@ mod tests {
             (t_slow_a.clone(), discovered(&t_slow_a, "tests::a_slower")),
         ]);
 
-        // 1. jobs=2, available_cpus=4 -> `--test-threads=2`, timeout=max(ceil(4000/2), 2500)=2500ms,
-        //    fastest-first attribution chooses `z_slow` over alphabetically-earlier `a_slower`.
+        // 1. jobs=2, available_cpus=4 -> `--test-threads=2`, adaptive soft-probe timeout =
+        //    max(ceil(750/2), 450) * 5.0 = 2_250ms, fastest-first attribution chooses `z_slow`.
         let mut runner = MockMutantCommandRunner::new();
         runner.expect_run_command().times(1).returning(|spec, _| {
             assert_eq!(spec.args[1], std::ffi::OsString::from("--test-threads=2"));
-            assert_eq!(spec.timeout, Duration::from_millis(2_500));
+            assert_eq!(spec.timeout, Duration::from_millis(2_250));
             Ok(IsolatedCommandOutput {
                 stdout: b"test tests::a_slower ... FAILED\ntest tests::z_slow ... FAILED\n"
                     .to_vec(),
@@ -1587,7 +1746,7 @@ mod tests {
             .returning(|spec, _| {
                 if spec.args.len() > 2 {
                     assert_eq!(spec.args[1], std::ffi::OsString::from("--test-threads=2"));
-                    assert_eq!(spec.timeout, Duration::from_millis(2_500));
+                    assert_eq!(spec.timeout, Duration::from_millis(2_250));
                     Ok(IsolatedCommandOutput {
                         timed_out: true,
                         ..cmd_out(None, b"")
@@ -1867,6 +2026,7 @@ mod tests {
                 2,
                 false,
                 None,
+                None,
                 &pool_live,
                 &batch_cancelled,
             )
@@ -1886,6 +2046,7 @@ mod tests {
                 &single_batches[0],
                 2,
                 false,
+                None,
                 None,
                 &pool_dead,
                 &child_of_dead,
@@ -1927,6 +2088,7 @@ mod tests {
                 2,
                 false,
                 None,
+                None,
                 &pool_mid,
                 &batch_mid,
             )
@@ -1965,6 +2127,7 @@ mod tests {
                 2,
                 false,
                 None,
+                None,
                 &pool_mid,
                 &batch_mid_multi,
             )
@@ -2001,6 +2164,7 @@ mod tests {
                 &single_batches[0],
                 2,
                 false,
+                None,
                 None,
                 &pool_err_live,
                 &batch_err_sib,
@@ -2040,6 +2204,7 @@ mod tests {
                 &multi_batches[0],
                 2,
                 false,
+                None,
                 None,
                 &pool_mid_dead,
                 &batch_mid_dead,
@@ -2081,6 +2246,7 @@ mod tests {
                 2,
                 false,
                 None,
+                None,
                 &pool_fb,
                 &batch_fb,
             )
@@ -2117,6 +2283,7 @@ mod tests {
                 &multi_batches[0],
                 2,
                 false,
+                None,
                 None,
                 &pool_ipc,
                 &batch_ipc,
@@ -2228,6 +2395,7 @@ mod tests {
                 2,
                 false,
                 Some(slot),
+                None,
                 &cancel,
                 &cancel,
             )
@@ -2265,6 +2433,7 @@ mod tests {
                     2,
                     false,
                     Some(slot),
+                    None,
                     &cancel,
                     &cancel,
                 ),

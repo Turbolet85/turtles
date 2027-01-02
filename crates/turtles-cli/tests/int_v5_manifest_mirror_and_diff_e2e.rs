@@ -298,18 +298,11 @@ extra_sibling_assets = ["../fixtures/note.txt"]
         done3["fields"]["cache_misses"].as_u64().unwrap_or(0) > 0,
         "editing a mirrored sibling asset must trigger live mutant re-scoring"
     );
-    let outcomes3_raw =
-        fs::read_to_string(nested.join("target/turtles/from-toml/outcomes.jsonl")).unwrap();
-    let outcomes3: Vec<JsonValue> = outcomes3_raw
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let outcomes3_raw = fs::read(nested.join("target/turtles/from-toml/outcomes.jsonl")).unwrap();
+    let outcomes3 = turtles_report::read_outcomes_jsonl(outcomes3_raw.as_slice()).unwrap();
     assert!(!outcomes3.is_empty());
     assert!(
-        outcomes3
-            .iter()
-            .all(|o| o.get("cached").and_then(JsonValue::as_bool) == Some(false)),
+        outcomes3.iter().all(|o| !o.cached),
         "every re-scored outcome after mirrored asset edit must have cached=false: {outcomes3:?}"
     );
 

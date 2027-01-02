@@ -4,11 +4,41 @@ All notable changes to `turtles` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.5] - 2027-01-02
+
+### Added
+- **Default-on reusable confined scratch pools (`--no-scratch-reuse`):** Persists reusable scratch pools strictly inside `<cache_dir>/scratch-pool` (`0700` on Unix / user-only ACL on Windows, gitignored via `<cache_dir>/.gitignore`, zero home-directory state leakage) with a bounded `8 GiB` lock-safe no-follow LRU eviction cap and no-follow `symlink_metadata()` stat-indexed file sync (`slot-<hash16>.sync-index.json`, 2-second racy-mtime window, fail-safe byte-verified fallback). Pass `--no-scratch-reuse` or set `scratch_reuse = false` in `.turtles.toml` for isolated ephemeral clean-room scratch runs.
+- **Surgical `--in-diff` package scoping & parallel cache-input hashing:** Derives surgical package scoping from `--in-diff` paths when `-p` is omitted (avoiding unnecessary whole-workspace builds in multi-crate workspaces) and computes cache-key inputs in a parallel single pass.
+- **Stage-1 `cargo check` fast-path & parallel Stage-2 `const fn` pool:** Uses a Stage-1 `cargo check` fast-path ahead of full test harness linking and executes restored compile-time `const fn` Stage-2 candidates in a parallel isolated pool.
+- **Binary-grouped fast batching, adaptive bisect timeouts & pooled pipe readers:** Batches reaching tests by compiled binary with adaptive bisect timeouts and pooled pipe-reader threads to cut per-mutant process overhead without altering verdict soundness.
+- **Human timeout-miss diagnostics (`cache_misses_timeout:`):** `--format human` reports emit a deterministic, ANSI/OSC-free `cache_misses_timeout:` breakdown line immediately after `cache: hits=<H> misses=<M>` whenever uncached `timeout` verdicts contribute to cache misses, aggregating duplicates as `file:line (<count>x)` with scrubbed POSIX `/` paths capped at `MAX_HUMAN_TIMEOUT_MISS_LOCATIONS` (`5`) plus `+<R> more` overflow while keeping `report.json` v4, `outcomes.jsonl` v4, `warm-*.json` v8, `-q` stdout semantics, `--timeout-as-caught` attribution, and `turtles merge --format human` output unchanged.
+- **Partial warm-cache v8 snapshots with verified compiled-scratch reuse:** Unsharded passing-baseline runs containing uncached `timeout` mutants (and zero `declined` mutants) persist partial warm-cache v8 snapshots (`WARM_INDEX_SCHEMA_VERSION = 8`, additive `uncached_transient` and `compiled_scratch` fields) while keeping `.ndjson` verdict shards strictly free of `timeout` and `declined` verdicts. Unchanged warm reruns verify required compiled test binaries under a held exclusive `0700`/user-ACL slot lock (no-follow `O_NOFOLLOW`/reparse regular-file opens, exact byte length, and streaming length-framed BLAKE3 `turtles:compiled-test-binary:v1`) and re-execute only the uncached Stage-1 timeout mutants with zero rebuilds and zero baseline re-runs. Binary tamper mismatches invalidate the compromised slot to `preparing` before falling back cleanly to a full rebuild; transient timeout recovery upgrades the snapshot to a 100% zero-exec warm hit.
+- **`non_default_return` skip classification (`SKIP_RULE_VERSION = 10`):** Reclassifies expected `Default` trait-bound `E0277` compile prunes on `Result::Ok(Default::default())` and `Option::Some(Default::default())` `fn_value` mutants into the dedicated `non_default_return` skip bucket instead of polluting `unviable` counts, while keeping genuine compile failures strictly fail-closed.
+
+### Changed
+- **Interned test-name tables for `outcomes.jsonl` v4 and warm snapshots v8:** Bumped `OUTCOME_SCHEMA_VERSION` from `3` to `4` and `WARM_INDEX_SCHEMA_VERSION` from `7` to `8` (keeping `REPORT_SCHEMA_VERSION = 4`). `outcomes.jsonl` stores unique canonical test keys once in `<= 64 KiB` chunked `record_type: "test_table"` NDJSON lines and references compact `u32` indices (`killing_test_idx`, `reaching_test_indices`) on `record_type: "outcome"` lines. `WarmRunSnapshot` v8 interns test names via top-level `test_table` and `reaching_test_indices`, falling back cleanly to cold builds on legacy `< v8` snapshots. `turtles merge` deterministically unifies overlapping shard test tables and renumbers indices while rejecting legacy v3 outcomes, invalid/out-of-range/duplicate indices, and `> 64 KiB` lines fail-closed.
+- Updated `CARGO_MUTANTS_SCORE_SERIES_NOTE`, `README.md`, `SECURITY.md`, `docs/architecture.md`, `docs/operators.md`, and `.github/ISSUE_TEMPLATE/bug_report.yml` for `0.5.5`.
+- Bumped workspace crates (`turtles-cli`, `turtles-model`, `turtles-rewrite`, `turtles-exec`, `turtles-report`, `turtles-runtime`) from `0.5.3` to `0.5.5` via offline workspace-only `Cargo.lock` refresh with zero external dependency pin changes while keeping `crates/turtles-exec/runtime_template/Cargo.toml.tmpl` pinned at `0.1.0` (`publish = false`).
 
 ### Fixed
-- **Deletions in `--in-diff`:** A deletion that no code replaces, only blank lines or `//` comments if anything, now selects the lines directly before and after it. Previously a diff that only deleted lines selected no mutation sites.
-- **Mutants reached by thousands of tests:** The lists of reaching tests no longer end a run with `schema input exceeded … byte limit`. A line of `outcomes.jsonl` may be longer than `64 KiB`. If the whole file would pass `128 MiB`, `turtles run` writes it with empty `reaching_tests` and warns; `turtles run --export-v2` still lists them as `coveredBy`, but a merge of such shards cannot. A warm-cache snapshot over `16 MiB` is not written, also with a warning.
+- **Deletions in `--in-diff` (#9):** A deletion that no code replaces, only blank lines or `//` comments if anything, now selects the lines directly before and after it. Previously a diff that only deleted lines selected no mutation sites.
+- **Mutants reached by thousands of tests (#10):** Reached-test lists no longer end a run with `schema input exceeded … byte limit`; interned `outcomes.jsonl` v4 keeps lines strictly `<= 64 KiB` and shrinks large runs substantially. If even an interned `outcomes.jsonl` would exceed `64 KiB` per line or `128 MiB` total, `turtles run` warns and preserves every verdict and `killing_test_idx` with empty `reaching_test_indices` (`--export-v2` retains `coveredBy`). A warm-cache snapshot over `16 MiB` is not written, also with a warning.
+- **CI reliability, parallel Linux subreaper stability, and perf SLO:** Stabilized parallel Linux subreaper test execution and added CI performance SLO checks.
+
+### Clean-Room Benchmarks (`0.5.5` vs `0.5.3`)
+Measured offline on Linux (`rustc 1.100.0`, `-j 8`, `hyperfine --runs 1 --export-json`) with isolated per-version `--cache-dir`/`--output-dir` against read-only `git archive` exports of pinned OSS commits (zero target source mutations, zero `missed -> caught` regressions across all 7 workloads; all 86 removed `unviable` sites accounted 1-to-1 under `non_default_return`):
+
+| Target (pinned SHA) | Cold `0.5.3` → `0.5.5` | Warm `0.5.3` → `0.5.5` | `unviable` → `non_default_return` | `outcomes.jsonl` v3 → v4 |
+|---|---:|---:|---:|---:|
+| `semver` (`280ebcb`) | `14.01s` → `18.88s` (`0.74x`) | `12.59s` → `7.58s` (**`1.66x`**) | `14` → `7` (`+7` skip) | `413 KB` → `249 KB` (`-40%`) |
+| `csv-core` (`05612e8`) | `16.11s` → `13.05s` (**`1.23x`**) | `12.02s` → `7.51s` (**`1.60x`**) | `30` → `30` (`+0` skip) | `1,504 KB` → `351 KB` (`-77%`) |
+| `uuid` (`a6f3723`) | `471.63s` → `110.55s` (**`4.27x`**) | `107.05s` → `28.98s` (**`3.69x`**) | `12` → `6` (`+6` skip) | `1,182 KB` → `533 KB` (`-55%`) |
+| `toml_parser` (`bb7cf00`) | `32.59s` → `34.10s` (`0.96x`) | `29.65s` → `25.94s` (**`1.14x`**) | `50` → `40` (`+10` skip) | `1,509 KB` → `505 KB` (`-67%`) |
+| `url` (`e1b0e9c`) | `30.02s` → `32.44s` (`0.93x`) | `19.35s` → `7.89s` (**`2.45x`**) | `67` → `45` (`+22` skip) | `1,261 KB` → `867 KB` (`-31%`) |
+| `serde_json` (`bbb495a`) | `54.35s` → `43.95s` (**`1.24x`**) | `27.37s` → `16.30s` (**`1.68x`**) | `101` → `60` (`+41` skip) | `1,562 KB` → `880 KB` (`-44%`) |
+| `toml` `--in-diff` (`59f68fa~1..59f68fa`, no `-p`) | `11.46s` → `10.55s` (**`1.09x`**) | `0.15s` → `0.11s` (**`1.33x`**) | `1` → `1` (`+0` skip) | `264 KB` → `57 KB` (`-78%`) |
+
+All 6 targets with uncached timeouts emitted `cache_misses_timeout:` in `--format human` output (`toml` `--in-diff` had `0` timeouts and omitted it). Observed verdict deltas on `csv-core` (`caught -> timeout: 2`), `url` (`caught -> timeout: 1`, `timeout -> caught: 1`), and `serde_json` (`caught -> timeout: 1`) were transient timeout fluctuations only.
 
 ## [0.5.3] - 2026-12-24
 

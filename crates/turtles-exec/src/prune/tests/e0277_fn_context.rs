@@ -397,6 +397,7 @@ fn tuple_default_and_parent_dir_path_normalization() {
             prologue_start_byte: 62,
             prologue_end_byte: 130,
             default_fallback_ids: vec![mid(11)],
+            result_or_option_default_fallback_ids: Vec::new(),
             all_prologue_ids: vec![mid(10), mid(11)],
         }],
     );
@@ -531,4 +532,108 @@ fn tuple_default_and_parent_dir_path_normalization() {
     );
     assert!(attr_cb.unattributable_error);
     assert!(attr_cb.attributed_ids.is_empty());
+    assert!(attr_cb.non_default_return_ids.is_empty());
+}
+
+#[test]
+fn non_default_return_ids_classify_only_exclusive_default_e0277_on_result_or_option() {
+    let ws_root = Path::new("/ws");
+    let file = rel("src/lib.rs");
+    let mut map = WorkspaceAttributionMap::new();
+    map.insert_with_fn_contexts(
+        file.clone(),
+        vec![
+            AttributionSpan {
+                start_byte: 62,
+                end_byte: 130,
+                kind: MutantSpanKind::NodeWrapper(vec![mid(10), mid(11)]),
+            },
+            AttributionSpan {
+                start_byte: 75,
+                end_byte: 95,
+                kind: MutantSpanKind::Arm(mid(10)),
+            },
+            AttributionSpan {
+                start_byte: 98,
+                end_byte: 122,
+                kind: MutantSpanKind::Arm(mid(11)),
+            },
+        ],
+        vec![FnValuePrologueContext {
+            sig_start_byte: 25,
+            sig_end_byte: 60,
+            body_start_byte: 61,
+            body_end_byte: 240,
+            prologue_start_byte: 62,
+            prologue_end_byte: 130,
+            default_fallback_ids: vec![mid(11)],
+            result_or_option_default_fallback_ids: vec![mid(11)],
+            all_prologue_ids: vec![mid(10), mid(11)],
+        }],
+    );
+
+    // 1. Default trait E0277 on Result/Option fallback -> non_default_return_ids only.
+    let default_e0277 = compiler_error_line(
+        "the trait bound `NoDef: Default` is not satisfied",
+        Some("E0277"),
+        vec![span_json("src/lib.rs", 102, 118, true, None)],
+    );
+    let attr = attribute_compile_errors(
+        ws_root,
+        &parse_cargo_build_messages(default_e0277.as_bytes())
+            .unwrap()
+            .error_diagnostics,
+        &map,
+    );
+    assert!(!attr.unattributable_error);
+    assert!(attr.attributed_ids.is_empty());
+    assert_eq!(attr.non_default_return_ids, BTreeSet::from([mid(11)]));
+
+    // 2. Non-Default E0308 on same arm -> stays unviable (attributed_ids).
+    let non_default = compiler_error_line(
+        "mismatched types",
+        Some("E0308"),
+        vec![span_json("src/lib.rs", 102, 118, true, None)],
+    );
+    let attr_e0308 = attribute_compile_errors(
+        ws_root,
+        &parse_cargo_build_messages(non_default.as_bytes())
+            .unwrap()
+            .error_diagnostics,
+        &map,
+    );
+    assert_eq!(attr_e0308.attributed_ids, BTreeSet::from([mid(11)]));
+    assert!(attr_e0308.non_default_return_ids.is_empty());
+
+    // 3. Mixed Default E0277 + E0308 on same arm -> stays unviable (attributed_ids).
+    let mixed = format!("{default_e0277}\n{non_default}");
+    let attr_mixed = attribute_compile_errors(
+        ws_root,
+        &parse_cargo_build_messages(mixed.as_bytes())
+            .unwrap()
+            .error_diagnostics,
+        &map,
+    );
+    assert_eq!(attr_mixed.attributed_ids, BTreeSet::from([mid(11)]));
+    assert!(attr_mixed.non_default_return_ids.is_empty());
+
+    // 4. Genuine user-body Default E0277 remains unattributable fail-closed.
+    let user_body = compiler_error_line(
+        "the trait bound `NoDef: Default` is not satisfied",
+        Some("E0277"),
+        vec![
+            span_json("src/lib.rs", 160, 190, true, None),
+            span_json("src/lib.rs", 30, 52, false, None),
+        ],
+    );
+    let attr_user = attribute_compile_errors(
+        ws_root,
+        &parse_cargo_build_messages(user_body.as_bytes())
+            .unwrap()
+            .error_diagnostics,
+        &map,
+    );
+    assert!(attr_user.unattributable_error);
+    assert!(attr_user.attributed_ids.is_empty());
+    assert!(attr_user.non_default_return_ids.is_empty());
 }

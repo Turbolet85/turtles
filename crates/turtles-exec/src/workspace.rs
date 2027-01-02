@@ -79,6 +79,7 @@ pub struct WorkspaceMember {
     pub harness_false_targets: BTreeSet<(String, String)>,
     pub integration_test_targets: BTreeSet<String>,
     pub active_features: BTreeSet<String>,
+    pub workspace_dependencies: BTreeSet<String>,
 }
 
 impl WorkspaceMember {
@@ -152,6 +153,47 @@ impl TargetWorkspace {
             .iter()
             .map(|member| (member.name.clone(), member.active_features.clone()))
             .collect()
+    }
+
+    /// Returns a deterministic, cycle-safe BFS closure containing all known packages
+    /// in `seed_packages` plus every transitive workspace member that depends on any
+    /// package in `seed_packages` (normal, dev, or build path dependencies).
+    pub fn reverse_workspace_dependents(
+        &self,
+        seed_packages: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        if seed_packages.is_empty() {
+            return BTreeSet::new();
+        }
+        let known: BTreeSet<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
+        let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for member in &self.members {
+            for dep in &member.workspace_dependencies {
+                if dep != &member.name && known.contains(dep.as_str()) {
+                    reverse
+                        .entry(dep.as_str())
+                        .or_default()
+                        .push(member.name.as_str());
+                }
+            }
+        }
+        let mut result = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        for seed in seed_packages {
+            if known.contains(seed.as_str()) && result.insert(seed.clone()) {
+                queue.push_back(seed.as_str());
+            }
+        }
+        while let Some(pkg) = queue.pop_front() {
+            if let Some(dependents) = reverse.get(pkg) {
+                for &dependent in dependents {
+                    if result.insert(dependent.to_owned()) {
+                        queue.push_back(dependent);
+                    }
+                }
+            }
+        }
+        result
     }
 
     /// Resolves a compiled Cargo artifact's `manifest_path` to its owning
@@ -800,14 +842,27 @@ fn resolve_active_workspace_features(
     active_features
 }
 
+fn workspace_dep_dir_key(workspace_root: &Path, dep_path: &Path) -> Option<String> {
+    let rel = lexical_relative(workspace_root, dep_path)?;
+    if rel == ".." || rel.starts_with("../") {
+        return None;
+    }
+    if rel == "." {
+        Some(String::new())
+    } else {
+        Some(rel)
+    }
+}
+
 fn collect_members(
     root: &Path,
     metadata: &Metadata,
     active_features: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Vec<WorkspaceMember>, ExecError> {
     let workspace_root = metadata.workspace_root.as_std_path();
+    let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_packages: Vec<&Package> = Vec::with_capacity(metadata.workspace_members.len());
 
-    let mut members = Vec::new();
     for member_id in &metadata.workspace_members {
         let Some(package) = metadata
             .packages
@@ -818,8 +873,25 @@ fn collect_members(
                 "workspace member missing from cargo metadata packages",
             ));
         };
+        let manifest_rel = rel_from_root(workspace_root, package.manifest_path.as_std_path())?;
+        let dir_key = manifest_rel
+            .parent()
+            .map(|p| p.as_str().to_owned())
+            .unwrap_or_default();
+        member_dirs.insert(dir_key, package.name.as_ref().to_owned());
+        member_packages.push(package);
+    }
+
+    let mut members = Vec::with_capacity(member_packages.len());
+    for package in member_packages {
         let member_active = active_features.get(package.name.as_ref());
-        members.push(build_member(root, package, workspace_root, member_active)?);
+        members.push(build_member(
+            root,
+            package,
+            workspace_root,
+            member_active,
+            &member_dirs,
+        )?);
     }
 
     members.sort_by(|a, b| a.manifest_rel.as_str().cmp(b.manifest_rel.as_str()));
@@ -840,11 +912,23 @@ fn build_member(
     package: &Package,
     workspace_root: &Path,
     active_features: Option<&BTreeSet<String>>,
+    member_dirs: &BTreeMap<String, String>,
 ) -> Result<WorkspaceMember, ExecError> {
     let manifest_rel = rel_from_root(workspace_root, package.manifest_path.as_std_path())?;
     let manifest_value = read_manifest_toml(root, &manifest_rel)?;
     let harness_false_targets =
         extract_harness_false_targets(&manifest_value, package.name.as_ref());
+
+    let mut workspace_dependencies = BTreeSet::new();
+    for dep in &package.dependencies {
+        if let Some(dep_path) = &dep.path
+            && let Some(dir_key) = workspace_dep_dir_key(workspace_root, dep_path.as_std_path())
+            && let Some(target_name) = member_dirs.get(&dir_key)
+            && target_name != package.name.as_ref()
+        {
+            workspace_dependencies.insert(target_name.clone());
+        }
+    }
 
     let mut targets = Vec::new();
     let mut extra_target_paths = BTreeSet::new();
@@ -902,6 +986,7 @@ fn build_member(
         harness_false_targets,
         integration_test_targets,
         active_features: active_features.cloned().unwrap_or_default(),
+        workspace_dependencies,
     })
 }
 
@@ -1693,6 +1778,7 @@ harness = false
             harness_false_targets: harness_false,
             integration_test_targets: BTreeSet::new(),
             active_features: BTreeSet::new(),
+            workspace_dependencies: BTreeSet::new(),
         };
         let ws = super::TargetWorkspace {
             root: PathBuf::from("/var/folders/tmp/ws"),
@@ -2891,5 +2977,189 @@ suppressed_opt = { path = "../suppressed_opt", optional = true }
                 Err(ExecError::ScratchMirror { .. })
             ));
         }
+    }
+
+    #[test]
+    fn v5_diff_surgical_reverse_dependents_graph_and_discovery() {
+        let mk_member = |name: &str, manifest: &str, deps: &[&str]| super::WorkspaceMember {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            manifest_rel: WorkspaceRelPath::try_from(manifest).unwrap(),
+            targets: vec![],
+            extra_target_paths: Vec::new(),
+            excluded: super::ExcludedTargets::default(),
+            harness_false_targets: BTreeSet::new(),
+            integration_test_targets: BTreeSet::new(),
+            active_features: BTreeSet::new(),
+            workspace_dependencies: deps.iter().map(|s| (*s).to_owned()).collect(),
+        };
+
+        // Diamond + leaf + cycle + self-edge + unknown dep.
+        let ws = super::TargetWorkspace {
+            root: PathBuf::from("/ws"),
+            enclosing_ceiling: None,
+            has_lockfile: false,
+            members: vec![
+                mk_member("core", "crates/core/Cargo.toml", &["core", "ghost"]),
+                mk_member("mid_a", "crates/mid_a/Cargo.toml", &["core"]),
+                mk_member("mid_b", "crates/mid_b/Cargo.toml", &["core"]),
+                mk_member("top", "crates/top/Cargo.toml", &["mid_a", "mid_b"]),
+                mk_member("leaf", "crates/leaf/Cargo.toml", &[]),
+                mk_member("cyc_a", "crates/cyc_a/Cargo.toml", &["cyc_b"]),
+                mk_member("cyc_b", "crates/cyc_b/Cargo.toml", &["cyc_a"]),
+            ],
+            siblings: vec![],
+        };
+
+        let empty: BTreeSet<String> = BTreeSet::new();
+        assert!(ws.reverse_workspace_dependents(&empty).is_empty());
+
+        let unknown: BTreeSet<String> = ["missing".to_owned()].into_iter().collect();
+        assert!(ws.reverse_workspace_dependents(&unknown).is_empty());
+
+        let leaf_seed: BTreeSet<String> = ["leaf".to_owned()].into_iter().collect();
+        assert_eq!(ws.reverse_workspace_dependents(&leaf_seed), leaf_seed);
+
+        let core_seed: BTreeSet<String> = ["core".to_owned()].into_iter().collect();
+        let core_rev = ws.reverse_workspace_dependents(&core_seed);
+        let expected_core: BTreeSet<String> = ["core", "mid_a", "mid_b", "top"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(core_rev, expected_core);
+
+        let cyc_seed: BTreeSet<String> = ["cyc_a".to_owned()].into_iter().collect();
+        let expected_cyc: BTreeSet<String> =
+            ["cyc_a", "cyc_b"].into_iter().map(str::to_owned).collect();
+        assert_eq!(ws.reverse_workspace_dependents(&cyc_seed), expected_cyc);
+
+        let multi_seed: BTreeSet<String> = ["leaf", "mid_a", "ghost"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let expected_multi: BTreeSet<String> = ["leaf", "mid_a", "top"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(ws.reverse_workspace_dependents(&multi_seed), expected_multi);
+
+        // Discovery populates normal, dev, and build intra-workspace deps while ignoring siblings & self.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ws_root = root.join("ws");
+        let sib_root = root.join("sib");
+        fs::create_dir_all(ws_root.join("crates/core/src")).unwrap();
+        fs::create_dir_all(ws_root.join("crates/app/src")).unwrap();
+        fs::create_dir_all(ws_root.join("crates/tester/src")).unwrap();
+        fs::create_dir_all(sib_root.join("src")).unwrap();
+        fs::write(
+            sib_root.join("Cargo.toml"),
+            "[package]\nname = \"sib\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(sib_root.join("src/lib.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/tester\"]\nresolver = \"2\"\n\n[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncore = { path = \"crates/core\" }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws_root.join("src")).unwrap();
+        fs::write(
+            ws_root.join("src/lib.rs"),
+            "pub fn r() -> i32 { core::c() }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsib = { path = \"../../../sib\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/core/src/lib.rs"),
+            "pub fn c() -> i32 { sib::s() }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nroot_pkg = { path = \"../..\" }\ncore = { path = \"../core\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/app/src/lib.rs"),
+            "pub fn a() -> i32 { root_pkg::r() + core::c() }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/tester/Cargo.toml"),
+            "[package]\nname = \"tester\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dev-dependencies]\napp = { path = \"../app\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_root.join("crates/tester/src/lib.rs"),
+            "pub fn t() -> i32 { 0 }\n",
+        )
+        .unwrap();
+
+        let discovered = discover_workspace(&ws_root, &DiscoverOptions::default()).unwrap();
+        let deps_of = |name: &str| {
+            discovered
+                .members
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap()
+                .workspace_dependencies
+                .clone()
+        };
+        assert!(deps_of("core").is_empty());
+        assert_eq!(
+            deps_of("root_pkg"),
+            ["core".to_owned()].into_iter().collect()
+        );
+        assert_eq!(
+            deps_of("app"),
+            ["core".to_owned(), "root_pkg".to_owned()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(deps_of("tester"), ["app".to_owned()].into_iter().collect());
+        let rev_root =
+            discovered.reverse_workspace_dependents(&["root_pkg".to_owned()].into_iter().collect());
+        assert_eq!(
+            rev_root,
+            ["app", "root_pkg", "tester"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        let rev_core =
+            discovered.reverse_workspace_dependents(&["core".to_owned()].into_iter().collect());
+        assert_eq!(
+            rev_core,
+            ["app", "core", "root_pkg", "tester"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+    }
+
+    #[test]
+    fn v5_diff_surgical_workspace_dep_dir_key_edges() {
+        let root = Path::new("/ws");
+        assert_eq!(
+            super::workspace_dep_dir_key(root, Path::new("/ws")),
+            Some(String::new())
+        );
+        assert_eq!(
+            super::workspace_dep_dir_key(root, Path::new("/ws/crates/a")),
+            Some("crates/a".to_owned())
+        );
+        assert_eq!(
+            super::workspace_dep_dir_key(root, Path::new("/other")),
+            None
+        );
+        assert_eq!(
+            super::workspace_dep_dir_key(root, Path::new("/ws/../sib")),
+            None
+        );
     }
 }

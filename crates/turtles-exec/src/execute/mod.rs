@@ -6,6 +6,7 @@
 
 mod backend;
 pub(crate) mod batch;
+pub(crate) mod bisect;
 mod pool;
 mod prepare;
 mod scheduler;

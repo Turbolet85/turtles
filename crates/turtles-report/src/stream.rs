@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use tracing::info_span;
 use turtles_model::{
-    MAX_OUTCOMES_JSONL_BYTES, OutcomeRecord, OutcomeSink, PathContainmentError, SchemaError,
-    TurtlesError, Verdict, WorkspaceRelPath, create_confined_dir_all, validate_confined_dir_root,
-    validate_no_symlink_components, validate_parent_no_symlink_components,
+    IndexedOutcomeRecord, MAX_OUTCOMES_JSONL_BYTES, OutcomeFileLine, OutcomeRecord, OutcomeSink,
+    PathContainmentError, SchemaError, TestNameTable, TurtlesError, Verdict, WorkspaceRelPath,
+    create_confined_dir_all, validate_confined_dir_root, validate_no_symlink_components,
+    validate_parent_no_symlink_components,
 };
 
 use crate::{ReportError, map_io_err, map_persist_err, without_reaching_tests};
@@ -41,6 +42,8 @@ pub struct StreamingOutcomesWriter {
     file_name: String,
     output_path: WorkspaceRelPath,
     temp: Option<NamedTempFile>,
+    test_table: TestNameTable,
+    next_emitted_offset: usize,
     bytes_written: usize,
     records_written: u64,
     max_total_bytes: usize,
@@ -85,6 +88,8 @@ impl StreamingOutcomesWriter {
             file_name,
             output_path: rel_path.clone(),
             temp: Some(temp),
+            test_table: TestNameTable::new(),
+            next_emitted_offset: 0,
             bytes_written: 0,
             records_written: 0,
             max_total_bytes,
@@ -101,8 +106,62 @@ impl StreamingOutcomesWriter {
         )
         .entered();
 
-        let line = without_reaching_tests(record).to_json_line()?;
-        let next_total = self.bytes_written.saturating_add(line.len() + 1);
+        let stripped = without_reaching_tests(record);
+        let mut pending_lines = Vec::new();
+        let mut new_key_to_insert = None;
+        let killing_idx = match &stripped.killing_test {
+            Some(killing) => match self.test_table.get_index(killing) {
+                Some(idx) => Some(idx),
+                None => {
+                    new_key_to_insert = Some(killing.clone());
+                    Some(u32::try_from(self.test_table.len()).map_err(|_| {
+                        ReportError::Schema(SchemaError::InvariantViolation {
+                            detail: "test_table index overflowed u32".to_owned(),
+                        })
+                    })?)
+                }
+            },
+            None => None,
+        };
+        if let Some(new_key) = &new_key_to_insert {
+            let chunk = turtles_model::TestTableChunk {
+                schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
+                offset: u32::try_from(self.next_emitted_offset).map_err(|_| {
+                    ReportError::Schema(SchemaError::InvariantViolation {
+                        detail: "test_table index overflowed u32".to_owned(),
+                    })
+                })?,
+                tests: vec![new_key.clone()],
+            };
+            pending_lines.push(OutcomeFileLine::TestTable(chunk).to_json_line()?);
+        }
+        let indexed = IndexedOutcomeRecord {
+            schema_version: stripped.schema_version,
+            mutant_id: stripped.mutant_id,
+            fingerprint: stripped.fingerprint,
+            cache_key: stripped.cache_key,
+            file: stripped.file,
+            line: stripped.line,
+            column: stripped.column,
+            end_line: stripped.end_line,
+            end_column: stripped.end_column,
+            operator: stripped.operator,
+            replacement: stripped.replacement,
+            verdict: stripped.verdict,
+            duration_ms: stripped.duration_ms,
+            killing_test_idx: killing_idx,
+            reaching_test_indices: Vec::new(),
+            cached: stripped.cached,
+            status_reason: stripped.status_reason,
+            source_snippet: stripped.source_snippet,
+            enclosing_item_path: stripped.enclosing_item_path,
+            execution_mode: stripped.execution_mode,
+            not_infected: stripped.not_infected,
+        };
+        pending_lines.push(OutcomeFileLine::Outcome(Box::new(indexed)).to_json_line()?);
+
+        let added_bytes: usize = pending_lines.iter().map(|l| l.len() + 1).sum();
+        let next_total = self.bytes_written.saturating_add(added_bytes);
         if next_total > self.max_total_bytes {
             return Err(ReportError::InputTooLarge {
                 limit_bytes: self.max_total_bytes,
@@ -115,10 +174,16 @@ impl StreamingOutcomesWriter {
             });
         };
         let file = temp.as_file_mut();
-        file.write_all(line.as_bytes()).map_err(map_io_err)?;
-        file.write_all(b"\n").map_err(map_io_err)?;
+        for line in &pending_lines {
+            file.write_all(line.as_bytes()).map_err(map_io_err)?;
+            file.write_all(b"\n").map_err(map_io_err)?;
+        }
         file.flush().map_err(map_io_err)?;
 
+        if let Some(new_key) = new_key_to_insert {
+            let _ = self.test_table.insert(new_key)?;
+            self.next_emitted_offset = self.test_table.len();
+        }
         self.bytes_written = next_total;
         self.records_written = self.records_written.saturating_add(1);
         Ok(())
@@ -190,7 +255,7 @@ mod tests {
     use std::fs;
 
     use turtles_model::{
-        CanonicalTestKey, ConfigError, ExecutionMode, Fingerprint, MutantId,
+        CanonicalTestKey, ConfigError, ExecutionMode, Fingerprint, MAX_NDJSON_LINE_BYTES, MutantId,
         OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, PathContainmentError, SchemaError,
         TurtlesError, Verdict, WorkspaceRelPath,
     };
@@ -296,6 +361,14 @@ mod tests {
         writer.finish().unwrap();
         write_outcomes_jsonl_atomic(ws.path(), &out_rel, std::slice::from_ref(&record)).unwrap();
         let file = fs::File::open(ws.path().join(out_rel.as_str())).unwrap();
+        let raw_text = fs::read_to_string(ws.path().join(out_rel.as_str())).unwrap();
+        for line in raw_text.lines() {
+            assert!(
+                line.len() <= MAX_NDJSON_LINE_BYTES,
+                "v4 outcomes line exceeded 64 KiB: {}",
+                line.len()
+            );
+        }
         assert_eq!(read_outcomes_jsonl(file).unwrap(), vec![record]);
     }
 

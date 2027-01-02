@@ -128,10 +128,11 @@ pub enum SkipCategory {
     DisjointBitflag,
     InactiveCfg,
     FnValueExcluded,
+    NonDefaultReturn,
 }
 
 impl SkipCategory {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ConstContext,
         Self::ArrayLength,
         Self::Pattern,
@@ -142,6 +143,7 @@ impl SkipCategory {
         Self::DisjointBitflag,
         Self::InactiveCfg,
         Self::FnValueExcluded,
+        Self::NonDefaultReturn,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -156,6 +158,7 @@ impl SkipCategory {
             Self::DisjointBitflag => "disjoint_bitflag",
             Self::InactiveCfg => "inactive_cfg",
             Self::FnValueExcluded => "fn_value_excluded",
+            Self::NonDefaultReturn => "non_default_return",
         }
     }
 }
@@ -179,10 +182,11 @@ pub enum SkipMetricCategory {
     FnStubBody,
     FnTrivialBody,
     FnTupleCartesianCap,
+    NonDefaultReturn,
 }
 
 impl SkipMetricCategory {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Const,
         Self::Static,
         Self::ConstFn,
@@ -198,6 +202,7 @@ impl SkipMetricCategory {
         Self::FnStubBody,
         Self::FnTrivialBody,
         Self::FnTupleCartesianCap,
+        Self::NonDefaultReturn,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -217,6 +222,7 @@ impl SkipMetricCategory {
             Self::FnStubBody => "fn_stub_body",
             Self::FnTrivialBody => "fn_trivial_body",
             Self::FnTupleCartesianCap => "fn_tuple_cartesian_cap",
+            Self::NonDefaultReturn => "non_default_return",
         }
     }
 
@@ -235,6 +241,7 @@ impl SkipMetricCategory {
             | Self::FnStubBody
             | Self::FnTrivialBody
             | Self::FnTupleCartesianCap => SkipCategory::FnValueExcluded,
+            Self::NonDefaultReturn => SkipCategory::NonDefaultReturn,
         }
     }
 }
@@ -563,6 +570,7 @@ mod tests {
             (SkipCategory::DisjointBitflag, "disjoint_bitflag"),
             (SkipCategory::InactiveCfg, "inactive_cfg"),
             (SkipCategory::FnValueExcluded, "fn_value_excluded"),
+            (SkipCategory::NonDefaultReturn, "non_default_return"),
         ];
         assert_eq!(SkipCategory::ALL.len(), expected_skip_categories.len());
         for (variant, expected) in expected_skip_categories {
@@ -650,6 +658,11 @@ mod tests {
                 SkipMetricCategory::FnTupleCartesianCap,
                 "fn_tuple_cartesian_cap",
                 SkipCategory::FnValueExcluded,
+            ),
+            (
+                SkipMetricCategory::NonDefaultReturn,
+                "non_default_return",
+                SkipCategory::NonDefaultReturn,
             ),
         ];
         assert_eq!(

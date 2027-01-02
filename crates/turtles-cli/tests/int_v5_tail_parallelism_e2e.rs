@@ -24,11 +24,8 @@ fn read_report(dir: &Path) -> RunReport {
 }
 
 fn read_outcomes(dir: &Path) -> Vec<OutcomeRecord> {
-    let raw = fs::read_to_string(dir.join("outcomes.jsonl")).expect("read outcomes.jsonl");
-    raw.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("parse OutcomeRecord"))
-        .collect()
+    let raw = fs::read(dir.join("outcomes.jsonl")).expect("read outcomes.jsonl");
+    turtles_report::read_outcomes_jsonl(raw.as_slice()).expect("parse v4 outcomes.jsonl")
 }
 
 /// Strictly parses every non-empty line independently as one JSON object so any

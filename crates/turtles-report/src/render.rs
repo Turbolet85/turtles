@@ -1,17 +1,84 @@
 //! Plain-text, pipe-safe, ANSI/OSC-free native human audit report renderer and
 //! canonical JSON summary renderer.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use turtles_model::{
     DEFAULT_MAX_DIAGNOSTIC_BYTES, DryRunPreview, ExecutionMode, OutcomeRecord, RunReport, Verdict,
-    sanitize_diagnostic_fragment,
+    normalize_relative_posix_paths_in_text, sanitize_diagnostic_fragment,
+    sanitize_diagnostic_with_paths,
 };
 
 use crate::ReportError;
 
+/// Maximum number of unique `file:line` locations displayed on the `--format human`
+/// `cache_misses_timeout:` breakdown line before summarizing overflow as `+<R> more`.
+pub const MAX_HUMAN_TIMEOUT_MISS_LOCATIONS: usize = 5;
+
 fn sanitize(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
+}
+
+fn sanitize_posix_location_file(raw: &str) -> String {
+    let scrubbed = sanitize_diagnostic_with_paths(raw, None, DEFAULT_MAX_DIAGNOSTIC_BYTES);
+    normalize_relative_posix_paths_in_text(&scrubbed).replace('\\', "/")
+}
+
+fn format_timeout_miss_breakdown_line(
+    outcomes: &[OutcomeRecord],
+    cache_misses: u64,
+) -> Option<String> {
+    if cache_misses == 0 {
+        return None;
+    }
+
+    let mut total_uncached_timeouts = 0usize;
+    let mut by_location: BTreeMap<(String, u32), usize> = BTreeMap::new();
+    for outcome in outcomes {
+        if !outcome.cached && outcome.verdict == Verdict::Timeout {
+            total_uncached_timeouts = total_uncached_timeouts.saturating_add(1);
+            let file = sanitize_posix_location_file(outcome.file.as_str());
+            *by_location.entry((file, outcome.line)).or_insert(0) += 1;
+        }
+    }
+    if total_uncached_timeouts == 0 {
+        return None;
+    }
+
+    let attributed = u64::try_from(total_uncached_timeouts)
+        .unwrap_or(u64::MAX)
+        .min(cache_misses);
+
+    let mut entries: Vec<((String, u32), usize)> = by_location.into_iter().collect();
+    entries.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.0.cmp(&b.0.0))
+            .then_with(|| a.0.1.cmp(&b.0.1))
+    });
+
+    let mut parts: Vec<String> = entries
+        .iter()
+        .take(MAX_HUMAN_TIMEOUT_MISS_LOCATIONS)
+        .map(|((file, line), count)| {
+            if *count > 1 {
+                format!("{file}:{line} ({count}x)")
+            } else {
+                format!("{file}:{line}")
+            }
+        })
+        .collect();
+    let overflow = entries
+        .len()
+        .saturating_sub(MAX_HUMAN_TIMEOUT_MISS_LOCATIONS);
+    if overflow > 0 {
+        parts.push(format!("+{overflow} more"));
+    }
+
+    Some(format!(
+        "cache_misses_timeout: {attributed}/{cache_misses} misses from uncached timeout sites (timeouts are never cached; top locations: {})",
+        parts.join(", ")
+    ))
 }
 
 const fn execution_mode_str(mode: ExecutionMode) -> &'static str {
@@ -92,6 +159,10 @@ pub fn render_human_report_with_summary(
             "cache: hits={} misses={}",
             metrics.cache_hits, metrics.cache_misses
         );
+        if let Some(breakdown) = format_timeout_miss_breakdown_line(outcomes, metrics.cache_misses)
+        {
+            let _ = writeln!(out, "{breakdown}");
+        }
     }
 
     let packages: Vec<String> = report.scope.packages.iter().map(|p| sanitize(p)).collect();
@@ -274,7 +345,7 @@ pub fn render_human_report_with_summary(
     let s = &report.skips_by_category;
     let _ = writeln!(
         out,
-        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={})",
+        "skips: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={}, non_default_return={})",
         s.total(),
         s.const_context,
         s.array_length,
@@ -285,7 +356,8 @@ pub fn render_human_report_with_summary(
         s.non_switchable_operator,
         s.disjoint_bitflag,
         s.inactive_cfg,
-        s.fn_value_excluded
+        s.fn_value_excluded,
+        s.non_default_return
     );
 
     let e = &report.excluded_targets;
@@ -646,7 +718,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
         for (file, fs) in &preview.skips_by_file {
             let _ = writeln!(
                 out,
-                "  {}: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={})",
+                "  {}: total={} (const_context={}, array_length={}, pattern={}, match_guard={}, unsafe_block={}, macro_invocation={}, non_switchable_operator={}, disjoint_bitflag={}, inactive_cfg={}, fn_value_excluded={}, non_default_return={})",
                 sanitize(file.as_str()),
                 fs.total(),
                 fs.const_context,
@@ -659,6 +731,7 @@ pub fn render_human_preview(preview: &DryRunPreview) -> String {
                 fs.disjoint_bitflag,
                 fs.inactive_cfg,
                 fs.fn_value_excluded,
+                fs.non_default_return,
             );
         }
     }
@@ -726,8 +799,9 @@ mod tests {
     };
 
     use super::{
-        RunSummaryMetrics, render_human_report, render_human_report_with_summary,
-        render_json_report, verdict_str,
+        MAX_HUMAN_TIMEOUT_MISS_LOCATIONS, RunSummaryMetrics, render_human_report,
+        render_human_report_with_summary, render_json_report, sanitize_posix_location_file,
+        verdict_str,
     };
     use crate::ReportError;
 
@@ -793,6 +867,7 @@ mod tests {
                 disjoint_bitflag: 2,
                 inactive_cfg: 3,
                 fn_value_excluded: 4,
+                non_default_return: 1,
                 ..SkipsByCategory::default()
             },
             excluded_targets: ExcludedTargetsSummary::default(),
@@ -902,7 +977,9 @@ mod tests {
         assert!(
             human.contains("score_parity: killed_including_timeout=60.0% caught_over_tested=66.7%")
         );
-        assert!(human.contains("disjoint_bitflag=2, inactive_cfg=3, fn_value_excluded=4"));
+        assert!(human.contains(
+            "disjoint_bitflag=2, inactive_cfg=3, fn_value_excluded=4, non_default_return=1"
+        ));
         assert!(human.contains("score_series_break:"));
         assert!(human.contains("declined_reason: budget exceeded"));
         assert!(human.contains("[missed] src/lib.rs:8 == -> != (col 4)"));
@@ -1055,5 +1132,134 @@ mod tests {
             rendered
                 .contains("verification_gate: status=failed min_score=80.0% actual_score=40.0%")
         );
+    }
+
+    fn timeout_outcome(id: u32, file: &str, line: u32, cached: bool) -> OutcomeRecord {
+        OutcomeRecord {
+            schema_version: OUTCOME_SCHEMA_VERSION,
+            mutant_id: Some(MutantId::try_from(id).unwrap()),
+            fingerprint: Fingerprint::try_from(format!("{id:064x}")).unwrap(),
+            cache_key: None,
+            file: WorkspaceRelPath::try_from(file).unwrap(),
+            line,
+            column: Some(1),
+            end_line: Some(line),
+            end_column: Some(2),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            verdict: Verdict::Timeout,
+            duration_ms: 500,
+            killing_test: None,
+            reaching_tests: vec![],
+            cached,
+            status_reason: Some("timed out".to_owned()),
+            source_snippet: None,
+            enclosing_item_path: None,
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
+        }
+    }
+
+    #[test]
+    fn timeout_miss_breakdown_respects_summary_cache_misses_and_caching_guards() {
+        let report = sample_report();
+        let uncached = vec![timeout_outcome(1, "src/slow.rs", 10, false)];
+
+        // summary = None omits build:, cache:, and cache_misses_timeout: (e.g. turtles merge).
+        let no_summary = render_human_report_with_summary(&report, &uncached, None);
+        assert!(!no_summary.contains("build:"));
+        assert!(!no_summary.contains("cache:"));
+        assert!(!no_summary.contains("cache_misses_timeout:"));
+
+        // cache_misses == 0 omits cache_misses_timeout: even with uncached timeouts present.
+        let zero_misses = RunSummaryMetrics {
+            prune_rounds: 0,
+            build_duration_ms: 0,
+            cache_hits: 4,
+            cache_misses: 0,
+        };
+        let zero_out = render_human_report_with_summary(&report, &uncached, Some(&zero_misses));
+        assert!(!zero_out.contains("cache_misses_timeout:"));
+
+        // Cached-only timeout outcomes with cache_misses > 0 omit cache_misses_timeout:.
+        let cached_only = vec![timeout_outcome(2, "src/cached.rs", 20, true)];
+        let nonzero_misses = RunSummaryMetrics {
+            prune_rounds: 0,
+            build_duration_ms: 0,
+            cache_hits: 2,
+            cache_misses: 3,
+        };
+        let cached_out =
+            render_human_report_with_summary(&report, &cached_only, Some(&nonzero_misses));
+        assert!(cached_out.contains("cache: hits=2 misses=3\n"));
+        assert!(!cached_out.contains("cache_misses_timeout:"));
+    }
+
+    #[test]
+    fn timeout_miss_breakdown_orders_clamps_caps_and_preserves_timeout_as_caught() {
+        assert_eq!(MAX_HUMAN_TIMEOUT_MISS_LOCATIONS, 5);
+        let mut report = sample_report();
+        report.scope.timeout_as_caught = true;
+
+        let outcomes = vec![
+            timeout_outcome(1, "src/z.rs", 30, false),
+            timeout_outcome(2, "src/dup.rs", 12, false),
+            timeout_outcome(3, "src/dup.rs", 12, false),
+            timeout_outcome(4, "src/a.rs", 20, false),
+            timeout_outcome(5, "src/a.rs", 5, false),
+            timeout_outcome(6, "src/b.rs", 1, false),
+            timeout_outcome(7, "src/c.rs", 2, false),
+            timeout_outcome(8, "src/d.rs", 3, false),
+            timeout_outcome(9, "src/ignored_cached.rs", 99, true),
+        ];
+
+        // Clamping: 8 uncached timeouts vs 6 cache_misses -> 6/6.
+        let summary = RunSummaryMetrics {
+            prune_rounds: 0,
+            build_duration_ms: 0,
+            cache_hits: 10,
+            cache_misses: 6,
+        };
+        let rendered = render_human_report_with_summary(&report, &outcomes, Some(&summary));
+        let lines: Vec<&str> = rendered.lines().collect();
+        let cache_idx = lines
+            .iter()
+            .position(|l| *l == "cache: hits=10 misses=6")
+            .expect("exact cache line unchanged");
+        assert_eq!(
+            lines[cache_idx + 1],
+            "cache_misses_timeout: 6/6 misses from uncached timeout sites (timeouts are never cached; top locations: src/dup.rs:12 (2x), src/a.rs:5, src/a.rs:20, src/b.rs:1, src/c.rs:2, +2 more)"
+        );
+        assert!(lines[cache_idx + 2].starts_with("scope:"));
+        assert!(!lines[cache_idx + 1].contains("src/ignored_cached.rs"));
+    }
+
+    #[test]
+    fn sanitize_posix_location_file_scrubs_host_paths_controls_backslashes_and_secrets() {
+        assert_eq!(
+            sanitize_posix_location_file(r"src\sub\mod.custom"),
+            "src/sub/mod.custom"
+        );
+        assert_eq!(
+            sanitize_posix_location_file(r"C:\Users\alice\repo\src\lib.rs"),
+            "<external-path>"
+        );
+        assert_eq!(
+            sanitize_posix_location_file("/home/alice/repo/src/lib.rs"),
+            "<external-path>"
+        );
+        let dirty = "src/\x1b[31m\x1b]8;;https://evil.test\x07\u{0085}\u{202e}lib.rs";
+        let clean = sanitize_posix_location_file(dirty);
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\x07'));
+        assert!(!clean.contains('\u{0085}'));
+        assert!(!clean.contains('\u{202e}'));
+        assert_eq!(clean, "src/lib.rs");
+
+        let fake_tok = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let with_secret = format!("src/{fake_tok}.rs");
+        let scrubbed_secret = sanitize_posix_location_file(&with_secret);
+        assert!(!scrubbed_secret.contains(&fake_tok));
+        assert!(scrubbed_secret.contains("<redacted>"));
     }
 }

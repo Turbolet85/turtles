@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tracing::info_span;
 use turtles_model::{
     BaselineSummary, CanonicalTestKey, ConstFallbackSummary, ExecutionMode, ExitCode, Fingerprint,
-    GateStatus, MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId, OutcomeRecord,
-    REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
+    GateStatus, IndexedOutcomeRecord, MAX_EQUIVALENT_REASON_BYTES, MAX_SHARDS, MutantId,
+    OutcomeRecord, REPORT_SCHEMA_VERSION, Rfc3339Utc, RunReport, RunScope, Verdict, VerdictSummary,
     VerificationGate, WeakMutationSummary, compute_viable_set_digest,
     evaluate_run_exit_code_with_policy, score_formula_for_policy,
 };
 
+use super::test_table::IndexedShardInputData;
 use super::{ReportMetrics, ShardInputData};
 use crate::ReportError;
 
@@ -36,39 +37,34 @@ const fn is_baseline_running_shard(report: &RunReport) -> bool {
     report.baseline.passed || matches!(report.exit_code, ExitCode::BaselineFailure)
 }
 
-pub(super) fn validate_and_order_shards(
-    shards: &mut [ShardInputData],
+fn validate_report_slice(
+    reports: &[&RunReport],
+    outcome_counts: &[usize],
     metrics: &ReportMetrics,
 ) -> Result<(u32, u64, Fingerprint), ReportError> {
     let span = info_span!(
         "report.validate_shards",
         "otel.kind" = "internal",
-        count = shards.len() as u64,
+        count = reports.len() as u64,
         shard_total = tracing::field::Empty,
     );
     let _enter = span.enter();
 
-    if shards.is_empty() {
+    if reports.is_empty() {
         metrics.record_abort("shard_inputs");
         return Err(ReportError::MergeAborted {
             detail: "at least one shard input is required".to_owned(),
         });
     }
 
-    for shard in shards.iter() {
-        if let Err(err) = shard.report.validate() {
+    for rep in reports {
+        if let Err(err) = rep.validate() {
             metrics.record_abort("report.json");
             return Err(ReportError::Schema(err));
         }
-        for outcome in &shard.outcomes {
-            if let Err(err) = outcome.validate() {
-                metrics.record_abort("outcomes.jsonl");
-                return Err(ReportError::Schema(err));
-            }
-        }
     }
 
-    let first_report = &shards[0].report;
+    let first_report = reports[0];
     if first_report.schema_version != REPORT_SCHEMA_VERSION {
         metrics.record_abort("shard_validation");
         return Err(ReportError::MergeAborted {
@@ -107,8 +103,7 @@ pub(super) fn validate_and_order_shards(
     let mut seen_indices = BTreeSet::new();
     let mut expected_baseline_tests_total: Option<u64> = None;
 
-    for shard in shards.iter() {
-        let rep = &shard.report;
+    for (&rep, &outcomes_len) in reports.iter().zip(outcome_counts.iter()) {
         let Some(spec) = rep.scope.shard else {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
@@ -144,156 +139,133 @@ pub(super) fn validate_and_order_shards(
             });
         };
 
-        if rep.schema_version != first_report.schema_version {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched schema_version in shard {spec}"),
-            });
+        macro_rules! check_field_eq {
+            ($lhs:expr, $rhs:expr, $label:expr) => {
+                if $lhs != $rhs {
+                    metrics.record_abort("shard_validation");
+                    return Err(ReportError::MergeAborted {
+                        detail: format!("mismatched {} in shard {spec}", $label),
+                    });
+                }
+            };
         }
-        if rep.execution_mode != first_report.execution_mode {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched execution_mode in shard {spec}"),
-            });
-        }
-        if rep.scope.mode != first_report.scope.mode {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.mode in shard {spec}"),
-            });
-        }
-        if rep.scope.packages != first_report.scope.packages {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.packages in shard {spec}"),
-            });
-        }
-        if rep.scope.test_packages != first_report.scope.test_packages {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.test_packages in shard {spec}"),
-            });
-        }
-        if rep.scope.test_workspace != first_report.scope.test_workspace {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.test_workspace in shard {spec}"),
-            });
-        }
-        if rep.scope.features != first_report.scope.features {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.features in shard {spec}"),
-            });
-        }
-        if rep.scope.all_features != first_report.scope.all_features {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.all_features in shard {spec}"),
-            });
-        }
-        if rep.scope.no_default_features != first_report.scope.no_default_features {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.no_default_features in shard {spec}"),
-            });
-        }
-        if rep.scope.files != first_report.scope.files {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.files in shard {spec}"),
-            });
-        }
-        if rep.scope.exclude_files != first_report.scope.exclude_files {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.exclude_files in shard {spec}"),
-            });
-        }
-        if rep.scope.include_re != first_report.scope.include_re {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.include_re in shard {spec}"),
-            });
-        }
-        if rep.scope.exclude_re != first_report.scope.exclude_re {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.exclude_re in shard {spec}"),
-            });
-        }
-        if rep.scope.test_filters != first_report.scope.test_filters {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.test_filters in shard {spec}"),
-            });
-        }
-        if rep.scope.exclude_tests != first_report.scope.exclude_tests {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.exclude_tests in shard {spec}"),
-            });
-        }
-        if rep.scope.operators != first_report.scope.operators {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.operators in shard {spec}"),
-            });
-        }
-        if rep.scope.exclude_operators != first_report.scope.exclude_operators {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.exclude_operators in shard {spec}"),
-            });
-        }
-        if rep.scope.diff_scoped != first_report.scope.diff_scoped {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.diff_scoped in shard {spec}"),
-            });
-        }
-        if rep.scope.test_targets != first_report.scope.test_targets {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.test_targets in shard {spec}"),
-            });
-        }
-        if rep.scope.test_lib != first_report.scope.test_lib {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.test_lib in shard {spec}"),
-            });
-        }
-        if rep.scope.weak_mutation_enabled != first_report.scope.weak_mutation_enabled {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.weak_mutation_enabled in shard {spec}"),
-            });
-        }
-        if rep.scope.min_score != first_report.scope.min_score {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.min_score in shard {spec}"),
-            });
-        }
-        if rep.scope.timeout_as_caught != first_report.scope.timeout_as_caught {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.timeout_as_caught in shard {spec}"),
-            });
-        }
-        if rep.scope.manifest_path != first_report.scope.manifest_path {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.manifest_path in shard {spec}"),
-            });
-        }
-        if rep.scope.extra_sibling_assets != first_report.scope.extra_sibling_assets {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched scope.extra_sibling_assets in shard {spec}"),
-            });
-        }
+        check_field_eq!(
+            rep.schema_version,
+            first_report.schema_version,
+            "schema_version"
+        );
+        check_field_eq!(
+            rep.execution_mode,
+            first_report.execution_mode,
+            "execution_mode"
+        );
+        check_field_eq!(rep.scope.mode, first_report.scope.mode, "scope.mode");
+        check_field_eq!(
+            rep.scope.packages,
+            first_report.scope.packages,
+            "scope.packages"
+        );
+        check_field_eq!(
+            rep.scope.test_packages,
+            first_report.scope.test_packages,
+            "scope.test_packages"
+        );
+        check_field_eq!(
+            rep.scope.test_workspace,
+            first_report.scope.test_workspace,
+            "scope.test_workspace"
+        );
+        check_field_eq!(
+            rep.scope.features,
+            first_report.scope.features,
+            "scope.features"
+        );
+        check_field_eq!(
+            rep.scope.all_features,
+            first_report.scope.all_features,
+            "scope.all_features"
+        );
+        check_field_eq!(
+            rep.scope.no_default_features,
+            first_report.scope.no_default_features,
+            "scope.no_default_features"
+        );
+        check_field_eq!(rep.scope.files, first_report.scope.files, "scope.files");
+        check_field_eq!(
+            rep.scope.exclude_files,
+            first_report.scope.exclude_files,
+            "scope.exclude_files"
+        );
+        check_field_eq!(
+            rep.scope.include_re,
+            first_report.scope.include_re,
+            "scope.include_re"
+        );
+        check_field_eq!(
+            rep.scope.exclude_re,
+            first_report.scope.exclude_re,
+            "scope.exclude_re"
+        );
+        check_field_eq!(
+            rep.scope.test_filters,
+            first_report.scope.test_filters,
+            "scope.test_filters"
+        );
+        check_field_eq!(
+            rep.scope.exclude_tests,
+            first_report.scope.exclude_tests,
+            "scope.exclude_tests"
+        );
+        check_field_eq!(
+            rep.scope.operators,
+            first_report.scope.operators,
+            "scope.operators"
+        );
+        check_field_eq!(
+            rep.scope.exclude_operators,
+            first_report.scope.exclude_operators,
+            "scope.exclude_operators"
+        );
+        check_field_eq!(
+            rep.scope.diff_scoped,
+            first_report.scope.diff_scoped,
+            "scope.diff_scoped"
+        );
+        check_field_eq!(
+            rep.scope.test_targets,
+            first_report.scope.test_targets,
+            "scope.test_targets"
+        );
+        check_field_eq!(
+            rep.scope.test_lib,
+            first_report.scope.test_lib,
+            "scope.test_lib"
+        );
+        check_field_eq!(
+            rep.scope.weak_mutation_enabled,
+            first_report.scope.weak_mutation_enabled,
+            "scope.weak_mutation_enabled"
+        );
+        check_field_eq!(
+            rep.scope.min_score,
+            first_report.scope.min_score,
+            "scope.min_score"
+        );
+        check_field_eq!(
+            rep.scope.timeout_as_caught,
+            first_report.scope.timeout_as_caught,
+            "scope.timeout_as_caught"
+        );
+        check_field_eq!(
+            rep.scope.manifest_path,
+            first_report.scope.manifest_path,
+            "scope.manifest_path"
+        );
+        check_field_eq!(
+            rep.scope.extra_sibling_assets,
+            first_report.scope.extra_sibling_assets,
+            "scope.extra_sibling_assets"
+        );
         if rep.const_fallback.const_fns_stripped != first_report.const_fallback.const_fns_stripped
             || rep.const_fallback.const_fns_restored_e0015
                 != first_report.const_fallback.const_fns_restored_e0015
@@ -325,48 +297,23 @@ pub(super) fn validate_and_order_shards(
                 detail: format!("mismatched shard_set_digest in shard {spec}"),
             });
         }
-        if rep.skips_by_category != first_report.skips_by_category {
+        if rep.skips_by_category != first_report.skips_by_category
+            || rep.excluded_targets != first_report.excluded_targets
+            || rep.user_exclusions != first_report.user_exclusions
+            || rep.score_series_break != first_report.score_series_break
+            || rep.operator_set_digest != first_report.operator_set_digest
+            || rep.skip_rule_version != first_report.skip_rule_version
+        {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
-                detail: format!("mismatched skips_by_category in shard {spec}"),
+                detail: format!("mismatched report summary metadata in shard {spec}"),
             });
         }
-        if rep.excluded_targets != first_report.excluded_targets {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched excluded_targets in shard {spec}"),
-            });
-        }
-        if rep.user_exclusions != first_report.user_exclusions {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched user_exclusions in shard {spec}"),
-            });
-        }
-        if rep.score_series_break != first_report.score_series_break {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched score_series_break in shard {spec}"),
-            });
-        }
-        if rep.operator_set_digest != first_report.operator_set_digest {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched operator_set_digest in shard {spec}"),
-            });
-        }
-        if rep.skip_rule_version != first_report.skip_rule_version {
-            metrics.record_abort("shard_validation");
-            return Err(ReportError::MergeAborted {
-                detail: format!("mismatched skip_rule_version in shard {spec}"),
-            });
-        }
-        if shard.outcomes.len() as u64 != rep.verdicts.total() {
+        if outcomes_len as u64 != rep.verdicts.total() {
             metrics.record_abort("shard_validation");
             return Err(ReportError::MergeAborted {
                 detail: format!(
-                    "outcomes count {} does not match verdicts.total() {} in shard {spec}",
-                    shard.outcomes.len(),
+                    "outcomes count {outcomes_len} does not match verdicts.total() {} in shard {spec}",
                     rep.verdicts.total()
                 ),
             });
@@ -399,11 +346,37 @@ pub(super) fn validate_and_order_shards(
         });
     }
 
-    // Sort shards by ascending 1-based shard index so deduplication tie-breaking is completely
-    // independent of CLI --input argument order.
-    shards.sort_by_key(|s| s.report.scope.shard.map_or(0, |spec| spec.index()));
-
     Ok((expected_total, expected_viable_total, expected_set_digest))
+}
+
+pub(super) fn validate_and_order_reports(
+    shards: &mut [IndexedShardInputData],
+    metrics: &ReportMetrics,
+) -> Result<(u32, u64, Fingerprint), ReportError> {
+    let reports: Vec<&RunReport> = shards.iter().map(|s| &s.report).collect();
+    let counts: Vec<usize> = shards.iter().map(|s| s.outcomes.len()).collect();
+    let res = validate_report_slice(&reports, &counts, metrics)?;
+    shards.sort_by_key(|s| s.report.scope.shard.map_or(0, |spec| spec.index()));
+    Ok(res)
+}
+
+pub(super) fn validate_and_order_shards(
+    shards: &mut [ShardInputData],
+    metrics: &ReportMetrics,
+) -> Result<(u32, u64, Fingerprint), ReportError> {
+    for shard in shards.iter() {
+        for outcome in &shard.outcomes {
+            if let Err(err) = outcome.validate() {
+                metrics.record_abort("outcomes.jsonl");
+                return Err(ReportError::Schema(err));
+            }
+        }
+    }
+    let reports: Vec<&RunReport> = shards.iter().map(|s| &s.report).collect();
+    let counts: Vec<usize> = shards.iter().map(|s| s.outcomes.len()).collect();
+    let res = validate_report_slice(&reports, &counts, metrics)?;
+    shards.sort_by_key(|s| s.report.scope.shard.map_or(0, |spec| spec.index()));
+    Ok(res)
 }
 
 pub(super) fn deduplicate_and_verify_outcomes(
@@ -554,33 +527,37 @@ pub(super) fn deduplicate_and_verify_outcomes(
     Ok((merged_by_fp, verdicts, dedup_count))
 }
 
-fn join_declined_reasons(shards: &[ShardInputData]) -> Option<String> {
-    let mut unique: Vec<&str> = Vec::new();
-    for shard in shards {
-        if let Some(reason) = shard.report.declined_reason.as_deref()
-            && !unique.contains(&reason)
-        {
-            unique.push(reason);
-        }
-    }
-    if unique.is_empty() {
-        return None;
-    }
-    let joined = unique.join("; ");
-    if joined.len() <= MAX_EQUIVALENT_REASON_BYTES {
-        Some(joined)
-    } else {
-        let mut end = MAX_EQUIVALENT_REASON_BYTES;
-        while end > 0 && !joined.is_char_boundary(end) {
-            end -= 1;
-        }
-        Some(joined[..end].to_owned())
-    }
+pub(super) fn recompute_merged_report_from_indexed(
+    shards: &[IndexedShardInputData],
+    merged_by_fp: &BTreeMap<Fingerprint, IndexedOutcomeRecord>,
+    verdicts: VerdictSummary,
+    expected_total: u32,
+    dedup_count: u64,
+) -> Result<RunReport, ReportError> {
+    let reports: Vec<&RunReport> = shards.iter().map(|s| &s.report).collect();
+    let stats = merged_by_fp
+        .values()
+        .map(|r| (r.verdict, r.execution_mode, r.not_infected, &r.fingerprint));
+    recompute_merged_report_core(&reports, stats, verdicts, expected_total, dedup_count)
 }
 
 pub(super) fn recompute_merged_report(
     shards: &[ShardInputData],
     merged_by_fp: &BTreeMap<Fingerprint, OutcomeRecord>,
+    verdicts: VerdictSummary,
+    expected_total: u32,
+    dedup_count: u64,
+) -> Result<RunReport, ReportError> {
+    let reports: Vec<&RunReport> = shards.iter().map(|s| &s.report).collect();
+    let stats = merged_by_fp
+        .values()
+        .map(|r| (r.verdict, r.execution_mode, r.not_infected, &r.fingerprint));
+    recompute_merged_report_core(&reports, stats, verdicts, expected_total, dedup_count)
+}
+
+fn recompute_merged_report_core<'a>(
+    reports: &[&RunReport],
+    outcome_stats: impl IntoIterator<Item = (Verdict, ExecutionMode, bool, &'a Fingerprint)>,
     verdicts: VerdictSummary,
     expected_total: u32,
     dedup_count: u64,
@@ -594,12 +571,13 @@ pub(super) fn recompute_merged_report(
     );
     let _enter = span.enter();
 
-    let first = &shards[0].report;
+    let first = reports[0];
 
-    let baseline_shards: Vec<&BaselineSummary> = shards
+    let baseline_shards: Vec<&BaselineSummary> = reports
         .iter()
-        .filter(|s| is_baseline_running_shard(&s.report))
-        .map(|s| &s.report.baseline)
+        .copied()
+        .filter(|r| is_baseline_running_shard(r))
+        .map(|r| &r.baseline)
         .collect();
 
     let baseline = if baseline_shards.is_empty() {
@@ -636,30 +614,46 @@ pub(super) fn recompute_merged_report(
         }
     };
 
-    let declined_reason = join_declined_reasons(shards);
+    let declined_reason = join_declined_reasons_from_reports(reports);
 
     let mut equivalent_id_set = BTreeSet::<Fingerprint>::new();
-    for shard in shards {
-        equivalent_id_set.extend(shard.report.equivalent_ids.iter().cloned());
+    for rep in reports {
+        equivalent_id_set.extend(rep.equivalent_ids.iter().cloned());
     }
-    for record in merged_by_fp.values() {
-        if record.verdict == Verdict::Equivalent {
-            equivalent_id_set.insert(record.fingerprint.clone());
+
+    let mut fallback_mutants_executed = 0u64;
+    let mut fallback_unviable = 0u64;
+    let mut fallback_timeouts = 0u64;
+    let mut uninfected_short_circuited = 0u64;
+    for (verdict, exec_mode, not_infected, fp) in outcome_stats {
+        if verdict == Verdict::Equivalent {
+            equivalent_id_set.insert(fp.clone());
+        }
+        if exec_mode == ExecutionMode::ConstFnFallback {
+            fallback_mutants_executed = fallback_mutants_executed.saturating_add(1);
+            if verdict == Verdict::Unviable {
+                fallback_unviable = fallback_unviable.saturating_add(1);
+            } else if verdict == Verdict::Timeout {
+                fallback_timeouts = fallback_timeouts.saturating_add(1);
+            }
+        }
+        if not_infected {
+            uninfected_short_circuited = uninfected_short_circuited.saturating_add(1);
         }
     }
     let equivalent_ids: Vec<Fingerprint> = equivalent_id_set.into_iter().collect();
 
-    let any_internal = shards
+    let any_internal = reports
         .iter()
-        .any(|s| matches!(s.report.exit_code, ExitCode::InternalOrUsageError));
-    let any_baseline_failure = shards
+        .any(|r| matches!(r.exit_code, ExitCode::InternalOrUsageError));
+    let any_baseline_failure = reports
         .iter()
-        .any(|s| matches!(s.report.exit_code, ExitCode::BaselineFailure));
+        .any(|r| matches!(r.exit_code, ExitCode::BaselineFailure));
     let any_declined = verdicts.declined > 0
         || declined_reason.is_some()
-        || shards
+        || reports
             .iter()
-            .any(|s| matches!(s.report.exit_code, ExitCode::Declined));
+            .any(|r| matches!(r.exit_code, ExitCode::Declined));
 
     let (exit_code, verification_gate) = if any_internal {
         (
@@ -680,25 +674,8 @@ pub(super) fn recompute_merged_report(
         )
     };
 
-    let mut fallback_mutants_executed = 0u64;
-    let mut fallback_unviable = 0u64;
-    let mut fallback_timeouts = 0u64;
-    let mut uninfected_short_circuited = 0u64;
-    for record in merged_by_fp.values() {
-        if record.execution_mode == ExecutionMode::ConstFnFallback {
-            fallback_mutants_executed = fallback_mutants_executed.saturating_add(1);
-            if record.verdict == Verdict::Unviable {
-                fallback_unviable = fallback_unviable.saturating_add(1);
-            } else if record.verdict == Verdict::Timeout {
-                fallback_timeouts = fallback_timeouts.saturating_add(1);
-            }
-        }
-        if record.not_infected {
-            uninfected_short_circuited = uninfected_short_circuited.saturating_add(1);
-        }
-    }
-    let fallback_e0080_caught = shards.iter().fold(0u64, |acc, s| {
-        acc.saturating_add(s.report.const_fallback.fallback_e0080_caught)
+    let fallback_e0080_caught = reports.iter().fold(0u64, |acc, r| {
+        acc.saturating_add(r.const_fallback.fallback_e0080_caught)
     });
     let const_fallback = ConstFallbackSummary {
         const_fns_stripped: first.const_fallback.const_fns_stripped,
@@ -709,11 +686,11 @@ pub(super) fn recompute_merged_report(
         fallback_timeouts,
     };
 
-    let infected_sites = shards.iter().fold(0u64, |acc, s| {
-        acc.saturating_add(s.report.weak_mutation.infected_sites)
+    let infected_sites = reports.iter().fold(0u64, |acc, r| {
+        acc.saturating_add(r.weak_mutation.infected_sites)
     });
-    let ipc_fallback_full_exec = shards.iter().fold(0u64, |acc, s| {
-        acc.saturating_add(s.report.weak_mutation.ipc_fallback_full_exec)
+    let ipc_fallback_full_exec = reports.iter().fold(0u64, |acc, r| {
+        acc.saturating_add(r.weak_mutation.ipc_fallback_full_exec)
     });
     let weak_mutation = WeakMutationSummary {
         enabled: first.weak_mutation.enabled,
@@ -779,6 +756,36 @@ pub(super) fn recompute_merged_report(
     };
     merged_report.validate()?;
     Ok(merged_report)
+}
+
+fn join_declined_reasons_from_reports(reports: &[&RunReport]) -> Option<String> {
+    let mut unique: Vec<&str> = Vec::new();
+    for rep in reports {
+        if let Some(reason) = rep.declined_reason.as_deref()
+            && !unique.contains(&reason)
+        {
+            unique.push(reason);
+        }
+    }
+    if unique.is_empty() {
+        return None;
+    }
+    let joined = unique.join("; ");
+    if joined.len() <= MAX_EQUIVALENT_REASON_BYTES {
+        Some(joined)
+    } else {
+        let mut end = MAX_EQUIVALENT_REASON_BYTES;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(joined[..end].to_owned())
+    }
+}
+
+#[cfg(test)]
+fn join_declined_reasons(shards: &[ShardInputData]) -> Option<String> {
+    let reports: Vec<&RunReport> = shards.iter().map(|s| &s.report).collect();
+    join_declined_reasons_from_reports(&reports)
 }
 
 #[cfg(test)]

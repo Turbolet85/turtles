@@ -24,7 +24,8 @@ pub use keys::{
     empty_mirrored_sibling_assets_blake3, hash_effective_rustflags,
     hash_effective_rustflags_values, hash_mirrored_sibling_assets, hash_normalized_cargo_lock,
     hash_normalized_cargo_lock_str, hash_reaching_test_inputs, hash_workspace_and_sibling_sources,
-    parse_rustc_host_triple, query_rustc_version_verbose,
+    hash_workspace_and_sibling_sources_parallel, parse_rustc_host_triple,
+    query_rustc_version_verbose,
 };
 pub use metrics::CacheMetrics;
 pub use session::VerdictCacheSession;
@@ -371,6 +372,7 @@ pub(super) mod tests {
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
                 active_features: BTreeSet::new(),
+                workspace_dependencies: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -476,6 +478,7 @@ pub(super) mod tests {
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
                 active_features: BTreeSet::new(),
+                workspace_dependencies: BTreeSet::new(),
             },
             WorkspaceMember {
                 name: "disjoint".to_owned(),
@@ -491,6 +494,7 @@ pub(super) mod tests {
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
                 active_features: BTreeSet::new(),
+                workspace_dependencies: BTreeSet::new(),
             },
         ];
 

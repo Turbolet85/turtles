@@ -2,6 +2,7 @@
 //! dual-staged confined atomic persistence.
 
 mod persist;
+mod test_table;
 mod validate;
 
 use std::fs;
@@ -11,17 +12,21 @@ use std::time::Instant;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 use turtles_model::{
-    DEFAULT_OUTPUT_DIR, OutcomeRecord, PathContainmentError, RunReport, WorkspaceRelPath,
-    open_confined_readonly, validate_confined_dir_root, validate_no_symlink_components,
+    DEFAULT_OUTPUT_DIR, IndexedOutcomeRecord, OutcomeRecord, PathContainmentError, RunReport,
+    TestNameTable, WorkspaceRelPath, open_confined_readonly, validate_confined_dir_root,
+    validate_no_symlink_components,
 };
 
 use self::persist::{is_confinement_rejection, join_rel, validate_output_target_confined};
 use self::validate::{
     deduplicate_and_verify_outcomes, recompute_merged_report, validate_and_order_shards,
 };
-use crate::{ReportError, map_io_err, read_outcomes_jsonl, read_report_json};
+use crate::{ReportError, map_io_err, read_indexed_outcomes_jsonl, read_report_json};
 
 pub use self::persist::persist_merged_shards;
+pub use self::test_table::{
+    IndexedShardInputData, merge_indexed_shards_in_memory, merge_test_tables_and_renumber,
+};
 
 /// Explicit histogram bucket boundaries (ms) for `turtles.merge.duration_ms`.
 pub const MERGE_DURATION_MS_BUCKETS: [f64; 8] = [5.0, 10.0, 15.0, 25.0, 40.0, 60.0, 100.0, 250.0];
@@ -163,6 +168,8 @@ pub struct ShardInputData {
 pub struct MergedInMemory {
     pub report: RunReport,
     pub outcomes: Vec<OutcomeRecord>,
+    pub merged_test_table: TestNameTable,
+    pub indexed_outcomes: Vec<IndexedOutcomeRecord>,
     pub shard_total: u32,
     pub dedup_count: u64,
 }
@@ -296,9 +303,9 @@ pub fn prepare_merged_shards(
             }
         };
 
-        let outcomes = match open_confined_readonly(workspace_root, &outcomes_rel) {
-            Ok(file) => match read_outcomes_jsonl(file) {
-                Ok(records) => records,
+        let (test_table, outcomes) = match open_confined_readonly(workspace_root, &outcomes_rel) {
+            Ok(file) => match read_indexed_outcomes_jsonl(file) {
+                Ok(parsed) => (parsed.test_table, parsed.outcomes),
                 Err(err @ ReportError::DepthLimitExceeded { artifact, .. }) => {
                     metrics.record_depth_rejected(artifact);
                     metrics.record_abort(artifact);
@@ -320,7 +327,7 @@ pub fn prepare_merged_shards(
                         ),
                     });
                 }
-                Vec::new()
+                (TestNameTable::new(), Vec::new())
             }
             Err(err) => {
                 if is_confinement_rejection(&err) {
@@ -331,10 +338,14 @@ pub fn prepare_merged_shards(
             }
         };
 
-        loaded.push(ShardInputData { report, outcomes });
+        loaded.push(IndexedShardInputData {
+            report,
+            test_table,
+            outcomes,
+        });
     }
 
-    merge_shards_in_memory(loaded, metrics)
+    merge_indexed_shards_in_memory(loaded, metrics)
 }
 
 /// Pure in-memory shard validation, deterministic deduplication, viable-set digest verification,
@@ -362,10 +373,20 @@ pub fn merge_shards_in_memory(
         dedup_count,
     )?;
     let outcomes: Vec<OutcomeRecord> = merged_by_fp.into_values().collect();
+    let merged_test_table = TestNameTable::from_outcomes_sorted(&outcomes)?;
+    let mut indexed_outcomes = Vec::with_capacity(outcomes.len());
+    for rec in &outcomes {
+        indexed_outcomes.push(IndexedOutcomeRecord::from_outcome(
+            rec,
+            merged_test_table.index_map(),
+        )?);
+    }
 
     Ok(MergedInMemory {
         report: merged_report,
         outcomes,
+        merged_test_table,
+        indexed_outcomes,
         shard_total: expected_total,
         dedup_count,
     })

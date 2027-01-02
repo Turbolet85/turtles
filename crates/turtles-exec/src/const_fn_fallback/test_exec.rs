@@ -18,19 +18,21 @@ use turtles_model::{
 use super::ConstFnFallbackConfig;
 use crate::baseline::{BaselineCommandRunner, DiscoveredBaselineTest, build_child_test_env};
 use crate::execute::batch::{
-    PlannedBatchTest, PlannedTestBatch, build_batch_args, finalize_batches_for_workers,
-    parse_libtest_failed_tests, parse_libtest_passed_tests, plan_same_binary_batches,
-    select_fastest_failing_test,
+    ADAPTIVE_BISECT_FLOOR_MS, PlannedBatchTest, PlannedTestBatch, build_batch_args,
+    finalize_batches_for_workers, parse_libtest_failed_tests, parse_libtest_passed_tests,
+    plan_same_binary_batches, select_fastest_failing_test,
 };
+use crate::execute::bisect::filter_passed_fail_safe;
 use crate::execute::{ExecMetrics, MutantDescriptor};
 use crate::ipc::{
     ChildIpcEnv, extract_runtime_ipc_diagnostic, has_runtime_ipc_stderr, is_runtime_ipc_failure,
 };
 use crate::process::{
     ChildFaultKind, EarlyStopCommandOutput, IsolatedCommandSpec, LibtestEarlyStopPolicy,
-    classify_child_fault, termination_mechanism_label,
+    PipeReaderSlot, classify_child_fault, termination_mechanism_label,
 };
 use crate::worker_tmp::{WorkerTempPool, WorkerTempSlot};
+use crate::workspace::lexical_relative;
 use crate::{CancellationToken, ExecError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +82,9 @@ struct ExecCtx<'a> {
     cfg: &'a ConstFnFallbackConfig,
     pool_cancel: &'a CancellationToken,
     metrics: Option<&'a ExecMetrics>,
+    jobs: usize,
+    effective_workers: usize,
+    available_cpus: usize,
 }
 
 impl<'a> ExecCtx<'a> {
@@ -87,6 +92,7 @@ impl<'a> ExecCtx<'a> {
         self,
         batch: &PlannedTestBatch<'_>,
         slot: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         batch_cancel: &CancellationToken,
         policy: Option<&LibtestEarlyStopPolicy>,
     ) -> Result<Option<EarlyStopCommandOutput>, ExecError> {
@@ -123,11 +129,15 @@ impl<'a> ExecCtx<'a> {
             max_stderr_bytes: self.cfg.max_stderr_bytes,
         };
         let res = if let Some(pol) = policy {
-            self.runner
-                .run_command_with_early_stop(&spec, batch_cancel, pol)
+            self.runner.run_command_with_early_stop_and_pipe_slot(
+                &spec,
+                batch_cancel,
+                pol,
+                pipe_slot,
+            )
         } else {
             self.runner
-                .run_command(&spec, batch_cancel)
+                .run_command_with_pipe_slot(&spec, batch_cancel, pipe_slot)
                 .map(|output| EarlyStopCommandOutput {
                     output,
                     early_stopped: false,
@@ -166,10 +176,16 @@ impl<'a> ExecCtx<'a> {
         self,
         item: &PlannedBatchTest<'_>,
         slot: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         batch_cancel: &CancellationToken,
     ) -> Result<BatchOutcome, ExecError> {
-        let Some(EarlyStopCommandOutput { output: out, .. }) =
-            self.invoke(&PlannedTestBatch::single(*item), slot, batch_cancel, None)?
+        let Some(EarlyStopCommandOutput { output: out, .. }) = self.invoke(
+            &PlannedTestBatch::single(*item),
+            slot,
+            pipe_slot,
+            batch_cancel,
+            None,
+        )?
         else {
             return Ok(BatchOutcome::SiblingCancelled);
         };
@@ -219,21 +235,22 @@ impl<'a> ExecCtx<'a> {
 
     fn resolve_partial_failure(
         self,
-        batch: &PlannedTestBatch<'_>,
+        slice: &[PlannedBatchTest<'_>],
         stdout: &[u8],
         slot: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         batch_cancel: &CancellationToken,
     ) -> Result<Option<BatchOutcome>, ExecError> {
         let failed = parse_libtest_failed_tests(stdout);
-        let Some((idx, key)) = select_fastest_failing_test(&batch.tests, &failed) else {
+        let Some((idx, key)) = select_fastest_failing_test(slice, &failed) else {
             return Ok(None);
         };
         let passed = parse_libtest_passed_tests(stdout);
-        for item in &batch.tests[..idx] {
+        for item in &slice[..idx] {
             if passed.contains(&item.discovered.test_name) {
                 continue;
             }
-            match self.run_single(item, slot, batch_cancel)? {
+            match self.run_single(item, slot, pipe_slot, batch_cancel)? {
                 BatchOutcome::SiblingCancelled => return Ok(Some(BatchOutcome::SiblingCancelled)),
                 caught @ BatchOutcome::Decided(BatchDecision::Caught(_, _)) => {
                     return Ok(Some(caught));
@@ -243,18 +260,117 @@ impl<'a> ExecCtx<'a> {
         }
         Ok(Some(BatchOutcome::Decided(BatchDecision::Caught(
             key.clone(),
-            batch.tests[idx].ordered_index,
+            slice[idx].ordered_index,
         ))))
+    }
+
+    fn bisect_slice(
+        self,
+        slice: &[PlannedBatchTest<'_>],
+        is_slow_tier: bool,
+        already_probed_whole: bool,
+        slot: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
+        batch_cancel: &CancellationToken,
+    ) -> Result<BatchOutcome, ExecError> {
+        if self.pool_cancel.is_cancelled() {
+            return Err(ExecError::Cancelled);
+        }
+        if batch_cancel.is_cancelled() {
+            return Ok(BatchOutcome::SiblingCancelled);
+        }
+        if slice.is_empty() {
+            return Ok(BatchOutcome::Passed);
+        }
+        if slice.len() == 1 {
+            return self.run_single(&slice[0], slot, pipe_slot, batch_cancel);
+        }
+
+        let mut filtered_storage: Option<Vec<PlannedBatchTest<'_>>> = None;
+        if !already_probed_whole {
+            let sub_batch = PlannedTestBatch::from_slice_with_floor(
+                slice,
+                self.jobs,
+                self.effective_workers,
+                self.available_cpus,
+                self.cfg.timeout_multiplier,
+                is_slow_tier,
+                ADAPTIVE_BISECT_FLOOR_MS,
+            );
+            let policy = LibtestEarlyStopPolicy {
+                ordered_test_names: sub_batch
+                    .tests
+                    .iter()
+                    .map(|t| t.discovered.test_name.clone())
+                    .collect(),
+                grace_after_non_first_failure: Duration::from_millis(
+                    sub_batch.total_baseline_ms.saturating_mul(2).max(50),
+                ),
+            };
+            let Some(EarlyStopCommandOutput {
+                output: out,
+                early_stopped,
+            }) = self.invoke(&sub_batch, slot, pipe_slot, batch_cancel, Some(&policy))?
+            else {
+                return Ok(BatchOutcome::SiblingCancelled);
+            };
+
+            if early_stopped || (out.timed_out && out.output_limit_exceeded.is_none()) {
+                if let Some(res) =
+                    self.resolve_partial_failure(slice, &out.stdout, slot, pipe_slot, batch_cancel)?
+                {
+                    return Ok(res);
+                }
+                if out.timed_out {
+                    let remaining = filter_passed_fail_safe(slice, &out.stdout);
+                    if remaining.len() == 1 {
+                        return self.run_single(&remaining[0], slot, pipe_slot, batch_cancel);
+                    }
+                    if remaining.len() < slice.len() {
+                        filtered_storage = Some(remaining);
+                    }
+                }
+            } else if out.output_limit_exceeded.is_none() {
+                if out.exit_code == Some(0) {
+                    return Ok(BatchOutcome::Passed);
+                }
+                if out.exit_code == Some(101) {
+                    let failed = parse_libtest_failed_tests(&out.stdout);
+                    if let Some((idx, key)) = select_fastest_failing_test(slice, &failed) {
+                        if let Some(fault) = classify_child_fault(&out)
+                            && let Some(m) = self.metrics
+                        {
+                            m.record_child_fault(fault);
+                        }
+                        return Ok(BatchOutcome::Decided(BatchDecision::Caught(
+                            key.clone(),
+                            slice[idx].ordered_index,
+                        )));
+                    }
+                }
+            }
+        }
+
+        let target = filtered_storage.as_deref().unwrap_or(slice);
+        let mid = target.len() / 2;
+        let (left, right) = target.split_at(mid);
+        match self.bisect_slice(left, is_slow_tier, false, slot, pipe_slot, batch_cancel)? {
+            BatchOutcome::Passed => {
+                self.bisect_slice(right, is_slow_tier, false, slot, pipe_slot, batch_cancel)
+            }
+            other => Ok(other),
+        }
     }
 
     fn run_batch(
         self,
         batch: &PlannedTestBatch<'_>,
         slot: Option<&WorkerTempSlot>,
+        pipe_slot: Option<&PipeReaderSlot>,
         batch_cancel: &CancellationToken,
     ) -> Result<BatchOutcome, ExecError> {
         if batch.tests.len() == 1 {
-            return self.run_single(&batch.tests[0], slot, batch_cancel);
+            return self.run_single(&batch.tests[0], slot, pipe_slot, batch_cancel);
         }
         let policy = LibtestEarlyStopPolicy {
             ordered_test_names: batch
@@ -269,15 +385,19 @@ impl<'a> ExecCtx<'a> {
         let Some(EarlyStopCommandOutput {
             output: out,
             early_stopped,
-        }) = self.invoke(batch, slot, batch_cancel, Some(&policy))?
+        }) = self.invoke(batch, slot, pipe_slot, batch_cancel, Some(&policy))?
         else {
             return Ok(BatchOutcome::SiblingCancelled);
         };
 
         if early_stopped || (out.timed_out && out.output_limit_exceeded.is_none()) {
-            if let Some(res) =
-                self.resolve_partial_failure(batch, &out.stdout, slot, batch_cancel)?
-            {
+            if let Some(res) = self.resolve_partial_failure(
+                &batch.tests,
+                &out.stdout,
+                slot,
+                pipe_slot,
+                batch_cancel,
+            )? {
                 return Ok(res);
             }
         } else if out.output_limit_exceeded.is_none() {
@@ -300,13 +420,20 @@ impl<'a> ExecCtx<'a> {
             }
         }
 
-        for item in &batch.tests {
-            match self.run_single(item, slot, batch_cancel)? {
-                BatchOutcome::Passed => {}
-                other => return Ok(other),
-            }
-        }
-        Ok(BatchOutcome::Passed)
+        let remaining = if out.timed_out && out.output_limit_exceeded.is_none() {
+            filter_passed_fail_safe(&batch.tests, &out.stdout)
+        } else {
+            batch.tests.clone()
+        };
+        let already_probed_whole = remaining.len() == batch.tests.len();
+        self.bisect_slice(
+            &remaining,
+            batch.is_slow_tier,
+            already_probed_whole,
+            slot,
+            pipe_slot,
+            batch_cancel,
+        )
     }
 }
 
@@ -317,11 +444,14 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
     rebuilt_executables: &BTreeMap<CanonicalTestKey, PathBuf>,
     timings: &BTreeMap<CanonicalTestKey, TestBaselineTiming>,
     discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
-    scratch_workspace_root: &Path,
+    stage1_workspace_root: &Path,
+    slot_workspace_root: &Path,
     test_runner: &dyn BaselineCommandRunner,
     config: &ConstFnFallbackConfig,
     cancel: &CancellationToken,
     metrics: Option<&ExecMetrics>,
+    preallocated_worker_tmp: Option<&WorkerTempSlot>,
+    max_test_workers_override: Option<usize>,
 ) -> Result<Stage2TestExecOutcome, ExecError> {
     if ordered_tests.is_empty() {
         return Ok(Stage2TestExecOutcome {
@@ -332,6 +462,7 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
         });
     }
     let mid = descriptor.mutant_id.get();
+    let rebase_member_dirs = stage1_workspace_root != slot_workspace_root;
     let (mut rebuilt_disc, mut eff_timings) = (BTreeMap::new(), BTreeMap::new());
     for key in ordered_tests {
         let Some(orig_disc) = discovered_tests.get(key) else {
@@ -342,6 +473,15 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
         let mut r = orig_disc.clone();
         if let Some(exe) = rebuilt_executables.get(key) {
             r.executable = exe.clone();
+        }
+        if rebase_member_dirs
+            && let Some(rel) = lexical_relative(stage1_workspace_root, &orig_disc.member_dir)
+        {
+            if rel == "." {
+                r.member_dir = slot_workspace_root.to_path_buf();
+            } else if rel != ".." && !rel.starts_with("../") {
+                r.member_dir = slot_workspace_root.join(rel);
+            }
         }
         rebuilt_disc.insert(key.clone(), r);
         let Some(orig_timing) = timings.get(key) else {
@@ -354,7 +494,7 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
         eff_timings.insert(key.clone(), t);
     }
 
-    let jobs = config.jobs.max(1);
+    let jobs = max_test_workers_override.unwrap_or(config.jobs).max(1);
     let cpus = thread::available_parallelism()
         .map(NonZeroUsize::get)
         .unwrap_or(1)
@@ -374,7 +514,8 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
     let workers = jobs.min(batches.len()).max(1);
     finalize_batches_for_workers(&mut batches, jobs, workers, cpus, config.timeout_multiplier);
 
-    let tmp_pool = if jobs > 1
+    let owned_tmp_pool = if preallocated_worker_tmp.is_none()
+        && jobs > 1
         && let Some(root) = config.worker_tmp_root.as_deref()
     {
         match WorkerTempPool::create(root, workers) {
@@ -391,17 +532,26 @@ pub(super) fn run_stage2_tests_batched_fail_fast(
     } else {
         None
     };
-    let worker_tmp_confined = tmp_pool.is_some();
+    let worker_tmp_confined = preallocated_worker_tmp.is_some() || owned_tmp_pool.is_some();
     let ctx = ExecCtx {
-        ws_root: scratch_workspace_root,
+        ws_root: slot_workspace_root,
         runner: test_runner,
         cfg: config,
         pool_cancel: cancel,
         metrics,
+        jobs,
+        effective_workers: workers,
+        available_cpus: cpus,
     };
 
-    let best = execute_batches(ctx, &batches, workers, tmp_pool.as_ref())?;
-    drop(tmp_pool);
+    let best = execute_batches(
+        ctx,
+        &batches,
+        workers,
+        owned_tmp_pool.as_ref(),
+        preallocated_worker_tmp,
+    )?;
+    drop(owned_tmp_pool);
     let (verdict, killing_test, timeout_detail) = match best {
         Some(BatchDecision::Caught(k, _)) => (Verdict::Caught, Some(k), None),
         Some(BatchDecision::Timeout(d, _)) => (Verdict::Timeout, None, Some(d)),
@@ -420,11 +570,13 @@ fn execute_batches(
     batches: &[PlannedTestBatch<'_>],
     workers: usize,
     pool: Option<&WorkerTempPool>,
+    preallocated_slot: Option<&WorkerTempSlot>,
 ) -> Result<Option<BatchDecision>, ExecError> {
     if workers <= 1 {
-        let slot = pool.and_then(|p| p.slot(1));
+        let slot = preallocated_slot.or_else(|| pool.and_then(|p| p.slot(1)));
+        let pipe_slot = PipeReaderSlot::new()?;
         for b in batches {
-            match ctx.run_batch(b, slot, ctx.pool_cancel)? {
+            match ctx.run_batch(b, slot, Some(&pipe_slot), ctx.pool_cancel)? {
                 BatchOutcome::Passed => {}
                 BatchOutcome::SiblingCancelled => return Err(ExecError::Cancelled),
                 BatchOutcome::Decided(d) => return Ok(Some(d)),
@@ -441,16 +593,27 @@ fn execute_batches(
     let (task_tx, task_rx) = bounded(workers);
     let (res_tx, res_rx) = bounded(workers);
     let (mut best, mut fatal): (Option<BatchDecision>, Option<ExecError>) = (None, None);
+    let mut pipe_slots: Vec<PipeReaderSlot> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        pipe_slots.push(PipeReaderSlot::new()?);
+    }
 
     thread::scope(|scope| {
-        for w in 0..workers {
+        for (w, pipe_slot) in pipe_slots.into_iter().enumerate() {
             let (rx, tx) = (task_rx.clone(), res_tx.clone());
             let slot = pool.and_then(|p| p.slot((w as u64) + 1));
             let cancels_ref = &cancels;
             scope.spawn(move || {
+                let pipe_slot = pipe_slot;
                 while let Ok(idx) = rx.recv() {
-                    let _ = tx.send(ctx.run_batch(&batches[idx], slot, &cancels_ref[idx]));
+                    let _ = tx.send(ctx.run_batch(
+                        &batches[idx],
+                        slot,
+                        Some(&pipe_slot),
+                        &cancels_ref[idx],
+                    ));
                 }
+                drop(pipe_slot);
             });
         }
         drop(res_tx);
@@ -597,9 +760,12 @@ mod tests {
             &timings,
             &disc,
             scratch,
+            scratch,
             runner,
             cfg,
             &CancellationToken::new(),
+            None,
+            None,
             None,
         )
         .unwrap()
@@ -675,8 +841,14 @@ mod tests {
         };
         let out_tmp = run_case(1, 20, false, scratch.path(), &r_tmp, &cfg_tmp);
         assert!(out_tmp.verdict == Verdict::Missed && out_tmp.worker_tmp_confined);
-        assert!(r_tmp.1.load(Ordering::Acquire) == 2 && !r_tmp.2.lock().unwrap().is_empty());
+        // MAX_BATCH_TESTS = 64 -> all 20 fast tests fit in 1 batch!
+        assert!(r_tmp.1.load(Ordering::Acquire) == 1 && !r_tmp.2.lock().unwrap().is_empty());
         assert!(!wtmp.exists());
+        // Verify 70 fast tests split cleanly into 2 batches (64 + 6).
+        let r_split = mk("temp");
+        let out_split = run_case(6, 70, false, scratch.path(), &r_split, &cfg_tmp);
+        assert!(out_split.verdict == Verdict::Missed && out_split.worker_tmp_confined);
+        assert_eq!(r_split.1.load(Ordering::Acquire), 2);
         let es = run_case(2, 4, false, scratch.path(), &mk("early_stop"), &def);
         assert!(es.verdict == Verdict::Caught && es.killing_test == Some(tkey("t_00")));
         let es2 = run_case(5, 3, false, scratch.path(), &mk("early_stop_second"), &def);
@@ -692,6 +864,14 @@ mod tests {
             to.verdict == Verdict::Timeout
                 && !to.verdict.is_cacheable()
                 && to.timeout_detail.is_some()
+        );
+        // Verify Stage-2 multi-test batch timeout bisects cleanly down to isolated confirmation.
+        let to_multi = run_case(7, 4, false, scratch.path(), &mk("timeout"), &def);
+        assert!(
+            to_multi.verdict == Verdict::Timeout
+                && !to_multi.verdict.is_cacheable()
+                && to_multi.killing_test.is_none()
+                && to_multi.timeout_detail.is_some()
         );
     }
 }

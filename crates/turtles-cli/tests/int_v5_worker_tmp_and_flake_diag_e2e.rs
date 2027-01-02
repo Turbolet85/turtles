@@ -587,9 +587,13 @@ fn v5_16_dual_cli_cross_file_flake_warning_stderr_quiet_and_cache_neutrality() {
 pub mod b;
 pub mod c;
 
+pub fn aux_secondary(x: i32) -> i32 {
+    x + 1
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{a, b, c};
+    use super::{a, aux_secondary, b, c};
 
     #[test]
     fn broad_collider() {
@@ -602,9 +606,9 @@ mod tests {
     }
 
     #[test]
-    fn slower_secondary() {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        assert_eq!(a::calc_a(1, 2), 5);
+    fn independent_secondary() {
+        assert_eq!(aux_secondary(3), 4);
+        assert_eq!(aux_secondary(10), 11);
     }
 }
 "#,

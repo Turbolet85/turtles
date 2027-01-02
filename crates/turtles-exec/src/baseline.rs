@@ -30,7 +30,9 @@ use crate::ipc::{
 };
 use crate::process::{
     EarlyStopCommandOutput, IsolatedCommandOutput, IsolatedCommandSpec, LibtestEarlyStopPolicy,
-    run_isolated_command, run_isolated_command_with_early_stop, termination_mechanism_label,
+    PipeReaderSlot, run_isolated_command, run_isolated_command_with_early_stop,
+    run_isolated_command_with_early_stop_and_pipe_slot, run_isolated_command_with_pipe_slot,
+    termination_mechanism_label,
 };
 use crate::prune::{CompiledTestBinary, PruneBuildOutcome};
 use crate::scratch::ScratchWorkspace;
@@ -229,6 +231,25 @@ pub trait BaselineCommandRunner: Send + Sync {
                 early_stopped: false,
             })
     }
+
+    fn run_command_with_pipe_slot(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        _pipe_slot: Option<&PipeReaderSlot>,
+    ) -> Result<IsolatedCommandOutput, ExecError> {
+        self.run_command(spec, cancel)
+    }
+
+    fn run_command_with_early_stop_and_pipe_slot(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        policy: &LibtestEarlyStopPolicy,
+        _pipe_slot: Option<&PipeReaderSlot>,
+    ) -> Result<EarlyStopCommandOutput, ExecError> {
+        self.run_command_with_early_stop(spec, cancel, policy)
+    }
 }
 
 /// Production [`BaselineCommandRunner`] backed strictly by [`run_isolated_command`].
@@ -251,6 +272,25 @@ impl BaselineCommandRunner for ProcessBaselineCommandRunner {
         policy: &LibtestEarlyStopPolicy,
     ) -> Result<EarlyStopCommandOutput, ExecError> {
         run_isolated_command_with_early_stop(spec, cancel, policy)
+    }
+
+    fn run_command_with_pipe_slot(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        pipe_slot: Option<&PipeReaderSlot>,
+    ) -> Result<IsolatedCommandOutput, ExecError> {
+        run_isolated_command_with_pipe_slot(spec, cancel, pipe_slot)
+    }
+
+    fn run_command_with_early_stop_and_pipe_slot(
+        &self,
+        spec: &IsolatedCommandSpec,
+        cancel: &CancellationToken,
+        policy: &LibtestEarlyStopPolicy,
+        pipe_slot: Option<&PipeReaderSlot>,
+    ) -> Result<EarlyStopCommandOutput, ExecError> {
+        run_isolated_command_with_early_stop_and_pipe_slot(spec, cancel, policy, pipe_slot)
     }
 }
 
@@ -531,6 +571,7 @@ fn run_single_baseline_test(
     test: &DiscoveredBaselineTest,
     reach_dir: &ReachDir,
     worker_tmp: Option<&WorkerTempSlot>,
+    pipe_slot: Option<&PipeReaderSlot>,
     scratch_ws_root: &Path,
     workspace_root: &Path,
     prune_outcome: &PruneBuildOutcome,
@@ -595,7 +636,7 @@ fn run_single_baseline_test(
     let _entered = baseline_span.enter();
 
     let started_ms = clock.now_ms();
-    let run_res = runner.run_command(&spec, cancel);
+    let run_res = runner.run_command_with_pipe_slot(&spec, cancel, pipe_slot);
     if let Some(slot) = worker_tmp {
         slot.clean_contents();
     }
@@ -753,7 +794,7 @@ fn run_single_baseline_test(
         max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
     };
 
-    let retry_res = runner.run_command(&retry_spec, cancel);
+    let retry_res = runner.run_command_with_pipe_slot(&retry_spec, cancel, pipe_slot);
     if let Some(slot) = worker_tmp {
         slot.clean_contents();
     }
@@ -907,8 +948,13 @@ pub fn run_baseline_checked(
         let parent_span = tracing::Span::current();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
 
+        let mut pipe_slots: Vec<PipeReaderSlot> = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            pipe_slots.push(PipeReaderSlot::new()?);
+        }
+
         thread::scope(|scope| {
-            for worker_idx in 0..worker_count {
+            for (worker_idx, pipe_slot) in pipe_slots.into_iter().enumerate() {
                 let worker_id = (worker_idx as u64) + 1;
                 let worker_slot = worker_tmp_pool
                     .as_ref()
@@ -923,6 +969,7 @@ pub fn run_baseline_checked(
                 let active_set_ref = &active_set;
                 let slots_ref = &slots;
                 scope.spawn(move || {
+                    let pipe_slot = pipe_slot;
                     tracing::dispatcher::with_default(&worker_dispatch, || {
                         let _span_guard = worker_span.enter();
                         loop {
@@ -938,6 +985,7 @@ pub fn run_baseline_checked(
                                 &tests_ref[idx],
                                 reach_dir_ref,
                                 worker_slot,
+                                Some(&pipe_slot),
                                 scratch_ws_root_ref,
                                 workspace_root,
                                 prune_outcome,
@@ -956,6 +1004,7 @@ pub fn run_baseline_checked(
                             *guard = Some(res);
                         }
                     });
+                    drop(pipe_slot);
                 });
             }
         });
@@ -1336,6 +1385,7 @@ harness = false
             iterations: 0,
             build_duration_ms: 0,
             pruned_mutant_ids: BTreeSet::new(),
+            non_default_return_mutant_ids: BTreeSet::new(),
             active_mutant_ids: vec![mid(1), mid(2), mid(3)],
             compiled_test_binaries: bins,
             attribution_map: map,

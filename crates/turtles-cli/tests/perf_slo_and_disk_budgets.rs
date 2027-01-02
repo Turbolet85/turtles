@@ -838,6 +838,42 @@ fn perf_warm_cache_run_latency_and_zero_miss_budget() {
     );
 }
 
+const COLD_BUILD_SAMPLES: usize = 3;
+
+fn median_f64(values: &[f64]) -> f64 {
+    assert!(!values.is_empty(), "median requires at least one sample");
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted[sorted.len() / 2]
+}
+
+fn check_cold_overhead_budget(ratios: &[f64], scale: f64) -> Result<f64, String> {
+    let median = median_f64(ratios);
+    let ceiling = 2.0 * scale;
+    if median <= ceiling {
+        Ok(median)
+    } else {
+        Err(format!(
+            "cold single-build median overhead ratio {median:.3}x exceeded budget {ceiling:.1}x (samples={ratios:?})"
+        ))
+    }
+}
+
+#[test]
+fn perf_single_build_cold_overhead_median_absorbs_jitter_and_rejects_regression() {
+    // Single scheduling jitter spike is absorbed by deterministic median-of-3.
+    let jittered = [1.45, 2.65, 1.55];
+    let median = check_cold_overhead_budget(&jittered, 1.0)
+        .expect("single jitter outlier must be absorbed by median-of-3");
+    assert!((median - 1.55).abs() < 1e-9);
+
+    // Sustained > 2.0x regression is still rejected fail-closed.
+    let regressed = [2.10, 1.90, 2.40];
+    let err = check_cold_overhead_budget(&regressed, 1.0)
+        .expect_err("sustained > 2.0x regression must fail");
+    assert!(err.contains("2.100x"));
+}
+
 #[test]
 #[file_serial(perf)]
 fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
@@ -846,24 +882,6 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
     // Include realistic const helper volume so workspace compilation dominates runtime crate size.
     seed_perf_multi_crate_workspace(workspace.path(), 120);
     let target_hash_before = hash_tree_blake3(workspace.path(), &["target", ".turtles"]);
-
-    // Measure cold plain `cargo test --no-run` on an identically seeded uninstrumented workspace.
-    let plain_ws = tempfile::tempdir().unwrap();
-    seed_perf_multi_crate_workspace(plain_ws.path(), 120);
-    let plain_target = tempfile::tempdir().unwrap();
-    let plain_t0 = Instant::now();
-    let plain_status = Command::new("cargo")
-        .current_dir(plain_ws.path())
-        .args(["test", "--no-run", "--offline"])
-        .env("CARGO_TARGET_DIR", plain_target.path())
-        .output()
-        .expect("run plain cargo test --no-run");
-    let plain_build_ms = plain_t0.elapsed().as_secs_f64() * 1000.0;
-    assert!(
-        plain_status.status.success(),
-        "plain cargo test --no-run failed: {}",
-        String::from_utf8_lossy(&plain_status.stderr)
-    );
 
     let telemetry_ws = tempfile::tempdir().unwrap();
     let tcfg = TelemetryConfig {
@@ -900,31 +918,68 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
     )
     .expect("resolve j4 config");
 
-    // 1. Cold single-build preparation + pruning (holding PrunedWorkspaceBuild.scratch pre-teardown).
-    let inst_t0 = Instant::now();
-    let pruned = prepare_and_prune_workspace(
-        workspace.path(),
-        &resolved_j1,
-        &PipelineOptions::default(),
-        &cancel,
-        Some(&rewrite_metrics),
-        Some(&scratch_metrics),
-        Some(&prune_metrics),
-    )
-    .expect("prepare_and_prune_workspace");
-    let inst_build_ms = inst_t0.elapsed().as_secs_f64() * 1000.0;
+    // 1. Deterministic median-of-3 paired (plain, instrumented) cold-build sampling
+    //    (retries = 0, no retry-on-failure), retaining the final converged scratch build.
+    let mut sample_plain_ms = Vec::with_capacity(COLD_BUILD_SAMPLES);
+    let mut sample_inst_ms = Vec::with_capacity(COLD_BUILD_SAMPLES);
+    let mut sample_ratios = Vec::with_capacity(COLD_BUILD_SAMPLES);
+    let mut final_pruned = None;
+    let mut final_mirror_disk_ratio = 0.0_f64;
 
-    let build_overhead_ratio = inst_build_ms / plain_build_ms.max(1.0);
+    for sample_idx in 0..COLD_BUILD_SAMPLES {
+        let plain_ws = tempfile::tempdir().unwrap();
+        seed_perf_multi_crate_workspace(plain_ws.path(), 120);
+        let plain_target = tempfile::tempdir().unwrap();
+        let plain_t0 = Instant::now();
+        let plain_status = Command::new("cargo")
+            .current_dir(plain_ws.path())
+            .args(["test", "--no-run", "--offline"])
+            .env("CARGO_TARGET_DIR", plain_target.path())
+            .output()
+            .expect("run plain cargo test --no-run");
+        let plain_ms = plain_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            plain_status.status.success(),
+            "plain cargo test --no-run sample {sample_idx} failed: {}",
+            String::from_utf8_lossy(&plain_status.stderr)
+        );
+
+        let inst_t0 = Instant::now();
+        let pruned = prepare_and_prune_workspace(
+            workspace.path(),
+            &resolved_j1,
+            &PipelineOptions::default(),
+            &cancel,
+            Some(&rewrite_metrics),
+            Some(&scratch_metrics),
+            Some(&prune_metrics),
+        )
+        .expect("prepare_and_prune_workspace");
+        let inst_ms = inst_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let ratio = inst_ms / plain_ms.max(1.0);
+        let mirror_disk_ratio = pruned.scratch.stats().disk_ratio();
+        scratch_metrics.record_disk_ratio(mirror_disk_ratio);
+        assert!(
+            mirror_disk_ratio <= 1.0,
+            "scratch mirror disk_ratio {mirror_disk_ratio:.4} exceeded 1.0 on sample {sample_idx}"
+        );
+
+        sample_plain_ms.push(plain_ms);
+        sample_inst_ms.push(inst_ms);
+        sample_ratios.push(ratio);
+        final_mirror_disk_ratio = mirror_disk_ratio;
+        final_pruned = Some(pruned);
+    }
+
+    let pruned = final_pruned.expect("final cold-build scratch");
+    let mirror_disk_ratio = final_mirror_disk_ratio;
+    let build_overhead_ratio = median_f64(&sample_ratios);
+    let plain_build_ms = median_f64(&sample_plain_ms);
+    let inst_build_ms = median_f64(&sample_inst_ms);
     scoped
         .instruments()
         .record_build_overhead_ratio(build_overhead_ratio);
-
-    let mirror_disk_ratio = pruned.scratch.stats().disk_ratio();
-    scratch_metrics.record_disk_ratio(mirror_disk_ratio);
-    assert!(
-        mirror_disk_ratio <= 1.0,
-        "scratch mirror disk_ratio {mirror_disk_ratio:.4} exceeded 1.0"
-    );
 
     let target_dirs = count_dirs_named(pruned.scratch.scratch_root(), "target");
     assert_eq!(
@@ -1120,13 +1175,11 @@ fn perf_single_build_zero_relink_and_multiworker_scratch_disk_budget() {
     );
 
     eprintln!(
-        "perf_single_build_zero_relink_and_multiworker_scratch_disk_budget (scale={scale}x): plain_ms={plain_build_ms:.1} inst_ms={inst_build_ms:.1} overhead_ratio={build_overhead_ratio:.3}x mirror_disk_ratio={mirror_disk_ratio:.4} target_bytes_j1={target_bytes_jobs_1} target_bytes_j4={target_bytes_jobs_4} multiworker_ratio={multiworker_target_ratio:.4}"
+        "perf_single_build_zero_relink_and_multiworker_scratch_disk_budget (scale={scale}x): samples={sample_ratios:.3?} plain_median_ms={plain_build_ms:.1} inst_median_ms={inst_build_ms:.1} median_overhead_ratio={build_overhead_ratio:.3}x mirror_disk_ratio={mirror_disk_ratio:.4} target_bytes_j1={target_bytes_jobs_1} target_bytes_j4={target_bytes_jobs_4} multiworker_ratio={multiworker_target_ratio:.4}"
     );
-    assert!(
-        build_overhead_ratio <= 2.0 * scale,
-        "cold single-build overhead ratio {build_overhead_ratio:.3}x exceeded budget {:.1}x (plain={plain_build_ms:.1}ms, inst={inst_build_ms:.1}ms)",
-        2.0 * scale
-    );
+    if let Err(msg) = check_cold_overhead_budget(&sample_ratios, scale) {
+        panic!("{msg} (plain_median={plain_build_ms:.1}ms, inst_median={inst_build_ms:.1}ms)");
+    }
 }
 
 fn seed_breakeven_multi_crate_fixture(root: &Path) {

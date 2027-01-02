@@ -220,6 +220,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub allow_unsafe: bool,
 
+    /// Disable the default-on confined reusable scratch pool and run in an isolated ephemeral scratch directory (overrides .turtles.toml)
+    #[arg(long = "no-scratch-reuse")]
+    pub no_scratch_reuse: bool,
+
     /// Disable baseline weak-mutation local-divergence probing and execute all reaching tests for every mutant (overrides .turtles.toml)
     ///
     /// Use this escape hatch if baseline tests spawn raw `fork()`-without-`exec` or `current_exe()`
@@ -871,5 +875,37 @@ mod tests {
         for code in 0..=5 {
             assert!(RUN_EXIT_CODES_HELP.contains(&format!("  {code}  ")));
         }
+    }
+
+    #[test]
+    fn no_scratch_reuse_flag_parses_for_dual_cli() {
+        use clap::Parser;
+
+        use super::{Cli, Command, strip_cargo_subcommand_arg};
+        use std::ffi::OsString;
+
+        let default_direct = Cli::try_parse_from(["turtles", "run"]).unwrap();
+        let Command::Run(def_args) = default_direct.command else {
+            panic!("expected Run command");
+        };
+        assert!(!def_args.no_scratch_reuse);
+
+        let off_direct = Cli::try_parse_from(["turtles", "run", "--no-scratch-reuse"]).unwrap();
+        let Command::Run(off_args) = off_direct.command else {
+            panic!("expected Run command");
+        };
+        assert!(off_args.no_scratch_reuse);
+
+        let cargo_args = strip_cargo_subcommand_arg(vec![
+            OsString::from("cargo-turtles"),
+            OsString::from("turtles"),
+            OsString::from("run"),
+            OsString::from("--no-scratch-reuse"),
+        ]);
+        let off_cargo = Cli::try_parse_from(cargo_args).unwrap();
+        let Command::Run(cargo_run) = off_cargo.command else {
+            panic!("expected Run command");
+        };
+        assert!(cargo_run.no_scratch_reuse);
     }
 }

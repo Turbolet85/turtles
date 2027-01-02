@@ -21,6 +21,26 @@ impl FramedHasher {
         self.update_tagged(b'B', bytes)
     }
 
+    pub fn update_reader_framed<R: std::io::Read>(
+        &mut self,
+        reader: &mut R,
+        expected_len: u64,
+    ) -> std::io::Result<u64> {
+        self.inner.update(b"B");
+        self.inner.update(&expected_len.to_le_bytes());
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            self.inner.update(&buf[..n]);
+            total = total.saturating_add(n as u64);
+        }
+        Ok(total)
+    }
+
     pub fn update_str(&mut self, value: &str) -> &mut Self {
         self.update_tagged(b'S', value.as_bytes())
     }
@@ -177,5 +197,20 @@ mod tests {
         let mut opt_val = FramedHasher::new("test.opt");
         opt_val.update_opt_str(Some("present"));
         assert_ne!(opt_some.finalize_hex(), opt_val.finalize_hex());
+    }
+
+    #[test]
+    fn framed_hasher_update_reader_framed_matches_update_bytes() {
+        let payload = vec![0x5a_u8; 70_000];
+        let mut direct = FramedHasher::new("test.stream");
+        direct.update_bytes(&payload);
+
+        let mut streamed = FramedHasher::new("test.stream");
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        let read_len = streamed
+            .update_reader_framed(&mut cursor, payload.len() as u64)
+            .unwrap();
+        assert_eq!(read_len, payload.len() as u64);
+        assert_eq!(streamed.finalize_hex(), direct.finalize_hex());
     }
 }

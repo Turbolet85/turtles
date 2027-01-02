@@ -6,12 +6,13 @@ use std::time::Instant;
 use tempfile::NamedTempFile;
 use tracing::{info, info_span};
 use turtles_model::{
-    PathContainmentError, WorkspaceRelPath, create_confined_dir_all, validate_confined_dir_root,
-    validate_no_symlink_components, validate_parent_no_symlink_components,
+    MAX_OUTCOMES_JSONL_BYTES, PathContainmentError, WorkspaceRelPath, create_confined_dir_all,
+    validate_confined_dir_root, validate_no_symlink_components,
+    validate_parent_no_symlink_components,
 };
 
 use super::{MergeOutcome, MergeOutputPaths, MergedInMemory, ReportMetrics};
-use crate::{ReportError, encode_outcomes_jsonl, map_io_err, map_persist_err};
+use crate::{ReportError, encode_indexed_outcomes_jsonl_within, map_io_err, map_persist_err};
 
 pub(super) fn join_rel(
     dir: &WorkspaceRelPath,
@@ -86,7 +87,11 @@ pub fn persist_merged_shards(
     );
     let _enter = span.enter();
 
-    let outcomes_bytes = encode_outcomes_jsonl(&merged.outcomes)?;
+    let outcomes_bytes = encode_indexed_outcomes_jsonl_within(
+        &merged.merged_test_table,
+        &merged.indexed_outcomes,
+        MAX_OUTCOMES_JSONL_BYTES,
+    )?;
     let mut report_json = merged.report.to_json_pretty()?;
     report_json.push('\n');
 

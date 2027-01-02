@@ -89,7 +89,7 @@ fn warn_confinement_rejected(rel_label: &str, reason: &'static str) {
     );
 }
 
-fn verify_confined_dir(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
+pub(crate) fn verify_confined_dir(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) => {
@@ -196,7 +196,7 @@ fn verify_confined_dir(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
     Ok(())
 }
 
-fn create_confined_dir_0700(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
+pub(crate) fn create_confined_dir_0700(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
@@ -351,7 +351,7 @@ fn remove_non_dir_or_link(path: &Path) -> io::Result<()> {
     }
 }
 
-fn remove_confined_dir_tree(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
+pub(crate) fn remove_confined_dir_tree(dir: &Path, rel_label: &str) -> Result<(), ExecError> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),

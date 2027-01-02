@@ -90,13 +90,25 @@ fn span_attr<'a>(span: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
 
 fn assert_outcomes_strictly_pure(path: &Path) -> Vec<OutcomeRecord> {
     let raw = fs::read_to_string(path).expect("read outcomes.jsonl");
-    let mut parsed = Vec::new();
     for line in raw.lines() {
         if line.trim().is_empty() {
             continue;
         }
+        assert!(
+            line.len() <= turtles_model::MAX_NDJSON_LINE_BYTES,
+            "outcomes.jsonl v4 line exceeded 64 KiB: {}",
+            line.len()
+        );
         let val: JsonValue = serde_json::from_str(line).expect("outcome line valid JSON");
         let obj = val.as_object().expect("outcome JSON object");
+        let record_type = obj
+            .get("record_type")
+            .and_then(JsonValue::as_str)
+            .expect("v4 outcomes.jsonl line must have record_type");
+        assert!(
+            matches!(record_type, "test_table" | "outcome"),
+            "unexpected record_type: {record_type}"
+        );
         assert_eq!(
             obj.get("schema_version").and_then(JsonValue::as_u64),
             Some(u64::from(OUTCOME_SCHEMA_VERSION))
@@ -114,10 +126,10 @@ fn assert_outcomes_strictly_pure(path: &Path) -> Vec<OutcomeRecord> {
                 "outcomes.jsonl must not contain observability key {forbidden}: {line}"
             );
         }
-        let rec = OutcomeRecord::from_json_line(line.as_bytes()).expect("valid v3 OutcomeRecord");
-        parsed.push(rec);
+        let _ = turtles_model::OutcomeFileLine::from_json_line(line.as_bytes())
+            .expect("valid v4 OutcomeFileLine");
     }
-    parsed
+    turtles_report::read_outcomes_jsonl(raw.as_bytes()).expect("valid v4 outcomes.jsonl")
 }
 
 #[test]

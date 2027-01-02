@@ -26,17 +26,18 @@ struct AttrCtx<'a> {
     map: &'a WorkspaceAttributionMap,
     is_e0369: bool,
     is_e0308: bool,
+    is_default_e0277: bool,
 }
 
 impl AttrCtx<'_> {
     fn meta(self, span: &ResolvedSpan) -> DiagMeta {
         self.meta_lines((span.line_start, span.line_end))
     }
-
     fn meta_lines(self, lines: (usize, usize)) -> DiagMeta {
         DiagMeta {
             is_e0369: self.is_e0369,
             is_e0308: self.is_e0308,
+            is_default_e0277: self.is_default_e0277,
             line_range: Some(lines),
         }
     }
@@ -172,17 +173,20 @@ pub fn attribute_compile_errors_with_targets(
 
     let mut state = AttributionRoundState::new();
     for (idx, diag) in diagnostics.iter().enumerate() {
-        let crate_target = error_diagnostic_targets.get(idx).and_then(Option::as_deref);
-        state.process_diagnostic(workspace_root, diag, crate_target, attribution_map);
+        let target = error_diagnostic_targets.get(idx).and_then(Option::as_deref);
+        state.process_diagnostic(workspace_root, diag, target, attribution_map);
     }
-
-    let mut attributed_ids = defer_nested_and_cascade_hits(&state.round_hits);
+    let (mut attributed_ids, non_default_return_ids) = classify_non_deferred_hits(
+        &state.round_hits,
+        attribution_map,
+        &state.stage2_routed_mutant_ids,
+    );
     attributed_ids.retain(|id| !state.stage2_routed_mutant_ids.contains(id));
-
     let unattributable_cascade_only = state.unattributable_error
-        && (!attributed_ids.is_empty() || !state.restored_const_fns.is_empty())
+        && (!attributed_ids.is_empty()
+            || !non_default_return_ids.is_empty()
+            || !state.restored_const_fns.is_empty())
         && state.all_unattributable_are_cascade_codes;
-
     let pruned_csv = format_mutant_ids(&attributed_ids);
     attr_span.record("pruned_count", attributed_ids.len() as u64);
     attr_span.record(
@@ -198,6 +202,7 @@ pub fn attribute_compile_errors_with_targets(
 
     AttributionOutcome {
         attributed_ids,
+        non_default_return_ids,
         restored_const_fns: state.restored_const_fns,
         stage2_routed_mutant_ids: state.stage2_routed_mutant_ids,
         unattributable_error: state.unattributable_error,
@@ -232,15 +237,14 @@ fn resolve_diagnostic_spans(
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     for span in &diag.spans {
-        if let Some(resolved) = resolve_workspace_span(workspace_root, span, map) {
+        if let Some(r) = resolve_workspace_span(workspace_root, span, map) {
             if span.is_primary {
-                primary.push(resolved);
+                primary.push(r);
             } else {
-                secondary.push(resolved);
+                secondary.push(r);
             }
         }
     }
-
     let mut child_tagged = Vec::new();
     let mut any_callee_bound_note = false;
     collect_child_resolved_spans(
@@ -268,24 +272,24 @@ fn attribute_single_diagnostic(
     code: Option<&str>,
     map: &WorkspaceAttributionMap,
 ) -> Vec<AttributedHit> {
+    let default_e0277 = is_default_trait_e0277(diag);
     let ctx = AttrCtx {
         map,
         is_e0369: code == Some("E0369"),
         is_e0308: code == Some("E0308"),
+        is_default_e0277: default_e0277,
     };
     let resolved = resolve_diagnostic_spans(workspace_root, diag, map);
-
     let mut hits = try_tier1_primary_arms(ctx, &resolved);
     let primary_wrapper_ids = collect_primary_wrapper_ids(map, &resolved.primary);
     let primary_in_wrapper = !primary_wrapper_ids.is_empty();
-
     if hits.is_empty() && primary_in_wrapper {
         hits = try_tier2a_enclosing_wrapper(ctx, &resolved, &primary_wrapper_ids);
     }
     if hits.is_empty() && is_tier2b_attributable_code(diag) {
-        hits = try_tier2b_out_of_wrapper(ctx, diag, code, &resolved, primary_in_wrapper);
+        hits = try_tier2b_out_of_wrapper(ctx, code, &resolved, primary_in_wrapper);
     }
-    if hits.is_empty() && is_default_trait_e0277(diag) {
+    if hits.is_empty() && default_e0277 {
         hits = try_tier2c_default_fn_context(map, &resolved);
     }
     if hits.is_empty() {
@@ -515,7 +519,6 @@ fn match_wide_arms_in_spans(
 
 fn try_tier2b_out_of_wrapper(
     ctx: AttrCtx<'_>,
-    diag: &Diagnostic,
     code: Option<&str>,
     resolved: &ResolvedDiagnosticSpans,
     primary_in_wrapper: bool,
@@ -531,41 +534,27 @@ fn try_tier2b_out_of_wrapper(
         }
     }
     match code {
-        Some("E0277") => try_tier2b_e0277_wrapper(ctx, diag, resolved),
-        Some("E0382") => try_tier2b_e0382_move_origin_wrapper(ctx.map, resolved),
+        Some("E0277") => {
+            let sec = match_e0277_wrapper_in_spans(ctx, &resolved.secondary);
+            if !sec.is_empty() {
+                sec
+            } else {
+                match_e0277_wrapper_in_spans(ctx, &resolved.child)
+            }
+        }
+        Some("E0382") => {
+            let sec = match_e0382_move_origin_wrapper_in_spans(ctx.map, &resolved.secondary);
+            if !sec.is_empty() {
+                sec
+            } else {
+                match_e0382_move_origin_wrapper_in_spans(ctx.map, &resolved.child)
+            }
+        }
         _ => Vec::new(),
     }
 }
 
-fn try_tier2b_e0382_move_origin_wrapper(
-    map: &WorkspaceAttributionMap,
-    resolved: &ResolvedDiagnosticSpans,
-) -> Vec<AttributedHit> {
-    let sec = match_e0382_move_origin_wrapper_in_spans(map, &resolved.secondary);
-    if !sec.is_empty() {
-        return sec;
-    }
-    match_e0382_move_origin_wrapper_in_spans(map, &resolved.child)
-}
-
-fn try_tier2b_e0277_wrapper(
-    ctx: AttrCtx<'_>,
-    diag: &Diagnostic,
-    resolved: &ResolvedDiagnosticSpans,
-) -> Vec<AttributedHit> {
-    let default_e0277 = is_default_trait_e0277(diag);
-    let sec = match_e0277_wrapper_in_spans(ctx, &resolved.secondary, default_e0277);
-    if !sec.is_empty() {
-        return sec;
-    }
-    match_e0277_wrapper_in_spans(ctx, &resolved.child, default_e0277)
-}
-
-fn match_e0277_wrapper_in_spans(
-    ctx: AttrCtx<'_>,
-    spans: &[ResolvedSpan],
-    default_e0277: bool,
-) -> Vec<AttributedHit> {
+fn match_e0277_wrapper_in_spans(ctx: AttrCtx<'_>, spans: &[ResolvedSpan]) -> Vec<AttributedHit> {
     let mut hits = Vec::new();
     for span in spans {
         let Some(wrapper) = ctx
@@ -577,7 +566,7 @@ fn match_e0277_wrapper_in_spans(
             continue;
         };
         let meta = ctx.meta(span);
-        if default_e0277
+        if ctx.is_default_e0277
             && let Some(fn_ctx) = matching_fn_context_for_wrapper(ctx.map, &span.file, wrapper)
             && !fn_ctx.default_fallback_ids.is_empty()
         {
@@ -655,42 +644,48 @@ fn try_tier3_innermost_wrapper(ctx: AttrCtx<'_>, primary: &[ResolvedSpan]) -> Ve
     hits
 }
 
-fn defer_nested_and_cascade_hits(round_hits: &[AttributedHit]) -> BTreeSet<MutantId> {
-    let mut attributed_ids = BTreeSet::new();
+fn classify_non_deferred_hits(
+    round_hits: &[AttributedHit],
+    map: &WorkspaceAttributionMap,
+    stage2_routed: &BTreeSet<MutantId>,
+) -> (BTreeSet<MutantId>, BTreeSet<MutantId>) {
+    let mut seen_ids = BTreeSet::new();
+    let mut unviable_ids = BTreeSet::new();
     for (idx, hit) in round_hits.iter().enumerate() {
-        if !is_hit_deferred(idx, hit, round_hits) {
-            attributed_ids.extend(hit.ids.iter().copied());
+        if round_hits
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != idx && is_deferred_by(hit, other))
+        {
+            continue;
+        }
+        for &id in &hit.ids {
+            seen_ids.insert(id);
+            if !(hit.is_default_e0277
+                && map.is_result_or_option_default_fallback(&hit.file, id)
+                && !stage2_routed.contains(&id))
+            {
+                unviable_ids.insert(id);
+            }
         }
     }
-    attributed_ids
-}
-
-fn is_hit_deferred(idx: usize, hit: &AttributedHit, round_hits: &[AttributedHit]) -> bool {
-    round_hits
-        .iter()
-        .enumerate()
-        .any(|(other_idx, other)| other_idx != idx && is_deferred_by(hit, other))
+    let non_default_return_ids = seen_ids.difference(&unviable_ids).copied().collect();
+    (unviable_ids, non_default_return_ids)
 }
 
 fn is_deferred_by(hit: &AttributedHit, other: &AttributedHit) -> bool {
     if other.file != hit.file {
         return false;
     }
-    if hit.span.strictly_encloses(&other.span) {
-        return true;
-    }
-    if hit.is_wrapper_fallback
-        && !other.is_wrapper_fallback
-        && hit
-            .span
-            .contains_range(other.span.start_byte, other.span.end_byte)
+    if hit.span.strictly_encloses(&other.span)
+        || (hit.is_wrapper_fallback
+            && !other.is_wrapper_fallback
+            && hit
+                .span
+                .contains_range(other.span.start_byte, other.span.end_byte))
     {
         return true;
     }
-    is_e0308_deferred_by_e0369(hit, other)
-}
-
-fn is_e0308_deferred_by_e0369(hit: &AttributedHit, other: &AttributedHit) -> bool {
     if !(hit.is_e0308 && other.is_e0369 && !other.is_wrapper_fallback) {
         return false;
     }
@@ -698,7 +693,7 @@ fn is_e0308_deferred_by_e0369(hit: &AttributedHit, other: &AttributedHit) -> boo
         hit.outermost_wrapper.is_some() && hit.outermost_wrapper == other.outermost_wrapper;
     let lines_overlap = matches!(
         (hit.line_range, other.line_range),
-        (Some((a_start, a_end)), Some((b_start, b_end))) if a_start <= b_end && b_start <= a_end
+        (Some((a_s, a_e)), Some((b_s, b_e))) if a_s <= b_e && b_s <= a_e
     );
     shared_outer || lines_overlap
 }
@@ -786,12 +781,12 @@ pub(super) fn collect_unattributable_fn_isolation_ids(
             already_disabled,
         );
         if diag_ids.is_empty() {
-            let mut fallback_spans: Vec<&DiagnosticSpan> =
+            let mut fallback: Vec<&DiagnosticSpan> =
                 diag.spans.iter().filter(|s| !s.is_primary).collect();
-            collect_diagnostic_child_spans(&diag.children, 0, &mut fallback_spans);
+            collect_diagnostic_child_spans(&diag.children, 0, &mut fallback);
             diag_ids = isolate_fn_scope_ids_for_spans(
                 workspace_root,
-                &fallback_spans,
+                &fallback,
                 attribution_map,
                 already_disabled,
             );

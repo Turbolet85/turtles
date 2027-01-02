@@ -193,6 +193,7 @@ pub(super) fn render_stdout_if_requested(
 
 pub(super) fn is_warm_cache_hit_run(artifacts: &pipeline::ShardedRunArtifacts) -> bool {
     artifacts.cache_hits > 0
+        && artifacts.cache_misses == 0
         && !artifacts.outcomes.iter().any(|o| {
             !o.cached
                 && matches!(
@@ -215,6 +216,7 @@ pub(super) fn finalize_run_artifacts_and_emit(
     guard: &ActiveTelemetryGuard,
     run_started: Instant,
     warm_fast_path: bool,
+    warm_partial_reuse: bool,
     stdout: &mut dyn Write,
 ) -> anyhow::Result<ExitCode> {
     if let Some(rel_v2) = export_v2_path {
@@ -375,6 +377,7 @@ pub(super) fn finalize_run_artifacts_and_emit(
         mirrored_sibling_assets_count = (artifacts.mirrored_sibling_assets_count > 0)
             .then_some(artifacts.mirrored_sibling_assets_count),
         warm_fast_path,
+        warm_partial_reuse,
         "mutant execution completed"
     );
     tracing::debug!(
@@ -386,6 +389,7 @@ pub(super) fn finalize_run_artifacts_and_emit(
         cache_hits = artifacts.cache_hits,
         cache_misses = artifacts.cache_misses,
         warm_fast_path,
+        warm_partial_reuse,
         "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
         artifacts.prune_rounds,
         artifacts.build_duration_ms,
@@ -879,6 +883,7 @@ mod tests {
                 &guard_with,
                 Instant::now(),
                 true,
+                false,
                 &mut stdout_with,
             )
             .unwrap();
@@ -1003,6 +1008,7 @@ mod tests {
                 &report_metrics_without,
                 &guard_without,
                 Instant::now(),
+                false,
                 false,
                 &mut stdout_without,
             )
@@ -1154,6 +1160,7 @@ mod tests {
                 &report_metrics,
                 &guard,
                 Instant::now(),
+                false,
                 false,
                 &mut stdout,
             )

@@ -150,7 +150,7 @@ fn sample_outcome(mode: ExecutionMode, verdict: Verdict, not_infected: bool) -> 
 #[test]
 fn schema_version_constants_and_enums_match_v050_contracts() {
     assert_eq!(REPORT_SCHEMA_VERSION, 4);
-    assert_eq!(OUTCOME_SCHEMA_VERSION, 3);
+    assert_eq!(OUTCOME_SCHEMA_VERSION, 4);
     assert_eq!(CONFIG_SCHEMA_VERSION, 1);
     assert_eq!(EQUIVALENTS_SCHEMA_VERSION, 1);
     assert_eq!(SCORE_SERIES_SCHEMA_VERSION, 1);
@@ -193,7 +193,7 @@ fn schema_version_constants_and_enums_match_v050_contracts() {
         assert_eq!(serde_json::from_str::<GateStatus>(&json).unwrap(), status);
     }
 
-    assert_eq!(SkipMetricCategory::ALL.len(), 15);
+    assert_eq!(SkipMetricCategory::ALL.len(), 16);
     assert_eq!(
         SkipMetricCategory::FnTupleCartesianCap.as_str(),
         "fn_tuple_cartesian_cap"
@@ -201,6 +201,14 @@ fn schema_version_constants_and_enums_match_v050_contracts() {
     assert_eq!(
         SkipMetricCategory::FnTupleCartesianCap.to_skip_category(),
         SkipCategory::FnValueExcluded
+    );
+    assert_eq!(
+        SkipMetricCategory::NonDefaultReturn.as_str(),
+        "non_default_return"
+    );
+    assert_eq!(
+        SkipMetricCategory::NonDefaultReturn.to_skip_category(),
+        SkipCategory::NonDefaultReturn
     );
 }
 
@@ -647,7 +655,7 @@ fn report_preview_and_outcome_enforce_v050_invariants_fail_closed() {
         Err(SchemaError::UnsupportedSchemaVersion {
             artifact: "outcomes.jsonl",
             found: 2,
-            expected: 3,
+            expected: OUTCOME_SCHEMA_VERSION,
         })
     ));
 }
@@ -681,6 +689,11 @@ fn offline_draft_2020_12_schemas_validate_all_v050_contracts() {
     let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
     let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
     let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+    let report_schema_text = serde_json::to_string(&report_schema).unwrap();
+    let preview_schema_text = serde_json::to_string(&preview_schema).unwrap();
+    assert!(report_schema_text.contains("\"non_default_return\""));
+    assert!(preview_schema_text.contains("\"non_default_return\""));
 
     let cfg_props = cfg_schema["properties"].as_object().unwrap();
     for key in [
@@ -728,7 +741,7 @@ fn offline_draft_2020_12_schemas_validate_all_v050_contracts() {
     let outcome_validator = jsonschema::draft202012::new(&outcome_schema).unwrap();
     assert!(outcome_validator.is_valid(&serde_json::to_value(&outcome).unwrap()));
     assert!(!outcome_validator.is_valid(&serde_json::json!({
-        "schema_version": 3,
+        "schema_version": 4,
         "not_infected": "yes"
     })));
 
@@ -761,6 +774,11 @@ fn v5_15_offline_draft_2020_12_schemas_cover_all_gate_states_catalog_and_outcome
     let report_schema = serde_json::to_value(schemars::schema_for!(RunReport)).unwrap();
     let outcome_schema = serde_json::to_value(schemars::schema_for!(OutcomeRecord)).unwrap();
     let preview_schema = serde_json::to_value(schemars::schema_for!(DryRunPreview)).unwrap();
+
+    let report_schema_text = serde_json::to_string(&report_schema).unwrap();
+    let preview_schema_text = serde_json::to_string(&preview_schema).unwrap();
+    assert!(report_schema_text.contains("\"non_default_return\""));
+    assert!(preview_schema_text.contains("\"non_default_return\""));
     let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
 
     for (name, schema_val) in [
@@ -1000,6 +1018,174 @@ fn v5_15_offline_draft_2020_12_schemas_cover_all_gate_states_catalog_and_outcome
             "OutcomeRecord::from_json_line must reject observability field {obs_field}"
         );
     }
+
+    // Offline Draft 2020-12 schemas for interned v4 outcomes and v8 warm snapshots.
+    let line_schema =
+        serde_json::to_value(schemars::schema_for!(turtles_model::OutcomeFileLine)).unwrap();
+    let chunk_schema =
+        serde_json::to_value(schemars::schema_for!(turtles_model::TestTableChunk)).unwrap();
+    let indexed_schema =
+        serde_json::to_value(schemars::schema_for!(turtles_model::IndexedOutcomeRecord)).unwrap();
+    let warm_schema =
+        serde_json::to_value(schemars::schema_for!(turtles_model::WarmRunSnapshotWire)).unwrap();
+
+    for (name, schema) in [
+        ("OutcomeFileLine", &line_schema),
+        ("TestTableChunk", &chunk_schema),
+        ("IndexedOutcomeRecord", &indexed_schema),
+        ("WarmRunSnapshotWire", &warm_schema),
+    ] {
+        let mut refs = Vec::new();
+        collect_refs(schema, &mut refs);
+        for r in refs {
+            assert!(
+                r.starts_with('#'),
+                "{name} schema must use only local offline $refs, found {r}"
+            );
+        }
+    }
+
+    let line_validator = jsonschema::draft202012::new(&line_schema).unwrap();
+    let key =
+        turtles_model::CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::ok").unwrap();
+    let chunk = turtles_model::TestTableChunk {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        offset: 0,
+        tests: vec![key.clone()],
+    };
+    let table = turtles_model::TestNameTable::from_keys_strict(vec![key]).unwrap();
+    let indexed =
+        turtles_model::IndexedOutcomeRecord::from_outcome(&valid_outcome, table.index_map())
+            .unwrap();
+    let chunk_val = serde_json::to_value(turtles_model::OutcomeFileLine::TestTable(chunk)).unwrap();
+    let out_val =
+        serde_json::to_value(turtles_model::OutcomeFileLine::Outcome(Box::new(indexed))).unwrap();
+    assert!(line_validator.is_valid(&chunk_val));
+    assert!(line_validator.is_valid(&out_val));
+    for obs_field in [
+        "trace_id",
+        "span_id",
+        "run_id",
+        "worker_id",
+        "level",
+        "target",
+    ] {
+        let mut bad = out_val.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .insert(obs_field.to_owned(), serde_json::json!("leaked"));
+        assert!(!line_validator.is_valid(&bad));
+    }
+    let warm_validator = jsonschema::draft202012::new(&warm_schema).unwrap();
+    let warm_key =
+        turtles_model::CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::ok").unwrap();
+    let warm_cache_key =
+        |ch: char| turtles_model::CacheKey::try_from(ch.to_string().repeat(64)).unwrap();
+    let warm_wire = turtles_model::WarmRunSnapshotWire {
+        schema_version: turtles_model::WARM_INDEX_SCHEMA_VERSION,
+        cache_format_version: 2,
+        turtles_version: "0.5.5".to_owned(),
+        skip_rule_version: 10,
+        report_schema_version: turtles_model::REPORT_SCHEMA_VERSION,
+        scope_key: warm_cache_key('a'),
+        rustc_version_verbose: "rustc 1.100.0".to_owned(),
+        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cargo_profile: "test".to_owned(),
+        sorted_cargo_features: vec![],
+        all_features: false,
+        no_default_features: false,
+        test_packages: vec![],
+        test_workspace: false,
+        operators: vec![],
+        exclude_operators: vec![],
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        weak_mutation_enabled: true,
+        test_targets: vec![],
+        test_lib: false,
+        manifest_path: None,
+        extra_sibling_assets: vec![],
+        mirrored_sibling_assets_blake3: warm_cache_key('b'),
+        encoded_rustflags_blake3: warm_cache_key('c'),
+        has_lockfile: true,
+        cargo_lock_blake3: warm_cache_key('d'),
+        combined_sources_blake3: warm_cache_key('e'),
+        diff_scoped: false,
+        baseline_summary: BaselineSummary {
+            ready: true,
+            passed: true,
+            tests_total: 1,
+            failed_tests: vec![],
+            excluded_flaky_tests: vec![],
+            duration_ms: 5,
+        },
+        skips_by_category: SkipsByCategory::default(),
+        excluded_inline_test_items: 0,
+        user_exclusions: turtles_model::UserExclusionSummary::default(),
+        const_fallback: turtles_model::ConstFallbackSummary::default(),
+        weak_mutation: turtles_model::WeakMutationSummary::default(),
+        test_table: vec![warm_key],
+        unviable_outcomes: vec![],
+        equivalent_outcomes: vec![],
+        viable_mutants: vec![turtles_model::WarmViableMutantWire {
+            mutant_id: MutantId::try_from(1).unwrap(),
+            fingerprint: Fingerprint::try_from("f".repeat(64)).unwrap(),
+            package: "demo".to_owned(),
+            file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+            byte_start: 1,
+            byte_end: 2,
+            line: 1,
+            column: Some(1),
+            end_line: Some(1),
+            end_column: Some(2),
+            operator: "+".to_owned(),
+            replacement: "-".to_owned(),
+            source_snippet: "a + b".to_owned(),
+            enclosing_item_path: "add".to_owned(),
+            reaching_test_indices: vec![0],
+            reaching_test_packages: vec!["demo".to_owned()],
+            execution_mode: ExecutionMode::SingleBuildSchemata,
+            not_infected: false,
+            uncached_transient: true,
+        }],
+        compiled_scratch: Some(turtles_model::WarmCompiledScratchWire {
+            slot_key: warm_cache_key('1'),
+            scratch_subdir: WorkspaceRelPath::try_from("turtles-scratch-slot1").unwrap(),
+            workspace_rel_in_scratch: WorkspaceRelPath::try_from("workspace").unwrap(),
+            binaries: vec![turtles_model::WarmCompiledBinaryWire {
+                rel_path: WorkspaceRelPath::try_from("target/debug/deps/demo-1111").unwrap(),
+                blake3: warm_cache_key('2'),
+                byte_len: 512,
+            }],
+            discovered_tests: vec![turtles_model::WarmDiscoveredTestWire {
+                test_idx: 0,
+                package_name: "demo".to_owned(),
+                executable_idx: 0,
+                member_dir_rel: WorkspaceRelPath::try_from("workspace").unwrap(),
+                test_name: "tests::ok".to_owned(),
+                baseline_duration_ms: 4,
+            }],
+        }),
+    };
+    let warm_val = serde_json::to_value(&warm_wire).unwrap();
+    assert!(warm_validator.is_valid(&warm_val));
+    assert!(
+        turtles_model::WarmRunSnapshotWire::from_json_bytes(&warm_wire.to_json_bytes().unwrap())
+            .is_ok()
+    );
+    // Reject unknown observability fields and invalid compiled_scratch fields.
+    let mut warm_obs = warm_val.clone();
+    warm_obs
+        .as_object_mut()
+        .unwrap()
+        .insert("trace_id".to_owned(), serde_json::json!("leaked"));
+    assert!(!warm_validator.is_valid(&warm_obs));
+    let mut warm_unknown_cs = warm_val;
+    warm_unknown_cs["compiled_scratch"]
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_owned(), serde_json::json!(true));
+    assert!(!warm_validator.is_valid(&warm_unknown_cs));
+    assert_eq!(turtles_model::MAX_COMPILED_SCRATCH_BINARIES, 4_096);
 }
 
 #[test]
@@ -1318,4 +1504,114 @@ fn v5_lib_and_timeout_policy_offline_draft_2020_12_schema() {
     };
     let preview_validator = jsonschema::draft202012::new(&preview_schema).unwrap();
     assert!(preview_validator.is_valid(&serde_json::to_value(&preview).unwrap()));
+}
+
+#[test]
+fn scratch_reuse_config_defaults_true_and_cli_overrides_toml() {
+    let defaults = ResolvedRunConfig::resolve(None, &CliConfigOverrides::default()).unwrap();
+    assert!(defaults.scratch_reuse);
+
+    let cfg_false =
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nscratch_reuse = false\n" as &[u8])
+            .unwrap();
+    assert_eq!(cfg_false.scratch_reuse, Some(false));
+    let resolved_false =
+        ResolvedRunConfig::resolve(Some(&cfg_false), &CliConfigOverrides::default()).unwrap();
+    assert!(!resolved_false.scratch_reuse);
+
+    let cli_true = CliConfigOverrides {
+        scratch_reuse: Some(true),
+        ..CliConfigOverrides::default()
+    };
+    let resolved_override_true = ResolvedRunConfig::resolve(Some(&cfg_false), &cli_true).unwrap();
+    assert!(resolved_override_true.scratch_reuse);
+
+    let cfg_true =
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nscratch_reuse = true\n" as &[u8])
+            .unwrap();
+    let cli_false = CliConfigOverrides {
+        scratch_reuse: Some(false),
+        ..CliConfigOverrides::default()
+    };
+    let resolved_override_false = ResolvedRunConfig::resolve(Some(&cfg_true), &cli_false).unwrap();
+    assert!(!resolved_override_false.scratch_reuse);
+
+    assert!(matches!(
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nscratch_reuse = \"no\"\n" as &[u8]),
+        Err(ConfigError::ParseFailed { .. })
+    ));
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn scratch_reuse_project_config_draft_2020_12_schema() {
+    let cfg_schema = serde_json::to_value(schemars::schema_for!(ProjectConfig)).unwrap();
+    let cfg_props = cfg_schema["properties"].as_object().unwrap();
+    assert!(cfg_props.contains_key("scratch_reuse"));
+
+    let validator = jsonschema::draft202012::new(&cfg_schema).unwrap();
+    let valid =
+        ProjectConfig::from_toml_reader(b"schema_version = 1\nscratch_reuse = false\n" as &[u8])
+            .unwrap();
+    assert!(validator.is_valid(&serde_json::to_value(&valid).unwrap()));
+    assert!(!validator.is_valid(&serde_json::json!({
+        "schema_version": 1,
+        "scratch_reuse": "false"
+    })));
+}
+
+#[test]
+fn test_table_and_expansion_budget_helper_accessors_and_error_guards() {
+    use turtles_model::{ExpansionBudget, IndexedOutcomeRecord, TestNameTable};
+
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(budget.entries_used(), 0);
+    assert_eq!(budget.bytes_used(), 0);
+    let k1 = CanonicalTestKey::from_parts("demo", "lib", "demo", "t_alpha").unwrap();
+    let k2 = CanonicalTestKey::from_parts("demo", "lib", "demo", "t_beta").unwrap();
+    budget.charge_test(&k1).unwrap();
+    assert_eq!(budget.entries_used(), 1);
+    assert_eq!(budget.bytes_used(), k1.as_str().len());
+
+    let empty = TestNameTable::new();
+    assert!(empty.is_empty());
+    assert_eq!(empty.total_bytes(), 0);
+    assert_eq!(empty, TestNameTable::new());
+
+    let strict = TestNameTable::from_keys_strict(vec![k1.clone(), k2.clone()]).unwrap();
+    assert!(!strict.is_empty());
+    assert_eq!(strict.total_bytes(), k1.as_str().len() + k2.as_str().len());
+    assert!(TestNameTable::from_keys_strict(vec![k1.clone(), k1.clone()]).is_err());
+    assert!(
+        strict
+            .build_chunks_from_offset_within_line_limit(strict.len() + 1, 1024)
+            .is_err()
+    );
+
+    let rec = IndexedOutcomeRecord {
+        schema_version: OUTCOME_SCHEMA_VERSION,
+        mutant_id: Some(MutantId::try_from(1).unwrap()),
+        fingerprint: Fingerprint::try_from("a".repeat(64)).unwrap(),
+        cache_key: None,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 1,
+        column: Some(1),
+        end_line: Some(1),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        verdict: Verdict::Caught,
+        duration_ms: 5,
+        killing_test_idx: Some(0),
+        reaching_test_indices: vec![0, 1],
+        cached: false,
+        status_reason: None,
+        source_snippet: Some("a + b".to_owned()),
+        enclosing_item_path: Some("add".to_owned()),
+        execution_mode: ExecutionMode::SingleBuildSchemata,
+        not_infected: false,
+    };
+    let stripped = rec.without_reaching_indices();
+    assert!(stripped.reaching_test_indices.is_empty());
+    assert_eq!(stripped.killing_test_idx, Some(0));
 }

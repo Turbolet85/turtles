@@ -317,7 +317,7 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
         let ok_stdout = test_artifact_line("/scratch/target/debug/deps/mini-ok").into_bytes();
 
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(2)
             .returning(move |_, _| {
                 call += 1;
@@ -326,8 +326,21 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
                     stdout: if call == 1 {
                         round0_stdout.clone()
                     } else {
-                        ok_stdout.clone()
+                        Vec::new()
                     },
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            });
+        runner
+            .expect_run_build_no_run()
+            .times(1)
+            .returning(move |_, _| {
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: ok_stdout.clone(),
                     stderr: Vec::new(),
                     timed_out: false,
                     cancelled: false,
@@ -456,7 +469,7 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
         .into_bytes();
 
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(2)
             .returning(move |_, _| {
                 call += 1;
@@ -473,6 +486,7 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
                     output_limit_exceeded: None,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
         resplicer
             .expect_resplice_disabled()
             .times(1)
@@ -519,7 +533,7 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
         .into_bytes();
 
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(1)
             .returning(move |_, _| {
                 Ok(CargoBuildOutput {
@@ -531,6 +545,7 @@ fn resilient_attribution_nested_tier2_wide_narrowing_prologues_cascades_and_span
                     output_limit_exceeded: None,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
         resplicer.expect_resplice_disabled().times(0);
 
         let err = prune_and_build_workspace(
@@ -821,7 +836,7 @@ fn e0382_move_origin_two_round_genuine_user_move_inside_wrapped_min_fails_closed
     let mut resplicer = MockTestResplicer::new();
     let mut call = 0usize;
     runner
-        .expect_run_build_no_run()
+        .expect_run_check_tests()
         .times(2)
         .returning(move |_, _| {
             call += 1;
@@ -838,6 +853,7 @@ fn e0382_move_origin_two_round_genuine_user_move_inside_wrapped_min_fails_closed
                 output_limit_exceeded: None,
             })
         });
+    runner.expect_run_build_no_run().times(0);
     resplicer
         .expect_resplice_disabled()
         .times(1)
@@ -947,7 +963,7 @@ fn e0382_move_origin_e0507_both_arms_non_copy_wrapping_add_prunes_unviable_keepi
     let mut resplicer = MockTestResplicer::new();
     let mut call = 0usize;
     runner
-        .expect_run_build_no_run()
+        .expect_run_check_tests()
         .times(2)
         .returning(move |_, _| {
             call += 1;
@@ -956,8 +972,21 @@ fn e0382_move_origin_e0507_both_arms_non_copy_wrapping_add_prunes_unviable_keepi
                 stdout: if call == 1 {
                     round0_stdout.clone()
                 } else {
-                    ok_stdout.clone()
+                    Vec::new()
                 },
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        });
+    runner
+        .expect_run_build_no_run()
+        .times(1)
+        .returning(move |_, _| {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: ok_stdout.clone(),
                 stderr: Vec::new(),
                 timed_out: false,
                 cancelled: false,

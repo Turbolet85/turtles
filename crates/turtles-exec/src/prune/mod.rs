@@ -1,6 +1,6 @@
-//! Single-build `cargo test --workspace --no-run --message-format=json` compilation,
-//! bounded JSON diagnostic parsing, 3-tier error-to-`MutantId` attribution, and
-//! bounded iterative single-build pruning.
+//! Single-build check-then-link compilation (`cargo check` pruning followed by a
+//! single post-convergence `cargo test --no-run` link), bounded JSON diagnostic
+//! parsing, 3-tier error-to-`MutantId` attribution, and bounded iterative pruning.
 
 mod attribution;
 mod cargo_build;
@@ -22,6 +22,8 @@ use turtles_model::{
 };
 
 pub use attribution::{attribute_compile_errors, attribute_compile_errors_with_targets};
+#[cfg(test)]
+pub(crate) use cargo_build::build_cargo_check_args;
 pub use cargo_build::{CargoBuildRunner, ProcessCargoBuildRunner, parse_cargo_build_messages};
 pub(crate) use diagnostics::{
     format_unattributable_diagnostic_detail, normalize_diagnostic_file_path,
@@ -46,6 +48,12 @@ pub struct PruneConfig {
     pub features: Vec<String>,
     pub all_features: bool,
     pub no_default_features: bool,
+    /// When `true`, runs `cargo check --tests` during Stage-1 pruning rounds and links once
+    /// after convergence. Set `true` when tentatively stripped `const fn` declarations risk
+    /// cross-crate `E0015` restoration invalidating upstream `.rlib`/test binaries; set `false`
+    /// on cold builds without stripped `const fn`s to avoid Cargo compiling dependencies and
+    /// healthy workspace crates twice across disjoint `Check` and `Build` unit graphs.
+    pub check_before_link: bool,
 }
 
 impl Default for PruneConfig {
@@ -62,6 +70,7 @@ impl Default for PruneConfig {
             features: Vec::new(),
             all_features: false,
             no_default_features: false,
+            check_before_link: true,
         }
     }
 }
@@ -116,6 +125,7 @@ pub struct ParsedCargoBuildMessages {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributionOutcome {
     pub attributed_ids: BTreeSet<MutantId>,
+    pub non_default_return_ids: BTreeSet<MutantId>,
     pub restored_const_fns: BTreeSet<StrippedConstFnKey>,
     pub stage2_routed_mutant_ids: BTreeSet<MutantId>,
     pub unattributable_error: bool,
@@ -130,6 +140,7 @@ pub struct PruneBuildOutcome {
     pub iterations: u32,
     pub build_duration_ms: u64,
     pub pruned_mutant_ids: BTreeSet<MutantId>,
+    pub non_default_return_mutant_ids: BTreeSet<MutantId>,
     pub active_mutant_ids: Vec<MutantId>,
     pub compiled_test_binaries: Vec<CompiledTestBinary>,
     pub attribution_map: WorkspaceAttributionMap,

@@ -1279,6 +1279,7 @@ fn render_fn_value_prologue_with_context(
     let mut prologue_bounds = None;
     let mut all_prologue_ids = Vec::new();
     let mut default_fallback_ids = Vec::new();
+    let mut result_or_option_default_fallback_ids = Vec::new();
     if !active_prol.is_empty() {
         let prol_start = buf.out.len();
         let rep = active_prol[0].0.get();
@@ -1299,6 +1300,11 @@ fn render_fn_value_prologue_with_context(
             all_prologue_ids.push(id);
             if is_default {
                 default_fallback_ids.push(id);
+                if expr.starts_with("::core::option::Option::Some(")
+                    || expr.starts_with("::core::result::Result::Ok(")
+                {
+                    result_or_option_default_fallback_ids.push(id);
+                }
             }
         }
         buf.out.push_str("_ => {} } }");
@@ -1330,6 +1336,7 @@ fn render_fn_value_prologue_with_context(
             prologue_start_byte,
             prologue_end_byte,
             default_fallback_ids,
+            result_or_option_default_fallback_ids,
             all_prologue_ids,
         }],
         None => Vec::new(),
@@ -1410,7 +1417,11 @@ fn off_prologue_e0277_isolates_with_fn_context_rejects_colocated_user_error_and_
         )
         .expect("E0277 on Default fallback should prune surgically");
         assert_eq!(outcome.iterations, 1);
-        assert_eq!(outcome.pruned_mutant_ids, BTreeSet::from([mid(2)]));
+        assert!(outcome.pruned_mutant_ids.is_empty());
+        assert_eq!(
+            outcome.non_default_return_mutant_ids,
+            BTreeSet::from([mid(2)])
+        );
         assert_eq!(
             outcome
                 .active_mutant_ids

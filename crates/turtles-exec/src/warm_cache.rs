@@ -10,34 +10,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::str::FromStr;
 
-use serde_json::{Map as JsonMap, Value as JsonValue};
 use tracing::{info_span, warn};
 use turtles_model::{
     BaselineSummary, CacheKey, CanonicalTestKey, ConstFallbackSummary,
     DEFAULT_MAX_DIAGNOSTIC_BYTES, EquivalentsLedger, ExecutionMode, Fingerprint, FramedHasher,
-    MAX_JSON_NESTING_DEPTH, MAX_REACH_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
-    OutcomeRecord, PathContainmentError, ReadBoundedError, SchemaError, ShardSpec, SkipsByCategory,
-    TurtlesError, UserExclusionSummary, Verdict, WeakMutationSummary, WorkspaceRelPath,
-    exceeds_json_depth_limit, is_symlink_or_reparse, open_confined_lock_file,
-    open_confined_readonly, read_bounded, resolve_active_operator_families,
-    sanitize_diagnostic_fragment,
+    IndexedOutcomeRecord, MAX_REACH_FILE_BYTES, MutantId, OUTCOME_SCHEMA_VERSION, OperatorFamily,
+    OutcomeRecord, PathContainmentError, ReachGraph, ReadBoundedError, SchemaError, ShardSpec,
+    SkipsByCategory, TestBaselineTiming, TestNameTable, TimeoutMultiplier, TurtlesError,
+    UserExclusionSummary, Verdict, WarmRunSnapshotWire, WarmViableMutantWire, WeakMutationSummary,
+    WorkspaceRelPath, is_symlink_or_reparse, open_confined_lock_file, open_confined_readonly,
+    read_bounded, sanitize_diagnostic_fragment,
 };
 
+use crate::baseline::{DiscoveredBaselineTest, compute_test_timeout_ms};
 use crate::cache::{
     CACHE_FORMAT_VERSION, CACHE_V1_SUBDIR, CacheKeyEnvironment, CacheMetrics, CacheShardDescriptor,
-    ShardSnapshot, VerdictCacheSession, VerdictCacheStore, compute_verdict_cache_key,
-    hash_normalized_cargo_lock, hash_reaching_test_inputs_from_packages,
-    hash_workspace_and_sibling_sources, shard_for_workspace_file, write_and_persist_bytes,
+    ShardSnapshot, VerdictCacheSession, VerdictCacheStore, WorkspaceSourceSnapshot,
+    compute_verdict_cache_key, hash_normalized_cargo_lock, hash_reaching_test_inputs_from_packages,
+    hash_workspace_and_sibling_sources_parallel, shard_for_workspace_file, write_and_persist_bytes,
 };
+use crate::cache_inputs::DEFAULT_HASH_WORKERS;
 use crate::const_fn_fallback::CONST_EVAL_E0080_STATUS_REASON;
+use crate::execute::MutantDescriptor;
+use crate::scratch::ScratchMetrics;
 use crate::shard::{ShardMutantEntry, ShardPartition, partition_viable_mutants};
+use crate::warm_compiled_scratch::{
+    VerifiedCompiledScratchLease, WarmCompiledScratch, compiled_scratch_to_wire,
+    verify_and_acquire_compiled_scratch, wire_to_compiled_scratch,
+};
 use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
 
 /// On-disk schema version for `<cache_dir>/v1/warm-<scope_hash16>.json`.
-pub const WARM_INDEX_SCHEMA_VERSION: u32 = 7;
+pub use turtles_model::WARM_INDEX_SCHEMA_VERSION;
 
 fn clean_diag(raw: &str) -> String {
     sanitize_diagnostic_fragment(raw, DEFAULT_MAX_DIAGNOSTIC_BYTES)
@@ -264,6 +270,7 @@ pub struct WarmViableMutant {
     pub reaching_test_packages: Vec<String>,
     pub execution_mode: ExecutionMode,
     pub not_infected: bool,
+    pub uncached_transient: bool,
 }
 
 impl WarmViableMutant {
@@ -294,6 +301,7 @@ impl WarmViableMutant {
             reaching_test_packages: pkg_set.into_iter().collect(),
             execution_mode: ExecutionMode::SingleBuildSchemata,
             not_infected: false,
+            uncached_transient: false,
         }
     }
 
@@ -314,163 +322,6 @@ impl WarmViableMutant {
             source_snippet: self.source_snippet.clone(),
             enclosing_item_path: self.enclosing_item_path.clone(),
         }
-    }
-
-    fn to_json_value(&self) -> JsonValue {
-        let mut map = JsonMap::new();
-        map.insert(
-            "mutant_id".to_owned(),
-            JsonValue::from(self.mutant_id.get()),
-        );
-        map.insert(
-            "fingerprint".to_owned(),
-            JsonValue::String(self.fingerprint.as_str().to_owned()),
-        );
-        map.insert(
-            "package".to_owned(),
-            JsonValue::String(self.package.clone()),
-        );
-        map.insert(
-            "file".to_owned(),
-            JsonValue::String(self.file.as_str().to_owned()),
-        );
-        map.insert(
-            "byte_start".to_owned(),
-            JsonValue::from(self.byte_start as u64),
-        );
-        map.insert("byte_end".to_owned(), JsonValue::from(self.byte_end as u64));
-        map.insert("line".to_owned(), JsonValue::from(self.line));
-        map.insert(
-            "column".to_owned(),
-            self.column.map_or(JsonValue::Null, JsonValue::from),
-        );
-        map.insert(
-            "end_line".to_owned(),
-            self.end_line.map_or(JsonValue::Null, JsonValue::from),
-        );
-        map.insert(
-            "end_column".to_owned(),
-            self.end_column.map_or(JsonValue::Null, JsonValue::from),
-        );
-        map.insert(
-            "operator".to_owned(),
-            JsonValue::String(self.operator.clone()),
-        );
-        map.insert(
-            "replacement".to_owned(),
-            JsonValue::String(self.replacement.clone()),
-        );
-        map.insert(
-            "source_snippet".to_owned(),
-            JsonValue::String(self.source_snippet.clone()),
-        );
-        map.insert(
-            "enclosing_item_path".to_owned(),
-            JsonValue::String(self.enclosing_item_path.clone()),
-        );
-        map.insert(
-            "reaching_tests".to_owned(),
-            JsonValue::Array(
-                self.reaching_tests
-                    .iter()
-                    .map(|k| JsonValue::String(k.as_str().to_owned()))
-                    .collect(),
-            ),
-        );
-        map.insert(
-            "reaching_test_packages".to_owned(),
-            JsonValue::Array(
-                self.reaching_test_packages
-                    .iter()
-                    .map(|p| JsonValue::String(p.clone()))
-                    .collect(),
-            ),
-        );
-        map.insert(
-            "execution_mode".to_owned(),
-            JsonValue::String(self.execution_mode.as_str().to_owned()),
-        );
-        map.insert(
-            "not_infected".to_owned(),
-            JsonValue::Bool(self.not_infected),
-        );
-        JsonValue::Object(map)
-    }
-
-    fn from_json_value(value: JsonValue) -> Result<Self, &'static str> {
-        let JsonValue::Object(mut map) = value else {
-            return Err("invalid_field");
-        };
-        let raw_id = take_u32(&mut map, "mutant_id")?;
-        let mutant_id = MutantId::try_from(raw_id).map_err(|_| "invalid_field")?;
-        let fingerprint = take_fingerprint(&mut map, "fingerprint")?;
-        let package = take_non_empty_string(&mut map, "package")?;
-        let file = WorkspaceRelPath::try_from(take_non_empty_string(&mut map, "file")?)
-            .map_err(|_| "invalid_field")?;
-        let byte_start = take_usize(&mut map, "byte_start")?;
-        let byte_end = take_usize(&mut map, "byte_end")?;
-        if byte_end < byte_start {
-            return Err("invalid_field");
-        }
-        let line = take_u32(&mut map, "line")?;
-        if line == 0 {
-            return Err("invalid_field");
-        }
-        let column = take_opt_u32(&mut map, "column")?;
-        let end_line = take_opt_u32(&mut map, "end_line")?;
-        let end_column = take_opt_u32(&mut map, "end_column")?;
-        let operator = take_non_empty_string(&mut map, "operator")?;
-        let replacement = take_string(&mut map, "replacement")?;
-        let source_snippet = take_string(&mut map, "source_snippet")?;
-        if source_snippet.len() > turtles_model::MAX_SOURCE_SNIPPET_BYTES
-            || source_snippet.chars().any(|c| {
-                let code = u32::from(c);
-                code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
-            })
-        {
-            return Err("invalid_field");
-        }
-        let enclosing_item_path = take_string(&mut map, "enclosing_item_path")?;
-        if enclosing_item_path.len() > turtles_model::MAX_ENCLOSING_ITEM_PATH_BYTES
-            || enclosing_item_path.chars().any(|c| {
-                let code = u32::from(c);
-                code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code)
-            })
-        {
-            return Err("invalid_field");
-        }
-        let reaching_tests = take_test_key_vec(&mut map, "reaching_tests")?;
-        let reaching_test_packages = take_string_vec(&mut map, "reaching_test_packages")?;
-        let execution_mode = take_execution_mode(&mut map, "execution_mode")?;
-        let not_infected = take_bool(&mut map, "not_infected")?;
-        if not_infected && execution_mode != ExecutionMode::SingleBuildSchemata {
-            return Err("invalid_field");
-        }
-
-        if !map.is_empty() {
-            return Err("unknown_field");
-        }
-
-        Ok(Self {
-            mutant_id,
-            fingerprint,
-            package,
-            file,
-            byte_start,
-            byte_end,
-            line,
-            column,
-            end_line,
-            end_column,
-            operator,
-            replacement,
-            source_snippet,
-            enclosing_item_path,
-            reaching_tests,
-            reaching_test_packages,
-            execution_mode,
-            not_infected,
-        })
     }
 }
 
@@ -515,391 +366,268 @@ pub struct WarmRunSnapshot {
     pub unviable_outcomes: Vec<OutcomeRecord>,
     pub equivalent_outcomes: Vec<OutcomeRecord>,
     pub viable_mutants: Vec<WarmViableMutant>,
+    pub compiled_scratch: Option<WarmCompiledScratch>,
 }
 
 impl WarmRunSnapshot {
     /// Serializes this snapshot into compact UTF-8 JSON bytes terminated with `\n`.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, ExecError> {
-        let too_large = || {
-            ExecError::Model(TurtlesError::Schema(SchemaError::InputTooLarge {
-                limit_bytes: MAX_REACH_FILE_BYTES,
-            }))
-        };
-        // The lists alone can take gigabytes, so they are measured before they are copied.
-        let list_bytes: usize = self
-            .viable_mutants
-            .iter()
-            .map(|mutant| &mutant.reaching_tests)
-            .chain(self.unviable_outcomes.iter().map(|o| &o.reaching_tests))
-            .flatten()
-            .map(|test| test.as_str().len())
-            .sum();
-        if list_bytes > MAX_REACH_FILE_BYTES {
-            return Err(too_large());
+        let wire = snapshot_to_wire(self)?;
+        match wire.to_json_bytes() {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => Err(ExecError::Model(TurtlesError::Schema(err))),
         }
-
-        let mut map = JsonMap::new();
-        map.insert(
-            "schema_version".to_owned(),
-            JsonValue::from(self.schema_version),
-        );
-        map.insert(
-            "cache_format_version".to_owned(),
-            JsonValue::from(self.cache_format_version),
-        );
-        map.insert(
-            "turtles_version".to_owned(),
-            JsonValue::String(self.turtles_version.clone()),
-        );
-        map.insert(
-            "skip_rule_version".to_owned(),
-            JsonValue::from(self.skip_rule_version),
-        );
-        map.insert(
-            "report_schema_version".to_owned(),
-            JsonValue::from(self.report_schema_version),
-        );
-        map.insert(
-            "scope_key".to_owned(),
-            JsonValue::String(self.scope_key.as_str().to_owned()),
-        );
-        map.insert(
-            "rustc_version_verbose".to_owned(),
-            JsonValue::String(self.rustc_version_verbose.clone()),
-        );
-        map.insert(
-            "target_triple".to_owned(),
-            JsonValue::String(self.target_triple.clone()),
-        );
-        map.insert(
-            "cargo_profile".to_owned(),
-            JsonValue::String(self.cargo_profile.clone()),
-        );
-        let mut features_json = Vec::with_capacity(self.sorted_cargo_features.len());
-        for feat in &self.sorted_cargo_features {
-            features_json.push(JsonValue::String(feat.clone()));
-        }
-        map.insert(
-            "sorted_cargo_features".to_owned(),
-            JsonValue::Array(features_json),
-        );
-        map.insert(
-            "all_features".to_owned(),
-            JsonValue::Bool(self.all_features),
-        );
-        map.insert(
-            "no_default_features".to_owned(),
-            JsonValue::Bool(self.no_default_features),
-        );
-        let mut test_packages_json = Vec::with_capacity(self.test_packages.len());
-        for pkg in &self.test_packages {
-            test_packages_json.push(JsonValue::String(pkg.clone()));
-        }
-        map.insert(
-            "test_packages".to_owned(),
-            JsonValue::Array(test_packages_json),
-        );
-        map.insert(
-            "test_workspace".to_owned(),
-            JsonValue::Bool(self.test_workspace),
-        );
-        let mut operators_json = Vec::with_capacity(self.operators.len());
-        for op in &self.operators {
-            operators_json.push(JsonValue::String(op.as_str().to_owned()));
-        }
-        map.insert("operators".to_owned(), JsonValue::Array(operators_json));
-        let mut exclude_operators_json = Vec::with_capacity(self.exclude_operators.len());
-        for op in &self.exclude_operators {
-            exclude_operators_json.push(JsonValue::String(op.as_str().to_owned()));
-        }
-        map.insert(
-            "exclude_operators".to_owned(),
-            JsonValue::Array(exclude_operators_json),
-        );
-        map.insert(
-            "execution_mode".to_owned(),
-            JsonValue::String(self.execution_mode.as_str().to_owned()),
-        );
-        map.insert(
-            "weak_mutation_enabled".to_owned(),
-            JsonValue::Bool(self.weak_mutation_enabled),
-        );
-        map.insert(
-            "test_targets".to_owned(),
-            JsonValue::Array(
-                self.test_targets
-                    .iter()
-                    .map(|t| JsonValue::String(t.clone()))
-                    .collect(),
-            ),
-        );
-        map.insert("test_lib".to_owned(), JsonValue::Bool(self.test_lib));
-        map.insert(
-            "manifest_path".to_owned(),
-            self.manifest_path.as_ref().map_or(JsonValue::Null, |p| {
-                JsonValue::String(p.as_str().to_owned())
-            }),
-        );
-        map.insert(
-            "extra_sibling_assets".to_owned(),
-            JsonValue::Array(
-                self.extra_sibling_assets
-                    .iter()
-                    .map(|p| JsonValue::String(p.clone()))
-                    .collect(),
-            ),
-        );
-        map.insert(
-            "mirrored_sibling_assets_blake3".to_owned(),
-            JsonValue::String(self.mirrored_sibling_assets_blake3.as_str().to_owned()),
-        );
-        map.insert(
-            "encoded_rustflags_blake3".to_owned(),
-            JsonValue::String(self.encoded_rustflags_blake3.as_str().to_owned()),
-        );
-        map.insert(
-            "has_lockfile".to_owned(),
-            JsonValue::Bool(self.has_lockfile),
-        );
-        map.insert(
-            "cargo_lock_blake3".to_owned(),
-            JsonValue::String(self.cargo_lock_blake3.as_str().to_owned()),
-        );
-        map.insert(
-            "combined_sources_blake3".to_owned(),
-            JsonValue::String(self.combined_sources_blake3.as_str().to_owned()),
-        );
-        map.insert("diff_scoped".to_owned(), JsonValue::Bool(self.diff_scoped));
-        map.insert(
-            "baseline_summary".to_owned(),
-            serde_json::to_value(&self.baseline_summary).map_err(map_serde_err)?,
-        );
-        map.insert(
-            "skips_by_category".to_owned(),
-            serde_json::to_value(self.skips_by_category).map_err(map_serde_err)?,
-        );
-        map.insert(
-            "excluded_inline_test_items".to_owned(),
-            JsonValue::from(self.excluded_inline_test_items),
-        );
-        let mut ux_map = JsonMap::new();
-        ux_map.insert(
-            "files_excluded".to_owned(),
-            JsonValue::from(self.user_exclusions.files_excluded),
-        );
-        ux_map.insert(
-            "file_sites_excluded".to_owned(),
-            JsonValue::from(self.user_exclusions.file_sites_excluded),
-        );
-        if self.user_exclusions.include_re_sites_excluded > 0 {
-            ux_map.insert(
-                "include_re_sites_excluded".to_owned(),
-                JsonValue::from(self.user_exclusions.include_re_sites_excluded),
-            );
-        }
-        ux_map.insert(
-            "regex_sites_excluded".to_owned(),
-            JsonValue::from(self.user_exclusions.regex_sites_excluded),
-        );
-        map.insert("user_exclusions".to_owned(), JsonValue::Object(ux_map));
-        map.insert(
-            "const_fallback".to_owned(),
-            encode_const_fallback(self.const_fallback),
-        );
-        map.insert(
-            "weak_mutation".to_owned(),
-            encode_weak_mutation(self.weak_mutation),
-        );
-        map.insert(
-            "unviable_outcomes".to_owned(),
-            serde_json::to_value(&self.unviable_outcomes).map_err(map_serde_err)?,
-        );
-        map.insert(
-            "equivalent_outcomes".to_owned(),
-            serde_json::to_value(&self.equivalent_outcomes).map_err(map_serde_err)?,
-        );
-        map.insert(
-            "viable_mutants".to_owned(),
-            JsonValue::Array(
-                self.viable_mutants
-                    .iter()
-                    .map(WarmViableMutant::to_json_value)
-                    .collect(),
-            ),
-        );
-
-        let mut bytes = serde_json::to_vec(&JsonValue::Object(map)).map_err(map_serde_err)?;
-        bytes.push(b'\n');
-        if bytes.len() > MAX_REACH_FILE_BYTES {
-            return Err(too_large());
-        }
-        Ok(bytes)
     }
 
     /// Parses and validates a warm snapshot fail-closed, rejecting oversized inputs,
     /// excessive JSON nesting depth, invalid records, and unknown fields.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.len() > MAX_REACH_FILE_BYTES {
-            return Err("oversized");
-        }
-        if exceeds_json_depth_limit(bytes, MAX_JSON_NESTING_DEPTH) {
-            return Err("depth_limit");
-        }
-        let value: JsonValue = serde_json::from_slice(bytes).map_err(|_| "invalid_json")?;
-        let JsonValue::Object(mut map) = value else {
-            return Err("not_object");
-        };
-
-        let schema_version = take_u32(&mut map, "schema_version")?;
-        if schema_version != WARM_INDEX_SCHEMA_VERSION {
-            return Err("unsupported_schema_version");
-        }
-        let cache_format_version = take_u32(&mut map, "cache_format_version")?;
-        let turtles_version = take_non_empty_string(&mut map, "turtles_version")?;
-        let skip_rule_version = take_u32(&mut map, "skip_rule_version")?;
-        let report_schema_version = take_u32(&mut map, "report_schema_version")?;
-        let scope_key = take_cache_key(&mut map, "scope_key")?;
-        let rustc_version_verbose = take_non_empty_string(&mut map, "rustc_version_verbose")?;
-        let target_triple = take_non_empty_string(&mut map, "target_triple")?;
-        let cargo_profile = take_non_empty_string(&mut map, "cargo_profile")?;
-        let sorted_cargo_features = take_string_vec(&mut map, "sorted_cargo_features")?;
-        let all_features = take_bool(&mut map, "all_features")?;
-        let no_default_features = take_bool(&mut map, "no_default_features")?;
-        let test_packages = take_string_vec(&mut map, "test_packages")?;
-        let test_workspace = take_bool(&mut map, "test_workspace")?;
-        let operators = take_operator_family_vec(&mut map, "operators")?;
-        let exclude_operators = take_operator_family_vec(&mut map, "exclude_operators")?;
-        resolve_active_operator_families(&operators, &exclude_operators)
-            .map_err(|_| "invalid_field")?;
-        let execution_mode = take_execution_mode(&mut map, "execution_mode")?;
-        let weak_mutation_enabled = take_bool(&mut map, "weak_mutation_enabled")?;
-        let test_targets = take_string_vec(&mut map, "test_targets")?;
-        let test_lib = match map.remove("test_lib") {
-            Some(JsonValue::Bool(b)) => b,
-            Some(_) => return Err("invalid_field"),
-            None => false,
-        };
-        let manifest_path = take_opt_workspace_rel_path(&mut map, "manifest_path")?;
-        let extra_sibling_assets = take_string_vec(&mut map, "extra_sibling_assets")?;
-        let mirrored_sibling_assets_blake3 =
-            take_cache_key(&mut map, "mirrored_sibling_assets_blake3")?;
-        let encoded_rustflags_blake3 = take_cache_key(&mut map, "encoded_rustflags_blake3")?;
-        let has_lockfile = take_bool(&mut map, "has_lockfile")?;
-        let cargo_lock_blake3 = take_cache_key(&mut map, "cargo_lock_blake3")?;
-        let combined_sources_blake3 = take_cache_key(&mut map, "combined_sources_blake3")?;
-        let diff_scoped = take_bool(&mut map, "diff_scoped")?;
-
-        let baseline_val = map.remove("baseline_summary").ok_or("invalid_field")?;
-        let baseline_summary: BaselineSummary =
-            serde_json::from_value(baseline_val).map_err(|_| "invalid_field")?;
-        let skips_val = map.remove("skips_by_category").ok_or("invalid_field")?;
-        let skips_by_category: SkipsByCategory =
-            serde_json::from_value(skips_val).map_err(|_| "invalid_field")?;
-        let excluded_inline_test_items = take_u64(&mut map, "excluded_inline_test_items")?;
-        let user_exclusions = match map.remove("user_exclusions") {
-            Some(JsonValue::Object(mut ux_map)) => {
-                let files_excluded = take_u64(&mut ux_map, "files_excluded")?;
-                let file_sites_excluded = take_u64(&mut ux_map, "file_sites_excluded")?;
-                let include_re_sites_excluded = match ux_map.remove("include_re_sites_excluded") {
-                    Some(v) => v.as_u64().ok_or("invalid_field")?,
-                    None => 0,
-                };
-                let regex_sites_excluded = take_u64(&mut ux_map, "regex_sites_excluded")?;
-                if !ux_map.is_empty() {
-                    return Err("unknown_field");
-                }
-                UserExclusionSummary {
-                    files_excluded,
-                    file_sites_excluded,
-                    include_re_sites_excluded,
-                    regex_sites_excluded,
-                }
-            }
-            Some(_) => return Err("invalid_field"),
-            None => UserExclusionSummary::default(),
-        };
-        let const_fallback = take_const_fallback(&mut map, "const_fallback")?;
-        let weak_mutation = take_weak_mutation(&mut map, "weak_mutation")?;
-        if weak_mutation.enabled != weak_mutation_enabled || weak_mutation.validate().is_err() {
-            return Err("invalid_field");
-        }
-
-        let unviable_val = map.remove("unviable_outcomes").ok_or("invalid_field")?;
-        let unviable_outcomes: Vec<OutcomeRecord> =
-            serde_json::from_value(unviable_val).map_err(|_| "invalid_field")?;
-        for rec in &unviable_outcomes {
-            if rec.validate().is_err() || rec.verdict != Verdict::Unviable {
-                return Err("invalid_field");
-            }
-        }
-
-        let equiv_val = map.remove("equivalent_outcomes").ok_or("invalid_field")?;
-        let equivalent_outcomes: Vec<OutcomeRecord> =
-            serde_json::from_value(equiv_val).map_err(|_| "invalid_field")?;
-        for rec in &equivalent_outcomes {
-            if rec.validate().is_err() || rec.verdict != Verdict::Equivalent {
-                return Err("invalid_field");
-            }
-        }
-
-        let viable_val = map.remove("viable_mutants").ok_or("invalid_field")?;
-        let JsonValue::Array(viable_arr) = viable_val else {
-            return Err("invalid_field");
-        };
-        let mut viable_mutants = Vec::with_capacity(viable_arr.len());
-        let mut seen_ids = BTreeSet::new();
-        for item in viable_arr {
-            let mutant = WarmViableMutant::from_json_value(item)?;
-            if !seen_ids.insert(mutant.mutant_id) {
-                return Err("duplicate_mutant_id");
-            }
-            viable_mutants.push(mutant);
-        }
-
-        if !map.is_empty() {
-            return Err("unknown_field");
-        }
-
-        Ok(Self {
-            schema_version,
-            cache_format_version,
-            turtles_version,
-            skip_rule_version,
-            report_schema_version,
-            scope_key,
-            rustc_version_verbose,
-            target_triple,
-            cargo_profile,
-            sorted_cargo_features,
-            all_features,
-            no_default_features,
-            test_packages,
-            test_workspace,
-            operators,
-            exclude_operators,
-            execution_mode,
-            weak_mutation_enabled,
-            test_targets,
-            test_lib,
-            manifest_path,
-            extra_sibling_assets,
-            mirrored_sibling_assets_blake3,
-            encoded_rustflags_blake3,
-            has_lockfile,
-            cargo_lock_blake3,
-            combined_sources_blake3,
-            diff_scoped,
-            baseline_summary,
-            skips_by_category,
-            excluded_inline_test_items,
-            user_exclusions,
-            const_fallback,
-            weak_mutation,
-            unviable_outcomes,
-            equivalent_outcomes,
-            viable_mutants,
-        })
+        let wire = WarmRunSnapshotWire::from_json_bytes(bytes)?;
+        wire_to_snapshot(wire)
     }
+}
+
+fn snapshot_to_wire(snapshot: &WarmRunSnapshot) -> Result<WarmRunSnapshotWire, ExecError> {
+    let mut keys = BTreeSet::new();
+    for mutant in &snapshot.viable_mutants {
+        for key in &mutant.reaching_tests {
+            keys.insert(key.clone());
+        }
+    }
+    for outcome in snapshot
+        .unviable_outcomes
+        .iter()
+        .chain(snapshot.equivalent_outcomes.iter())
+    {
+        if let Some(key) = &outcome.killing_test {
+            keys.insert(key.clone());
+        }
+        for key in &outcome.reaching_tests {
+            keys.insert(key.clone());
+        }
+    }
+
+    let mut total_key_bytes: usize = 0;
+    for key in &keys {
+        total_key_bytes = total_key_bytes.saturating_add(key.as_str().len().saturating_add(3));
+    }
+    if total_key_bytes > MAX_REACH_FILE_BYTES {
+        return Err(ExecError::Model(TurtlesError::Schema(
+            SchemaError::InputTooLarge {
+                limit_bytes: MAX_REACH_FILE_BYTES,
+            },
+        )));
+    }
+
+    let table = match TestNameTable::from_keys_sorted(keys) {
+        Ok(table) => table,
+        Err(err) => return Err(ExecError::Model(TurtlesError::Schema(err))),
+    };
+    let index = table.index_map();
+
+    let mut unviable_outcomes = Vec::with_capacity(snapshot.unviable_outcomes.len());
+    for outcome in &snapshot.unviable_outcomes {
+        let indexed = match IndexedOutcomeRecord::from_outcome(outcome, index) {
+            Ok(item) => item,
+            Err(err) => return Err(ExecError::Model(TurtlesError::Schema(err))),
+        };
+        unviable_outcomes.push(indexed);
+    }
+
+    let mut equivalent_outcomes = Vec::with_capacity(snapshot.equivalent_outcomes.len());
+    for outcome in &snapshot.equivalent_outcomes {
+        let indexed = match IndexedOutcomeRecord::from_outcome(outcome, index) {
+            Ok(item) => item,
+            Err(err) => return Err(ExecError::Model(TurtlesError::Schema(err))),
+        };
+        equivalent_outcomes.push(indexed);
+    }
+
+    let mut viable_mutants = Vec::with_capacity(snapshot.viable_mutants.len());
+    for mutant in &snapshot.viable_mutants {
+        let mut indices = Vec::with_capacity(mutant.reaching_tests.len());
+        for key in &mutant.reaching_tests {
+            if let Some(idx) = index.get(key) {
+                indices.push(*idx);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        viable_mutants.push(WarmViableMutantWire {
+            mutant_id: mutant.mutant_id,
+            fingerprint: mutant.fingerprint.clone(),
+            package: mutant.package.clone(),
+            file: mutant.file.clone(),
+            byte_start: mutant.byte_start,
+            byte_end: mutant.byte_end,
+            line: mutant.line,
+            column: mutant.column,
+            end_line: mutant.end_line,
+            end_column: mutant.end_column,
+            operator: mutant.operator.clone(),
+            replacement: mutant.replacement.clone(),
+            source_snippet: mutant.source_snippet.clone(),
+            enclosing_item_path: mutant.enclosing_item_path.clone(),
+            reaching_test_indices: indices,
+            reaching_test_packages: mutant.reaching_test_packages.clone(),
+            execution_mode: mutant.execution_mode,
+            not_infected: mutant.not_infected,
+            uncached_transient: mutant.uncached_transient,
+        });
+    }
+
+    let compiled_scratch = match &snapshot.compiled_scratch {
+        Some(meta) => Some(compiled_scratch_to_wire(meta, index)?),
+        None => None,
+    };
+
+    Ok(WarmRunSnapshotWire {
+        schema_version: snapshot.schema_version,
+        cache_format_version: snapshot.cache_format_version,
+        turtles_version: snapshot.turtles_version.clone(),
+        skip_rule_version: snapshot.skip_rule_version,
+        report_schema_version: snapshot.report_schema_version,
+        scope_key: snapshot.scope_key.clone(),
+        rustc_version_verbose: snapshot.rustc_version_verbose.clone(),
+        target_triple: snapshot.target_triple.clone(),
+        cargo_profile: snapshot.cargo_profile.clone(),
+        sorted_cargo_features: snapshot.sorted_cargo_features.clone(),
+        all_features: snapshot.all_features,
+        no_default_features: snapshot.no_default_features,
+        test_packages: snapshot.test_packages.clone(),
+        test_workspace: snapshot.test_workspace,
+        operators: snapshot.operators.clone(),
+        exclude_operators: snapshot.exclude_operators.clone(),
+        execution_mode: snapshot.execution_mode,
+        weak_mutation_enabled: snapshot.weak_mutation_enabled,
+        test_targets: snapshot.test_targets.clone(),
+        test_lib: snapshot.test_lib,
+        manifest_path: snapshot.manifest_path.clone(),
+        extra_sibling_assets: snapshot.extra_sibling_assets.clone(),
+        mirrored_sibling_assets_blake3: snapshot.mirrored_sibling_assets_blake3.clone(),
+        encoded_rustflags_blake3: snapshot.encoded_rustflags_blake3.clone(),
+        has_lockfile: snapshot.has_lockfile,
+        cargo_lock_blake3: snapshot.cargo_lock_blake3.clone(),
+        combined_sources_blake3: snapshot.combined_sources_blake3.clone(),
+        diff_scoped: snapshot.diff_scoped,
+        baseline_summary: snapshot.baseline_summary.clone(),
+        skips_by_category: snapshot.skips_by_category,
+        excluded_inline_test_items: snapshot.excluded_inline_test_items,
+        user_exclusions: snapshot.user_exclusions,
+        const_fallback: snapshot.const_fallback,
+        weak_mutation: snapshot.weak_mutation,
+        test_table: table.entries().to_vec(),
+        unviable_outcomes,
+        equivalent_outcomes,
+        viable_mutants,
+        compiled_scratch,
+    })
+}
+
+fn wire_to_snapshot(wire: WarmRunSnapshotWire) -> Result<WarmRunSnapshot, &'static str> {
+    let table = match TestNameTable::from_keys_strict(wire.test_table) {
+        Ok(t) => t,
+        Err(_) => return Err("invalid_field"),
+    };
+    let mut budget = turtles_model::ExpansionBudget::new();
+
+    let mut unviable_outcomes = Vec::with_capacity(wire.unviable_outcomes.len());
+    for rec in wire.unviable_outcomes {
+        match rec.expand(&table, &mut budget) {
+            Ok(expanded) => unviable_outcomes.push(expanded),
+            Err(_) => return Err("invalid_field"),
+        }
+    }
+
+    let mut equivalent_outcomes = Vec::with_capacity(wire.equivalent_outcomes.len());
+    for rec in wire.equivalent_outcomes {
+        match rec.expand(&table, &mut budget) {
+            Ok(expanded) => equivalent_outcomes.push(expanded),
+            Err(_) => return Err("invalid_field"),
+        }
+    }
+
+    let mut viable_mutants = Vec::with_capacity(wire.viable_mutants.len());
+    for mutant in wire.viable_mutants {
+        let mut reaching_tests = Vec::with_capacity(mutant.reaching_test_indices.len());
+        for idx in mutant.reaching_test_indices {
+            let key = match table.resolve(idx) {
+                Ok(k) => k,
+                Err(_) => return Err("invalid_field"),
+            };
+            if budget.charge_test(key).is_err() {
+                return Err("invalid_field");
+            }
+            reaching_tests.push(key.clone());
+        }
+        viable_mutants.push(WarmViableMutant {
+            mutant_id: mutant.mutant_id,
+            fingerprint: mutant.fingerprint,
+            package: mutant.package,
+            file: mutant.file,
+            byte_start: mutant.byte_start,
+            byte_end: mutant.byte_end,
+            line: mutant.line,
+            column: mutant.column,
+            end_line: mutant.end_line,
+            end_column: mutant.end_column,
+            operator: mutant.operator,
+            replacement: mutant.replacement,
+            source_snippet: mutant.source_snippet,
+            enclosing_item_path: mutant.enclosing_item_path,
+            reaching_tests,
+            reaching_test_packages: mutant.reaching_test_packages,
+            execution_mode: mutant.execution_mode,
+            not_infected: mutant.not_infected,
+            uncached_transient: mutant.uncached_transient,
+        });
+    }
+
+    let compiled_scratch = match wire.compiled_scratch {
+        Some(cs) => Some(wire_to_compiled_scratch(cs, &table)?),
+        None => None,
+    };
+
+    Ok(WarmRunSnapshot {
+        schema_version: wire.schema_version,
+        cache_format_version: wire.cache_format_version,
+        turtles_version: wire.turtles_version,
+        skip_rule_version: wire.skip_rule_version,
+        report_schema_version: wire.report_schema_version,
+        scope_key: wire.scope_key,
+        rustc_version_verbose: wire.rustc_version_verbose,
+        target_triple: wire.target_triple,
+        cargo_profile: wire.cargo_profile,
+        sorted_cargo_features: wire.sorted_cargo_features,
+        all_features: wire.all_features,
+        no_default_features: wire.no_default_features,
+        test_packages: wire.test_packages,
+        test_workspace: wire.test_workspace,
+        operators: wire.operators,
+        exclude_operators: wire.exclude_operators,
+        execution_mode: wire.execution_mode,
+        weak_mutation_enabled: wire.weak_mutation_enabled,
+        test_targets: wire.test_targets,
+        test_lib: wire.test_lib,
+        manifest_path: wire.manifest_path,
+        extra_sibling_assets: wire.extra_sibling_assets,
+        mirrored_sibling_assets_blake3: wire.mirrored_sibling_assets_blake3,
+        encoded_rustflags_blake3: wire.encoded_rustflags_blake3,
+        has_lockfile: wire.has_lockfile,
+        cargo_lock_blake3: wire.cargo_lock_blake3,
+        combined_sources_blake3: wire.combined_sources_blake3,
+        diff_scoped: wire.diff_scoped,
+        baseline_summary: wire.baseline_summary,
+        skips_by_category: wire.skips_by_category,
+        excluded_inline_test_items: wire.excluded_inline_test_items,
+        user_exclusions: wire.user_exclusions,
+        const_fallback: wire.const_fallback,
+        weak_mutation: wire.weak_mutation,
+        unviable_outcomes,
+        equivalent_outcomes,
+        viable_mutants,
+        compiled_scratch,
+    })
 }
 
 /// Inputs required to attempt pre-build warm-cache resolution.
@@ -941,10 +669,45 @@ pub struct WarmCacheResolution {
     pub cache_hits: u64,
 }
 
-/// Outcome of [`resolve_warm_cache_prebuild`].
-#[derive(Debug, Clone)]
+/// Context enabling partial warm-cache reruns against verified compiled scratch binaries.
+pub struct WarmPartialProbeContext<'a> {
+    pub compiled_scratch_pool_dir: &'a Path,
+    pub timeout_multiplier: TimeoutMultiplier,
+    pub min_timeout_ms: u64,
+    pub scratch_metrics: Option<&'a ScratchMetrics>,
+}
+
+/// Verified partial warm-cache resolution carrying cached outcomes, uncached transient
+/// Stage-1 mutants, their compiled-scratch reach metadata, and the held exclusive slot lock.
+#[derive(Debug)]
+pub struct WarmPartialResolution {
+    pub partition: ShardPartition,
+    pub execution_mode: ExecutionMode,
+    pub baseline_summary: BaselineSummary,
+    pub skips_by_category: SkipsByCategory,
+    pub excluded_inline_test_items: u64,
+    pub user_exclusions: UserExclusionSummary,
+    pub const_fallback: ConstFallbackSummary,
+    pub weak_mutation: WeakMutationSummary,
+    pub diff_scoped: bool,
+    pub unviable_outcomes: Vec<OutcomeRecord>,
+    pub equivalent_outcomes: Vec<OutcomeRecord>,
+    pub cached_viable_outcomes: Vec<OutcomeRecord>,
+    pub uncached_mutants: Vec<MutantDescriptor>,
+    pub uncached_reach_graph: ReachGraph,
+    pub uncached_timings: BTreeMap<CanonicalTestKey, TestBaselineTiming>,
+    pub uncached_discovered_tests: BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
+    pub cache_session: VerdictCacheSession,
+    pub compiled_scratch_lease: VerifiedCompiledScratchLease,
+    pub snapshot_for_upgrade: WarmRunSnapshot,
+}
+
+/// Outcome of [`resolve_warm_cache_prebuild`] or
+/// [`resolve_warm_cache_prebuild_with_compiled_scratch`].
+#[derive(Debug)]
 pub enum WarmProbeOutcome {
     Hit(Box<WarmCacheResolution>),
+    PartialHit(Box<WarmPartialResolution>),
     Fallback,
 }
 
@@ -1026,6 +789,35 @@ pub fn persist_warm_snapshot(
 pub fn resolve_warm_cache_prebuild(
     req: &WarmProbeRequest<'_>,
 ) -> Result<WarmProbeOutcome, ExecError> {
+    let mut slot = None;
+    resolve_warm_cache_prebuild_with_snapshot(req, &mut slot, DEFAULT_HASH_WORKERS)
+}
+
+/// Variant of [`resolve_warm_cache_prebuild`] that caches and reuses a verified
+/// [`WorkspaceSourceSnapshot`] across multiple mode probes and warm-probe-miss
+/// live execution.
+///
+/// Leaves `*source_snapshot_slot` untouched on early store, snapshot-load, or
+/// metadata-mismatch fallbacks; computes and stores it at most once after
+/// metadata matches (preserving it on source-hash, lockfile, corrupt-shard, or
+/// mutant cache-miss fallbacks).
+pub fn resolve_warm_cache_prebuild_with_snapshot(
+    req: &WarmProbeRequest<'_>,
+    source_snapshot_slot: &mut Option<WorkspaceSourceSnapshot>,
+    jobs: usize,
+) -> Result<WarmProbeOutcome, ExecError> {
+    resolve_warm_cache_prebuild_with_compiled_scratch(req, source_snapshot_slot, jobs, None)
+}
+
+/// Variant of [`resolve_warm_cache_prebuild_with_snapshot`] that can return
+/// [`WarmProbeOutcome::PartialHit`] when all uncached mutants are transient Stage-1
+/// timeouts backed by verified confined compiled-scratch test binaries.
+pub fn resolve_warm_cache_prebuild_with_compiled_scratch(
+    req: &WarmProbeRequest<'_>,
+    source_snapshot_slot: &mut Option<WorkspaceSourceSnapshot>,
+    jobs: usize,
+    partial_ctx: Option<&WarmPartialProbeContext<'_>>,
+) -> Result<WarmProbeOutcome, ExecError> {
     let Some(store) = VerdictCacheStore::open_existing_readonly(
         &req.workspace.root,
         req.cache_dir,
@@ -1043,12 +835,20 @@ pub fn resolve_warm_cache_prebuild(
         return Ok(WarmProbeOutcome::Fallback);
     }
 
-    let source_snapshot = hash_workspace_and_sibling_sources(
-        req.workspace,
-        req.cache_dir,
-        req.output_dir,
-        req.metrics,
-    )?;
+    if source_snapshot_slot.is_none() {
+        let computed = hash_workspace_and_sibling_sources_parallel(
+            req.workspace,
+            req.cache_dir,
+            req.output_dir,
+            jobs,
+            req.metrics,
+        )?;
+        *source_snapshot_slot = Some(computed);
+    }
+    let source_snapshot = source_snapshot_slot
+        .as_ref()
+        .expect("source_snapshot_slot populated immediately above")
+        .clone();
     if snapshot.combined_sources_blake3 != source_snapshot.combined_sources_blake3 {
         return Ok(WarmProbeOutcome::Fallback);
     }
@@ -1202,6 +1002,7 @@ pub fn resolve_warm_cache_prebuild(
     let mut mutant_shards: BTreeMap<MutantId, CacheShardDescriptor> = BTreeMap::new();
     let mut planned_hits: Vec<(&WarmViableMutant, CacheShardDescriptor, CacheKey)> =
         Vec::with_capacity(partition.selected.len());
+    let mut uncached_mutants: Vec<&WarmViableMutant> = Vec::new();
 
     for entry in &partition.selected {
         let Some(&mutant) = mutants_by_id.get(&entry.mutant_id) else {
@@ -1218,11 +1019,13 @@ pub fn resolve_warm_cache_prebuild(
         }
 
         let cache_key = compute_warm_mutant_key(&env, mutant);
+        mutant_shards.insert(mutant.mutant_id, shard.clone());
         let Some(cached_entry) = peeked_shards
             .get(&stem)
             .and_then(|snap| snap.entries.get(&cache_key))
         else {
-            return Ok(WarmProbeOutcome::Fallback);
+            uncached_mutants.push(mutant);
+            continue;
         };
         if !cached_entry.verdict.is_cacheable()
             || cached_entry.validate().is_err()
@@ -1232,14 +1035,168 @@ pub fn resolve_warm_cache_prebuild(
             return Ok(WarmProbeOutcome::Fallback);
         }
 
-        mutant_shards.insert(mutant.mutant_id, shard.clone());
         planned_hits.push((mutant, shard, cache_key));
     }
 
+    if uncached_mutants.is_empty() {
+        let mut session =
+            VerdictCacheSession::from_snapshot_parts(store, env, mutant_shards, peeked_shards);
+        let Some(viable_outcomes) = commit_planned_hits(&mut session, &planned_hits)? else {
+            return Ok(WarmProbeOutcome::Fallback);
+        };
+        let cache_hits = viable_outcomes.len() as u64;
+
+        return Ok(WarmProbeOutcome::Hit(Box::new(WarmCacheResolution {
+            partition,
+            execution_mode: snapshot.execution_mode,
+            baseline_summary: snapshot.baseline_summary,
+            skips_by_category: snapshot.skips_by_category,
+            excluded_inline_test_items: snapshot.excluded_inline_test_items,
+            user_exclusions: snapshot.user_exclusions,
+            const_fallback: snapshot.const_fallback,
+            weak_mutation: snapshot.weak_mutation,
+            diff_scoped: snapshot.diff_scoped,
+            unviable_outcomes: snapshot.unviable_outcomes,
+            equivalent_outcomes: snapshot.equivalent_outcomes,
+            viable_outcomes,
+            cache_hits,
+        })));
+    }
+
+    let Some(ctx) = partial_ctx else {
+        return Ok(WarmProbeOutcome::Fallback);
+    };
+    let Some(compiled_meta) = snapshot.compiled_scratch.as_ref() else {
+        return Ok(WarmProbeOutcome::Fallback);
+    };
+
+    let mut required_tests: BTreeSet<CanonicalTestKey> = BTreeSet::new();
+    for mutant in &uncached_mutants {
+        if !mutant.uncached_transient || mutant.execution_mode != ExecutionMode::SingleBuildSchemata
+        {
+            return Ok(WarmProbeOutcome::Fallback);
+        }
+        for test_key in &mutant.reaching_tests {
+            required_tests.insert(test_key.clone());
+        }
+    }
+
+    let compiled_tests_by_key: BTreeMap<
+        &CanonicalTestKey,
+        &crate::warm_compiled_scratch::WarmDiscoveredTest,
+    > = compiled_meta
+        .discovered_tests
+        .iter()
+        .map(|t| (&t.test_key, t))
+        .collect();
+    for test_key in &required_tests {
+        if !compiled_tests_by_key.contains_key(test_key) {
+            return Ok(WarmProbeOutcome::Fallback);
+        }
+    }
+
+    let Some(lease) = verify_and_acquire_compiled_scratch(
+        ctx.compiled_scratch_pool_dir,
+        &snapshot.scope_key,
+        compiled_meta,
+        &required_tests,
+        ctx.scratch_metrics,
+        req.metrics,
+    )?
+    else {
+        return Ok(WarmProbeOutcome::Fallback);
+    };
+
     let mut session =
         VerdictCacheSession::from_snapshot_parts(store, env, mutant_shards, peeked_shards);
-    let mut viable_outcomes = Vec::with_capacity(planned_hits.len());
+    let Some(cached_viable_outcomes) = commit_planned_hits(&mut session, &planned_hits)? else {
+        return Ok(WarmProbeOutcome::Fallback);
+    };
 
+    let mut uncached_descriptors = Vec::with_capacity(uncached_mutants.len());
+    let mut uncached_ids = Vec::with_capacity(uncached_mutants.len());
+    let mut uncached_hits: BTreeMap<CanonicalTestKey, BTreeSet<MutantId>> = BTreeMap::new();
+    for mutant in &uncached_mutants {
+        uncached_ids.push(mutant.mutant_id);
+        uncached_descriptors.push(mutant.to_shard_entry().into_descriptor());
+        for test_key in &mutant.reaching_tests {
+            uncached_hits
+                .entry(test_key.clone())
+                .or_default()
+                .insert(mutant.mutant_id);
+        }
+    }
+    let uncached_reach_graph = ReachGraph::from_active_and_hits(&uncached_ids, uncached_hits);
+
+    let mut uncached_timings = BTreeMap::new();
+    let mut uncached_discovered_tests = BTreeMap::new();
+    for test_key in &required_tests {
+        let Some(test_meta) = compiled_tests_by_key.get(test_key) else {
+            return Ok(WarmProbeOutcome::Fallback);
+        };
+        let Some(bin_meta) = compiled_meta
+            .binaries
+            .get(test_meta.executable_idx as usize)
+        else {
+            return Ok(WarmProbeOutcome::Fallback);
+        };
+        let timeout_limit_ms = compute_test_timeout_ms(
+            test_meta.baseline_duration_ms,
+            ctx.timeout_multiplier,
+            ctx.min_timeout_ms,
+        );
+        uncached_timings.insert(
+            test_key.clone(),
+            TestBaselineTiming {
+                test_key: test_key.clone(),
+                baseline_duration_ms: test_meta.baseline_duration_ms,
+                timeout_limit_ms,
+            },
+        );
+        uncached_discovered_tests.insert(
+            test_key.clone(),
+            DiscoveredBaselineTest {
+                key: test_key.clone(),
+                package_name: test_meta.package_name.clone(),
+                executable: bin_meta.rel_path.to_confined_path(&lease.scratch_root),
+                member_dir: test_meta
+                    .member_dir_rel
+                    .to_confined_path(&lease.scratch_root),
+                test_name: test_meta.test_name.clone(),
+            },
+        );
+    }
+
+    Ok(WarmProbeOutcome::PartialHit(Box::new(
+        WarmPartialResolution {
+            partition,
+            execution_mode: snapshot.execution_mode,
+            baseline_summary: snapshot.baseline_summary.clone(),
+            skips_by_category: snapshot.skips_by_category,
+            excluded_inline_test_items: snapshot.excluded_inline_test_items,
+            user_exclusions: snapshot.user_exclusions,
+            const_fallback: snapshot.const_fallback,
+            weak_mutation: snapshot.weak_mutation,
+            diff_scoped: snapshot.diff_scoped,
+            unviable_outcomes: snapshot.unviable_outcomes.clone(),
+            equivalent_outcomes: snapshot.equivalent_outcomes.clone(),
+            cached_viable_outcomes,
+            uncached_mutants: uncached_descriptors,
+            uncached_reach_graph,
+            uncached_timings,
+            uncached_discovered_tests,
+            cache_session: session,
+            compiled_scratch_lease: lease,
+            snapshot_for_upgrade: snapshot,
+        },
+    )))
+}
+
+fn commit_planned_hits(
+    session: &mut VerdictCacheSession,
+    planned_hits: &[(&WarmViableMutant, CacheShardDescriptor, CacheKey)],
+) -> Result<Option<Vec<OutcomeRecord>>, ExecError> {
+    let mut viable_outcomes = Vec::with_capacity(planned_hits.len());
     for (mutant, shard, cache_key) in planned_hits {
         {
             let _key_span = info_span!(
@@ -1253,9 +1210,9 @@ pub fn resolve_warm_cache_prebuild(
             )
             .entered();
         }
-        let lookup = session.lookup_with_reason(&shard, &cache_key, Some(&mutant.fingerprint))?;
+        let lookup = session.lookup_with_reason(shard, cache_key, Some(&mutant.fingerprint))?;
         let Some(entry) = lookup.entry else {
-            return Ok(WarmProbeOutcome::Fallback);
+            return Ok(None);
         };
         let status_reason = (mutant.execution_mode == ExecutionMode::ConstFnFallback
             && entry.verdict == Verdict::Caught
@@ -1265,7 +1222,7 @@ pub fn resolve_warm_cache_prebuild(
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(mutant.mutant_id),
             fingerprint: mutant.fingerprint.clone(),
-            cache_key: Some(cache_key),
+            cache_key: Some(cache_key.clone()),
             file: mutant.file.clone(),
             line: mutant.line,
             column: mutant.column,
@@ -1287,25 +1244,8 @@ pub fn resolve_warm_cache_prebuild(
             not_infected: mutant.not_infected,
         });
     }
-
     viable_outcomes.sort_by_key(|record| record.mutant_id);
-    let cache_hits = viable_outcomes.len() as u64;
-
-    Ok(WarmProbeOutcome::Hit(Box::new(WarmCacheResolution {
-        partition,
-        execution_mode: snapshot.execution_mode,
-        baseline_summary: snapshot.baseline_summary,
-        skips_by_category: snapshot.skips_by_category,
-        excluded_inline_test_items: snapshot.excluded_inline_test_items,
-        user_exclusions: snapshot.user_exclusions,
-        const_fallback: snapshot.const_fallback,
-        weak_mutation: snapshot.weak_mutation,
-        diff_scoped: snapshot.diff_scoped,
-        unviable_outcomes: snapshot.unviable_outcomes,
-        equivalent_outcomes: snapshot.equivalent_outcomes,
-        viable_outcomes,
-        cache_hits,
-    })))
+    Ok(Some(viable_outcomes))
 }
 
 fn compute_warm_mutant_key(env: &CacheKeyEnvironment, mutant: &WarmViableMutant) -> CacheKey {
@@ -1563,239 +1503,6 @@ fn load_warm_snapshot(
     }
 }
 
-fn map_serde_err(err: serde_json::Error) -> ExecError {
-    ExecError::Model(TurtlesError::Schema(SchemaError::ParseFailed {
-        detail: err.to_string(),
-    }))
-}
-
-fn take_u32(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<u32, &'static str> {
-    let raw = map
-        .remove(key)
-        .and_then(|v| v.as_u64())
-        .ok_or("invalid_field")?;
-    u32::try_from(raw).map_err(|_| "invalid_field")
-}
-
-fn take_opt_u32(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<u32>, &'static str> {
-    match map.remove(key).ok_or("invalid_field")? {
-        JsonValue::Null => Ok(None),
-        JsonValue::Number(n) => {
-            let raw = n.as_u64().ok_or("invalid_field")?;
-            u32::try_from(raw).map(Some).map_err(|_| "invalid_field")
-        }
-        _ => Err("invalid_field"),
-    }
-}
-
-fn take_u64(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<u64, &'static str> {
-    map.remove(key)
-        .and_then(|v| v.as_u64())
-        .ok_or("invalid_field")
-}
-
-fn take_usize(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<usize, &'static str> {
-    let raw = take_u64(map, key)?;
-    usize::try_from(raw).map_err(|_| "invalid_field")
-}
-
-fn take_bool(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<bool, &'static str> {
-    map.remove(key)
-        .and_then(|v| v.as_bool())
-        .ok_or("invalid_field")
-}
-
-fn take_string(map: &mut JsonMap<String, JsonValue>, key: &str) -> Result<String, &'static str> {
-    match map.remove(key) {
-        Some(JsonValue::String(s)) => Ok(s),
-        _ => Err("invalid_field"),
-    }
-}
-
-fn take_non_empty_string(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<String, &'static str> {
-    let s = take_string(map, key)?;
-    if s.is_empty() {
-        return Err("invalid_field");
-    }
-    Ok(s)
-}
-
-fn take_cache_key(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<CacheKey, &'static str> {
-    CacheKey::try_from(take_non_empty_string(map, key)?).map_err(|_| "invalid_field")
-}
-
-fn take_fingerprint(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Fingerprint, &'static str> {
-    Fingerprint::try_from(take_non_empty_string(map, key)?).map_err(|_| "invalid_field")
-}
-
-fn take_string_vec(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Vec<String>, &'static str> {
-    let Some(JsonValue::Array(items)) = map.remove(key) else {
-        return Err("invalid_field");
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let JsonValue::String(s) = item else {
-            return Err("invalid_field");
-        };
-        out.push(s);
-    }
-    Ok(out)
-}
-
-fn take_test_key_vec(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Vec<CanonicalTestKey>, &'static str> {
-    let strings = take_string_vec(map, key)?;
-    let mut out = Vec::with_capacity(strings.len());
-    for raw in strings {
-        let parsed = CanonicalTestKey::try_from(raw).map_err(|_| "invalid_field")?;
-        out.push(parsed);
-    }
-    Ok(out)
-}
-
-fn take_operator_family_vec(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Vec<OperatorFamily>, &'static str> {
-    let strings = take_string_vec(map, key)?;
-    let mut out = Vec::with_capacity(strings.len());
-    for raw in strings {
-        let parsed = OperatorFamily::from_str(&raw).map_err(|_| "invalid_field")?;
-        out.push(parsed);
-    }
-    Ok(out)
-}
-
-fn take_execution_mode(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<ExecutionMode, &'static str> {
-    let raw = take_non_empty_string(map, key)?;
-    ExecutionMode::from_str(&raw).map_err(|_| "invalid_field")
-}
-
-fn take_opt_workspace_rel_path(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<Option<WorkspaceRelPath>, &'static str> {
-    match map.remove(key).ok_or("invalid_field")? {
-        JsonValue::Null => Ok(None),
-        JsonValue::String(s) => WorkspaceRelPath::try_from(s)
-            .map(Some)
-            .map_err(|_| "invalid_field"),
-        _ => Err("invalid_field"),
-    }
-}
-
-fn encode_const_fallback(summary: ConstFallbackSummary) -> JsonValue {
-    let mut map = JsonMap::new();
-    map.insert(
-        "const_fns_stripped".to_owned(),
-        JsonValue::from(summary.const_fns_stripped),
-    );
-    map.insert(
-        "const_fns_restored_e0015".to_owned(),
-        JsonValue::from(summary.const_fns_restored_e0015),
-    );
-    map.insert(
-        "fallback_mutants_executed".to_owned(),
-        JsonValue::from(summary.fallback_mutants_executed),
-    );
-    map.insert(
-        "fallback_e0080_caught".to_owned(),
-        JsonValue::from(summary.fallback_e0080_caught),
-    );
-    map.insert(
-        "fallback_unviable".to_owned(),
-        JsonValue::from(summary.fallback_unviable),
-    );
-    map.insert(
-        "fallback_timeouts".to_owned(),
-        JsonValue::from(summary.fallback_timeouts),
-    );
-    JsonValue::Object(map)
-}
-
-fn take_const_fallback(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<ConstFallbackSummary, &'static str> {
-    let Some(JsonValue::Object(mut sub)) = map.remove(key) else {
-        return Err("invalid_field");
-    };
-    let summary = ConstFallbackSummary {
-        const_fns_stripped: take_u64(&mut sub, "const_fns_stripped")?,
-        const_fns_restored_e0015: take_u64(&mut sub, "const_fns_restored_e0015")?,
-        fallback_mutants_executed: take_u64(&mut sub, "fallback_mutants_executed")?,
-        fallback_e0080_caught: take_u64(&mut sub, "fallback_e0080_caught")?,
-        fallback_unviable: take_u64(&mut sub, "fallback_unviable")?,
-        fallback_timeouts: take_u64(&mut sub, "fallback_timeouts")?,
-    };
-    if !sub.is_empty() {
-        return Err("unknown_field");
-    }
-    Ok(summary)
-}
-
-fn encode_weak_mutation(summary: WeakMutationSummary) -> JsonValue {
-    let mut map = JsonMap::new();
-    map.insert("enabled".to_owned(), JsonValue::Bool(summary.enabled));
-    map.insert(
-        "probed_sites".to_owned(),
-        JsonValue::from(summary.probed_sites),
-    );
-    map.insert(
-        "infected_sites".to_owned(),
-        JsonValue::from(summary.infected_sites),
-    );
-    map.insert(
-        "uninfected_short_circuited".to_owned(),
-        JsonValue::from(summary.uninfected_short_circuited),
-    );
-    map.insert(
-        "ipc_fallback_full_exec".to_owned(),
-        JsonValue::from(summary.ipc_fallback_full_exec),
-    );
-    JsonValue::Object(map)
-}
-
-fn take_weak_mutation(
-    map: &mut JsonMap<String, JsonValue>,
-    key: &str,
-) -> Result<WeakMutationSummary, &'static str> {
-    let Some(JsonValue::Object(mut sub)) = map.remove(key) else {
-        return Err("invalid_field");
-    };
-    let summary = WeakMutationSummary {
-        enabled: take_bool(&mut sub, "enabled")?,
-        probed_sites: take_u64(&mut sub, "probed_sites")?,
-        infected_sites: take_u64(&mut sub, "infected_sites")?,
-        uninfected_short_circuited: take_u64(&mut sub, "uninfected_short_circuited")?,
-        ipc_fallback_full_exec: take_u64(&mut sub, "ipc_fallback_full_exec")?,
-    };
-    if !sub.is_empty() {
-        return Err("unknown_field");
-    }
-    Ok(summary)
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1923,6 +1630,7 @@ mod tests {
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
                 active_features: BTreeSet::new(),
+                workspace_dependencies: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         }
@@ -2155,6 +1863,7 @@ mod tests {
             unviable_outcomes: Vec::new(),
             equivalent_outcomes: Vec::new(),
             viable_mutants: mutants,
+            compiled_scratch: None,
         };
         (snapshot, rustflags)
     }
@@ -2366,8 +2075,9 @@ mod tests {
         assert_eq!(WarmRunSnapshot::from_json_bytes(b"[]"), Err("not_object"));
 
         // Invalid unviable verdict in unviable_outcomes rejected.
-        let mut bad_unviable = snapshot.clone();
-        bad_unviable.unviable_outcomes.push(OutcomeRecord {
+        let mut bad_unviable_json: serde_json::Value =
+            serde_json::from_slice(&snapshot.to_json_bytes().unwrap()).unwrap();
+        let mut bad_rec: serde_json::Value = serde_json::to_value(OutcomeRecord {
             schema_version: OUTCOME_SCHEMA_VERSION,
             mutant_id: Some(MutantId::try_from(1).unwrap()),
             fingerprint: Fingerprint::try_from("b".repeat(64)).unwrap(),
@@ -2389,9 +2099,19 @@ mod tests {
             enclosing_item_path: Some("bad_fn".to_owned()),
             execution_mode: ExecutionMode::SingleBuildSchemata,
             not_infected: false,
-        });
+        })
+        .unwrap();
+        let bad_obj = bad_rec.as_object_mut().unwrap();
+        bad_obj.remove("killing_test");
+        bad_obj.remove("reaching_tests");
+        bad_obj.insert("killing_test_idx".to_owned(), serde_json::Value::Null);
+        bad_obj.insert("reaching_test_indices".to_owned(), serde_json::json!([]));
+        bad_unviable_json["unviable_outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(bad_rec);
         assert_eq!(
-            WarmRunSnapshot::from_json_bytes(&bad_unviable.to_json_bytes().unwrap()),
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_unviable_json).unwrap()),
             Err("invalid_field")
         );
 
@@ -2585,30 +2305,34 @@ mod tests {
         ));
 
         // Mutant DTO validation rejects unknown fields, line == 0, byte_end < byte_start, and duplicate IDs.
-        let mut dup_snap = snapshot.clone();
-        dup_snap.viable_mutants.push(m1);
+        let mut root_val: serde_json::Value =
+            serde_json::from_slice(&snapshot.to_json_bytes().unwrap()).unwrap();
+        let mut dup_val = root_val.clone();
+        let first_m = dup_val["viable_mutants"][0].clone();
+        dup_val["viable_mutants"]
+            .as_array_mut()
+            .unwrap()
+            .push(first_m);
         assert_eq!(
-            WarmRunSnapshot::from_json_bytes(&dup_snap.to_json_bytes().unwrap()),
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&dup_val).unwrap()),
             Err("duplicate_mutant_id")
         );
 
-        let mut bad_mut = snapshot.clone();
-        bad_mut.viable_mutants[0].line = 0;
+        let mut bad_mut_val = root_val.clone();
+        bad_mut_val["viable_mutants"][0]["line"] = serde_json::json!(0);
         assert_eq!(
-            WarmRunSnapshot::from_json_bytes(&bad_mut.to_json_bytes().unwrap()),
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_mut_val).unwrap()),
             Err("invalid_field")
         );
 
-        let mut bad_span = snapshot.clone();
-        bad_span.viable_mutants[0].byte_start = 10;
-        bad_span.viable_mutants[0].byte_end = 5;
+        let mut bad_span_val = root_val.clone();
+        bad_span_val["viable_mutants"][0]["byte_start"] = serde_json::json!(10);
+        bad_span_val["viable_mutants"][0]["byte_end"] = serde_json::json!(5);
         assert_eq!(
-            WarmRunSnapshot::from_json_bytes(&bad_span.to_json_bytes().unwrap()),
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_span_val).unwrap()),
             Err("invalid_field")
         );
 
-        let mut root_val: serde_json::Value =
-            serde_json::from_slice(&snapshot.to_json_bytes().unwrap()).unwrap();
         root_val["viable_mutants"][0]
             .as_object_mut()
             .unwrap()
@@ -2730,7 +2454,7 @@ mod tests {
 
     #[test]
     fn warm_scope_and_snapshot_isolate_feature_modes_under_v4_schema() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
 
         let default_scope = sample_scope();
         let mut no_default_scope = default_scope.clone();
@@ -2772,7 +2496,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 7);
+        assert_eq!(decoded.schema_version, 8);
         assert_eq!(decoded.sorted_cargo_features, vec!["a", "b"]);
         assert!(!decoded.all_features);
         assert!(!decoded.no_default_features);
@@ -2856,7 +2580,7 @@ mod tests {
 
     #[test]
     fn warm_cache_v5_isolates_test_scope_and_round_trips() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
 
         let default_scope = sample_scope();
         let mut ws_test_scope = default_scope.clone();
@@ -2902,7 +2626,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 7);
+        assert_eq!(decoded.schema_version, 8);
         assert_eq!(decoded.test_packages, vec!["consumer", "integration"]);
         assert!(!decoded.test_workspace);
 
@@ -3210,6 +2934,7 @@ mod tests {
                 harness_false_targets: BTreeSet::new(),
                 integration_test_targets: BTreeSet::new(),
                 active_features: BTreeSet::new(),
+                workspace_dependencies: BTreeSet::new(),
             }],
             siblings: Vec::new(),
         };
@@ -3377,6 +3102,7 @@ mod tests {
                 not_infected: false,
             }],
             viable_mutants: vec![m1.clone()],
+            compiled_scratch: None,
         };
         persist_warm_snapshot(&nested_ws.root, &cache_dir, &scoped, &snapshot, None).unwrap();
 
@@ -3526,10 +3252,10 @@ mod tests {
         );
 
         // Wrong verdict in equivalent_outcomes rejected.
-        let mut bad_eq = snapshot.clone();
-        bad_eq.equivalent_outcomes[0].verdict = Verdict::Caught;
+        let mut bad_eq_json = base_json.clone();
+        bad_eq_json["equivalent_outcomes"][0]["verdict"] = serde_json::json!("caught");
         assert_eq!(
-            WarmRunSnapshot::from_json_bytes(&bad_eq.to_json_bytes().unwrap()),
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_eq_json).unwrap()),
             Err("invalid_field")
         );
 
@@ -3574,7 +3300,8 @@ mod tests {
                 "enclosing_item_path",
                 serde_json::json!("x".repeat(turtles_model::MAX_ENCLOSING_ITEM_PATH_BYTES + 1)),
             ),
-            ("reaching_tests", serde_json::json!(["invalid\x00test"])),
+            ("reaching_test_indices", serde_json::json!([9999])),
+            ("reaching_test_indices", serde_json::json!([0, 0])),
             ("reaching_test_packages", serde_json::json!([42])),
         ] {
             let mut root = base_json.clone();
@@ -3593,7 +3320,7 @@ mod tests {
 
     #[test]
     fn operator_family_warm_cache_v6_isolation_v5_fallback_and_codec_validation() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
 
         let default_scope = sample_scope();
         let mut ops_scope = default_scope.clone();
@@ -3637,7 +3364,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 7);
+        assert_eq!(decoded.schema_version, 8);
         assert_eq!(
             decoded.operators,
             vec![OperatorFamily::Arithmetic, OperatorFamily::Comparison]
@@ -3808,8 +3535,8 @@ mod tests {
 
     #[test]
     fn warm_cache_v6_isolates_all_13_operator_families_and_rejects_030_upgrade() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.3");
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.5");
         assert_eq!(OperatorFamily::ALL.len(), 13);
 
         // Every single-family include and exclude scope must produce a pairwise distinct v6 scope_key.
@@ -3897,8 +3624,8 @@ mod tests {
 
     #[test]
     fn v050_upgrade_cache_invalidation_warm_fallback() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.3");
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.5.5");
 
         let dir = tempfile::tempdir().unwrap();
         let ws = seed_workspace(dir.path(), true);
@@ -3942,7 +3669,7 @@ mod tests {
             WarmProbeOutcome::Hit(_)
         ));
 
-        // 1. Simulated 0.4.1 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
+        // 1. Simulated 0.4.1 turtles_version snapshot falls back fail-closed on 0.5.5 binary.
         let mut stale_041_version = snapshot.clone();
         stale_041_version.turtles_version = "0.4.1".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_041_version, None).unwrap();
@@ -3951,7 +3678,7 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 2. Simulated 0.5.0 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
+        // 2. Simulated 0.5.0 turtles_version snapshot falls back fail-closed on 0.5.5 binary.
         let mut stale_050_version = snapshot.clone();
         stale_050_version.turtles_version = "0.5.0".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_050_version, None).unwrap();
@@ -3960,7 +3687,7 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 3. Simulated 0.5.1 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
+        // 3. Simulated 0.5.1 turtles_version snapshot falls back fail-closed on 0.5.5 binary.
         let mut stale_051_version = snapshot.clone();
         stale_051_version.turtles_version = "0.5.1".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_051_version, None).unwrap();
@@ -3969,10 +3696,19 @@ mod tests {
             WarmProbeOutcome::Fallback
         ));
 
-        // 4. Simulated 0.5.2 turtles_version snapshot falls back fail-closed on 0.5.3 binary.
+        // 4. Simulated 0.5.2 turtles_version snapshot falls back fail-closed on 0.5.5 binary.
         let mut stale_052_version = snapshot.clone();
         stale_052_version.turtles_version = "0.5.2".to_owned();
         persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_052_version, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_050).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // 5. Simulated 0.5.3 turtles_version snapshot falls back fail-closed on 0.5.5 binary.
+        let mut stale_053_version = snapshot.clone();
+        stale_053_version.turtles_version = "0.5.3".to_owned();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &stale_053_version, None).unwrap();
         assert!(matches!(
             resolve_warm_cache_prebuild(&probe_050).unwrap(),
             WarmProbeOutcome::Fallback
@@ -3995,11 +3731,34 @@ mod tests {
             resolve_warm_cache_prebuild(&probe_053).unwrap(),
             WarmProbeOutcome::Fallback
         ));
+
+        // 7. Simulated 0.5.3 skip_rule_version = 9 snapshot falls back fail-closed on skip_rule_version = 10
+        // and skips_by_category.non_default_return roundtrips cleanly.
+        let mut snap_053 = snapshot.clone();
+        snap_053.skip_rule_version = 9;
+        snap_053.skips_by_category.non_default_return = 4;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snap_053, None).unwrap();
+        let mut probe_055 = probe_053;
+        probe_055.skip_rule_version = 10;
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe_055).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        let mut probe_053_exact = probe_055;
+        probe_053_exact.skip_rule_version = 9;
+        match resolve_warm_cache_prebuild(&probe_053_exact).unwrap() {
+            WarmProbeOutcome::Hit(hit) => {
+                assert_eq!(hit.skips_by_category.non_default_return, 4);
+            }
+            WarmProbeOutcome::PartialHit(_) | WarmProbeOutcome::Fallback => {
+                panic!("expected warm-cache hit for exact v9 snapshot")
+            }
+        }
     }
 
     #[test]
     fn v5_warm_cache_v7_roundtrip_strict_codec_v6_fallback_and_scope_isolation() {
-        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+        assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
 
         let base = sample_scope();
         let mut with_mode = base.clone();
@@ -4075,7 +3834,7 @@ mod tests {
         let encoded = snapshot.to_json_bytes().unwrap();
         let decoded = WarmRunSnapshot::from_json_bytes(&encoded).unwrap();
         assert_eq!(decoded, snapshot);
-        assert_eq!(decoded.schema_version, 7);
+        assert_eq!(decoded.schema_version, 8);
         assert!(decoded.viable_mutants[0].not_infected);
         assert_eq!(decoded.const_fallback, snapshot.const_fallback);
         assert_eq!(decoded.weak_mutation, snapshot.weak_mutation);
@@ -4739,5 +4498,579 @@ mod tests {
             resolve_warm_cache_prebuild(&make_req()).unwrap(),
             WarmProbeOutcome::Fallback
         ));
+    }
+
+    #[test]
+    fn v5_parallel_snapshot_warm_probe_slot_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let scope = sample_scope();
+        let dummy_rf = crate::cache::hash_effective_rustflags_values(
+            "x86_64-unknown-linux-gnu",
+            None,
+            None,
+            None,
+            None,
+        );
+        let empty_assets = crate::cache::empty_mirrored_sibling_assets_blake3();
+
+        // 1. Missing cache dir leaves slot None.
+        let mut slot = None;
+        let cold_req = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.89.0",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &dummy_rf,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: 1,
+            metrics: None,
+        };
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&cold_req, &mut slot, 2).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        assert!(slot.is_none());
+
+        // 2. Missing warm snapshot leaves slot None even when cache dir exists.
+        let _store = VerdictCacheStore::open(&ws.root, &cache_dir, None).unwrap();
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&cold_req, &mut slot, 2).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        assert!(slot.is_none());
+
+        // 3. Persist valid snapshot & shards; metadata mismatch leaves slot None.
+        let m1 = sample_mutant(1, vec!["warm_demo::tests::ok"]);
+        let (snap, rf) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1],
+            &[Verdict::Caught],
+        );
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snap, None).unwrap();
+
+        let mismatch_req = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.99.0",
+            target_triple: &snap.target_triple,
+            cargo_profile: &snap.cargo_profile,
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rf,
+            mirrored_sibling_assets_blake3: &snap.mirrored_sibling_assets_blake3,
+            skip_rule_version: snap.skip_rule_version,
+            report_schema_version: snap.report_schema_version,
+            metrics: None,
+        };
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&mismatch_req, &mut slot, 2).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        assert!(slot.is_none());
+
+        // 4. Matching metadata populates slot and returns Hit; second probe reuses slot.
+        let match_req = WarmProbeRequest {
+            rustc_version_verbose: &snap.rustc_version_verbose,
+            ..mismatch_req
+        };
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&match_req, &mut slot, 4).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+        let populated = slot
+            .clone()
+            .expect("hit must populate source_snapshot_slot");
+        assert_eq!(
+            populated.combined_sources_blake3,
+            snap.combined_sources_blake3
+        );
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&match_req, &mut slot, 1).unwrap(),
+            WarmProbeOutcome::Hit(_)
+        ));
+        assert_eq!(slot.as_ref(), Some(&populated));
+
+        // 5. Source edit populates fresh slot and preserves it on source-hash mismatch fallback.
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+        )
+        .unwrap();
+        let mut edit_slot = None;
+        assert!(matches!(
+            super::resolve_warm_cache_prebuild_with_snapshot(&match_req, &mut edit_slot, 2)
+                .unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        let edited_snap = edit_slot
+            .as_ref()
+            .expect("source mismatch must retain computed snapshot");
+        assert_ne!(
+            edited_snap.combined_sources_blake3,
+            snap.combined_sources_blake3
+        );
+    }
+
+    #[test]
+    fn v8_warm_snapshot_interns_tests_shrinks_size_and_falls_back_on_v7() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(root.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let scope = sample_scope();
+
+        let shared_tests: Vec<String> = (0..100)
+            .map(|i| format!("warm_demo::lib::warm_demo::tests::shared_long_test_name_{i:04}"))
+            .collect();
+        let shared_refs: Vec<&str> = shared_tests.iter().map(String::as_str).collect();
+        let mutants: Vec<WarmViableMutant> = (1..=40_u32)
+            .map(|id| sample_mutant(id, shared_refs.clone()))
+            .collect();
+        let verdicts = vec![Verdict::Caught; 40];
+        let (snap, _rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            mutants,
+            &verdicts,
+        );
+
+        let v8_bytes = snap.to_json_bytes().unwrap();
+        let inline_bytes: usize = snap
+            .viable_mutants
+            .iter()
+            .flat_map(|m| &m.reaching_tests)
+            .map(|k| k.as_str().len() + 3)
+            .sum();
+        assert!(
+            v8_bytes.len() * 4 < inline_bytes,
+            "expected interned v8 snapshot ({}) to be <25% of inline reaching list bytes ({inline_bytes})",
+            v8_bytes.len()
+        );
+        let decoded = WarmRunSnapshot::from_json_bytes(&v8_bytes).unwrap();
+        assert_eq!(decoded, snap);
+
+        // Legacy v7 snapshot on disk cleanly falls back to cold build with corrupt_warm_index metric.
+        let mut v7_json: serde_json::Value = serde_json::from_slice(&v8_bytes).unwrap();
+        v7_json["schema_version"] = serde_json::json!(7);
+        let v7_bytes = serde_json::to_vec(&v7_json).unwrap();
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&v7_bytes),
+            Err("unsupported_schema_version")
+        );
+
+        let snap_abs = scope
+            .snapshot_rel_path()
+            .to_confined_path(&ws.root.join(cache_dir.as_str()));
+        fs::create_dir_all(snap_abs.parent().unwrap()).unwrap();
+        fs::write(&snap_abs, &v7_bytes).unwrap();
+
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        let req = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: &snap.rustc_version_verbose,
+            target_triple: &snap.target_triple,
+            cargo_profile: &snap.cargo_profile,
+            sorted_cargo_features: &snap.sorted_cargo_features,
+            all_features: snap.all_features,
+            no_default_features: snap.no_default_features,
+            encoded_rustflags_blake3: &snap.encoded_rustflags_blake3,
+            mirrored_sibling_assets_blake3: &snap.mirrored_sibling_assets_blake3,
+            skip_rule_version: snap.skip_rule_version,
+            report_schema_version: snap.report_schema_version,
+            metrics: Some(&metrics),
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&req).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+        assert_eq!(
+            collect_counter_sum(&reader, "cache.corrupt_line_discarded_total"),
+            1
+        );
+
+        // Out-of-range test index, duplicate test_table entry, and invalid unviable index rejected.
+        let mut bad_table: serde_json::Value = serde_json::from_slice(&v8_bytes).unwrap();
+        let first_key = bad_table["test_table"][0].clone();
+        bad_table["test_table"]
+            .as_array_mut()
+            .unwrap()
+            .push(first_key);
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_table).unwrap()),
+            Err("invalid_field")
+        );
+
+        let mut bad_idx: serde_json::Value = serde_json::from_slice(&v8_bytes).unwrap();
+        bad_idx["viable_mutants"][0]["reaching_test_indices"] = serde_json::json!([99999]);
+        assert_eq!(
+            WarmRunSnapshot::from_json_bytes(&serde_json::to_vec(&bad_idx).unwrap()),
+            Err("invalid_field")
+        );
+    }
+
+    #[test]
+    fn partial_hit_resolves_transient_timeout_verifies_scratch_and_falls_back_on_tamper_or_nontransient()
+     {
+        use super::{WarmPartialProbeContext, resolve_warm_cache_prebuild_with_compiled_scratch};
+        use crate::baseline::DiscoveredBaselineTest;
+        use crate::scratch_reuse::{ScratchReuseOptions, prepare_reusable_scratch};
+        use crate::warm_compiled_scratch::capture_compiled_scratch_metadata;
+        use crate::workspace::{DiscoverOptions, discover_workspace};
+        use turtles_model::{TestBaselineTiming, TimeoutMultiplier};
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"warm_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        let ws = discover_workspace(dir.path(), &DiscoverOptions::default()).unwrap();
+        let pool_tmp = tempfile::tempdir().unwrap();
+        let pool_dir = pool_tmp.path().join("scratch-pool");
+        fs::create_dir_all(&pool_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pool_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/out").unwrap();
+        let scope = sample_scope();
+
+        let test_key_str = "warm_demo::lib::warm_demo::tests::adds";
+        let test_key = CanonicalTestKey::try_from(test_key_str).unwrap();
+        let m1 = sample_mutant(1, vec![test_key_str]);
+        let mut m2 = sample_mutant(2, vec![test_key_str]);
+        m2.uncached_transient = true;
+
+        // Seed only m1 in shard; m2 is uncached transient.
+        let (mut snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1.clone(), m2.clone()],
+            &[Verdict::Caught],
+        );
+
+        let reuse =
+            prepare_reusable_scratch(&ws, &ScratchReuseOptions::new(&pool_dir), None).unwrap();
+        let mut scratch = reuse.scratch;
+        let bin_dir = scratch.cargo_target_dir().join("debug/deps");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("warm_demo-abc");
+        fs::write(&bin_path, vec![0x7f_u8; 2048]).unwrap();
+
+        let mut required = BTreeSet::new();
+        required.insert(test_key.clone());
+        let mut discovered = BTreeMap::new();
+        discovered.insert(
+            test_key.clone(),
+            DiscoveredBaselineTest {
+                key: test_key.clone(),
+                package_name: "warm_demo".to_owned(),
+                executable: bin_path.clone(),
+                member_dir: scratch.workspace_root(),
+                test_name: "tests::adds".to_owned(),
+            },
+        );
+        let mut timings = BTreeMap::new();
+        timings.insert(
+            test_key.clone(),
+            TestBaselineTiming {
+                test_key: test_key.clone(),
+                baseline_duration_ms: 10,
+                timeout_limit_ms: 5_000,
+            },
+        );
+        snapshot.compiled_scratch =
+            capture_compiled_scratch_metadata(&scratch, &required, &discovered, &timings).unwrap();
+        scratch
+            .mark_ready_with_scope_key(Some(scope.scope_key()))
+            .unwrap();
+        drop(scratch);
+
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let probe = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+        let partial_ctx = WarmPartialProbeContext {
+            compiled_scratch_pool_dir: &pool_dir,
+            timeout_multiplier: TimeoutMultiplier::try_from(5.0).unwrap(),
+            min_timeout_ms: 5_000,
+            scratch_metrics: None,
+        };
+
+        // Without partial_ctx, resolves to Fallback.
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&probe).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // With partial_ctx, resolves to PartialHit with zero double-counting.
+        let mut slot = None;
+        let WarmProbeOutcome::PartialHit(mut partial) =
+            resolve_warm_cache_prebuild_with_compiled_scratch(
+                &probe,
+                &mut slot,
+                1,
+                Some(&partial_ctx),
+            )
+            .unwrap()
+        else {
+            panic!("expected PartialHit");
+        };
+        assert_eq!(partial.cached_viable_outcomes.len(), 1);
+        assert_eq!(
+            partial.cached_viable_outcomes[0].mutant_id,
+            Some(m1.mutant_id)
+        );
+        assert!(partial.cached_viable_outcomes[0].cached);
+        assert_eq!(partial.uncached_mutants.len(), 1);
+        assert_eq!(partial.uncached_mutants[0].mutant_id, m2.mutant_id);
+        let shard2 = shard_for_workspace_file(&ws, &m2.package, &m2.file);
+        let key2 = partial
+            .cache_session
+            .compute_key(
+                &partial.uncached_mutants[0],
+                &partial.uncached_reach_graph,
+                &partial.uncached_discovered_tests,
+            )
+            .unwrap()
+            .1;
+        assert!(
+            partial
+                .cache_session
+                .lookup_with_reason(&shard2, &key2, Some(&m2.fingerprint))
+                .unwrap()
+                .entry
+                .is_none()
+        );
+        drop(partial);
+
+        // Non-transient uncached mutant falls back cleanly.
+        let mut non_transient = snapshot.clone();
+        non_transient.viable_mutants[1].uncached_transient = false;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &non_transient, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild_with_compiled_scratch(
+                &probe,
+                &mut slot,
+                1,
+                Some(&partial_ctx),
+            )
+            .unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Restore transient flag, tamper binary bytes -> Fallback.
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+        fs::write(&bin_path, vec![0x11_u8; 2048]).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild_with_compiled_scratch(
+                &probe,
+                &mut slot,
+                1,
+                Some(&partial_ctx),
+            )
+            .unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // ConstFnFallback uncached transient mutant falls back cleanly.
+        let mut s2_transient = snapshot.clone();
+        s2_transient.viable_mutants[1].execution_mode = ExecutionMode::ConstFnFallback;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &s2_transient, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild_with_compiled_scratch(
+                &probe,
+                &mut slot,
+                1,
+                Some(&partial_ctx),
+            )
+            .unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+    }
+
+    #[test]
+    fn warm_cache_metadata_mismatches_empty_shard_cached_mismatch_and_persist_guards() {
+        use super::snapshot_matches_metadata;
+        use turtles_model::{ShardSpec, Verdict};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = seed_workspace(dir.path(), true);
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/out").unwrap();
+        let scope = sample_scope();
+        let m1 = sample_mutant(1, vec!["warm_demo::lib::warm_demo::tests::adds"]);
+        let (snapshot, rustflags) = build_snapshot_and_seed_shards(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            &scope,
+            vec![m1.clone()],
+            &[Verdict::Caught],
+        );
+        let empty_assets = empty_mirrored_sibling_assets_blake3();
+        let base_req = WarmProbeRequest {
+            workspace: &ws,
+            cache_dir: &cache_dir,
+            output_dir: &output_dir,
+            scope: &scope,
+            shard: None,
+            rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu",
+            target_triple: "x86_64-unknown-linux-gnu",
+            cargo_profile: "test",
+            sorted_cargo_features: &[],
+            all_features: false,
+            no_default_features: false,
+            encoded_rustflags_blake3: &rustflags,
+            mirrored_sibling_assets_blake3: &empty_assets,
+            skip_rule_version: 1,
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            metrics: None,
+        };
+
+        assert!(snapshot_matches_metadata(&snapshot, &base_req));
+
+        let other_key = CacheKey::try_from("f".repeat(64)).unwrap();
+        let mut cases: Vec<WarmRunSnapshot> = Vec::new();
+        macro_rules! push_case {
+            ($mutator:expr) => {{
+                let mut s = snapshot.clone();
+                $mutator(&mut s);
+                cases.push(s);
+            }};
+        }
+        push_case!(|s: &mut WarmRunSnapshot| s.cache_format_version = 99);
+        push_case!(|s: &mut WarmRunSnapshot| s.report_schema_version = 99);
+        push_case!(|s: &mut WarmRunSnapshot| s.rustc_version_verbose = "rustc 1.0.0".to_owned());
+        push_case!(
+            |s: &mut WarmRunSnapshot| s.target_triple = "aarch64-unknown-linux-gnu".to_owned()
+        );
+        push_case!(|s: &mut WarmRunSnapshot| s.cargo_profile = "release".to_owned());
+        push_case!(|s: &mut WarmRunSnapshot| s.mirrored_sibling_assets_blake3 = other_key.clone());
+        push_case!(|s: &mut WarmRunSnapshot| s.encoded_rustflags_blake3 = other_key.clone());
+        push_case!(|s: &mut WarmRunSnapshot| s.has_lockfile = false);
+        push_case!(|s: &mut WarmRunSnapshot| s.diff_scoped = true);
+        push_case!(|s: &mut WarmRunSnapshot| s.baseline_summary.ready = false);
+        push_case!(|s: &mut WarmRunSnapshot| s.baseline_summary.passed = false);
+        push_case!(|s: &mut WarmRunSnapshot| {
+            s.baseline_summary.failed_tests.push(
+                CanonicalTestKey::try_from("warm_demo::lib::warm_demo::tests::adds").unwrap(),
+            );
+        });
+        for mismatch in &cases {
+            assert!(!snapshot_matches_metadata(mismatch, &base_req));
+        }
+
+        // Empty shard partition falls back cleanly (shard 2/2 with 1 mutant).
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, None).unwrap();
+        let shard2_req = WarmProbeRequest {
+            shard: Some(ShardSpec::new(2, 2).unwrap()),
+            ..base_req
+        };
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&shard2_req).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // Cached entry with not_infected=true vs Caught verdict falls back cleanly.
+        let mut not_inf_snap = snapshot.clone();
+        not_inf_snap.viable_mutants[0].not_infected = true;
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &not_inf_snap, None).unwrap();
+        assert!(matches!(
+            resolve_warm_cache_prebuild(&base_req).unwrap(),
+            WarmProbeOutcome::Fallback
+        ));
+
+        // persist_warm_snapshot symlink rejection and write-error paths with metrics.
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        let snap_abs = scope
+            .snapshot_rel_path()
+            .to_confined_path(&ws.root.join(cache_dir.as_str()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use turtles_model::{PathContainmentError, TurtlesError};
+            let outside = dir.path().join("outside_warm.json");
+            fs::write(&outside, "{}").unwrap();
+            let _ = fs::remove_file(&snap_abs);
+            symlink(&outside, &snap_abs).unwrap();
+            let err =
+                persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, Some(&metrics))
+                    .unwrap_err();
+            assert!(matches!(
+                err,
+                ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                ))
+            ));
+            assert!(collect_counter_sum(&reader, "storage.confinement.rejected_total") >= 1);
+            fs::remove_file(&snap_abs).unwrap();
+        }
+
+        // Replacing snapshot path with a non-empty directory triggers persist write error + metric.
+        let _ = fs::remove_file(&snap_abs);
+        fs::create_dir_all(snap_abs.join("blocker")).unwrap();
+        persist_warm_snapshot(&ws.root, &cache_dir, &scope, &snapshot, Some(&metrics)).unwrap();
+        assert!(collect_counter_sum(&reader, "storage.atomic_persist.error_total") >= 1);
     }
 }

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::NamedTempFile;
-use tracing::{info, info_span, warn};
+use tracing::{info, info_span};
 use turtles_model::{
     CacheEntry, ConfigError, DEFAULT_MAX_DIAGNOSTIC_BYTES, ExitCode, MAX_CACHE_SHARD_BYTES,
     MAX_JSON_NESTING_DEPTH, MAX_OUTCOMES_JSONL_BYTES, MAX_REPORT_JSON_BYTES, OutcomeRecord,
@@ -17,6 +17,7 @@ use turtles_model::{
 pub mod export;
 pub mod ledger;
 pub mod merge;
+pub mod outcomes_v4;
 pub mod render;
 pub mod series;
 pub mod stream;
@@ -44,13 +45,18 @@ pub use merge::{
 };
 
 pub use render::{
-    RunSummaryMetrics, render_human_preview, render_human_report, render_human_report_with_summary,
-    render_json_preview, render_json_report,
+    MAX_HUMAN_TIMEOUT_MISS_LOCATIONS, RunSummaryMetrics, render_human_preview, render_human_report,
+    render_human_report_with_summary, render_json_preview, render_json_report,
 };
 
 pub use series::{
     PriorReportMetadata, SCORE_SERIES_FILENAME, read_optional_prior_report_metadata,
     read_optional_score_series_snapshot, score_series_rel_path, write_score_series_snapshot_atomic,
+};
+
+pub use outcomes_v4::{
+    IndexedOutcomesFile, encode_indexed_outcomes_jsonl_within, encode_outcomes_jsonl,
+    encode_outcomes_jsonl_within, read_indexed_outcomes_jsonl, read_outcomes_jsonl,
 };
 
 pub use stream::StreamingOutcomesWriter;
@@ -149,29 +155,6 @@ pub fn read_cache_entry_json<R: Read>(reader: R) -> Result<CacheEntry, ReportErr
     Ok(entry)
 }
 
-pub fn read_outcomes_jsonl<R: Read>(reader: R) -> Result<Vec<OutcomeRecord>, ReportError> {
-    let bytes = read_bounded(reader, MAX_OUTCOMES_JSONL_BYTES)?;
-    let mut records = Vec::new();
-
-    for raw_line in bytes.split(|&b| b == b'\n') {
-        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line.is_empty() {
-            continue;
-        }
-        if exceeds_json_depth_limit(line, MAX_JSON_NESTING_DEPTH) {
-            return Err(ReportError::DepthLimitExceeded {
-                artifact: "outcomes.jsonl",
-                max_depth: MAX_JSON_NESTING_DEPTH,
-            });
-        }
-        let record: OutcomeRecord = serde_json::from_slice(line).map_err(map_json_parse_err)?;
-        record.validate()?;
-        records.push(record);
-    }
-
-    Ok(records)
-}
-
 pub fn write_atomic_in_confined_dir(
     workspace_root: &Path,
     rel_path: &WorkspaceRelPath,
@@ -202,49 +185,6 @@ pub fn write_bytes_atomic_confined(
     }
     let _ = write_atomic_in_confined_dir(workspace_root, rel_path, bytes)?;
     Ok(())
-}
-
-pub(crate) fn encode_outcomes_jsonl(outcomes: &[OutcomeRecord]) -> Result<Vec<u8>, ReportError> {
-    let mut ordered: Vec<&OutcomeRecord> = outcomes.iter().collect();
-    ordered.sort_by(|a, b| {
-        a.fingerprint
-            .cmp(&b.fingerprint)
-            .then_with(|| a.mutant_id.cmp(&b.mutant_id))
-    });
-
-    let mut buf = Vec::new();
-    for record in ordered {
-        let line = record.to_json_line()?;
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-    }
-    Ok(buf)
-}
-
-/// Leaves out the reaching tests of every record if the file would pass `max_bytes` with them:
-/// the verdicts are the result, and a test list of any length must not cost them.
-/// Records without lists are written at any size, since a declined run holds one for each site.
-fn encode_outcomes_jsonl_within(
-    outcomes: &[OutcomeRecord],
-    max_bytes: usize,
-) -> Result<Vec<u8>, ReportError> {
-    let list_bytes: usize = outcomes
-        .iter()
-        .flat_map(|record| &record.reaching_tests)
-        .map(|test| test.as_str().len())
-        .sum();
-    if list_bytes <= max_bytes {
-        let encoded = encode_outcomes_jsonl(outcomes)?;
-        if encoded.len() <= max_bytes || list_bytes == 0 {
-            return Ok(encoded);
-        }
-    }
-    warn!(
-        artifact = "outcomes.jsonl",
-        "outcomes.jsonl would exceed {max_bytes} bytes with its reaching tests and is written without them; run with --export-v2 to get them as coveredBy"
-    );
-    let without_lists: Vec<OutcomeRecord> = outcomes.iter().map(without_reaching_tests).collect();
-    encode_outcomes_jsonl(&without_lists)
 }
 
 pub(crate) fn without_reaching_tests(record: &OutcomeRecord) -> OutcomeRecord {
@@ -451,8 +391,8 @@ mod tests {
             execution_mode: ExecutionMode::SingleBuildSchemata,
             not_infected: false,
         };
-        let line = format!("{}\n", record.to_json_line().unwrap());
-        let parsed = read_outcomes_jsonl(line.as_bytes()).unwrap();
+        let line = super::encode_outcomes_jsonl(std::slice::from_ref(&record)).unwrap();
+        let parsed = read_outcomes_jsonl(line.as_slice()).unwrap();
         assert_eq!(parsed, vec![record]);
 
         assert!(matches!(

@@ -821,22 +821,45 @@ fn v5_06_timeout_as_caught_default_vs_opt_in_precedence_cache_and_merge() {
             .any(|o| o.verdict == Verdict::Timeout && !o.cached)
     );
 
-    // Verify warm snapshot was NOT written because a transient timeout occurred.
+    // Verify .ndjson verdict shards NEVER contain timeout verdicts, while partial warm-*.json v8
+    // is persisted with uncached_transient: true for zero-rebuild reuse on the next run.
     let v1_dir = ws.path().join(".turtles/cache-v506/v1");
-    if v1_dir.exists() {
-        let warm_files: Vec<_> = fs::read_dir(&v1_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.starts_with("warm-") && name.ends_with(".json")
-            })
-            .collect();
-        assert!(
-            warm_files.is_empty(),
-            "timeout run must never persist warm snapshot: {warm_files:?}"
-        );
+    assert!(v1_dir.exists(), "expected verdict cache v1 dir");
+    for entry in fs::read_dir(&v1_dir).unwrap().filter_map(Result::ok) {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+            let body = fs::read_to_string(&p).unwrap();
+            assert!(
+                !body.contains("\"verdict\":\"timeout\""),
+                "timeout verdicts must never be cached in .ndjson shards: {p:?}"
+            );
+        }
     }
+    let warm_files: Vec<_> = fs::read_dir(&v1_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("warm-") && n.ends_with(".json"))
+        })
+        .collect();
+    assert_eq!(
+        warm_files.len(),
+        1,
+        "partial warm v8 snapshot must be persisted for timeout run: {warm_files:?}"
+    );
+    let warm_val: serde_json::Value =
+        serde_json::from_slice(&fs::read(&warm_files[0]).unwrap()).unwrap();
+    assert_eq!(warm_val["schema_version"], 8);
+    assert!(
+        warm_val["viable_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["uncached_transient"] == true)
+    );
 
     // Opt-in via --timeout-as-caught + --min-score 100 exits 0 via cargo-turtles CLI too.
     let opt_in_run = cargo_turtles_bin()

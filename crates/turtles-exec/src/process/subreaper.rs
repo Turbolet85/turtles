@@ -7,9 +7,13 @@
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
+use std::ffi::OsStr;
+#[cfg(target_os = "linux")]
 use std::fs::{self, File};
 #[cfg(target_os = "linux")]
 use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::ops::Deref;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(target_os = "linux")]
@@ -72,6 +76,56 @@ static SUBREAPER_ARMED: OnceLock<bool> = OnceLock::new();
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "linux")]
 static ACTIVE_DIRECT_CHILDREN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+#[cfg(target_os = "linux")]
+static ACTIVE_INVOCATION_TOKENS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// RAII token pre-registered in `ACTIVE_INVOCATION_TOKENS` before child `spawn()`
+/// so concurrent prefix sweeps never steal a reparented descendant during the
+/// `[spawn() .. SubreaperInvocationGuard::register()]` window or before teardown completes.
+pub(super) struct InvocationToken {
+    #[cfg(target_os = "linux")]
+    value: Option<String>,
+}
+
+impl InvocationToken {
+    #[cfg(target_os = "linux")]
+    fn take(&mut self) -> Option<String> {
+        self.value.take()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Deref for InvocationToken {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.value.as_deref().unwrap_or("")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsRef<OsStr> for InvocationToken {
+    fn as_ref(&self) -> &OsStr {
+        OsStr::new(&**self)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for InvocationToken {
+    fn drop(&mut self) {
+        if let Some(token) = self.value.take() {
+            unregister_token(&token);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn unregister_token(token: &str) {
+    let mut active = ACTIVE_INVOCATION_TOKENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    active.remove(token);
+}
 
 /// Extracts `(ppid, starttime_ticks)` from a Linux `/proc/<pid>/stat` line.
 /// Handles process `comm` names containing spaces or nested parentheses by
@@ -102,9 +156,14 @@ fn environ_has_exact_token(environ: &[u8], expected_value: &str) -> bool {
 }
 
 /// Checks whether a NUL-delimited `/proc/<pid>/environ` buffer carries a
-/// `TURTLES_SUBREAPER_TOKEN=<owner_pid>-<digits>` entry belonging to this runner.
+/// `TURTLES_SUBREAPER_TOKEN=<owner_pid>-<digits>` entry belonging to this runner
+/// that is not currently owned by any live invocation in `active_tokens`.
 #[cfg(any(target_os = "linux", test))]
-fn environ_has_token_prefix(environ: &[u8], owner_prefix: &str) -> bool {
+fn environ_has_unowned_token_prefix(
+    environ: &[u8],
+    owner_prefix: &str,
+    active_tokens: &std::collections::BTreeSet<String>,
+) -> bool {
     let prefix = owner_prefix.as_bytes();
     for entry in environ.split(|&b| b == 0) {
         if let Some(rest) = entry.strip_prefix(SUBREAPER_TOKEN_KEY_EQ)
@@ -112,7 +171,12 @@ fn environ_has_token_prefix(environ: &[u8], owner_prefix: &str) -> bool {
             && !seq.is_empty()
             && seq.iter().all(u8::is_ascii_digit)
         {
-            return true;
+            let Ok(value) = std::str::from_utf8(rest) else {
+                continue;
+            };
+            if !active_tokens.contains(value) {
+                return true;
+            }
         }
     }
     false
@@ -132,16 +196,22 @@ fn ensure_subreaper_armed() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn prepare_invocation_token() -> Option<String> {
+pub(super) fn prepare_invocation_token() -> Option<InvocationToken> {
     if !ensure_subreaper_armed() {
         return None;
     }
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    Some(format!("{}-{seq}", std::process::id()))
+    let token = format!("{}-{seq}", std::process::id());
+    let mut active = ACTIVE_INVOCATION_TOKENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    active.insert(token.clone());
+    drop(active);
+    Some(InvocationToken { value: Some(token) })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn prepare_invocation_token() -> Option<String> {
+pub(super) fn prepare_invocation_token() -> Option<InvocationToken> {
     None
 }
 
@@ -162,13 +232,18 @@ fn read_proc_stat(pid: u32) -> Option<(u32, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_environ_matches(pid: u32, token_or_prefix: &str, prefix_only: bool) -> bool {
+fn read_proc_environ_matches(
+    pid: u32,
+    token_or_prefix: &str,
+    prefix_only: bool,
+    active_tokens: &BTreeSet<String>,
+) -> bool {
     let path = format!("/proc/{pid}/environ");
     let Some(bytes) = read_bounded_bytes(&path, MAX_PROC_ENVIRON_BYTES) else {
         return false;
     };
     if prefix_only {
-        environ_has_token_prefix(&bytes, token_or_prefix)
+        environ_has_unowned_token_prefix(&bytes, token_or_prefix, active_tokens)
     } else {
         environ_has_exact_token(&bytes, token_or_prefix)
     }
@@ -215,6 +290,12 @@ fn collect_descendants(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    // Snapshot strictly after `scan_proc_table()` so any child present in `entries`
+    // that was spawned by an active invocation already has its token registered.
+    let active_tokens = ACTIVE_INVOCATION_TOKENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
 
     let mut queue: Vec<u32> = Vec::new();
     let mut seen: BTreeSet<u32> = BTreeSet::new();
@@ -230,7 +311,7 @@ fn collect_descendants(
         if entry.ppid == self_pid
             && Some(entry.pid) != exclude_direct_pid
             && !active.contains(&entry.pid)
-            && read_proc_environ_matches(entry.pid, token_or_prefix, prefix_only)
+            && read_proc_environ_matches(entry.pid, token_or_prefix, prefix_only, &active_tokens)
             && seen.insert(entry.pid)
         {
             queue.push(entry.pid);
@@ -349,8 +430,9 @@ pub(super) struct SubreaperInvocationGuard {
 
 impl SubreaperInvocationGuard {
     #[cfg(target_os = "linux")]
-    pub(super) fn register(child_pid: u32, token: Option<String>) -> Self {
-        let (child_pid, child_starttime) = if token.is_some() {
+    pub(super) fn register(child_pid: u32, token: Option<InvocationToken>) -> Self {
+        let raw_token = token.and_then(|mut t| t.take());
+        let (child_pid, child_starttime) = if raw_token.is_some() {
             let mut active = ACTIVE_DIRECT_CHILDREN
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -363,12 +445,12 @@ impl SubreaperInvocationGuard {
         Self {
             child_pid,
             child_starttime,
-            token,
+            token: raw_token,
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn register(_child_pid: u32, _token: Option<String>) -> Self {
+    pub(super) fn register(_child_pid: u32, _token: Option<InvocationToken>) -> Self {
         Self {}
     }
 
@@ -397,6 +479,8 @@ impl SubreaperInvocationGuard {
 
     /// Releases the direct child registration after `child.wait()` and runs a
     /// bounded drain loop for any descendants reparented during child exit.
+    /// The token stays registered until the exact-token drain finishes so
+    /// concurrent prefix sweeps cannot steal this invocation's descendants.
     #[cfg(target_os = "linux")]
     pub(super) fn finish_forced_teardown(
         &mut self,
@@ -411,6 +495,7 @@ impl SubreaperInvocationGuard {
             };
         };
         let drained = drain_reparented_for_key(&token, false);
+        unregister_token(&token);
         if pre_kill_acted || drained {
             SubreaperTeardownStatus::Reaped
         } else {
@@ -428,6 +513,8 @@ impl SubreaperInvocationGuard {
 
     /// Scans for reparented token-matched descendants when stdout/stderr pipes
     /// stayed open after the direct child exited normally.
+    /// The token stays registered until the exact-token drain finishes so
+    /// concurrent prefix sweeps cannot steal this invocation's descendants.
     #[cfg(target_os = "linux")]
     pub(super) fn teardown_after_exit(&mut self) -> SubreaperTeardownStatus {
         self.unregister_child();
@@ -438,7 +525,9 @@ impl SubreaperInvocationGuard {
                 SubreaperTeardownStatus::Unavailable
             };
         };
-        if drain_reparented_for_key(&token, false) {
+        let drained = drain_reparented_for_key(&token, false);
+        unregister_token(&token);
+        if drained {
             SubreaperTeardownStatus::Reaped
         } else {
             SubreaperTeardownStatus::Idle
@@ -454,7 +543,9 @@ impl SubreaperInvocationGuard {
     #[cfg(target_os = "linux")]
     pub(super) fn finish_normal_exit(&mut self) {
         self.unregister_child();
-        self.token = None;
+        if let Some(token) = self.token.take() {
+            unregister_token(&token);
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -475,6 +566,9 @@ impl SubreaperInvocationGuard {
 impl Drop for SubreaperInvocationGuard {
     fn drop(&mut self) {
         self.unregister_child();
+        if let Some(token) = self.token.take() {
+            unregister_token(&token);
+        }
     }
 }
 
@@ -502,8 +596,10 @@ pub fn reap_owned_subreaper_descendants() -> SubreaperTeardownStatus {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{
-        SubreaperTeardownStatus, environ_has_exact_token, environ_has_token_prefix,
+        SubreaperTeardownStatus, environ_has_exact_token, environ_has_unowned_token_prefix,
         parse_proc_stat_ppid_and_starttime, reap_owned_subreaper_descendants,
     };
 
@@ -529,16 +625,50 @@ mod tests {
 
     #[test]
     fn environ_token_matching_rejects_prefix_collisions() {
+        let empty = BTreeSet::new();
         let env = b"PATH=/bin\0TURTLES_SUBREAPER_TOKEN=100-10\0HOME=/root\0";
         assert!(environ_has_exact_token(env, "100-10"));
         assert!(!environ_has_exact_token(env, "100-1"));
         assert!(!environ_has_exact_token(env, "100-100"));
-        assert!(environ_has_token_prefix(env, "100-"));
-        assert!(!environ_has_token_prefix(env, "10-"));
-        assert!(!environ_has_token_prefix(env, "1000-"));
+        assert!(environ_has_unowned_token_prefix(env, "100-", &empty));
+        assert!(!environ_has_unowned_token_prefix(env, "10-", &empty));
+        assert!(!environ_has_unowned_token_prefix(env, "1000-", &empty));
 
         let bad_env = b"TURTLES_SUBREAPER_TOKEN=100-abc\0";
-        assert!(!environ_has_token_prefix(bad_env, "100-"));
+        assert!(!environ_has_unowned_token_prefix(bad_env, "100-", &empty));
+    }
+
+    #[test]
+    fn environ_has_unowned_token_prefix_skips_active_tokens_and_matches_unowned() {
+        let mut active = BTreeSet::new();
+        active.insert("100-10".to_owned());
+        active.insert("100-20".to_owned());
+
+        let owned_env = b"PATH=/bin\0TURTLES_SUBREAPER_TOKEN=100-10\0";
+        assert!(!environ_has_unowned_token_prefix(
+            owned_env, "100-", &active
+        ));
+
+        let unowned_sibling_env = b"TURTLES_SUBREAPER_TOKEN=100-11\0";
+        assert!(environ_has_unowned_token_prefix(
+            unowned_sibling_env,
+            "100-",
+            &active
+        ));
+
+        let prefix_subset_env = b"TURTLES_SUBREAPER_TOKEN=100-1\0";
+        assert!(environ_has_unowned_token_prefix(
+            prefix_subset_env,
+            "100-",
+            &active
+        ));
+
+        let non_utf8_env = b"TURTLES_SUBREAPER_TOKEN=100-\xff\0";
+        assert!(!environ_has_unowned_token_prefix(
+            non_utf8_env,
+            "100-",
+            &active
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -564,7 +694,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_setsid_detached_child_is_killed_and_reaped_without_touching_sibling() {
-        use std::ffi::OsString;
+        use std::ffi::OsStr;
         use std::fs::OpenOptions;
         use std::path::Path;
         use std::process::Stdio;
@@ -573,13 +703,25 @@ mod tests {
 
         use process_wrap::std::CommandWrap;
 
+        struct SiblingCleanup {
+            child: Box<dyn process_wrap::std::ChildWrapper>,
+            _guard: super::SubreaperInvocationGuard,
+        }
+
+        impl Drop for SiblingCleanup {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("detached.lock");
         let ready_path = dir.path().join("detached.ready");
         let token = super::prepare_invocation_token().expect("arm subreaper on Linux");
 
-        let mut sibling = CommandWrap::with_new("sleep", |cmd| {
-            cmd.arg("2")
+        let sibling = CommandWrap::with_new("sleep", |cmd| {
+            cmd.arg("30")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -587,6 +729,10 @@ mod tests {
         .spawn()
         .expect("spawn sibling");
         let sibling_guard = super::SubreaperInvocationGuard::register(sibling.id(), None);
+        let mut sibling_cleanup = SiblingCleanup {
+            child: sibling,
+            _guard: sibling_guard,
+        };
 
         let script = format!(
             "python3 -c \"import fcntl, os, time; os.setsid(); f = open(r'{}', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open(r'{}', 'w').write('ok'); time.sleep(30)\" &",
@@ -595,7 +741,7 @@ mod tests {
         );
         let mut child = CommandWrap::with_new("sh", |cmd| {
             cmd.args(["-c", &script])
-                .env(super::SUBREAPER_TOKEN_ENV, OsString::from(&token))
+                .env(super::SUBREAPER_TOKEN_ENV, AsRef::<OsStr>::as_ref(&token))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -605,7 +751,7 @@ mod tests {
         let mut guard = super::SubreaperInvocationGuard::register(child.id(), Some(token));
         let _ = child.wait();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !Path::new(&ready_path).exists() {
             assert!(
                 Instant::now() < deadline,
@@ -634,12 +780,108 @@ mod tests {
             .expect("detached setsid child must release lock after subreaper reap");
 
         assert!(
-            sibling.try_wait().expect("poll sibling").is_none(),
+            sibling_cleanup
+                .child
+                .try_wait()
+                .expect("poll sibling")
+                .is_none(),
             "live sibling worker process must remain untouched"
         );
-        let _ = sibling.kill();
-        let _ = sibling.wait();
-        drop(sibling_guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_concurrent_reap_does_not_steal_active_invocation_detached_child() {
+        use std::ffi::OsStr;
+        use std::fs::OpenOptions;
+        use std::path::Path;
+        use std::process::Stdio;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use process_wrap::std::CommandWrap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("concurrent.lock");
+        let ready_path = dir.path().join("concurrent.ready");
+        let token = super::prepare_invocation_token().expect("arm subreaper on Linux");
+        let token_value = token.to_owned();
+
+        let script = format!(
+            "python3 -c \"import fcntl, os, time; os.setsid(); f = open(r'{}', 'w'); fcntl.flock(f, fcntl.LOCK_EX); open(r'{}', 'w').write('ok'); time.sleep(30)\" &",
+            lock_path.display(),
+            ready_path.display(),
+        );
+        let mut child = CommandWrap::with_new("sh", |cmd| {
+            cmd.args(["-c", &script])
+                .env(super::SUBREAPER_TOKEN_ENV, AsRef::<OsStr>::as_ref(&token))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        })
+        .spawn()
+        .expect("spawn setsid launcher");
+        let mut guard = super::SubreaperInvocationGuard::register(child.id(), Some(token));
+        let _ = child.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new(&ready_path).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "detached child never acquired lock"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Verify token remains registered before spawning concurrent sweepers.
+        assert!(
+            super::ACTIVE_INVOCATION_TOKENS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&token_value)
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                thread::spawn(|| {
+                    for _ in 0..4 {
+                        let _ = reap_owned_subreaper_descendants();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("sweeper thread panicked");
+        }
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open concurrent lock");
+        assert!(
+            probe.try_lock().is_err(),
+            "concurrent reap_owned_subreaper_descendants must not steal an active invocation's detached child"
+        );
+        drop(probe);
+
+        assert_eq!(guard.teardown_after_exit(), SubreaperTeardownStatus::Reaped);
+        assert!(
+            !super::ACTIVE_INVOCATION_TOKENS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&token_value),
+            "token must be unregistered after teardown_after_exit completes"
+        );
+
+        let after = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("reopen concurrent lock");
+        after
+            .try_lock()
+            .expect("detached child must release lock after guard teardown");
     }
 
     #[cfg(not(target_os = "linux"))]

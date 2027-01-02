@@ -12,6 +12,7 @@ use super::{
     MockCargoBuildRunner, MockTestResplicer, compiler_error_line, make_scratch, mid, rel,
     sample_map, span_json, test_artifact_line,
 };
+use crate::prune::build_cargo_check_args;
 use crate::prune::cargo_build::build_cargo_test_args;
 use crate::prune::{
     CargoBuildOutput, CargoBuildRequest, PruneConfig, PruneMetrics, attribute_compile_errors,
@@ -160,11 +161,21 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
     }
 
-    // 0-round clean build
+    // 0-round clean build: 1 check + 1 link
     {
         let mut runner = MockCargoBuildRunner::new();
         let mut resplicer = MockTestResplicer::new();
         let ok_stdout = test_artifact_line("/scratch/target/debug/deps/mini-1").into_bytes();
+        runner.expect_run_check_tests().times(1).returning(|_, _| {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        });
         runner
             .expect_run_build_no_run()
             .times(1)
@@ -196,7 +207,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         assert_eq!(outcome.compiled_test_binaries.len(), 1);
     }
 
-    // 1-round Tier-1 prune with OTel PruneMetrics verification
+    // 1-round Tier-1 prune with OTel PruneMetrics verification (2 checks + 1 link)
     {
         use opentelemetry_sdk::error::OTelSdkResult;
         use opentelemetry_sdk::metrics::{InstrumentKind, Pipeline, Temporality};
@@ -231,7 +242,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
 
         let mut runner = MockCargoBuildRunner::new();
         let mut resplicer = MockTestResplicer::new();
-        let mut build_call = 0usize;
+        let mut check_call = 0usize;
         let err_stdout = compiler_error_line(
             "cannot subtract",
             Some("E0369"),
@@ -241,15 +252,15 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         let ok_stdout = test_artifact_line("/scratch/target/debug/deps/mini-2").into_bytes();
 
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(2)
             .returning(move |_, _| {
-                build_call += 1;
+                check_call += 1;
                 let wait_until = Instant::now() + Duration::from_millis(2);
                 while Instant::now() < wait_until {
                     std::hint::spin_loop();
                 }
-                if build_call == 1 {
+                if check_call == 1 {
                     Ok(CargoBuildOutput {
                         exit_code: Some(101),
                         stdout: err_stdout.clone(),
@@ -261,13 +272,26 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
                 } else {
                     Ok(CargoBuildOutput {
                         exit_code: Some(0),
-                        stdout: ok_stdout.clone(),
+                        stdout: Vec::new(),
                         stderr: Vec::new(),
                         timed_out: false,
                         cancelled: false,
                         output_limit_exceeded: None,
                     })
                 }
+            });
+        runner
+            .expect_run_build_no_run()
+            .times(1)
+            .returning(move |_, _| {
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: ok_stdout.clone(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
             });
 
         resplicer
@@ -342,7 +366,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         .into_bytes();
 
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(2)
             .returning(move |_, _| {
                 call += 1;
@@ -359,6 +383,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
                     output_limit_exceeded: None,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
         resplicer
             .expect_resplice_disabled()
             .times(1)
@@ -396,7 +421,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
     {
         let mut runner = MockCargoBuildRunner::new();
         let mut resplicer = MockTestResplicer::new();
-        runner.expect_run_build_no_run().times(1).returning(|_, _| {
+        runner.expect_run_check_tests().times(1).returning(|_, _| {
             Ok(CargoBuildOutput {
                 exit_code: Some(101),
                 stdout: Vec::new(),
@@ -406,6 +431,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
                 output_limit_exceeded: None,
             })
         });
+        runner.expect_run_build_no_run().times(0);
         resplicer.expect_resplice_disabled().times(0);
         let err = prune_and_build_workspace(
             &scratch,
@@ -434,7 +460,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         )
         .into_bytes();
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(2)
             .returning(move |_, _| {
                 Ok(CargoBuildOutput {
@@ -446,6 +472,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
                     output_limit_exceeded: None,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
         resplicer
             .expect_resplice_disabled()
             .times(1)
@@ -479,7 +506,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
         let mut runner = MockCargoBuildRunner::new();
         let mut resplicer = MockTestResplicer::new();
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(1)
             .returning(move |_, _| {
                 Ok(CargoBuildOutput {
@@ -491,6 +518,7 @@ fn prune_loop_converges_records_metrics_and_handles_all_fail_closed_paths() {
                     output_limit_exceeded: cap,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
         resplicer.expect_resplice_disabled().times(0);
         let err = prune_and_build_workspace(
             &scratch,
@@ -781,6 +809,30 @@ fn v5_09_bounded_unattributable_fn_isolation_converges_and_fails_closed_on_cap_o
                 output_limit_exceeded: None,
             })
         }
+
+        fn run_check_tests(
+            &self,
+            _request: &CargoBuildRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<CargoBuildOutput, ExecError> {
+            let i = self.idx.load(Ordering::SeqCst);
+            let (code, stdout) = &self.outputs[i];
+            if *code != 0 {
+                self.idx.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(CargoBuildOutput {
+                exit_code: Some(*code),
+                stdout: if *code == 0 {
+                    Vec::new()
+                } else {
+                    stdout.as_bytes().to_vec()
+                },
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        }
     }
 
     struct MapResplicer {
@@ -1056,4 +1108,232 @@ fn v5_10_unattributable_detail_places_posix_crate_and_file_ahead_of_cap() {
     let esc_detail = esc_outcome.unattributable_detail.expect("esc detail");
     assert_eq!(esc_detail, "worker_pkg (<external-path>): external failure");
     assert!(!esc_detail.contains("outside/secret.rs"));
+}
+
+#[test]
+fn v5_06_build_cargo_check_args_and_link_phase_attribution_and_fail_closed() {
+    let base = CargoBuildRequest {
+        scratch_workspace_root: Path::new("/scratch/workspace").to_path_buf(),
+        cargo_target_dir: Path::new("/scratch/target").to_path_buf(),
+        cargo_path: None,
+        offline: true,
+        locked: false,
+        timeout: Duration::from_secs(30),
+        packages: Vec::new(),
+        test_targets: Vec::new(),
+        test_lib: false,
+        features: Vec::new(),
+        all_features: false,
+        no_default_features: false,
+    };
+    let default_args: Vec<String> = build_cargo_check_args(&base)
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(default_args[0], "check");
+    assert!(default_args.contains(&"--workspace".to_owned()));
+    assert!(default_args.contains(&"--tests".to_owned()));
+    assert!(!default_args.contains(&"--no-run".to_owned()));
+    assert!(default_args.contains(&"--message-format=json".to_owned()));
+
+    let scoped_lib_req = CargoBuildRequest {
+        offline: false,
+        locked: true,
+        packages: vec!["alpha@0.1.0".to_owned()],
+        test_lib: true,
+        test_targets: vec!["z_it".to_owned(), "a_it".to_owned(), "a_it".to_owned()],
+        features: vec!["feat_b".to_owned(), "feat_a".to_owned()],
+        all_features: true,
+        no_default_features: true,
+        ..base
+    };
+    let scoped_args: Vec<String> = build_cargo_check_args(&scoped_lib_req)
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(!scoped_args.contains(&"--tests".to_owned()));
+    assert!(!scoped_args.contains(&"--workspace".to_owned()));
+    assert!(scoped_args.contains(&"--lib".to_owned()));
+    assert!(scoped_args.contains(&"--locked".to_owned()));
+    assert!(!scoped_args.contains(&"--offline".to_owned()));
+    assert!(scoped_args.contains(&"--all-features".to_owned()));
+    assert!(scoped_args.contains(&"--no-default-features".to_owned()));
+    assert!(scoped_args.windows(2).any(|w| w == ["-p", "alpha@0.1.0"]));
+    assert!(
+        scoped_args
+            .windows(2)
+            .any(|w| w == ["--features", "feat_a,feat_b"])
+    );
+    let pairs: Vec<(&str, &str)> = scoped_args
+        .windows(2)
+        .filter(|w| w[0] == "--test")
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+    assert_eq!(pairs, vec![("--test", "a_it"), ("--test", "z_it")]);
+
+    // Post-convergence link error that IS attributable prunes and converges on retry.
+    let scratch = make_scratch();
+    let cancel = CancellationToken::new();
+    let err_stdout = compiler_error_line(
+        "monomorphization E0369",
+        Some("E0369"),
+        vec![span_json("src/lib.rs", 45, 55, true, None)],
+    )
+    .into_bytes();
+    let ok_stdout = test_artifact_line("/scratch/target/debug/deps/mini-link").into_bytes();
+    {
+        let mut runner = MockCargoBuildRunner::new();
+        let mut resplicer = MockTestResplicer::new();
+        let mut link_calls = 0usize;
+        let err_bytes = err_stdout.clone();
+        let ok_bytes = ok_stdout.clone();
+        runner.expect_run_check_tests().times(2).returning(|_, _| {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        });
+        runner
+            .expect_run_build_no_run()
+            .times(2)
+            .returning(move |_, _| {
+                link_calls += 1;
+                Ok(CargoBuildOutput {
+                    exit_code: Some(if link_calls == 1 { 101 } else { 0 }),
+                    stdout: if link_calls == 1 {
+                        err_bytes.clone()
+                    } else {
+                        ok_bytes.clone()
+                    },
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            });
+        resplicer
+            .expect_resplice_disabled()
+            .times(1)
+            .returning(|disabled| {
+                assert_eq!(disabled, &[mid(1)].into_iter().collect());
+                Ok(RespliceResult {
+                    updated_files: vec![rel("src/lib.rs")],
+                    active_mutant_ids: vec![mid(2)],
+                    attribution_map: sample_map(),
+                })
+            });
+        let outcome = prune_and_build_workspace(
+            &scratch,
+            &mut resplicer,
+            sample_map(),
+            vec![mid(1), mid(2)],
+            &runner,
+            &PruneConfig::default(),
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.iterations, 1);
+        assert_eq!(outcome.pruned_mutant_ids, [mid(1)].into_iter().collect());
+        assert_eq!(outcome.compiled_test_binaries.len(), 1);
+    }
+
+    // Post-convergence unattributable linker failure aborts fail-closed with exit 1.
+    {
+        let mut runner = MockCargoBuildRunner::new();
+        let mut resplicer = MockTestResplicer::new();
+        runner.expect_run_check_tests().times(1).returning(|_, _| {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        });
+        runner.expect_run_build_no_run().times(1).returning(|_, _| {
+            Ok(CargoBuildOutput {
+                exit_code: Some(101),
+                stdout: Vec::new(),
+                stderr: b"error: linking with `cc` failed: exit status: 1".to_vec(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        });
+        resplicer.expect_resplice_disabled().times(0);
+        let err = prune_and_build_workspace(
+            &scratch,
+            &mut resplicer,
+            sample_map(),
+            vec![mid(1), mid(2)],
+            &runner,
+            &PruneConfig::default(),
+            &cancel,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecError::UnviableBuild(_)));
+        assert_eq!(err.exit_code(), ExitCode::InternalOrUsageError);
+    }
+
+    // Direct link mode (`check_before_link: false`) skips `cargo check` while still pruning and converging cleanly.
+    {
+        let mut runner = MockCargoBuildRunner::new();
+        let mut resplicer = MockTestResplicer::new();
+        let mut calls = 0usize;
+        runner.expect_run_check_tests().times(0);
+        runner
+            .expect_run_build_no_run()
+            .times(2)
+            .returning(move |_, _| {
+                calls += 1;
+                Ok(CargoBuildOutput {
+                    exit_code: Some(if calls == 1 { 101 } else { 0 }),
+                    stdout: if calls == 1 {
+                        err_stdout.clone()
+                    } else {
+                        ok_stdout.clone()
+                    },
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            });
+        resplicer
+            .expect_resplice_disabled()
+            .times(1)
+            .returning(|disabled| {
+                assert_eq!(disabled, &[mid(1)].into_iter().collect());
+                Ok(RespliceResult {
+                    updated_files: vec![rel("src/lib.rs")],
+                    active_mutant_ids: vec![mid(2)],
+                    attribution_map: sample_map(),
+                })
+            });
+        let cfg = PruneConfig {
+            check_before_link: false,
+            ..PruneConfig::default()
+        };
+        let outcome = prune_and_build_workspace(
+            &scratch,
+            &mut resplicer,
+            sample_map(),
+            vec![mid(1), mid(2)],
+            &runner,
+            &cfg,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.iterations, 1);
+        assert_eq!(outcome.pruned_mutant_ids, [mid(1)].into_iter().collect());
+        assert_eq!(outcome.compiled_test_binaries.len(), 1);
+    }
 }

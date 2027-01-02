@@ -2651,3 +2651,255 @@ fn v5_lib_and_timeout_policy_merge_parity_recomputes_score_and_rejects_mismatche
     assert!(err_to.to_string().contains("scope.timeout_as_caught"));
     assert_eq!(counter_sum(&reader, "merge.abort_total"), aborts_before + 2);
 }
+
+#[test]
+fn interned_v4_outcomes_shrink_2000_tests_by_1000_mutants_below_16mib() {
+    use turtles_model::{CanonicalTestKey, MAX_NDJSON_LINE_BYTES};
+
+    let test_keys: Vec<CanonicalTestKey> = (0..2_000)
+        .map(|i| {
+            CanonicalTestKey::from_parts(
+                "workspace_core_pkg",
+                "integration",
+                "contract_suite",
+                &format!("scenarios::regression_case_identifier_{i:04}"),
+            )
+            .unwrap()
+        })
+        .collect();
+    let inline_est: usize = 1_000usize
+        * test_keys
+            .iter()
+            .map(|k| k.as_str().len() + 3)
+            .sum::<usize>();
+    assert!(
+        inline_est > 100 * 1024 * 1024,
+        "expected inline payload estimate > 100 MiB, got {inline_est}"
+    );
+
+    let mut outcomes = Vec::with_capacity(1_000);
+    for m in 1..=1_000_u32 {
+        let mut rec = make_outcome(m, m as u64, Verdict::Caught, 5);
+        rec.killing_test = Some(test_keys[(m as usize) % test_keys.len()].clone());
+        rec.reaching_tests = test_keys.clone();
+        outcomes.push(rec);
+    }
+
+    let encoded = turtles_report::encode_outcomes_jsonl(&outcomes).unwrap();
+    assert!(
+        encoded.len() < 16 * 1024 * 1024,
+        "expected interned v4 outcomes.jsonl < 16 MiB, got {} bytes",
+        encoded.len()
+    );
+    assert!(
+        encoded.len() * 8 < inline_est,
+        "expected >= 8x shrinkage: encoded={} inline_est={inline_est}",
+        encoded.len()
+    );
+    for line in encoded.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        assert!(
+            line.len() <= MAX_NDJSON_LINE_BYTES,
+            "v4 outcomes.jsonl line exceeded 64 KiB: {}",
+            line.len()
+        );
+    }
+    let decoded = read_outcomes_jsonl(encoded.as_slice()).unwrap();
+    assert_eq!(decoded.len(), 1_000);
+    assert_eq!(decoded[0].reaching_tests.len(), 2_000);
+    assert!(decoded.iter().all(|r| r.killing_test.is_some()));
+}
+
+#[test]
+fn merge_rejects_legacy_v3_and_invalid_test_table_shards_fail_closed() {
+    use turtles_model::{
+        CanonicalTestKey, IndexedOutcomeRecord, OutcomeFileLine, TestNameTable, TestTableChunk,
+    };
+
+    let ws = tempfile::tempdir().unwrap();
+    let (_provider, reader, metrics) = new_metrics();
+    let mut o1 = make_outcome(1, 10, Verdict::Caught, 4);
+    let tk = CanonicalTestKey::from_parts("demo", "lib", "demo", "tests::k1").unwrap();
+    o1.killing_test = Some(tk.clone());
+    o1.reaching_tests = vec![tk.clone()];
+    let digest = compute_viable_set_digest([(o1.mutant_id.unwrap(), &o1.fingerprint)]);
+    let baseline = BaselineSummary {
+        ready: true,
+        passed: true,
+        tests_total: 2,
+        failed_tests: vec![],
+        excluded_flaky_tests: vec![],
+        duration_ms: 10,
+    };
+    let s1 = make_shard_data(
+        ShardSpec::new(1, 1).unwrap(),
+        1,
+        digest,
+        vec![o1.clone()],
+        baseline,
+        false,
+    );
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "legacy_v3",
+            format!(
+                "{}\n",
+                serde_json::to_string(&turtles_model::OutcomeRecord {
+                    schema_version: 3,
+                    ..o1.clone()
+                })
+                .unwrap()
+            )
+            .into_bytes(),
+        ),
+        (
+            "bad_offset",
+            format!(
+                "{}\n",
+                serde_json::to_string(&OutcomeFileLine::TestTable(TestTableChunk {
+                    schema_version: OUTCOME_SCHEMA_VERSION,
+                    offset: 1,
+                    tests: vec![tk.clone()],
+                }))
+                .unwrap()
+            )
+            .into_bytes(),
+        ),
+        ("dup_table_key", {
+            let c0 = serde_json::to_string(&OutcomeFileLine::TestTable(TestTableChunk {
+                schema_version: OUTCOME_SCHEMA_VERSION,
+                offset: 0,
+                tests: vec![tk.clone()],
+            }))
+            .unwrap();
+            let c1 = serde_json::to_string(&OutcomeFileLine::TestTable(TestTableChunk {
+                schema_version: OUTCOME_SCHEMA_VERSION,
+                offset: 1,
+                tests: vec![tk.clone()],
+            }))
+            .unwrap();
+            format!("{c0}\n{c1}\n").into_bytes()
+        }),
+        ("oob_index", {
+            let tbl = TestNameTable::from_keys_strict(vec![tk]).unwrap();
+            let mut idx = IndexedOutcomeRecord::from_outcome(&o1, tbl.index_map()).unwrap();
+            idx.reaching_test_indices = vec![7];
+            let c0 = serde_json::to_string(&OutcomeFileLine::TestTable(
+                tbl.build_chunks_within_line_limit(65_536).unwrap()[0].clone(),
+            ))
+            .unwrap();
+            let oline = serde_json::to_string(&OutcomeFileLine::Outcome(Box::new(idx))).unwrap();
+            format!("{c0}\n{oline}\n").into_bytes()
+        }),
+        (
+            "oversized_line",
+            format!(
+                "{}\n",
+                " ".repeat(turtles_model::MAX_NDJSON_LINE_BYTES + 16)
+            )
+            .into_bytes(),
+        ),
+    ];
+
+    let mut expected_aborts = 0u64;
+    for (name, bad_bytes) in cases {
+        let dir = ws.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("report.json"), s1.report.to_json_pretty().unwrap()).unwrap();
+        fs::write(dir.join("outcomes.jsonl"), bad_bytes).unwrap();
+        let out_rel = WorkspaceRelPath::try_from(format!("out_{name}")).unwrap();
+        let out_paths = MergeOutputPaths::from_output_dir(out_rel.clone()).unwrap();
+        assert!(
+            merge_shard_inputs(
+                ws.path(),
+                &[WorkspaceRelPath::try_from(name).unwrap()],
+                &out_paths,
+                &metrics,
+            )
+            .is_err(),
+            "expected fail-closed merge abort for case {name}"
+        );
+        expected_aborts += 1;
+        assert_eq!(counter_sum(&reader, "merge.abort_total"), expected_aborts);
+        assert!(!ws.path().join(out_rel.as_str()).exists());
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn prop_merge_test_tables_deterministic_across_shard_permutations(
+        shard_count in 1_usize..=4,
+        test_subsets in proptest::collection::vec(
+            proptest::collection::btree_set(0_u8..12, 1..=6),
+            1..=4
+        )
+    ) {
+        use turtles_model::{CanonicalTestKey, IndexedOutcomeRecord, TestNameTable};
+        use turtles_report::merge::{IndexedShardInputData, merge_indexed_shards_in_memory};
+
+        let (_provider, _reader, metrics) = new_metrics();
+        let pool: Vec<CanonicalTestKey> = (0..12_u8)
+            .map(|i| CanonicalTestKey::from_parts("demo", "lib", "demo", &format!("tests::t{i:02}")).unwrap())
+            .collect();
+
+        let mut viable_pairs = Vec::new();
+        let mut raw_shards = Vec::new();
+        for s_idx in 0..shard_count {
+            let subset = &test_subsets[s_idx % test_subsets.len()];
+            let mut m = make_outcome((s_idx + 1) as u32, (s_idx + 100) as u64, Verdict::Caught, 5);
+            let reaching: Vec<CanonicalTestKey> = subset.iter().map(|&i| pool[i as usize].clone()).collect();
+            m.killing_test = reaching.first().cloned();
+            m.reaching_tests = reaching;
+            viable_pairs.push((m.mutant_id.unwrap(), m.fingerprint.clone()));
+            raw_shards.push(m);
+        }
+        let digest = compute_viable_set_digest(viable_pairs.iter().map(|(id, fp)| (*id, fp)));
+
+        let shards: Vec<IndexedShardInputData> = raw_shards
+            .iter()
+            .enumerate()
+            .map(|(i, rec)| {
+                let baseline = BaselineSummary {
+                    ready: true,
+                    passed: true,
+                    tests_total: 12,
+                    failed_tests: vec![],
+                    excluded_flaky_tests: vec![],
+                    duration_ms: 10,
+                };
+                let s = make_shard_data(
+                    ShardSpec::new((i + 1) as u32, shard_count as u32).unwrap(),
+                    shard_count as u64,
+                    digest.clone(),
+                    vec![rec.clone()],
+                    baseline,
+                    false,
+                );
+                let tbl = TestNameTable::from_outcomes_sorted(&s.outcomes).unwrap();
+                let idx = IndexedOutcomeRecord::from_outcome(&s.outcomes[0], tbl.index_map()).unwrap();
+                IndexedShardInputData { report: s.report, test_table: tbl, outcomes: vec![idx] }
+            })
+            .collect();
+
+        let mut reversed = shards.clone();
+        reversed.reverse();
+
+        let m_fwd = merge_indexed_shards_in_memory(shards, &metrics).unwrap();
+        let m_rev = merge_indexed_shards_in_memory(reversed, &metrics).unwrap();
+
+        let b_fwd = turtles_report::encode_indexed_outcomes_jsonl_within(
+            &m_fwd.merged_test_table,
+            &m_fwd.indexed_outcomes,
+            MAX_OUTCOMES_JSONL_BYTES,
+        ).unwrap();
+        let b_rev = turtles_report::encode_indexed_outcomes_jsonl_within(
+            &m_rev.merged_test_table,
+            &m_rev.indexed_outcomes,
+            MAX_OUTCOMES_JSONL_BYTES,
+        ).unwrap();
+        proptest::prop_assert_eq!(b_fwd, b_rev);
+        proptest::prop_assert_eq!(m_fwd.outcomes, m_rev.outcomes);
+    }
+}

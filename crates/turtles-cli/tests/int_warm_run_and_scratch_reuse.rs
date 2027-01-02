@@ -568,7 +568,8 @@ fn v1_06_transient_exclusion_zero_write_and_corrupt_warm_index_fallback() {
         "baseline failure must never populate warm cache"
     );
 
-    // 3. Timeout mutant (exit 3) is excluded from both shard and warm snapshot.
+    // 3. Timeout mutant (exit 3) is excluded from .ndjson verdict shards while persisting
+    // partial warm-*.json v8 for zero-rebuild rerun of only the uncached timeout mutant.
     let slow_ws = tempfile::tempdir().unwrap();
     fs::create_dir_all(slow_ws.path().join("src")).unwrap();
     fs::write(
@@ -596,15 +597,70 @@ fn v1_06_transient_exclusion_zero_write_and_corrupt_warm_index_fallback() {
         .unwrap();
     assert_eq!(slow.status.code(), Some(3));
     let v1_slow = slow_ws.path().join(".turtles/cache/v1");
-    let warm_files: Vec<_> = fs::read_dir(&v1_slow)
+    for entry in fs::read_dir(&v1_slow).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().and_then(|e| e.to_str()) == Some("ndjson") {
+            let body = fs::read_to_string(&p).unwrap();
+            assert!(
+                !body.contains("\"verdict\":\"timeout\""),
+                "timeout verdicts must never be cached in .ndjson shards: {p:?}"
+            );
+        }
+    }
+    let slow_warm_files: Vec<_> = fs::read_dir(&v1_slow)
         .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("warm-") && n.ends_with(".json"))
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("warm-") && n.ends_with(".json"))
+        })
         .collect();
-    assert!(
-        warm_files.is_empty(),
-        "runs with transient timeout verdicts must not persist warm-*.json: {warm_files:?}"
+    assert_eq!(
+        slow_warm_files.len(),
+        1,
+        "partial warm-*.json v8 must be persisted for uncached timeout runs: {slow_warm_files:?}"
     );
+    let slow_warm_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&slow_warm_files[0]).unwrap()).unwrap();
+    assert_eq!(slow_warm_json["schema_version"], 8);
+    assert!(
+        slow_warm_json["viable_mutants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["uncached_transient"] == true)
+    );
+    let slow_rerun = turtles_bin()
+        .current_dir(slow_ws.path())
+        .args([
+            "run",
+            "--exclude-operators",
+            "fn_value",
+            "--min-timeout-ms",
+            "500",
+            "--output-dir",
+            "target/out-slow-warm",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(slow_rerun.status.code(), Some(3));
+    let slow_diag = parse_diagnostics(
+        &slow_ws
+            .path()
+            .join("target/out-slow-warm/diagnostics.jsonl"),
+    );
+    let slow_summary = slow_diag
+        .iter()
+        .find_map(|rec| {
+            let f = rec.get("fields")?;
+            (f.get("stage").and_then(JsonValue::as_str) == Some("mutant_execution_completed"))
+                .then_some(f)
+        })
+        .expect("missing mutant_execution_completed event in slow rerun diagnostics");
+    assert_eq!(slow_summary["prune_rounds"], 0);
+    assert_eq!(slow_summary["warm_fast_path"], true);
+    assert_eq!(slow_summary["warm_partial_reuse"], true);
 
     // 4. Corrupt warm-*.json falls back cleanly with WARN at default verbosity and silent under `-q`.
     let cold = turtles_bin()
@@ -796,6 +852,8 @@ fn v1_06_locked_confined_scratch_reuse_pipeline_incremental_target_and_zero_resi
         ephemeral_fallback_parent: Some(fallback_parent.clone()),
         sibling_assets: None,
         sibling_asset_caps: turtles_exec::SiblingAssetCaps::default(),
+        max_pool_bytes: Some(turtles_exec::DEFAULT_SCRATCH_POOL_MAX_BYTES),
+        excluded_workspace_dirs: Vec::new(),
     };
     let active_lease = prepare_reusable_scratch(&discovered, &reuse_opts, None).unwrap();
     assert!(active_lease.reused);

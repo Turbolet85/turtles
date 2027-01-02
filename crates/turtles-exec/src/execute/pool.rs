@@ -35,7 +35,8 @@ use crate::flake_diag::{
     FlakeDiagConfig, detect_concurrency_flake_suspects, emit_concurrency_flake_warnings,
 };
 use crate::process::{
-    SubreaperTeardownStatus, reap_owned_subreaper_descendants, termination_mechanism_label,
+    PipeReaderSlot, SubreaperTeardownStatus, reap_owned_subreaper_descendants,
+    termination_mechanism_label,
 };
 use crate::worker_tmp::{WorkerTempPool, WorkerTempSlot};
 use crate::{CancellationToken, ExecError, os_type_label};
@@ -632,6 +633,14 @@ fn worker_loop<'a>(
     active_workers: &AtomicU64,
     metrics: Option<&ExecMetrics>,
 ) {
+    let pipe_slot = match PipeReaderSlot::new() {
+        Ok(slot) => slot,
+        Err(err) => {
+            pool_cancel.cancel();
+            let _ = tx.send(TaskResultMessage::Failed(err));
+            return;
+        }
+    };
     while let Ok(task) = rx.recv() {
         if pool_cancel.is_cancelled() {
             let _ = tx.send(TaskResultMessage::Failed(ExecError::Cancelled));
@@ -660,6 +669,7 @@ fn worker_loop<'a>(
                 task.total_ordered_tests,
                 task.index_helper_zero_fn_value,
                 worker_tmp,
+                Some(&pipe_slot),
                 pool_cancel,
                 &task.batch_cancel,
             )
@@ -1332,10 +1342,18 @@ mod tests {
                 _cancel: &CancellationToken,
             ) -> Result<IsolatedCommandOutput, ExecError> {
                 let id: u32 = mutant_id_from_spec(spec).parse().unwrap();
+                let expected_ms = if spec.args.len() == 11 {
+                    1_000
+                } else if spec.args.len() > 2 {
+                    250
+                } else {
+                    5_000
+                };
                 assert_eq!(
                     spec.timeout,
-                    Duration::from_millis(5_000),
-                    "8-test fast batch and fallback must use 5_000ms single floor, got {:?}",
+                    Duration::from_millis(expected_ms),
+                    "expected {expected_ms}ms for args_len={}, got {:?}",
+                    spec.args.len(),
                     spec.timeout
                 );
                 if id <= 12 {
@@ -1378,7 +1396,8 @@ mod tests {
         assert_eq!(cold.summary.timeout, 4);
 
         // 2. Warm re-run at jobs = 8: 12 cached hits, 4 uncached timeout mutants MUST all enter
-        //    Barrier::new(4) simultaneously on 4 distinct worker threads with 5_000ms batch timeout.
+        //    Barrier::new(4) simultaneously on 4 distinct worker threads with 1_000ms soft-probe
+        //    initial batch, 250ms bisect sub-probes, and 5_000ms isolated single-test confirmation.
         struct WarmBarrierTimeoutRunner {
             barrier: Arc<Barrier>,
             worker_threads: Mutex<HashSet<ThreadId>>,
@@ -1395,13 +1414,21 @@ mod tests {
                     id >= 13,
                     "cached mutant {id} must not be re-executed on warm run"
                 );
+                let expected_ms = if spec.args.len() == 11 {
+                    1_000
+                } else if spec.args.len() > 2 {
+                    250
+                } else {
+                    5_000
+                };
                 assert_eq!(
                     spec.timeout,
-                    Duration::from_millis(5_000),
-                    "batch and single-test fallback timeout must stay at 5_000ms, got {:?}",
+                    Duration::from_millis(expected_ms),
+                    "expected {expected_ms}ms for args_len={}, got {:?}",
+                    spec.args.len(),
                     spec.timeout
                 );
-                if spec.args.len() > 2 {
+                if spec.args.len() == 11 {
                     self.worker_threads
                         .lock()
                         .unwrap()

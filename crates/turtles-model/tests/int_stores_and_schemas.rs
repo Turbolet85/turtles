@@ -253,6 +253,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
     assert!(json.contains("\"disjoint_bitflag\": 0"));
     assert!(json.contains("\"inactive_cfg\": 0"));
     assert!(json.contains("\"fn_value_excluded\": 0"));
+    assert!(json.contains("\"non_default_return\": 0"));
     assert!(json.contains("\"inline_test_items\": 4"));
     let roundtripped = RunReport::from_json_reader(json.as_bytes()).unwrap();
     assert_eq!(roundtripped, report);
@@ -409,7 +410,7 @@ fn report_outcome_and_cache_schemas_enforce_strictness_explicit_nulls_and_depth_
 
     // Optional fields (`column`, `end_line`, `end_column`, `reaching_tests`, `source_snippet`) default cleanly.
     let minimal_outcome_json = format!(
-        r#"{{"schema_version":3,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
+        r#"{{"schema_version":4,"mutant_id":1,"fingerprint":"{}","cache_key":null,"file":"src/lib.rs","line":10,"operator":"+","replacement":"-","verdict":"caught","duration_ms":42,"killing_test":"demo::tests::adds","cached":false}}"#,
         fp.as_str()
     );
     let minimal_parsed = OutcomeRecord::from_json_line(minimal_outcome_json.as_bytes()).unwrap();
@@ -1567,6 +1568,7 @@ fn draft_2020_12_json_schemas_generate_cleanly() {
         "disjoint_bitflag",
         "inactive_cfg",
         "fn_value_excluded",
+        "non_default_return",
         "proc_macro",
         "custom_build",
         "inline_test_items",
@@ -1964,6 +1966,17 @@ files = ["crates\\beta\\src\\lib.rs", "crates/alpha/src/math.rs", "crates/alpha/
     assert_eq!(parsed_minimal.skips_by_category.disjoint_bitflag, 0);
     assert_eq!(parsed_minimal.skips_by_category.inactive_cfg, 0);
     assert_eq!(parsed_minimal.skips_by_category.fn_value_excluded, 0);
+    assert_eq!(parsed_minimal.skips_by_category.non_default_return, 0);
+    // Reject unknown field inside skips_by_category even when optional fields are omitted.
+    let bad_minimal = minimal_v3_report_json.replacen(
+        "\"non_switchable_operator\": 0",
+        "\"non_switchable_operator\": 0, \"bogus_skip\": 1",
+        1,
+    );
+    assert!(matches!(
+        RunReport::from_json_reader(bad_minimal.as_bytes()),
+        Err(SchemaError::ParseFailed { .. })
+    ));
     assert_eq!(parsed_minimal.total, 0);
     assert_eq!(parsed_minimal.score_formula, DEFAULT_SCORE_FORMULA);
     assert_eq!(parsed_minimal.mutation_score, None);
@@ -2383,6 +2396,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
             disjoint_bitflag: 4,
             inactive_cfg: 2,
             fn_value_excluded: 3,
+            non_default_return: 1,
             ..SkipsByCategory::default()
         },
         excluded_targets: ExcludedTargetsSummary::default(),
@@ -2406,6 +2420,7 @@ fn report_v2_computed_totals_mutation_score_and_source_snippet_schema() {
     assert!(zero_json.contains("\"disjoint_bitflag\": 4"));
     assert!(zero_json.contains("\"inactive_cfg\": 2"));
     assert!(zero_json.contains("\"fn_value_excluded\": 3"));
+    assert!(zero_json.contains("\"non_default_return\": 1"));
     assert_eq!(
         RunReport::from_json_reader(zero_json.as_bytes()).unwrap(),
         zero_score_report
@@ -4051,7 +4066,7 @@ fn operator_family_config_precedence_bounds_scope_validation_and_schemas() {
 #[test]
 fn draft_2020_12_schemas_validate_all_13_families_10_skips_and_series_break() {
     assert_eq!(OperatorFamily::ALL.len(), 13);
-    assert_eq!(SkipCategory::ALL.len(), 10);
+    assert_eq!(SkipCategory::ALL.len(), 11);
 
     let fp_prev = Fingerprint::try_from("1".repeat(64)).unwrap();
     let fp_curr = Fingerprint::try_from("2".repeat(64)).unwrap();
@@ -4063,7 +4078,7 @@ fn draft_2020_12_schemas_validate_all_13_families_10_skips_and_series_break() {
     for (idx, cat) in SkipCategory::ALL.into_iter().enumerate() {
         skips.add_count(cat, (idx as u64) + 1);
     }
-    assert_eq!(skips.total(), 55);
+    assert_eq!(skips.total(), 66);
 
     let series_break = ScoreSeriesBreak {
         previous_series_id: fp_prev.clone(),

@@ -73,6 +73,7 @@ fn find_spans_by_name<'a>(records: &'a [JsonValue], span_name: &str) -> Vec<&'a 
 }
 
 fn copy_tree(src: &Path, dst: &Path) {
+    let src_meta = fs::symlink_metadata(src).expect("source dir symlink_metadata");
     fs::create_dir_all(dst).expect("create destination dir");
     let mut entries: Vec<_> = fs::read_dir(src)
         .expect("read source dir")
@@ -90,6 +91,15 @@ fn copy_tree(src: &Path, dst: &Path) {
         } else if meta.file_type().is_file() {
             fs::copy(&src_path, &dst_path).expect("copy file");
         }
+    }
+
+    #[cfg(unix)]
+    {
+        fs::set_permissions(dst, src_meta.permissions()).expect("preserve directory permissions");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src_meta;
     }
 }
 

@@ -94,6 +94,7 @@ fn create_workspace_with_sibling(ws_root: &Path, sib_root: &Path) -> TargetWorks
             harness_false_targets: BTreeSet::new(),
             integration_test_targets: BTreeSet::new(),
             active_features: BTreeSet::new(),
+            workspace_dependencies: BTreeSet::new(),
         }],
         siblings: vec![SiblingDependency {
             slug: "00-sib".to_owned(),
@@ -1921,5 +1922,145 @@ fn v5_13_enclosing_toolchain_and_sibling_invalidation() {
     assert_eq!(
         lookup.invalidation_reason,
         CacheInvalidationReason::ToolchainChanged
+    );
+}
+
+#[test]
+fn v5_parallel_snapshot_determinism_stray_immunity_symlink_and_session_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path().join("ws");
+    let sib_root = dir.path().join("sib");
+    let ws = create_workspace_with_sibling(&ws_root, &sib_root);
+    write_test_file(&ws_root.join("stray/notes.log"), "v1\n");
+    let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+    let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+    let s1 = turtles_exec::hash_workspace_and_sibling_sources_parallel(
+        &ws,
+        &cache_dir,
+        &output_dir,
+        1,
+        None,
+    )
+    .unwrap();
+    let s4 = turtles_exec::hash_workspace_and_sibling_sources_parallel(
+        &ws,
+        &cache_dir,
+        &output_dir,
+        4,
+        None,
+    )
+    .unwrap();
+    let compat = hash_workspace_and_sibling_sources(&ws, &cache_dir, &output_dir, None).unwrap();
+    assert_eq!(s1, s4);
+    assert_eq!(s1, compat);
+
+    // Stray file edits do not affect parallel snapshot digests.
+    write_test_file(&ws_root.join("stray/notes.log"), "v2\n");
+    let s4_after_stray = turtles_exec::hash_workspace_and_sibling_sources_parallel(
+        &ws,
+        &cache_dir,
+        &output_dir,
+        4,
+        None,
+    )
+    .unwrap();
+    assert_eq!(s4_after_stray, s1);
+
+    // Symlink in sibling fails closed and increments storage.confinement.rejected_total.
+    let outside = dir.path().join("outside.rs");
+    write_test_file(&outside, "pub fn x() {}\n");
+    let link_path = sib_root.join("escape.rs");
+    if try_create_file_symlink(&outside, &link_path) {
+        let reader = TestManualReader::new();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(reader.clone())
+            .build();
+        let metrics = CacheMetrics::new(&provider.meter("turtles-exec"));
+        let err = turtles_exec::hash_workspace_and_sibling_sources_parallel(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            4,
+            Some(&metrics),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ExecError::Model(TurtlesError::PathContainment(
+                PathContainmentError::SymlinkDetected { .. }
+            ))
+        ));
+        assert!(counter_sum(&reader, "storage.confinement.rejected_total") >= 1);
+        fs::remove_file(&link_path).unwrap();
+    }
+
+    // open_for_workspace_with_snapshot produces identical cache keys to open_for_workspace.
+    let mid1 = MutantId::try_from(1).unwrap();
+    let fp = Fingerprint::try_from("e".repeat(64)).unwrap();
+    let test_key = CanonicalTestKey::try_from("demo::tests::t").unwrap();
+    let desc = MutantDescriptor {
+        mutant_id: mid1,
+        fingerprint: fp,
+        file: WorkspaceRelPath::try_from("src/lib.rs").unwrap(),
+        line: 1,
+        column: Some(1),
+        end_line: Some(1),
+        end_column: Some(5),
+        operator: "+".to_owned(),
+        replacement: "-".to_owned(),
+        source_snippet: "a + b".to_owned(),
+        enclosing_item_path: "add".to_owned(),
+    };
+    let graph = ReachGraph::from_active_and_hits(
+        &[mid1],
+        BTreeMap::from([(test_key.clone(), BTreeSet::from([mid1]))]),
+    );
+    let discovered = BTreeMap::from([(
+        test_key.clone(),
+        DiscoveredBaselineTest {
+            key: test_key,
+            package_name: "demo".to_owned(),
+            executable: PathBuf::from("demo_t"),
+            member_dir: ws_root,
+            test_name: "tests::t".to_owned(),
+        },
+    )]);
+    let rf = hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+    let shards = BTreeMap::from([(mid1, CacheShardDescriptor::new("demo", "lib", "demo"))]);
+
+    let fresh = VerdictCacheSession::open_for_workspace(
+        &ws,
+        None,
+        &cache_dir,
+        &output_dir,
+        "rustc 1.89.0".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        vec![],
+        rf.clone(),
+        shards.clone(),
+        None,
+    )
+    .unwrap();
+    let reused = VerdictCacheSession::open_for_workspace_with_snapshot(
+        &ws,
+        None,
+        &cache_dir,
+        &output_dir,
+        "rustc 1.89.0".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+        "test",
+        vec![],
+        rf,
+        shards,
+        None,
+        Some(s4),
+        4,
+    )
+    .unwrap();
+    assert_eq!(
+        fresh.compute_key(&desc, &graph, &discovered).unwrap(),
+        reused.compute_key(&desc, &graph, &discovered).unwrap(),
     );
 }

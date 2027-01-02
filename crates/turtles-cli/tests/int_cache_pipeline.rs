@@ -1208,3 +1208,88 @@ fn verifies_calc() {
         assert_eq!(snapshot_tree_blake3(&ws_dir), before_sym);
     }
 }
+
+#[test]
+fn v5_warm_probe_miss_forwards_source_snapshot_single_pass() {
+    let target = tempfile::tempdir().unwrap();
+    let ws = target.path();
+    write_basic_pkg(
+        ws,
+        "single_pass_snap",
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_add() {
+        assert_eq!(super::add(2, 3), 5);
+    }
+}
+"#,
+    );
+
+    // 1. Cold run populates cache & warm snapshot.
+    let cold = turtles_bin()
+        .current_dir(ws)
+        .args(["run", "-j", "2", "--output-dir", "target/turtles/cold"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        cold.status.code(),
+        Some(0),
+        "cold failed: stderr={:?}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    let cold_diag = parse_diagnostics_jsonl(&ws.join("target/turtles/cold/diagnostics.jsonl"));
+    assert_eq!(count_spans_named(&cold_diag, "cache.source_snapshot"), 1);
+
+    // 2. Edit source so warm probe runs, hashes sources, detects mismatch, and falls back
+    //    to live execution; diagnostics must record exactly one cache.source_snapshot span.
+    write_basic_pkg(
+        ws,
+        "single_pass_snap",
+        r#"pub fn add(a: i32, b: i32) -> i32 {
+    let total = a + b;
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_add() {
+        assert_eq!(super::add(2, 3), 5);
+    }
+}
+"#,
+    );
+    let before = snapshot_tree_blake3(ws);
+    let miss_run = turtles_bin()
+        .current_dir(ws)
+        .args(["run", "-j", "4", "--output-dir", "target/turtles/miss"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        miss_run.status.code(),
+        Some(0),
+        "warm-miss run failed: stderr={:?}",
+        String::from_utf8_lossy(&miss_run.stderr)
+    );
+    assert!(miss_run.stdout.is_empty());
+    assert_eq!(snapshot_tree_blake3(ws), before);
+
+    let miss_diag = parse_diagnostics_jsonl(&ws.join("target/turtles/miss/diagnostics.jsonl"));
+    assert_eq!(
+        count_spans_named(&miss_diag, "cache.source_snapshot"),
+        1,
+        "warm-probe miss must forward verified WorkspaceSourceSnapshot without double-hashing"
+    );
+    let warm_misses = sum_metric_by_attr(
+        &miss_diag,
+        "turtles.cache.verdicts_total",
+        Some("result"),
+        Some("miss"),
+    );
+    assert!(warm_misses >= 1, "edited source must miss cached verdicts");
+}

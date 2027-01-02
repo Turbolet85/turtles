@@ -647,7 +647,10 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
     assert_eq!(bd.fn_tuple_cartesian_cap, 1);
 
     for cat in SkipMetricCategory::ALL {
-        if cat == SkipMetricCategory::ConstFn {
+        if matches!(
+            cat,
+            SkipMetricCategory::ConstFn | SkipMetricCategory::NonDefaultReturn
+        ) {
             assert_eq!(bd.get(cat), 0);
         } else {
             assert!(
@@ -657,10 +660,14 @@ fn unified_rust_2024_fixture_accounts_all_7_skip_categories_9_metric_labels_and_
         }
     }
     for cat in SkipCategory::ALL {
-        assert!(
-            skips.get(cat) >= 1,
-            "unified fixture must exercise every SkipCategory field: missing {cat:?}"
-        );
+        if cat == SkipCategory::NonDefaultReturn {
+            assert_eq!(skips.get(cat), 0);
+        } else {
+            assert!(
+                skips.get(cat) >= 1,
+                "unified fixture must exercise every SkipCategory field: missing {cat:?}"
+            );
+        }
     }
 
     assert_eq!(skips.const_context, 6);
@@ -776,7 +783,7 @@ fn manual_reader_records_all_9_skip_labels_and_all_4_score_series_break_reasons(
 
     let skip_counts =
         collect_u64_counter_by_attr(&reader, "turtles.rewrite.skips_total", "category");
-    assert_eq!(skip_counts.len(), SkipMetricCategory::ALL.len() - 1);
+    assert_eq!(skip_counts.len(), SkipMetricCategory::ALL.len() - 2);
     for (cat, expected) in out.skip_breakdown().entries() {
         let expected_opt = (expected > 0).then_some(expected);
         assert_eq!(

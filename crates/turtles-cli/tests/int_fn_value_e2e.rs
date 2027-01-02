@@ -653,10 +653,12 @@ mod tests {{
     ));
 
     // Isolated Tier-1 E0277 pruning:
-    // - `opt_no_default`: `Option::Some(Default::default())` pruned as Unviable, sibling `Option::None` + body `+` Caught!
+    // - `opt_no_default`: `Option::Some(Default::default())` classified under `non_default_return == 1`
+    //   (zero `Unviable` outcome), sibling `Option::None` + body `+` Caught!
     // - `vec_no_default`: `vec![Default::default()]` pruned as Unviable, sibling `Vec::new()` + body `+` Caught!
     // - `make_no_default`: `Default::default()` pruned as Unviable, body `+` mutants Caught!
-    assert_eq!(report.verdicts.unviable, 3);
+    assert_eq!(report.skips_by_category.non_default_return, 1);
+    assert_eq!(report.verdicts.unviable, 2);
     assert_eq!(report.verdicts.missed, 0);
     assert_eq!(report.mutation_score, Some(100.0));
 
@@ -666,14 +668,11 @@ mod tests {{
             o.enclosing_item_path.as_deref() == Some("opt_no_default") && o.operator == "fn"
         })
         .collect();
-    assert_eq!(opt_nd_fn.len(), 2);
+    assert_eq!(opt_nd_fn.len(), 1);
     assert!(opt_nd_fn.iter().any(|o| {
         o.replacement == "::core::option::Option::None" && o.verdict == Verdict::Caught
     }));
-    assert!(opt_nd_fn.iter().any(|o| {
-        o.replacement == "::core::option::Option::Some(::core::default::Default::default())"
-            && o.verdict == Verdict::Unviable
-    }));
+    assert!(!opt_nd_fn.iter().any(|o| o.verdict == Verdict::Unviable));
 
     let vec_nd_fn: Vec<_> = outcomes
         .iter()
@@ -762,7 +761,8 @@ mod tests {{
     )
     .unwrap();
     assert_eq!(cargo_report.skips_by_category.fn_value_excluded, 1);
-    assert_eq!(cargo_report.verdicts.unviable, 3);
+    assert_eq!(cargo_report.skips_by_category.non_default_return, 1);
+    assert_eq!(cargo_report.verdicts.unviable, 2);
     assert_eq!(cargo_report.verdicts.missed, 0);
 
     // Target workspace remains byte-for-byte untouched.

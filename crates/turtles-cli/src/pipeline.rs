@@ -9,21 +9,23 @@ use std::time::{Duration, Instant};
 use turtles_exec::{
     BaselineCheckOutcome, BaselineRunConfig, CACHE_FORMAT_VERSION, CONST_EVAL_E0080_STATUS_REASON,
     CacheMetrics, CacheShardDescriptor, CancellationToken, ConstFnFallbackConfig,
-    DEFAULT_HEARTBEAT_INTERVAL_SECS, DiscoverOptions, DiscoveredBaselineTest, ExecError,
-    ExecMetrics, InjectedRuntime, MirroredSiblingAssetPlan, MutantRunConfig,
-    ProcessBaselineCommandRunner, ProcessCargoBuildRunner, ProgressSink, ProgressSnapshot,
-    PruneBuildOutcome, PruneConfig, PruneMetrics, ResolvedWorkspaceScope, ScratchMetrics,
-    ScratchOptions, ScratchReuseOptions, ScratchWorkspace, ShardMutantEntry, ShardPartition,
-    SiblingAssetCaps, Stage2MutantTask, SystemClock, TargetWorkspace, VerdictCacheSession,
-    VerdictCacheStore, WARM_INDEX_SCHEMA_VERSION, WarmProbeOutcome, WarmProbeRequest,
-    WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant, WeakMutationPlan, discover_workspace,
-    empty_mirrored_sibling_assets_blake3, execute_const_fn_fallback_mutants,
-    execute_mutants_with_cache_and_sink, hash_effective_rustflags, hash_equivalents_ledger,
-    hash_validated_sibling_assets, partition_viable_mutants, persist_warm_snapshot,
-    prepare_reusable_scratch, prepare_scratch, prune_and_build_workspace, query_rustc_host_cfg,
-    query_rustc_version_verbose, resolve_warm_cache_prebuild, resolve_workspace_scope,
+    DEFAULT_HEARTBEAT_INTERVAL_SECS, DEFAULT_SCRATCH_POOL_MAX_BYTES, DiscoverOptions,
+    DiscoveredBaselineTest, ExecError, ExecMetrics, InjectedRuntime, MirroredSiblingAssetPlan,
+    MutantRunConfig, ProcessBaselineCommandRunner, ProcessCargoBuildRunner, ProgressSink,
+    ProgressSnapshot, PruneBuildOutcome, PruneConfig, PruneMetrics, ResolvedWorkspaceScope,
+    ScratchMetrics, ScratchOptions, ScratchReuseOptions, ScratchWorkspace, ShardMutantEntry,
+    ShardPartition, SiblingAssetCaps, Stage2MutantTask, SystemClock, TargetWorkspace,
+    VerdictCacheSession, VerdictCacheStore, WARM_INDEX_SCHEMA_VERSION, WarmPartialProbeContext,
+    WarmProbeOutcome, WarmProbeRequest, WarmRunSnapshot, WarmScopeDescriptor, WarmViableMutant,
+    WeakMutationPlan, WorkspaceSourceSnapshot, capture_compiled_scratch_metadata,
+    discover_workspace, empty_mirrored_sibling_assets_blake3, ensure_confined_scratch_pool_dir,
+    execute_const_fn_fallback_mutants, execute_mutants_with_cache_and_sink,
+    hash_effective_rustflags, hash_equivalents_ledger, hash_validated_sibling_assets,
+    partition_viable_mutants, persist_warm_snapshot, prepare_reusable_scratch, prepare_scratch,
+    prune_and_build_workspace, query_rustc_host_cfg, query_rustc_version_verbose,
+    resolve_warm_cache_prebuild_with_compiled_scratch, resolve_workspace_scope_with_diff,
     run_baseline_checked, run_baseline_with_targets, shard_for_workspace_file,
-    validate_and_collect_sibling_assets,
+    validate_and_collect_sibling_assets, validate_diff_entries_no_follow,
 };
 use turtles_model::{
     BaselineSummary, BaselineVerificationOutcome, CacheKey, CanonicalTestKey, ConstFallbackSummary,
@@ -31,10 +33,10 @@ use turtles_model::{
     MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES, MAX_ENCLOSING_ITEM_PATH_BYTES, MutantId,
     OUTCOME_SCHEMA_VERSION, OutcomeRecord, PreviewCandidateMutant, PreviewExcludedSite,
     REPORT_SCHEMA_VERSION, ReachGraph, ResolvedRunConfig, Rfc3339Utc, RunReport, RunScope,
-    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipsByCategory,
-    Stage2MutantPatch, UserExclusionSummary, Verdict, VerdictSummary, WeakMutationSummary,
-    WorkspaceRelPath, compute_viable_set_digest, evaluate_run_exit_code_with_policy,
-    sanitize_diagnostic_fragment, score_formula_for_policy,
+    SCORE_SERIES_SCHEMA_VERSION, ScoreSeriesBreak, ScoreSeriesSnapshot, ShardSpec, SkipCategory,
+    SkipMetricCategory, SkipsByCategory, Stage2MutantPatch, UserExclusionSummary, Verdict,
+    VerdictSummary, WeakMutationSummary, WorkspaceRelPath, compute_viable_set_digest,
+    evaluate_run_exit_code_with_policy, sanitize_diagnostic_fragment, score_formula_for_policy,
 };
 use turtles_report::{
     StreamingOutcomesWriter, finalize_streamed_run_artifacts_atomic,
@@ -51,7 +53,7 @@ use turtles_rewrite::{
 
 const DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS: u64 = 600;
 
-fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
+pub(crate) fn check_cancelled(cancel: &CancellationToken) -> anyhow::Result<()> {
     if cancel.is_cancelled() {
         return Err(ExecError::Cancelled.into());
     }
@@ -66,8 +68,13 @@ pub struct PipelineOptions {
     pub build_timeout: Duration,
     pub scratch_parent_dir: Option<PathBuf>,
     /// Optional confined owner-only (`0700`) pool directory for locked scratch reuse.
-    /// Defaults to `None` (pure ephemeral per-run scratch).
+    /// When `None`, `scratch_reuse_enabled` controls lazy activation at `cache_dir/scratch-pool`.
     pub scratch_reuse_dir: Option<PathBuf>,
+    /// Enables lazy confined reusable scratch pool activation at `cache_dir/scratch-pool`
+    /// when `scratch_reuse_dir` is `None`. Defaults to `false` in `PipelineOptions::default()`.
+    pub scratch_reuse_enabled: bool,
+    /// Optional total byte cap for bounded lock-safe LRU eviction inside reusable scratch pools.
+    pub scratch_pool_max_bytes: Option<u64>,
     /// Optional workspace-relative `--manifest-path` (relative to `enclosing_ceiling`).
     pub manifest_path: Option<WorkspaceRelPath>,
     /// Optional enclosing invocation root acting as confinement ceiling for `--manifest-path`
@@ -86,6 +93,8 @@ impl Default for PipelineOptions {
             build_timeout: Duration::from_secs(DEFAULT_PIPELINE_BUILD_TIMEOUT_SECS),
             scratch_parent_dir: None,
             scratch_reuse_dir: None,
+            scratch_reuse_enabled: false,
+            scratch_pool_max_bytes: Some(DEFAULT_SCRATCH_POOL_MAX_BYTES),
             manifest_path: None,
             enclosing_ceiling: None,
             output_root: None,
@@ -190,6 +199,31 @@ pub struct PrunedWorkspaceBuild {
     pub output_root: PathBuf,
     pub mirrored_sibling_assets_blake3: CacheKey,
     pub mirrored_sibling_assets_count: u64,
+    pub precomputed_source_snapshot: Option<WorkspaceSourceSnapshot>,
+}
+
+fn resolve_pipeline_scope(
+    workspace: &TargetWorkspace,
+    resolved: &ResolvedRunConfig,
+    filter: &WorkspaceRunFilter,
+) -> Result<ResolvedWorkspaceScope, ExecError> {
+    let diff_files = if let Some(ref diff_scope) = filter.diff_scope {
+        let files: BTreeSet<WorkspaceRelPath> = diff_scope.changed_files().cloned().collect();
+        validate_diff_entries_no_follow(&workspace.root, &files)?;
+        Some(files)
+    } else {
+        None
+    };
+    resolve_workspace_scope_with_diff(
+        workspace,
+        &resolved.packages,
+        &resolved.files,
+        &resolved.test_packages,
+        resolved.test_workspace,
+        &resolved.test_targets,
+        resolved.test_lib,
+        diff_files.as_ref(),
+    )
 }
 
 /// Pre-splice declined workspace summary emitted when candidate mutants exceed `max_mutants`.
@@ -271,43 +305,7 @@ pub fn prepare_and_prune_workspace_filtered(
     let (sibling_assets_plan, mirrored_sibling_assets_blake3, mirrored_sibling_assets_count) =
         collect_pipeline_sibling_assets(&workspace, resolved, options, scratch_metrics)?;
 
-    let scope = resolve_workspace_scope(
-        &workspace,
-        &resolved.packages,
-        &resolved.files,
-        &resolved.test_packages,
-        resolved.test_workspace,
-        &resolved.test_targets,
-        resolved.test_lib,
-    )?;
-
-    check_cancelled(cancel)?;
-    let mut scratch = if let Some(ref pool_dir) = options.scratch_reuse_dir {
-        let reuse = prepare_reusable_scratch(
-            &workspace,
-            &ScratchReuseOptions {
-                pool_dir: pool_dir.clone(),
-                wait_for_lock: false,
-                max_dir_depth: turtles_exec::scratch::DEFAULT_MAX_DIR_DEPTH,
-                ephemeral_fallback_parent: options.scratch_parent_dir.clone(),
-                sibling_assets: sibling_assets_plan,
-                sibling_asset_caps: SiblingAssetCaps::default(),
-            },
-            scratch_metrics,
-        )?;
-        reuse.scratch
-    } else {
-        prepare_scratch(
-            &workspace,
-            &ScratchOptions {
-                parent_dir: options.scratch_parent_dir.clone(),
-                sibling_assets: sibling_assets_plan,
-                sibling_asset_caps: SiblingAssetCaps::default(),
-                ..ScratchOptions::default()
-            },
-            scratch_metrics,
-        )?
-    };
+    let scope = resolve_pipeline_scope(&workspace, resolved, filter)?;
 
     check_cancelled(cancel)?;
     let build_pkg_set: BTreeSet<String> = scope.build_packages.iter().cloned().collect();
@@ -361,6 +359,84 @@ pub fn prepare_and_prune_workspace_filtered(
         ..WorkspaceRewriteConfig::default()
     };
 
+    let excluded_workspace_dirs = vec![resolved.cache_dir.as_str().to_owned()];
+
+    // Pre-flight zero-write guard for default-on reusable scratch pools: avoid materializing
+    // `cache_dir/scratch-pool` when the run will be declined pre-splice, has an empty diff,
+    // or intersects zero production mutation sites.
+    let explicit_pool = options.scratch_reuse_dir.clone();
+    let skip_default_pool = if explicit_pool.is_none() && options.scratch_reuse_enabled {
+        if diff_was_empty {
+            true
+        } else if filter.diff_scope.is_some() || resolved.max_mutants.is_some() {
+            let preview =
+                preview_workspace_mutations(&workspace.root, &targets, &rewrite_cfg, &ws_filter)?;
+            preview.would_decline || (diff_scoped && preview.candidate_sites.is_empty())
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    check_cancelled(cancel)?;
+    let mut scratch = if let Some(ref pool_dir) = explicit_pool {
+        let reuse = prepare_reusable_scratch(
+            &workspace,
+            &ScratchReuseOptions {
+                pool_dir: pool_dir.clone(),
+                wait_for_lock: false,
+                max_dir_depth: turtles_exec::scratch::DEFAULT_MAX_DIR_DEPTH,
+                ephemeral_fallback_parent: options.scratch_parent_dir.clone(),
+                sibling_assets: sibling_assets_plan,
+                sibling_asset_caps: SiblingAssetCaps::default(),
+                max_pool_bytes: options.scratch_pool_max_bytes,
+                excluded_workspace_dirs: excluded_workspace_dirs.clone(),
+            },
+            scratch_metrics,
+        )?;
+        reuse.scratch
+    } else if options.scratch_reuse_enabled && !skip_default_pool {
+        let pool_dir = ensure_confined_scratch_pool_dir(
+            &workspace.root,
+            &resolved.cache_dir,
+            scratch_metrics,
+        )?;
+        let reuse = prepare_reusable_scratch(
+            &workspace,
+            &ScratchReuseOptions {
+                pool_dir,
+                wait_for_lock: false,
+                max_dir_depth: turtles_exec::scratch::DEFAULT_MAX_DIR_DEPTH,
+                ephemeral_fallback_parent: options.scratch_parent_dir.clone(),
+                sibling_assets: sibling_assets_plan,
+                sibling_asset_caps: SiblingAssetCaps::default(),
+                max_pool_bytes: options.scratch_pool_max_bytes,
+                excluded_workspace_dirs: excluded_workspace_dirs.clone(),
+            },
+            scratch_metrics,
+        )?;
+        reuse.scratch
+    } else {
+        prepare_scratch(
+            &workspace,
+            &ScratchOptions {
+                parent_dir: options.scratch_parent_dir.clone(),
+                sibling_assets: sibling_assets_plan,
+                sibling_asset_caps: SiblingAssetCaps::default(),
+                excluded_workspace_dirs,
+                ..ScratchOptions::default()
+            },
+            scratch_metrics,
+        )?
+    };
+    tracing::debug!(
+        scratch_reused = scratch.is_reused(),
+        scratch_stat_hits = scratch.stats().stat_index_hits,
+        scratch_stat_misses = scratch.stats().stat_index_misses,
+        "scratch workspace prepared"
+    );
+
     let outcome = WorkspaceResplicer::rewrite_workspace_filtered(
         &scratch.workspace_root(),
         &targets,
@@ -369,7 +445,7 @@ pub fn prepare_and_prune_workspace_filtered(
         rewrite_metrics,
     )?;
 
-    let (mut resplicer, rewrite) = match outcome {
+    let (mut resplicer, mut rewrite) = match outcome {
         WorkspaceRewriteOutcome::Declined {
             reason,
             max_mutants,
@@ -420,7 +496,7 @@ pub fn prepare_and_prune_workspace_filtered(
     check_cancelled(cancel)?;
     let injected_runtime = scratch.inject_runtime_for_packages(
         &workspace,
-        scope.is_scoped.then_some(&build_pkg_set),
+        (scope.is_scoped || scope.is_diff_narrowed).then_some(&build_pkg_set),
         rewrite.max_mutant_id,
     )?;
     if resolved.locked {
@@ -461,6 +537,7 @@ pub fn prepare_and_prune_workspace_filtered(
             iterations: 0,
             build_duration_ms: 0,
             pruned_mutant_ids: BTreeSet::new(),
+            non_default_return_mutant_ids: BTreeSet::new(),
             active_mutant_ids: Vec::new(),
             compiled_test_binaries: Vec::new(),
             attribution_map: rewrite.attribution_map.clone(),
@@ -490,6 +567,7 @@ pub fn prepare_and_prune_workspace_filtered(
                 output_root,
                 mirrored_sibling_assets_blake3,
                 mirrored_sibling_assets_count,
+                precomputed_source_snapshot: None,
             },
         )));
     }
@@ -508,6 +586,7 @@ pub fn prepare_and_prune_workspace_filtered(
         features: resolved.features.clone(),
         all_features: resolved.all_features,
         no_default_features: resolved.no_default_features,
+        check_before_link: rewrite.const_fns_stripped > 0,
     };
 
     let prune = prune_and_build_workspace(
@@ -520,6 +599,15 @@ pub fn prepare_and_prune_workspace_filtered(
         cancel,
         prune_metrics,
     )?;
+    if !prune.non_default_return_mutant_ids.is_empty() {
+        let non_default_count = prune.non_default_return_mutant_ids.len() as u64;
+        rewrite
+            .skips_by_category
+            .add_count(SkipCategory::NonDefaultReturn, non_default_count);
+        if let Some(metrics) = rewrite_metrics {
+            metrics.record_skip_count(SkipMetricCategory::NonDefaultReturn, non_default_count);
+        }
+    }
     let (stage2_patches, stage2_clean_files) =
         resplicer.render_stage2_mutant_patches(&prune.stage2_routed_mutant_ids)?;
     let stage2_uninstrumented_files = if prune.stage2_routed_mutant_ids.is_empty() {
@@ -551,6 +639,7 @@ pub fn prepare_and_prune_workspace_filtered(
             output_root,
             mirrored_sibling_assets_blake3,
             mirrored_sibling_assets_count,
+            precomputed_source_snapshot: None,
         },
     )))
 }
@@ -1133,7 +1222,7 @@ fn build_run_report_with_weak_mutation(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_run_report_from_parts(
+pub(crate) fn build_run_report_from_parts(
     workspace: &TargetWorkspace,
     scope: &ResolvedWorkspaceScope,
     resolved: &ResolvedRunConfig,
@@ -1322,6 +1411,18 @@ fn build_warm_scope_descriptor(
     }
 }
 
+/// Outcome of a pre-build warm-cache probe carrying any verified source snapshot
+/// computed after metadata matched so live execution can reuse it without
+/// double-hashing workspace sources.
+#[derive(Debug)]
+pub enum WarmRunPrebuildOutcome {
+    Hit(Box<ShardedRunArtifacts>),
+    PartialHit(Box<ShardedRunArtifacts>),
+    Miss {
+        source_snapshot: Option<Box<WorkspaceSourceSnapshot>>,
+    },
+}
+
 /// Attempts auditable pre-build warm-cache resolution over an unchanged scope without
 /// mirroring scratch, running `cargo test --no-run`, executing baseline tests, or
 /// spawning any mutant test subprocess. Returns `Ok(None)` cleanly on any cache miss,
@@ -1339,6 +1440,41 @@ pub fn try_resolve_warm_run_prebuild(
     rewrite_metrics: Option<&RewriteMetrics>,
     scratch_metrics: Option<&ScratchMetrics>,
 ) -> anyhow::Result<Option<ShardedRunArtifacts>> {
+    match try_resolve_warm_run_prebuild_with_snapshot(
+        workspace_root,
+        resolved,
+        options,
+        filter,
+        run_id,
+        cancel,
+        exec_metrics,
+        cache_metrics,
+        rewrite_metrics,
+        scratch_metrics,
+    )? {
+        WarmRunPrebuildOutcome::Hit(artifacts) | WarmRunPrebuildOutcome::PartialHit(artifacts) => {
+            Ok(Some(*artifacts))
+        }
+        WarmRunPrebuildOutcome::Miss { .. } => Ok(None),
+    }
+}
+
+/// Variant of [`try_resolve_warm_run_prebuild`] that threads a single verified
+/// [`WorkspaceSourceSnapshot`] across all execution-mode probes and returns it on
+/// `Miss` so live `VerdictCacheSession` initialization never re-hashes sources.
+#[allow(clippy::too_many_arguments)]
+pub fn try_resolve_warm_run_prebuild_with_snapshot(
+    workspace_root: &Path,
+    resolved: &ResolvedRunConfig,
+    options: &PipelineOptions,
+    filter: &WorkspaceRunFilter,
+    run_id: &str,
+    cancel: &CancellationToken,
+    exec_metrics: Option<&ExecMetrics>,
+    cache_metrics: Option<&CacheMetrics>,
+    rewrite_metrics: Option<&RewriteMetrics>,
+    scratch_metrics: Option<&ScratchMetrics>,
+) -> anyhow::Result<WarmRunPrebuildOutcome> {
     check_cancelled(cancel)?;
     // Non-creating read-only check avoids extra subprocesses on cold or zero-write runs.
     if VerdictCacheStore::open_existing_readonly(
@@ -1348,7 +1484,9 @@ pub fn try_resolve_warm_run_prebuild(
     )?
     .is_none()
     {
-        return Ok(None);
+        return Ok(WarmRunPrebuildOutcome::Miss {
+            source_snapshot: None,
+        });
     }
 
     let output_root = options
@@ -1360,15 +1498,7 @@ pub fn try_resolve_warm_run_prebuild(
         workspace_local_output_dir(&workspace.root, &output_root, &resolved.output_dir);
     let (_sibling_plan, mirrored_sibling_assets_blake3, mirrored_sibling_assets_count) =
         collect_pipeline_sibling_assets(&workspace, resolved, options, scratch_metrics)?;
-    let scope = resolve_workspace_scope(
-        &workspace,
-        &resolved.packages,
-        &resolved.files,
-        &resolved.test_packages,
-        resolved.test_workspace,
-        &resolved.test_targets,
-        resolved.test_lib,
-    )?;
+    let scope = resolve_pipeline_scope(&workspace, resolved, filter)?;
     check_cancelled(cancel)?;
 
     let diff_scoped = filter.diff_scope.is_some();
@@ -1379,6 +1509,40 @@ pub fn try_resolve_warm_run_prebuild(
         query_rustc_version_verbose(&workspace.root, cancel)?;
     let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
     check_cancelled(cancel)?;
+    let jobs = MutantRunConfig::from_run_config(resolved, run_id).jobs;
+    let mut source_snapshot_slot: Option<WorkspaceSourceSnapshot> = None;
+
+    let existing_pool_dir: Option<PathBuf> = if let Some(ref explicit) = options.scratch_reuse_dir {
+        std::fs::symlink_metadata(explicit)
+            .is_ok()
+            .then(|| explicit.clone())
+    } else if options.scratch_reuse_enabled {
+        let candidate = workspace
+            .root
+            .join(resolved.cache_dir.as_str())
+            .join(turtles_exec::DEFAULT_SCRATCH_POOL_SUBDIR);
+        std::fs::symlink_metadata(&candidate)
+            .is_ok()
+            .then_some(candidate)
+    } else {
+        None
+    };
+    let partial_ctx = existing_pool_dir
+        .as_deref()
+        .map(|pool_dir| WarmPartialProbeContext {
+            compiled_scratch_pool_dir: pool_dir,
+            timeout_multiplier: resolved.timeout_multiplier,
+            min_timeout_ms: resolved.min_timeout_ms,
+            scratch_metrics,
+        });
+
+    enum ResolvedWarm {
+        Hit(Box<turtles_exec::WarmCacheResolution>),
+        Partial(
+            Box<turtles_exec::WarmPartialResolution>,
+            Box<WarmScopeDescriptor>,
+        ),
+    }
 
     let resolution = {
         let warm_span = tracing::info_span!(
@@ -1387,6 +1551,7 @@ pub fn try_resolve_warm_run_prebuild(
             "os.type" = crate::telemetry::os_type_label(),
             run_id = %run_id,
             warm_fast_path = tracing::field::Empty,
+            warm_partial_reuse = tracing::field::Empty,
         );
         let _warm_entered = warm_span.enter();
 
@@ -1423,28 +1588,76 @@ pub fn try_resolve_warm_run_prebuild(
                 report_schema_version: REPORT_SCHEMA_VERSION,
                 metrics: cache_metrics,
             };
-            if let WarmProbeOutcome::Hit(res) = resolve_warm_cache_prebuild(&probe)? {
-                let sharded_with_stage2_unviable = resolved.shard.is_some()
-                    && res
-                        .unviable_outcomes
-                        .iter()
-                        .any(|o| o.execution_mode == ExecutionMode::ConstFnFallback);
-                let sharded_with_weak_mutation =
-                    resolved.shard.is_some() && res.weak_mutation.probed_sites > 0;
-                if !sharded_with_stage2_unviable && !sharded_with_weak_mutation {
-                    hit_resolution = Some(res);
-                    break;
+            match resolve_warm_cache_prebuild_with_compiled_scratch(
+                &probe,
+                &mut source_snapshot_slot,
+                jobs,
+                partial_ctx.as_ref(),
+            )? {
+                WarmProbeOutcome::Hit(res) => {
+                    let sharded_with_stage2_unviable = resolved.shard.is_some()
+                        && res
+                            .unviable_outcomes
+                            .iter()
+                            .any(|o| o.execution_mode == ExecutionMode::ConstFnFallback);
+                    let sharded_with_weak_mutation =
+                        resolved.shard.is_some() && res.weak_mutation.probed_sites > 0;
+                    if !sharded_with_stage2_unviable && !sharded_with_weak_mutation {
+                        hit_resolution = Some(ResolvedWarm::Hit(res));
+                        break;
+                    }
                 }
+                WarmProbeOutcome::PartialHit(partial) => {
+                    let sharded_with_stage2_unviable = resolved.shard.is_some()
+                        && partial
+                            .unviable_outcomes
+                            .iter()
+                            .any(|o| o.execution_mode == ExecutionMode::ConstFnFallback);
+                    let sharded_with_weak_mutation =
+                        resolved.shard.is_some() && partial.weak_mutation.probed_sites > 0;
+                    if !sharded_with_stage2_unviable && !sharded_with_weak_mutation {
+                        hit_resolution = Some(ResolvedWarm::Partial(partial, Box::new(warm_scope)));
+                        break;
+                    }
+                }
+                WarmProbeOutcome::Fallback => {}
             }
         }
         match hit_resolution {
-            Some(res) => {
+            Some(ResolvedWarm::Hit(res)) => {
                 warm_span.record("warm_fast_path", true);
+                warm_span.record("warm_partial_reuse", false);
                 res
+            }
+            Some(ResolvedWarm::Partial(partial, warm_scope)) => {
+                warm_span.record("warm_fast_path", true);
+                warm_span.record("warm_partial_reuse", true);
+                drop(_warm_entered);
+                drop(warm_span);
+                let artifacts = crate::pipeline_partial_warm::execute_partial_warm_resolution(
+                    &workspace,
+                    &output_root,
+                    &scope,
+                    resolved,
+                    options,
+                    &warm_scope,
+                    run_id,
+                    *partial,
+                    mirrored_sibling_assets_count,
+                    cancel,
+                    exec_metrics,
+                    cache_metrics,
+                    rewrite_metrics,
+                    scratch_metrics,
+                )?;
+                return Ok(WarmRunPrebuildOutcome::PartialHit(Box::new(artifacts)));
             }
             None => {
                 warm_span.record("warm_fast_path", false);
-                return Ok(None);
+                warm_span.record("warm_partial_reuse", false);
+                return Ok(WarmRunPrebuildOutcome::Miss {
+                    source_snapshot: source_snapshot_slot.map(Box::new),
+                });
             }
         }
     };
@@ -1564,7 +1777,7 @@ pub fn try_resolve_warm_run_prebuild(
         &current_series_snapshot,
     )?;
 
-    Ok(Some(ShardedRunArtifacts {
+    Ok(WarmRunPrebuildOutcome::Hit(Box::new(ShardedRunArtifacts {
         report,
         outcomes,
         cache_hits,
@@ -1577,7 +1790,7 @@ pub fn try_resolve_warm_run_prebuild(
         mirrored_sibling_assets_count,
         total_viable,
         selected_viable,
-    }))
+    })))
 }
 
 /// Atomically persists `<output_dir>/outcomes.jsonl` and `<output_dir>/report.json` under
@@ -1630,7 +1843,7 @@ pub fn execute_sharded_workspace_run_with_metrics(
 /// [`ShardedRunOutcome`] so CLI callers can emit `--format json` on baseline failure (exit `4`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_sharded_workspace_run_with_progress(
-    pruned: PrunedWorkspaceBuild,
+    mut pruned: PrunedWorkspaceBuild,
     workspace_root: &Path,
     resolved: &ResolvedRunConfig,
     run_id: impl Into<String>,
@@ -1827,7 +2040,7 @@ pub fn execute_sharded_workspace_run_with_progress(
     let encoded_rustflags_blake3 = hash_effective_rustflags(&target_triple)?;
     check_cancelled(cancel)?;
 
-    let mut cache_session = VerdictCacheSession::open_for_workspace(
+    let mut cache_session = VerdictCacheSession::open_for_workspace_with_snapshot(
         &pruned.workspace,
         Some(&pruned.scratch.workspace_root()),
         &resolved.cache_dir,
@@ -1839,6 +2052,8 @@ pub fn execute_sharded_workspace_run_with_progress(
         encoded_rustflags_blake3,
         mutant_shards.clone(),
         cache_metrics.cloned(),
+        pruned.precomputed_source_snapshot.take(),
+        MutantRunConfig::from_run_config(resolved, "").jobs,
     )?
     .with_cargo_feature_modes(resolved.all_features, resolved.no_default_features)
     .with_build_packages(if pruned.scope.is_scoped {
@@ -1945,6 +2160,7 @@ pub fn execute_sharded_workspace_run_with_progress(
     }
 
     let mut stage2_outcomes: Vec<OutcomeRecord> = Vec::new();
+    let mut stage2_cache_misses = 0u64;
     if !stage2_tasks.is_empty() {
         let selected_stage2_ids: Vec<MutantId> = stage2_tasks
             .iter()
@@ -2014,6 +2230,7 @@ pub fn execute_sharded_workspace_run_with_progress(
         )?;
         total_cache_hits = total_cache_hits.saturating_add(stage2_exec.cache_hits);
         total_cache_misses = total_cache_misses.saturating_add(stage2_exec.cache_misses);
+        stage2_cache_misses = stage2_exec.cache_misses;
         total_duration_ms = total_duration_ms.saturating_add(stage2_exec.duration_ms);
         worker_tmp_confined |= stage2_exec.worker_tmp_confined;
         stage2_outcomes = stage2_exec.outcomes;
@@ -2023,23 +2240,40 @@ pub fn execute_sharded_workspace_run_with_progress(
     let baseline_summary = baseline_result.outcome.summary;
     let execution_mode = resolve_build_execution_mode(&pruned);
     let const_fallback_summary = compute_const_fallback_summary(&pruned, &outcomes);
-    let has_uncached_transient = stage1_outcomes
+    let has_declined = stage1_outcomes
         .iter()
         .chain(stage2_outcomes.iter())
-        .any(|o| matches!(o.verdict, Verdict::Timeout | Verdict::Declined));
+        .any(|o| o.verdict == Verdict::Declined);
     let can_persist_warm = resolved.shard.is_none()
         && !partition.selected.is_empty()
         && baseline_summary.ready
         && baseline_summary.passed
         && baseline_summary.failed_tests.is_empty()
         && !cancel.is_cancelled()
-        && !has_uncached_transient
-        && stage1_outcomes.iter().all(|o| o.verdict.is_cacheable())
+        && !has_declined
+        && stage1_outcomes
+            .iter()
+            .all(|o| o.verdict.is_cacheable() || o.verdict == Verdict::Timeout)
         && stage2_outcomes
             .iter()
             .all(|o| o.verdict.is_cacheable() || o.verdict == Verdict::Unviable);
 
     if can_persist_warm {
+        let stage1_timeout_ids: BTreeSet<MutantId> = stage1_outcomes
+            .iter()
+            .filter(|o| o.verdict == Verdict::Timeout)
+            .filter_map(|o| o.mutant_id)
+            .collect();
+        let timeout_ids: BTreeSet<MutantId> = stage1_timeout_ids
+            .iter()
+            .copied()
+            .chain(
+                stage2_outcomes
+                    .iter()
+                    .filter(|o| o.verdict == Verdict::Timeout)
+                    .filter_map(|o| o.mutant_id),
+            )
+            .collect();
         let stage2_unviable_ids: BTreeSet<MutantId> = stage2_outcomes
             .iter()
             .filter(|o| o.verdict == Verdict::Unviable)
@@ -2092,6 +2326,7 @@ pub fn execute_sharded_workspace_run_with_progress(
                         active_test_packages.clone(),
                     );
                     vm.execution_mode = ExecutionMode::ConstFnFallback;
+                    vm.uncached_transient = timeout_ids.contains(&entry.mutant_id);
                     vm
                 } else {
                     let reaching = baseline_result
@@ -2109,6 +2344,7 @@ pub fn execute_sharded_workspace_run_with_progress(
                     }
                     let mut vm = WarmViableMutant::from_shard_entry(entry, reaching, packages);
                     vm.not_infected = not_infected_ids.contains(&entry.mutant_id);
+                    vm.uncached_transient = timeout_ids.contains(&entry.mutant_id);
                     vm
                 }
             })
@@ -2124,6 +2360,25 @@ pub fn execute_sharded_workspace_run_with_progress(
                 pruned.equivalents_blake3.clone(),
                 pruned.manifest_path.clone(),
             );
+            let compiled_scratch = if !stage1_timeout_ids.is_empty()
+                && (stage2_tasks.is_empty() || stage2_cache_misses == 0)
+            {
+                let mut required_tests = BTreeSet::new();
+                for id in &stage1_timeout_ids {
+                    for test_key in baseline_result.outcome.reach_graph.tests_for_mutant(*id) {
+                        required_tests.insert(test_key.clone());
+                    }
+                }
+                capture_compiled_scratch_metadata(
+                    &pruned.scratch,
+                    &required_tests,
+                    &baseline_result.discovered_tests,
+                    &baseline_result.outcome.timings,
+                )?
+            } else {
+                None
+            };
+            let has_compiled_scratch = compiled_scratch.is_some();
             let cache_env = cache_session.environment();
             let warm_snapshot = WarmRunSnapshot {
                 schema_version: WARM_INDEX_SCHEMA_VERSION,
@@ -2163,6 +2418,7 @@ pub fn execute_sharded_workspace_run_with_progress(
                 unviable_outcomes: warm_unviable_outcomes,
                 equivalent_outcomes,
                 viable_mutants,
+                compiled_scratch,
             };
             persist_warm_snapshot(
                 workspace_root,
@@ -2171,6 +2427,11 @@ pub fn execute_sharded_workspace_run_with_progress(
                 &warm_snapshot,
                 cache_metrics,
             )?;
+            if has_compiled_scratch {
+                pruned
+                    .scratch
+                    .mark_ready_with_scope_key(Some(warm_scope.scope_key()))?;
+            }
         }
     }
 
@@ -2238,15 +2499,7 @@ pub fn run_dry_run_preview_with_diff_matches(
 ) -> anyhow::Result<(DryRunPreview, u64)> {
     check_cancelled(cancel)?;
     let workspace = discover_for_pipeline(workspace_root, resolved, options)?;
-    let scope = resolve_workspace_scope(
-        &workspace,
-        &resolved.packages,
-        &resolved.files,
-        &resolved.test_packages,
-        resolved.test_workspace,
-        &resolved.test_targets,
-        resolved.test_lib,
-    )?;
+    let scope = resolve_pipeline_scope(&workspace, resolved, filter)?;
     check_cancelled(cancel)?;
 
     let build_pkg_set: BTreeSet<String> = scope.build_packages.iter().cloned().collect();

@@ -16,7 +16,9 @@ use super::{
     CARGO_BUILD_RUSTFLAGS_ENV, CacheInvalidationReason, CacheMetrics, WorkspaceSourceSnapshot,
 };
 use crate::baseline::DiscoveredBaselineTest;
-use crate::cache_inputs::collect_workspace_source_snapshot;
+use crate::cache_inputs::{
+    collect_workspace_source_snapshot, collect_workspace_source_snapshot_parallel,
+};
 use crate::ipc::{CARGO_ENCODED_RUSTFLAGS_ENV, RUSTFLAGS_ENV, hash_rustflags_pair};
 use crate::process::{IsolatedCommandSpec, run_isolated_command};
 use crate::scratch::RUNTIME_CRATE_NAME;
@@ -347,6 +349,19 @@ pub fn hash_workspace_and_sibling_sources(
     metrics: Option<&CacheMetrics>,
 ) -> Result<WorkspaceSourceSnapshot, ExecError> {
     collect_workspace_source_snapshot(workspace, cache_dir, output_dir, metrics)
+}
+
+/// Parallel variant of [`hash_workspace_and_sibling_sources`] executing file reads,
+/// framed BLAKE3 hashing, and static `.rs` reference scanning across at most
+/// `jobs.clamp(1, 8)` scoped worker threads.
+pub fn hash_workspace_and_sibling_sources_parallel(
+    workspace: &TargetWorkspace,
+    cache_dir: &WorkspaceRelPath,
+    output_dir: &WorkspaceRelPath,
+    jobs: usize,
+    metrics: Option<&CacheMetrics>,
+) -> Result<WorkspaceSourceSnapshot, ExecError> {
+    collect_workspace_source_snapshot_parallel(workspace, cache_dir, output_dir, jobs, metrics)
 }
 
 /// Computes the length-framed BLAKE3 digest of sorted reaching test keys and their
@@ -1759,29 +1774,35 @@ tags = ["x", 1, false]
         let env_050 = make_env("0.5.0");
         let env_051 = make_env("0.5.1");
         let env_052 = make_env("0.5.2");
-        let env_053 = make_env(env!("CARGO_PKG_VERSION"));
-        assert_eq!(env_053.turtles_version, "0.5.3");
+        let env_053 = make_env("0.5.3");
+        let env_055 = make_env(env!("CARGO_PKG_VERSION"));
+        assert_eq!(env_055.turtles_version, "0.5.5");
 
         let key_041 = compute_verdict_cache_key(&env_041, &fp, "+", "-", &dummy, &dummy);
         let key_050 = compute_verdict_cache_key(&env_050, &fp, "+", "-", &dummy, &dummy);
         let key_051 = compute_verdict_cache_key(&env_051, &fp, "+", "-", &dummy, &dummy);
         let key_052 = compute_verdict_cache_key(&env_052, &fp, "+", "-", &dummy, &dummy);
         let key_053 = compute_verdict_cache_key(&env_053, &fp, "+", "-", &dummy, &dummy);
+        let key_055 = compute_verdict_cache_key(&env_055, &fp, "+", "-", &dummy, &dummy);
         assert_ne!(
-            key_041, key_053,
-            "0.4.1 -> 0.5.3 upgrade must invalidate verdict cache keys"
+            key_041, key_055,
+            "0.4.1 -> 0.5.5 upgrade must invalidate verdict cache keys"
         );
         assert_ne!(
-            key_050, key_053,
-            "0.5.0 -> 0.5.3 upgrade must invalidate verdict cache keys"
+            key_050, key_055,
+            "0.5.0 -> 0.5.5 upgrade must invalidate verdict cache keys"
         );
         assert_ne!(
-            key_051, key_053,
-            "0.5.1 -> 0.5.3 upgrade must invalidate verdict cache keys"
+            key_051, key_055,
+            "0.5.1 -> 0.5.5 upgrade must invalidate verdict cache keys"
         );
         assert_ne!(
-            key_052, key_053,
-            "0.5.2 -> 0.5.3 upgrade must invalidate verdict cache keys"
+            key_052, key_055,
+            "0.5.2 -> 0.5.5 upgrade must invalidate verdict cache keys"
+        );
+        assert_ne!(
+            key_053, key_055,
+            "0.5.3 -> 0.5.5 upgrade must invalidate verdict cache keys"
         );
 
         let basis_041 = CacheKeyBasis::from_env(&env_041);
@@ -1789,20 +1810,25 @@ tags = ["x", 1, false]
         let basis_051 = CacheKeyBasis::from_env(&env_051);
         let basis_052 = CacheKeyBasis::from_env(&env_052);
         let basis_053 = CacheKeyBasis::from_env(&env_053);
+        let basis_055 = CacheKeyBasis::from_env(&env_055);
         assert_eq!(
-            basis_053.classify_diff(&basis_041),
+            basis_055.classify_diff(&basis_041),
             Some(CacheInvalidationReason::VersionChanged)
         );
         assert_eq!(
-            basis_053.classify_diff(&basis_050),
+            basis_055.classify_diff(&basis_050),
             Some(CacheInvalidationReason::VersionChanged)
         );
         assert_eq!(
-            basis_053.classify_diff(&basis_051),
+            basis_055.classify_diff(&basis_051),
             Some(CacheInvalidationReason::VersionChanged)
         );
         assert_eq!(
-            basis_053.classify_diff(&basis_052),
+            basis_055.classify_diff(&basis_052),
+            Some(CacheInvalidationReason::VersionChanged)
+        );
+        assert_eq!(
+            basis_055.classify_diff(&basis_053),
             Some(CacheInvalidationReason::VersionChanged)
         );
     }
@@ -1815,7 +1841,7 @@ tags = ["x", 1, false]
 
         let base_env = CacheKeyEnvironment {
             cache_format_version: CACHE_FORMAT_VERSION,
-            turtles_version: "0.5.3".to_owned(),
+            turtles_version: "0.5.5".to_owned(),
             rustc_version_verbose: "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             cargo_profile: "test".to_owned(),
@@ -1955,7 +1981,7 @@ tags = ["x", 1, false]
         let fp = Fingerprint::try_from("2".repeat(64)).unwrap();
         let base_env = CacheKeyEnvironment {
             cache_format_version: CACHE_FORMAT_VERSION,
-            turtles_version: "0.5.3".to_owned(),
+            turtles_version: "0.5.5".to_owned(),
             rustc_version_verbose: "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
             target_triple: "x86_64-unknown-linux-gnu".to_owned(),
             cargo_profile: "test".to_owned(),
@@ -1998,5 +2024,34 @@ tags = ["x", 1, false]
             CacheKeyBasis::from_env(&with_lib).classify_diff(&CacheKeyBasis::from_env(&base_env)),
             Some(CacheInvalidationReason::ScopeChanged)
         );
+    }
+
+    #[test]
+    fn v5_parallel_snapshot_keys_parallel_matches_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = crate::cache::tests::sample_workspace(dir.path());
+        let cache_dir = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let output_dir = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+        let serial = super::hash_workspace_and_sibling_sources_parallel(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            1,
+            None,
+        )
+        .unwrap();
+        let parallel = super::hash_workspace_and_sibling_sources_parallel(
+            &ws,
+            &cache_dir,
+            &output_dir,
+            4,
+            None,
+        )
+        .unwrap();
+        let compat =
+            super::hash_workspace_and_sibling_sources(&ws, &cache_dir, &output_dir, None).unwrap();
+        assert_eq!(serial, parallel);
+        assert_eq!(serial, compat);
     }
 }

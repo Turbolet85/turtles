@@ -74,6 +74,7 @@ pub struct FnValuePrologueContext {
     pub prologue_start_byte: usize,
     pub prologue_end_byte: usize,
     pub default_fallback_ids: Vec<MutantId>,
+    pub result_or_option_default_fallback_ids: Vec<MutantId>,
     pub all_prologue_ids: Vec<MutantId>,
 }
 
@@ -294,6 +295,16 @@ impl WorkspaceAttributionMap {
 
     pub fn fn_contexts_for(&self, file: &WorkspaceRelPath) -> &[FnValuePrologueContext] {
         self.fn_contexts.get(file).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn is_result_or_option_default_fallback(
+        &self,
+        file: &WorkspaceRelPath,
+        id: MutantId,
+    ) -> bool {
+        self.fn_contexts_for(file)
+            .iter()
+            .any(|ctx| ctx.result_or_option_default_fallback_ids.contains(&id))
     }
 
     pub fn stripped_const_fns_for(&self, file: &WorkspaceRelPath) -> &[StrippedConstFnContext] {
@@ -784,8 +795,12 @@ mod tests {
             prologue_start_byte: 42,
             prologue_end_byte: 120,
             default_fallback_ids: vec![mid(2)],
+            result_or_option_default_fallback_ids: vec![mid(2)],
             all_prologue_ids: vec![mid(1), mid(2)],
         };
+
+        assert!(ctx.result_or_option_default_fallback_ids.contains(&mid(2)));
+        assert!(!ctx.result_or_option_default_fallback_ids.contains(&mid(1)));
 
         // Signature overlap: disjoint, adjacent, overlapping, point, inverted.
         assert!(!ctx.overlaps_sig(0, 10));
@@ -858,6 +873,7 @@ mod tests {
             prologue_start_byte: 22,
             prologue_end_byte: 60,
             default_fallback_ids: vec![mid(2)],
+            result_or_option_default_fallback_ids: vec![mid(2)],
             all_prologue_ids: vec![mid(1), mid(2)],
         };
         let spans = vec![AttributionSpan {
@@ -869,6 +885,9 @@ mod tests {
         map.insert_with_fn_contexts(file.clone(), spans.clone(), vec![ctx.clone()]);
         assert_eq!(map.spans_for(&file), Some(spans.as_slice()));
         assert_eq!(map.fn_contexts_for(&file), std::slice::from_ref(&ctx));
+        assert!(map.is_result_or_option_default_fallback(&file, mid(2)));
+        assert!(!map.is_result_or_option_default_fallback(&file, mid(1)));
+        assert!(!map.is_result_or_option_default_fallback(&rel("src/other.rs"), mid(2)));
 
         // Backward-compatible insert clears stale fn_contexts on overwrite.
         map.insert(file.clone(), spans.clone());

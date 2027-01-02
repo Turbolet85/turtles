@@ -45,6 +45,9 @@ pub struct ScratchOptions {
     pub sibling_assets: Option<MirroredSiblingAssetPlan>,
     /// Pre-copy and runtime caps enforced when mirroring extra sibling assets.
     pub sibling_asset_caps: SiblingAssetCaps,
+    /// Additional workspace-relative directory prefixes excluded from mirroring
+    /// alongside `DEFAULT_CACHE_DIR` (e.g., a custom `--cache-dir`).
+    pub excluded_workspace_dirs: Vec<String>,
 }
 
 impl Default for ScratchOptions {
@@ -54,6 +57,7 @@ impl Default for ScratchOptions {
             max_dir_depth: DEFAULT_MAX_DIR_DEPTH,
             sibling_assets: None,
             sibling_asset_caps: SiblingAssetCaps::default(),
+            excluded_workspace_dirs: Vec::new(),
         }
     }
 }
@@ -100,6 +104,8 @@ pub struct ScratchStats {
     pub scratch_bytes: u64,
     pub excluded_dirs: u64,
     pub mirrored_sibling_assets_files: u64,
+    pub stat_index_hits: u64,
+    pub stat_index_misses: u64,
 }
 
 impl ScratchStats {
@@ -184,9 +190,49 @@ impl ScratchWorkspace {
         }
     }
 
+    /// Atomically transitions a locked reusable scratch slot from `"preparing"` to `"ready"`
+    /// stamped with an optional warm scope key; no-op for ephemeral scratch workspaces.
+    pub fn mark_ready_with_scope_key(
+        &mut self,
+        scope_key: Option<turtles_model::CacheKey>,
+    ) -> Result<(), ExecError> {
+        match &mut self.backing {
+            ScratchBacking::Ephemeral(_) => Ok(()),
+            ScratchBacking::Reusable(guard) => guard.mark_ready_with_scope_key(scope_key),
+        }
+    }
+
+    /// Returns `(pool_dir, workspace_key, scratch_subdir, workspace_rel_in_scratch)` when
+    /// backed by a reusable scratch pool slot, or `None` for ephemeral scratch.
+    pub fn reusable_slot_identity(
+        &self,
+    ) -> Option<(
+        &Path,
+        &turtles_model::CacheKey,
+        &WorkspaceRelPath,
+        &WorkspaceRelPath,
+    )> {
+        match &self.backing {
+            ScratchBacking::Ephemeral(_) => None,
+            ScratchBacking::Reusable(guard) => {
+                let (pool_dir, workspace_key, scratch_subdir) = guard.slot_identity();
+                Some((
+                    pool_dir,
+                    workspace_key,
+                    scratch_subdir,
+                    &self.workspace_rel_in_scratch,
+                ))
+            }
+        }
+    }
+
     pub fn workspace_root(&self) -> PathBuf {
         self.workspace_rel_in_scratch
             .to_confined_path(self.scratch_root())
+    }
+
+    pub(crate) fn workspace_rel_in_scratch(&self) -> &WorkspaceRelPath {
+        &self.workspace_rel_in_scratch
     }
 
     /// Dedicated `CARGO_TARGET_DIR` for builds inside the scratch mirror.
@@ -514,7 +560,7 @@ impl ScratchWorkspace {
     }
 }
 
-fn measure_confined_tree_bytes(root: &Path, max_depth: usize) -> Result<u64, ExecError> {
+pub(crate) fn measure_confined_tree_bytes(root: &Path, max_depth: usize) -> Result<u64, ExecError> {
     let root_meta = match fs::symlink_metadata(root) {
         Ok(meta) => meta,
         Err(err) => return Err(scratch_io(".", &err)),
@@ -691,6 +737,18 @@ pub(crate) struct CopyCtx<'a> {
     pub(crate) metrics: Option<&'a ScratchMetrics>,
 }
 
+pub(crate) fn build_mirror_excluded_dirs(extra: &[String]) -> Vec<&str> {
+    let mut excluded: Vec<&str> = Vec::with_capacity(1 + extra.len());
+    excluded.push(turtles_model::DEFAULT_CACHE_DIR);
+    for dir in extra {
+        let trimmed = dir.trim_matches('/');
+        if !trimmed.is_empty() && !excluded.contains(&trimmed) {
+            excluded.push(trimmed);
+        }
+    }
+    excluded
+}
+
 pub fn prepare_scratch(
     workspace: &TargetWorkspace,
     options: &ScratchOptions,
@@ -745,9 +803,9 @@ pub fn prepare_scratch(
             metrics,
         };
         validate_source_root(&workspace.root, &ctx)?;
-        let mut ws_filter =
-            WorkspaceMirrorFilter::new(workspace, &[turtles_model::DEFAULT_CACHE_DIR])
-                .map_err(|err| map_mirror_filter_err(err, &ctx))?;
+        let excluded_dirs = build_mirror_excluded_dirs(&options.excluded_workspace_dirs);
+        let mut ws_filter = WorkspaceMirrorFilter::new(workspace, &excluded_dirs)
+            .map_err(|err| map_mirror_filter_err(err, &ctx))?;
         copy_tree(
             &workspace.root,
             &workspace_dir,

@@ -1,6 +1,7 @@
 //! Cross-OS process-tree isolated child-process runner using `process-wrap`
 //! (`ProcessGroup::leader()` on Unix, `JobObject` with `KILL_ON_JOB_CLOSE` on Windows).
 
+mod pipe_pool;
 mod subreaper;
 mod wait;
 
@@ -15,6 +16,8 @@ use process_wrap::std::CommandWrap;
 use tracing::info_span;
 use turtles_model::ReadBoundedError;
 
+pub use self::pipe_pool::PipeReaderSlot;
+use self::pipe_pool::{PipeDrainPair, PipePairOutcome, PipeSource};
 use self::subreaper::{SubreaperInvocationGuard, prepare_invocation_token};
 pub use self::subreaper::{SubreaperTeardownStatus, reap_owned_subreaper_descendants};
 pub use self::wait::LibtestEarlyStopPolicy;
@@ -213,6 +216,33 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
         .expect("spawn bounded pipe reader thread")
 }
 
+enum PipeDrainHandles<'a> {
+    Pooled(PipeDrainPair<'a>),
+    Ephemeral {
+        stdout: thread::JoinHandle<Result<Vec<u8>, ReadBoundedError>>,
+        stderr: thread::JoinHandle<Result<Vec<u8>, ReadBoundedError>>,
+    },
+}
+
+impl PipeDrainHandles<'_> {
+    fn collect(self) -> Result<PipePairOutcome, ExecError> {
+        match self {
+            Self::Pooled(pair) => pair.collect(),
+            Self::Ephemeral { stdout, stderr } => {
+                let stdout_res = stdout.join();
+                let stderr_res = stderr.join();
+                let out = stdout_res.map_err(|_| ExecError::IpcContract {
+                    detail: "child stdout reader thread panicked".to_owned(),
+                })?;
+                let err = stderr_res.map_err(|_| ExecError::IpcContract {
+                    detail: "child stderr reader thread panicked".to_owned(),
+                })?;
+                Ok((out, err))
+            }
+        }
+    }
+}
+
 /// Spawns and monitors a child process inside an OS process group (Unix) or JobObject
 /// (Windows), concurrently draining `stdout` and `stderr` under strict byte caps, and
 /// unconditionally killing and reaping the entire process tree before returning.
@@ -220,7 +250,17 @@ pub fn run_isolated_command(
     spec: &IsolatedCommandSpec,
     cancel: &CancellationToken,
 ) -> Result<IsolatedCommandOutput, ExecError> {
-    run_isolated_command_inner(spec, cancel, None).map(|res| res.output)
+    run_isolated_command_inner(spec, cancel, None, None).map(|res| res.output)
+}
+
+/// Same as [`run_isolated_command`], draining `stdout` and `stderr` on the caller's
+/// reusable [`PipeReaderSlot`] instead of spawning fresh reader threads per child.
+pub fn run_isolated_command_with_pipe_slot(
+    spec: &IsolatedCommandSpec,
+    cancel: &CancellationToken,
+    pipe_slot: Option<&PipeReaderSlot>,
+) -> Result<IsolatedCommandOutput, ExecError> {
+    run_isolated_command_inner(spec, cancel, None, pipe_slot).map(|res| res.output)
 }
 
 /// Spawns and monitors an isolated child process with streaming `libtest` early-stop
@@ -231,13 +271,25 @@ pub fn run_isolated_command_with_early_stop(
     cancel: &CancellationToken,
     policy: &LibtestEarlyStopPolicy,
 ) -> Result<EarlyStopCommandOutput, ExecError> {
-    run_isolated_command_inner(spec, cancel, Some(policy))
+    run_isolated_command_inner(spec, cancel, Some(policy), None)
+}
+
+/// Same as [`run_isolated_command_with_early_stop`], draining `stdout` and `stderr` on
+/// the caller's reusable [`PipeReaderSlot`] instead of spawning fresh reader threads.
+pub fn run_isolated_command_with_early_stop_and_pipe_slot(
+    spec: &IsolatedCommandSpec,
+    cancel: &CancellationToken,
+    policy: &LibtestEarlyStopPolicy,
+    pipe_slot: Option<&PipeReaderSlot>,
+) -> Result<EarlyStopCommandOutput, ExecError> {
+    run_isolated_command_inner(spec, cancel, Some(policy), pipe_slot)
 }
 
 fn run_isolated_command_inner(
     spec: &IsolatedCommandSpec,
     cancel: &CancellationToken,
     early_stop_policy: Option<&LibtestEarlyStopPolicy>,
+    pipe_slot: Option<&PipeReaderSlot>,
 ) -> Result<EarlyStopCommandOutput, ExecError> {
     if cancel.is_cancelled() {
         return Ok(EarlyStopCommandOutput {
@@ -292,22 +344,46 @@ fn run_isolated_command_inner(
     let controller = ChildWaitController::new();
     let tracker = early_stop_policy.map(LibtestEarlyStopTracker::new);
 
-    let stdout_handle = spawn_bounded_reader(
-        "turtles-child-stdout",
-        child.stdout().take(),
-        spec.max_stdout_bytes,
-        true,
-        controller.clone(),
-        tracker,
-    );
-    let stderr_handle = spawn_bounded_reader(
-        "turtles-child-stderr",
-        child.stderr().take(),
-        spec.max_stderr_bytes,
-        false,
-        controller.clone(),
-        None,
-    );
+    let child_stdout = child.stdout().take();
+    let child_stderr = child.stderr().take();
+    let pipe_handles = if let Some(slot) = pipe_slot {
+        match slot.submit_pair(
+            child_stdout.map(PipeSource::Stdout),
+            spec.max_stdout_bytes,
+            child_stderr.map(PipeSource::Stderr),
+            spec.max_stderr_bytes,
+            controller.clone(),
+            tracker,
+        ) {
+            Ok(pair) => PipeDrainHandles::Pooled(pair),
+            Err(err) => {
+                let pre_kill_acted = subreaper_guard.capture_and_kill_pre_kill();
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = subreaper_guard.finish_forced_teardown(pre_kill_acted);
+                return Err(err);
+            }
+        }
+    } else {
+        PipeDrainHandles::Ephemeral {
+            stdout: spawn_bounded_reader(
+                "turtles-child-stdout",
+                child_stdout,
+                spec.max_stdout_bytes,
+                true,
+                controller.clone(),
+                tracker,
+            ),
+            stderr: spawn_bounded_reader(
+                "turtles-child-stderr",
+                child_stderr,
+                spec.max_stderr_bytes,
+                false,
+                controller.clone(),
+                None,
+            ),
+        }
+    };
 
     let started = Instant::now();
     let deadline = started.checked_add(spec.timeout);
@@ -472,22 +548,7 @@ fn run_isolated_command_inner(
         }
     }
 
-    let stdout_res = match stdout_handle.join() {
-        Ok(res) => res,
-        Err(_) => {
-            return Err(ExecError::IpcContract {
-                detail: "child stdout reader thread panicked".to_owned(),
-            });
-        }
-    };
-    let stderr_res = match stderr_handle.join() {
-        Ok(res) => res,
-        Err(_) => {
-            return Err(ExecError::IpcContract {
-                detail: "child stderr reader thread panicked".to_owned(),
-            });
-        }
-    };
+    let (stdout_res, stderr_res) = pipe_handles.collect()?;
 
     if let Some(kind) = wait_error {
         return Err(ExecError::IpcContract {

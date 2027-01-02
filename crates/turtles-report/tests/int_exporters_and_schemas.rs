@@ -952,8 +952,8 @@ fn renders_and_validates_test_scope_and_per_file_skips_in_human_and_json() {
             .contains("in_scope_files:\n  crates/core/src/lib.rs\n  crates/core/src/math.rs\n")
     );
     assert!(human_preview.contains("skips_by_file:\n"));
-    assert!(human_preview.contains("  crates/core/src/lib.rs: total=2 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=2, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0)\n"));
-    assert!(human_preview.contains("  crates/core/src/math.rs: total=1 (const_context=1, array_length=0, pattern=0, match_guard=0, unsafe_block=0, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0)\n"));
+    assert!(human_preview.contains("  crates/core/src/lib.rs: total=2 (const_context=0, array_length=0, pattern=0, match_guard=0, unsafe_block=2, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0, non_default_return=0)\n"));
+    assert!(human_preview.contains("  crates/core/src/math.rs: total=1 (const_context=1, array_length=0, pattern=0, match_guard=0, unsafe_block=0, macro_invocation=0, non_switchable_operator=0, disjoint_bitflag=0, inactive_cfg=0, fn_value_excluded=0, non_default_return=0)\n"));
 
     let mut ws_preview = preview.clone();
     ws_preview.scope.test_packages.clear();
@@ -1061,7 +1061,7 @@ fn operator_family_render_json_and_stryker_export_compatibility() {
 #[test]
 fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata() {
     assert_eq!(OperatorFamily::ALL.len(), 13);
-    assert_eq!(SkipCategory::ALL.len(), 10);
+    assert_eq!(SkipCategory::ALL.len(), 11);
 
     let ws = tempfile::tempdir().unwrap();
     fs::create_dir_all(ws.path().join("src")).unwrap();
@@ -1157,7 +1157,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     let (_provider, reader, metrics) = new_metrics();
     let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
     assert_eq!(v2.framework.name, "turtles");
-    assert_eq!(v2.framework.version, "0.5.3");
+    assert_eq!(v2.framework.version, "0.5.5");
     assert_eq!(v2.files["src/lib.rs"].mutants.len(), 14);
     assert_eq!(v2.config.skips_by_category, skips);
     assert_eq!(v2.config.score_series_break, report.score_series_break);
@@ -1174,7 +1174,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     let validator = load_vendored_v2_validator();
     let v2_val = serde_json::to_value(&v2).unwrap();
     if let Err(err) = validator.validate(&v2_val) {
-        panic!("0.5.3 13-family Stryker v2.0 export failed schema validation: {err}");
+        panic!("0.5.5 13-family Stryker v2.0 export failed schema validation: {err}");
     }
     assert_eq!(
         counter_value_for_attr(
@@ -1202,7 +1202,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
     assert!(
         diff.native_metadata
             .operator_score_series_note
-            .contains("0.5.3")
+            .contains("0.5.5")
             && diff
                 .native_metadata
                 .operator_score_series_note
@@ -1219,7 +1219,7 @@ fn stryker_v2_and_diff_adapter_cover_all_13_families_10_skips_and_040_metadata()
                 .native_metadata
                 .operator_score_series_note
                 .contains("zero false-caught"),
-        "CARGO_MUTANTS_SCORE_SERIES_NOTE must honestly describe 0.5.3 parity: {}",
+        "CARGO_MUTANTS_SCORE_SERIES_NOTE must honestly describe 0.5.5 parity: {}",
         diff.native_metadata.operator_score_series_note
     );
 }
@@ -1536,7 +1536,7 @@ fn v041_preview_and_stryker_export_parity() {
         preview
     );
 
-    // 3. Offline Stryker v2.0 validation with `framework.version == "0.5.3"` and updated diff note.
+    // 3. Offline Stryker v2.0 validation with `framework.version == "0.5.5"` and updated diff note.
     let outcomes = vec![outcome(
         Some(1),
         0,
@@ -1549,11 +1549,11 @@ fn v041_preview_and_stryker_export_parity() {
     )];
     let v2 = build_v2_report(&report, &outcomes, Some(ws.path()), Some(&metrics)).unwrap();
     assert_eq!(v2.framework.name, "turtles");
-    assert_eq!(v2.framework.version, "0.5.3");
+    assert_eq!(v2.framework.version, "0.5.5");
     let validator = load_vendored_v2_validator();
     let v2_val = serde_json::to_value(&v2).unwrap();
     if let Err(err) = validator.validate(&v2_val) {
-        panic!("0.5.3 Stryker v2.0 export failed offline schema validation: {err}");
+        panic!("0.5.5 Stryker v2.0 export failed offline schema validation: {err}");
     }
     assert_eq!(
         counter_value_for_attr(
@@ -1569,7 +1569,7 @@ fn v041_preview_and_stryker_export_parity() {
     assert!(
         diff.native_metadata
             .operator_score_series_note
-            .contains("turtles 0.5.3")
+            .contains("turtles 0.5.5")
     );
 }
 

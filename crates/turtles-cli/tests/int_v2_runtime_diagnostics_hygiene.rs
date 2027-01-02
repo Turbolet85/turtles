@@ -635,9 +635,42 @@ mod tests {
         assert!(stderr4.contains("<redacted>"));
         assert!(
             !ws4.path()
-                .join(format!(".turtles/exit4-cache-{tag}"))
+                .join(format!(".turtles/exit4-cache-{tag}/v1"))
                 .exists(),
-            "exit 4 baseline failure must not create cache_dir"
+            "exit 4 baseline failure must not write verdict cache shards under cache_dir/v1"
+        );
+
+        let mut cmd4_no_reuse = if use_cargo {
+            let mut c = cargo_turtles_bin();
+            c.arg("turtles");
+            c
+        } else {
+            turtles_bin()
+        };
+        let out4_no_reuse = cmd4_no_reuse
+            .current_dir(ws4.path())
+            .args([
+                "-q",
+                "run",
+                "--no-scratch-reuse",
+                "--cache-dir",
+                &format!(".turtles/exit4-noreuse-{tag}"),
+                "--format",
+                "json",
+                "--output-dir",
+                &format!("target/out4-noreuse-{tag}"),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out4_no_reuse.status.code(),
+            Some(ExitCode::BaselineFailure.as_i32())
+        );
+        assert!(
+            !ws4.path()
+                .join(format!(".turtles/exit4-noreuse-{tag}"))
+                .exists(),
+            "exit 4 baseline failure with --no-scratch-reuse must not create cache_dir"
         );
 
         let rep4_raw =

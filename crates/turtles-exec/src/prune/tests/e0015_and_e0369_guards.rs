@@ -346,6 +346,21 @@ fn e0015_restores_selectively_routes_stage2_disjointly_and_fails_closed_on_basel
             _request: &CargoBuildRequest,
             _cancel: &CancellationToken,
         ) -> Result<CargoBuildOutput, ExecError> {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        }
+
+        fn run_check_tests(
+            &self,
+            _request: &CargoBuildRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<CargoBuildOutput, ExecError> {
             let idx = self.calls.fetch_add(1, Ordering::SeqCst);
             if idx == 0 {
                 Ok(CargoBuildOutput {
@@ -598,6 +613,21 @@ fn v5_08_cross_crate_reexported_e0015_restores_and_unstripped_fails_closed() {
     }
     impl CargoBuildRunner for TwoRoundRunner {
         fn run_build_no_run(
+            &self,
+            _request: &CargoBuildRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<CargoBuildOutput, ExecError> {
+            Ok(CargoBuildOutput {
+                exit_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                cancelled: false,
+                output_limit_exceeded: None,
+            })
+        }
+
+        fn run_check_tests(
             &self,
             _request: &CargoBuildRequest,
             _cancel: &CancellationToken,

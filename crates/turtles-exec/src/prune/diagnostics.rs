@@ -27,6 +27,7 @@ pub(super) struct ResolvedSpan {
 pub(super) struct DiagMeta {
     pub(super) is_e0369: bool,
     pub(super) is_e0308: bool,
+    pub(super) is_default_e0277: bool,
     pub(super) line_range: Option<(usize, usize)>,
 }
 
@@ -37,6 +38,7 @@ pub(super) struct AttributedHit {
     pub(super) is_wrapper_fallback: bool,
     pub(super) is_e0369: bool,
     pub(super) is_e0308: bool,
+    pub(super) is_default_e0277: bool,
     pub(super) line_range: Option<(usize, usize)>,
     pub(super) outermost_wrapper: Option<AttributionSpan>,
 }
@@ -245,6 +247,7 @@ pub(super) fn fn_context_default_hit(
         is_wrapper_fallback: false,
         is_e0369: false,
         is_e0308: false,
+        is_default_e0277: true,
         line_range,
         outermost_wrapper,
     }
@@ -276,6 +279,7 @@ pub(super) fn arm_hit_for_span(
         is_wrapper_fallback: false,
         is_e0369: meta.is_e0369,
         is_e0308: meta.is_e0308,
+        is_default_e0277: meta.is_default_e0277,
         line_range: meta.line_range,
         outermost_wrapper,
     }
@@ -315,6 +319,7 @@ pub(super) fn wide_arms_fallback_hit(
         is_wrapper_fallback: true,
         is_e0369: meta.is_e0369,
         is_e0308: meta.is_e0308,
+        is_default_e0277: meta.is_default_e0277,
         line_range: meta.line_range,
         outermost_wrapper,
     }
@@ -336,6 +341,7 @@ pub(super) fn wrapper_fallback_hit(
         is_wrapper_fallback: true,
         is_e0369: meta.is_e0369,
         is_e0308: meta.is_e0308,
+        is_default_e0277: meta.is_default_e0277,
         line_range: meta.line_range,
         outermost_wrapper,
     }
@@ -360,6 +366,7 @@ pub(super) fn match_e0382_move_origin_wrapper_in_spans(
             let meta = DiagMeta {
                 is_e0369: false,
                 is_e0308: false,
+                is_default_e0277: false,
                 line_range: Some((span.line_start, span.line_end)),
             };
             hits.push(wrapper_fallback_hit(

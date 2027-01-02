@@ -140,7 +140,7 @@ fn make_outcome(
 fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
     assert_eq!(CACHE_FORMAT_VERSION, 2);
     assert_eq!(CACHE_ENTRY_SCHEMA_VERSION, 1);
-    assert_eq!(WARM_INDEX_SCHEMA_VERSION, 7);
+    assert_eq!(WARM_INDEX_SCHEMA_VERSION, 8);
 
     let mutant_fp = fp('a');
     let unit_hash = ck('9');
@@ -373,7 +373,9 @@ fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
             reaching_test_packages: Vec::new(),
             execution_mode: ExecutionMode::SingleBuildSchemata,
             not_infected: true,
+            uncached_transient: false,
         }],
+        compiled_scratch: None,
     };
     let encoded = snapshot.to_json_bytes().unwrap();
     assert_eq!(
@@ -419,7 +421,9 @@ fn cache_key_domain_separation_and_warm_cache_v7_reuse_across_min_score() {
     };
     let hit = match resolve_warm_cache_prebuild(&probe_req).unwrap() {
         WarmProbeOutcome::Hit(res) => res,
-        WarmProbeOutcome::Fallback => panic!("expected warm cache hit"),
+        WarmProbeOutcome::PartialHit(_) | WarmProbeOutcome::Fallback => {
+            panic!("expected warm cache hit")
+        }
     };
     assert_eq!(hit.viable_outcomes.len(), 1);
     assert!(hit.viable_outcomes[0].not_infected);

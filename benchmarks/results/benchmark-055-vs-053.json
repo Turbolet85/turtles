@@ -1,0 +1,1711 @@
+{
+  "baseline_version": "turtles 0.5.3",
+  "candidate_version": "turtles 0.5.5",
+  "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "jobs": 8,
+  "tree_digest_alg": "sha256-framed",
+  "timing_tool": "hyperfine --runs 1 --ignore-failure --export-json",
+  "targets": {
+    "semver": {
+      "sha": "280ebcb6edac3aa4cdc545dbff8a26c5ac4861fe",
+      "args": [
+        "-p",
+        "semver"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "106f99c1c4f56056c5c7bb7433079a7b76acb49deabebe985725b83c7db4f419",
+        "cold": {
+          "wall_s": 14.0059,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 394,
+          "verdicts": {
+            "caught": 332,
+            "missed": 26,
+            "no_coverage": 18,
+            "timeout": 4,
+            "unviable": 14,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 87.36842105263158,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 22,
+            "match_guard": 0,
+            "unsafe_block": 21,
+            "macro_invocation": 20,
+            "non_switchable_operator": 51,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 1,
+            "fn_value_excluded": 21
+          },
+          "const_fallback": {
+            "const_fns_stripped": 1,
+            "const_fns_restored_e0015": 1,
+            "fallback_mutants_executed": 1,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 3,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 1,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 34,
+          "baseline_duration_ms": 340,
+          "cache": {
+            "hits": 0,
+            "misses": 380
+          },
+          "outcomes_bytes": 413828,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 12.5875,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 394,
+          "verdicts": {
+            "caught": 332,
+            "missed": 26,
+            "no_coverage": 18,
+            "timeout": 4,
+            "unviable": 14,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 87.36842105263158,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 22,
+            "match_guard": 0,
+            "unsafe_block": 21,
+            "macro_invocation": 20,
+            "non_switchable_operator": 51,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 1,
+            "fn_value_excluded": 21
+          },
+          "const_fallback": {
+            "const_fns_stripped": 1,
+            "const_fns_restored_e0015": 1,
+            "fallback_mutants_executed": 1,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 3,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 1,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 34,
+          "baseline_duration_ms": 341,
+          "cache": {
+            "hits": 376,
+            "misses": 4
+          },
+          "outcomes_bytes": 413452,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "106f99c1c4f56056c5c7bb7433079a7b76acb49deabebe985725b83c7db4f419",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "106f99c1c4f56056c5c7bb7433079a7b76acb49deabebe985725b83c7db4f419",
+        "cold": {
+          "wall_s": 18.8839,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 387,
+          "verdicts": {
+            "caught": 332,
+            "missed": 26,
+            "no_coverage": 18,
+            "timeout": 4,
+            "unviable": 7,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 87.36842105263158,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 22,
+            "match_guard": 0,
+            "unsafe_block": 21,
+            "macro_invocation": 20,
+            "non_switchable_operator": 51,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 1,
+            "fn_value_excluded": 21,
+            "non_default_return": 7
+          },
+          "const_fallback": {
+            "const_fns_stripped": 1,
+            "const_fns_restored_e0015": 1,
+            "fallback_mutants_executed": 1,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 3,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 1,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 34,
+          "baseline_duration_ms": 321,
+          "cache": {
+            "hits": 0,
+            "misses": 380
+          },
+          "outcomes_bytes": 249312,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 7.5789,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 387,
+          "verdicts": {
+            "caught": 332,
+            "missed": 26,
+            "no_coverage": 18,
+            "timeout": 4,
+            "unviable": 7,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 87.36842105263158,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 22,
+            "match_guard": 0,
+            "unsafe_block": 21,
+            "macro_invocation": 20,
+            "non_switchable_operator": 51,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 1,
+            "fn_value_excluded": 21,
+            "non_default_return": 7
+          },
+          "const_fallback": {
+            "const_fns_stripped": 1,
+            "const_fns_restored_e0015": 1,
+            "fallback_mutants_executed": 1,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 3,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 1,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 34,
+          "baseline_duration_ms": 325,
+          "cache": {
+            "hits": 376,
+            "misses": 4
+          },
+          "outcomes_bytes": 248931,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "106f99c1c4f56056c5c7bb7433079a7b76acb49deabebe985725b83c7db4f419",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 0.74,
+      "speedup_warm_x": 1.66,
+      "verdict_parity": {
+        "shared_sites": 387,
+        "only_in_053": 7,
+        "only_in_053_by_verdict": {
+          "unviable": 7
+        },
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {},
+        "missed_to_caught_count": 0
+      }
+    },
+    "csv-core": {
+      "sha": "05612e87e6e92910d40d7214b70952b8434fef9b",
+      "args": [
+        "-p",
+        "csv-core"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "d1b9f4863db46749480893a1ac7d399d1daa41d972c18ad66d7a58ff0c47ff8b",
+        "cold": {
+          "wall_s": 16.1083,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 464,
+          "verdicts": {
+            "caught": 322,
+            "missed": 86,
+            "no_coverage": 23,
+            "timeout": 3,
+            "unviable": 30,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 74.19354838709677,
+          "skips_by_category": {
+            "const_context": 18,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 11,
+            "non_switchable_operator": 37,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 41
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 100,
+          "baseline_duration_ms": 115,
+          "cache": {
+            "hits": 0,
+            "misses": 434
+          },
+          "outcomes_bytes": 1504366,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 12.0159,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 464,
+          "verdicts": {
+            "caught": 324,
+            "missed": 86,
+            "no_coverage": 23,
+            "timeout": 1,
+            "unviable": 30,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 74.65437788018433,
+          "skips_by_category": {
+            "const_context": 18,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 11,
+            "non_switchable_operator": 37,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 41
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 100,
+          "baseline_duration_ms": 111,
+          "cache": {
+            "hits": 431,
+            "misses": 3
+          },
+          "outcomes_bytes": 1503756,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "d1b9f4863db46749480893a1ac7d399d1daa41d972c18ad66d7a58ff0c47ff8b",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "d1b9f4863db46749480893a1ac7d399d1daa41d972c18ad66d7a58ff0c47ff8b",
+        "cold": {
+          "wall_s": 13.0487,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 464,
+          "verdicts": {
+            "caught": 322,
+            "missed": 86,
+            "no_coverage": 23,
+            "timeout": 3,
+            "unviable": 30,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 74.19354838709677,
+          "skips_by_category": {
+            "const_context": 18,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 11,
+            "non_switchable_operator": 37,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 41,
+            "non_default_return": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 100,
+          "baseline_duration_ms": 123,
+          "cache": {
+            "hits": 0,
+            "misses": 434
+          },
+          "outcomes_bytes": 351245,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 7.5143,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 464,
+          "verdicts": {
+            "caught": 322,
+            "missed": 86,
+            "no_coverage": 23,
+            "timeout": 3,
+            "unviable": 30,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 74.19354838709677,
+          "skips_by_category": {
+            "const_context": 18,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 11,
+            "non_switchable_operator": 37,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 41,
+            "non_default_return": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 100,
+          "baseline_duration_ms": 123,
+          "cache": {
+            "hits": 431,
+            "misses": 3
+          },
+          "outcomes_bytes": 350814,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "d1b9f4863db46749480893a1ac7d399d1daa41d972c18ad66d7a58ff0c47ff8b",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 1.23,
+      "speedup_warm_x": 1.6,
+      "verdict_parity": {
+        "shared_sites": 464,
+        "only_in_053": 0,
+        "only_in_053_by_verdict": {},
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {
+          "caught->timeout": 2
+        },
+        "missed_to_caught_count": 0
+      }
+    },
+    "uuid": {
+      "sha": "a6f3723917bc8b40fb740b5a6177514682e24b80",
+      "args": [
+        "-p",
+        "uuid"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "07b3e543cf16afdb6835c4e69c66d257bd0e79e4771abe120b2dc70a59b4931a",
+        "cold": {
+          "wall_s": 471.6347,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 785,
+          "verdicts": {
+            "caught": 321,
+            "missed": 115,
+            "no_coverage": 323,
+            "timeout": 14,
+            "unviable": 12,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 41.526520051746445,
+          "skips_by_category": {
+            "const_context": 31,
+            "array_length": 1,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 18,
+            "macro_invocation": 29,
+            "non_switchable_operator": 30,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 14,
+            "fn_value_excluded": 48
+          },
+          "const_fallback": {
+            "const_fns_stripped": 39,
+            "const_fns_restored_e0015": 14,
+            "fallback_mutants_executed": 194,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 8
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 5,
+            "infected_sites": 3,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 63,
+          "baseline_duration_ms": 6156,
+          "cache": {
+            "hits": 0,
+            "misses": 773
+          },
+          "outcomes_bytes": 1183164,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 107.0493,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 785,
+          "verdicts": {
+            "caught": 321,
+            "missed": 115,
+            "no_coverage": 323,
+            "timeout": 14,
+            "unviable": 12,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 41.526520051746445,
+          "skips_by_category": {
+            "const_context": 31,
+            "array_length": 1,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 18,
+            "macro_invocation": 29,
+            "non_switchable_operator": 30,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 14,
+            "fn_value_excluded": 48
+          },
+          "const_fallback": {
+            "const_fns_stripped": 39,
+            "const_fns_restored_e0015": 14,
+            "fallback_mutants_executed": 194,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 8
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 5,
+            "infected_sites": 3,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 63,
+          "baseline_duration_ms": 6714,
+          "cache": {
+            "hits": 759,
+            "misses": 14
+          },
+          "outcomes_bytes": 1182446,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "07b3e543cf16afdb6835c4e69c66d257bd0e79e4771abe120b2dc70a59b4931a",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "07b3e543cf16afdb6835c4e69c66d257bd0e79e4771abe120b2dc70a59b4931a",
+        "cold": {
+          "wall_s": 110.5535,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 779,
+          "verdicts": {
+            "caught": 321,
+            "missed": 115,
+            "no_coverage": 323,
+            "timeout": 14,
+            "unviable": 6,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 41.526520051746445,
+          "skips_by_category": {
+            "const_context": 31,
+            "array_length": 1,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 18,
+            "macro_invocation": 29,
+            "non_switchable_operator": 30,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 14,
+            "fn_value_excluded": 48,
+            "non_default_return": 6
+          },
+          "const_fallback": {
+            "const_fns_stripped": 39,
+            "const_fns_restored_e0015": 14,
+            "fallback_mutants_executed": 194,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 8
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 5,
+            "infected_sites": 3,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 63,
+          "baseline_duration_ms": 9899,
+          "cache": {
+            "hits": 0,
+            "misses": 773
+          },
+          "outcomes_bytes": 534089,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 28.9849,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 779,
+          "verdicts": {
+            "caught": 321,
+            "missed": 115,
+            "no_coverage": 323,
+            "timeout": 14,
+            "unviable": 6,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 41.526520051746445,
+          "skips_by_category": {
+            "const_context": 31,
+            "array_length": 1,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 18,
+            "macro_invocation": 29,
+            "non_switchable_operator": 30,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 14,
+            "fn_value_excluded": 48,
+            "non_default_return": 6
+          },
+          "const_fallback": {
+            "const_fns_stripped": 39,
+            "const_fns_restored_e0015": 14,
+            "fallback_mutants_executed": 194,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 8
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 5,
+            "infected_sites": 3,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 63,
+          "baseline_duration_ms": 7722,
+          "cache": {
+            "hits": 759,
+            "misses": 14
+          },
+          "outcomes_bytes": 533378,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "07b3e543cf16afdb6835c4e69c66d257bd0e79e4771abe120b2dc70a59b4931a",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 4.27,
+      "speedup_warm_x": 3.69,
+      "verdict_parity": {
+        "shared_sites": 779,
+        "only_in_053": 6,
+        "only_in_053_by_verdict": {
+          "unviable": 6
+        },
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {},
+        "missed_to_caught_count": 0
+      }
+    },
+    "toml_parser": {
+      "sha": "bb7cf00b39c785431b978ae1179bbbc888a84f00",
+      "args": [
+        "-p",
+        "toml_parser"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "cold": {
+          "wall_s": 32.5938,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 679,
+          "verdicts": {
+            "caught": 400,
+            "missed": 48,
+            "no_coverage": 157,
+            "timeout": 24,
+            "unviable": 50,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.59300476947536,
+          "skips_by_category": {
+            "const_context": 50,
+            "array_length": 0,
+            "pattern": 2,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 26,
+            "non_switchable_operator": 98,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 63,
+            "fn_value_excluded": 24
+          },
+          "const_fallback": {
+            "const_fns_stripped": 3,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 4,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 2,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 198,
+          "baseline_duration_ms": 112,
+          "cache": {
+            "hits": 0,
+            "misses": 629
+          },
+          "outcomes_bytes": 1509147,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 29.6474,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 679,
+          "verdicts": {
+            "caught": 400,
+            "missed": 48,
+            "no_coverage": 157,
+            "timeout": 24,
+            "unviable": 50,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.59300476947536,
+          "skips_by_category": {
+            "const_context": 50,
+            "array_length": 0,
+            "pattern": 2,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 26,
+            "non_switchable_operator": 98,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 63,
+            "fn_value_excluded": 24
+          },
+          "const_fallback": {
+            "const_fns_stripped": 3,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 4,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 2,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 198,
+          "baseline_duration_ms": 137,
+          "cache": {
+            "hits": 605,
+            "misses": 24
+          },
+          "outcomes_bytes": 1508693,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "cold": {
+          "wall_s": 34.0959,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 669,
+          "verdicts": {
+            "caught": 400,
+            "missed": 48,
+            "no_coverage": 157,
+            "timeout": 24,
+            "unviable": 40,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.59300476947536,
+          "skips_by_category": {
+            "const_context": 50,
+            "array_length": 0,
+            "pattern": 2,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 26,
+            "non_switchable_operator": 98,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 63,
+            "fn_value_excluded": 24,
+            "non_default_return": 10
+          },
+          "const_fallback": {
+            "const_fns_stripped": 3,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 4,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 2,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 198,
+          "baseline_duration_ms": 156,
+          "cache": {
+            "hits": 0,
+            "misses": 629
+          },
+          "outcomes_bytes": 505550,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 25.9387,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 669,
+          "verdicts": {
+            "caught": 400,
+            "missed": 48,
+            "no_coverage": 157,
+            "timeout": 24,
+            "unviable": 40,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.59300476947536,
+          "skips_by_category": {
+            "const_context": 50,
+            "array_length": 0,
+            "pattern": 2,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 26,
+            "non_switchable_operator": 98,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 63,
+            "fn_value_excluded": 24,
+            "non_default_return": 10
+          },
+          "const_fallback": {
+            "const_fns_stripped": 3,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 4,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 2,
+            "infected_sites": 2,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 198,
+          "baseline_duration_ms": 149,
+          "cache": {
+            "hits": 605,
+            "misses": 24
+          },
+          "outcomes_bytes": 505077,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 0.96,
+      "speedup_warm_x": 1.14,
+      "verdict_parity": {
+        "shared_sites": 669,
+        "only_in_053": 10,
+        "only_in_053_by_verdict": {
+          "unviable": 10
+        },
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {},
+        "missed_to_caught_count": 0
+      }
+    },
+    "url": {
+      "sha": "e1b0e9c6010108f67277607b36d6902a8cd81732",
+      "args": [
+        "-p",
+        "url"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "b7d1600b2f564ad532a3fbb8a10231189a4c44472af61f26553295a9d014d89e",
+        "cold": {
+          "wall_s": 30.0228,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1340,
+          "verdicts": {
+            "caught": 812,
+            "missed": 166,
+            "no_coverage": 288,
+            "timeout": 7,
+            "unviable": 67,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.78633150039277,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 13,
+            "match_guard": 0,
+            "unsafe_block": 1,
+            "macro_invocation": 147,
+            "non_switchable_operator": 209,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 10,
+            "fn_value_excluded": 20
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 8,
+            "infected_sites": 5,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 72,
+          "baseline_duration_ms": 85,
+          "cache": {
+            "hits": 0,
+            "misses": 1273
+          },
+          "outcomes_bytes": 1261776,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 19.3515,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1340,
+          "verdicts": {
+            "caught": 812,
+            "missed": 166,
+            "no_coverage": 288,
+            "timeout": 7,
+            "unviable": 67,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.78633150039277,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 13,
+            "match_guard": 0,
+            "unsafe_block": 1,
+            "macro_invocation": 147,
+            "non_switchable_operator": 209,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 10,
+            "fn_value_excluded": 20
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 8,
+            "infected_sites": 5,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 72,
+          "baseline_duration_ms": 83,
+          "cache": {
+            "hits": 1266,
+            "misses": 7
+          },
+          "outcomes_bytes": 1260528,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "b7d1600b2f564ad532a3fbb8a10231189a4c44472af61f26553295a9d014d89e",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "b7d1600b2f564ad532a3fbb8a10231189a4c44472af61f26553295a9d014d89e",
+        "cold": {
+          "wall_s": 32.4445,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1318,
+          "verdicts": {
+            "caught": 812,
+            "missed": 166,
+            "no_coverage": 288,
+            "timeout": 7,
+            "unviable": 45,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.78633150039277,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 13,
+            "match_guard": 0,
+            "unsafe_block": 1,
+            "macro_invocation": 147,
+            "non_switchable_operator": 209,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 10,
+            "fn_value_excluded": 20,
+            "non_default_return": 22
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 8,
+            "infected_sites": 5,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 72,
+          "baseline_duration_ms": 97,
+          "cache": {
+            "hits": 0,
+            "misses": 1273
+          },
+          "outcomes_bytes": 868265,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 7.8871,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1318,
+          "verdicts": {
+            "caught": 812,
+            "missed": 166,
+            "no_coverage": 288,
+            "timeout": 7,
+            "unviable": 45,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 63.78633150039277,
+          "skips_by_category": {
+            "const_context": 8,
+            "array_length": 0,
+            "pattern": 13,
+            "match_guard": 0,
+            "unsafe_block": 1,
+            "macro_invocation": 147,
+            "non_switchable_operator": 209,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 10,
+            "fn_value_excluded": 20,
+            "non_default_return": 22
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 8,
+            "infected_sites": 5,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 72,
+          "baseline_duration_ms": 97,
+          "cache": {
+            "hits": 1266,
+            "misses": 7
+          },
+          "outcomes_bytes": 866999,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "b7d1600b2f564ad532a3fbb8a10231189a4c44472af61f26553295a9d014d89e",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 0.93,
+      "speedup_warm_x": 2.45,
+      "verdict_parity": {
+        "shared_sites": 1318,
+        "only_in_053": 22,
+        "only_in_053_by_verdict": {
+          "unviable": 22
+        },
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {
+          "caught->timeout": 1,
+          "timeout->caught": 1
+        },
+        "missed_to_caught_count": 0
+      }
+    },
+    "serde_json": {
+      "sha": "bbb495a07e53941da7a80032f1e873dc6ea95872",
+      "args": [
+        "-p",
+        "serde_json"
+      ],
+      "diff_range": null,
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "7f57491a405bab6c5f7bb6e591a2ac4ba04b35c5e920a7c62bcc10f9cd9c47b5",
+        "cold": {
+          "wall_s": 54.3516,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1310,
+          "verdicts": {
+            "caught": 869,
+            "missed": 69,
+            "no_coverage": 266,
+            "timeout": 5,
+            "unviable": 101,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 71.8775847808106,
+          "skips_by_category": {
+            "const_context": 22,
+            "array_length": 0,
+            "pattern": 26,
+            "match_guard": 0,
+            "unsafe_block": 9,
+            "macro_invocation": 378,
+            "non_switchable_operator": 198,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 207,
+            "fn_value_excluded": 186
+          },
+          "const_fallback": {
+            "const_fns_stripped": 2,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 24,
+            "fallback_e0080_caught": 4,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 1
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 12,
+            "infected_sites": 9,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 147,
+          "baseline_duration_ms": 143,
+          "cache": {
+            "hits": 0,
+            "misses": 1209
+          },
+          "outcomes_bytes": 1563213,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 27.3721,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1310,
+          "verdicts": {
+            "caught": 869,
+            "missed": 69,
+            "no_coverage": 266,
+            "timeout": 5,
+            "unviable": 101,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 71.8775847808106,
+          "skips_by_category": {
+            "const_context": 22,
+            "array_length": 0,
+            "pattern": 26,
+            "match_guard": 0,
+            "unsafe_block": 9,
+            "macro_invocation": 378,
+            "non_switchable_operator": 198,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 207,
+            "fn_value_excluded": 186
+          },
+          "const_fallback": {
+            "const_fns_stripped": 2,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 24,
+            "fallback_e0080_caught": 4,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 1
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 12,
+            "infected_sites": 9,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 147,
+          "baseline_duration_ms": 95,
+          "cache": {
+            "hits": 1204,
+            "misses": 5
+          },
+          "outcomes_bytes": 1562043,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7f57491a405bab6c5f7bb6e591a2ac4ba04b35c5e920a7c62bcc10f9cd9c47b5",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "7f57491a405bab6c5f7bb6e591a2ac4ba04b35c5e920a7c62bcc10f9cd9c47b5",
+        "cold": {
+          "wall_s": 43.948,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1269,
+          "verdicts": {
+            "caught": 868,
+            "missed": 69,
+            "no_coverage": 266,
+            "timeout": 6,
+            "unviable": 60,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 71.7948717948718,
+          "skips_by_category": {
+            "const_context": 22,
+            "array_length": 0,
+            "pattern": 26,
+            "match_guard": 0,
+            "unsafe_block": 9,
+            "macro_invocation": 378,
+            "non_switchable_operator": 198,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 207,
+            "fn_value_excluded": 186,
+            "non_default_return": 41
+          },
+          "const_fallback": {
+            "const_fns_stripped": 2,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 24,
+            "fallback_e0080_caught": 4,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 1
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 12,
+            "infected_sites": 9,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 147,
+          "baseline_duration_ms": 91,
+          "cache": {
+            "hits": 0,
+            "misses": 1209
+          },
+          "outcomes_bytes": 880784,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 16.2972,
+          "exit_code": 2,
+          "report_exit_code": 2,
+          "total": 1269,
+          "verdicts": {
+            "caught": 868,
+            "missed": 69,
+            "no_coverage": 266,
+            "timeout": 6,
+            "unviable": 60,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 71.7948717948718,
+          "skips_by_category": {
+            "const_context": 22,
+            "array_length": 0,
+            "pattern": 26,
+            "match_guard": 0,
+            "unsafe_block": 9,
+            "macro_invocation": 378,
+            "non_switchable_operator": 198,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 207,
+            "fn_value_excluded": 186,
+            "non_default_return": 41
+          },
+          "const_fallback": {
+            "const_fns_stripped": 2,
+            "const_fns_restored_e0015": 2,
+            "fallback_mutants_executed": 24,
+            "fallback_e0080_caught": 4,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 1
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 12,
+            "infected_sites": 9,
+            "uninfected_short_circuited": 3,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 147,
+          "baseline_duration_ms": 88,
+          "cache": {
+            "hits": 1203,
+            "misses": 6
+          },
+          "outcomes_bytes": 879581,
+          "has_cache_misses_timeout_line": true,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7f57491a405bab6c5f7bb6e591a2ac4ba04b35c5e920a7c62bcc10f9cd9c47b5",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 1.24,
+      "speedup_warm_x": 1.68,
+      "verdict_parity": {
+        "shared_sites": 1269,
+        "only_in_053": 41,
+        "only_in_053_by_verdict": {
+          "unviable": 41
+        },
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {
+          "caught->timeout": 1
+        },
+        "missed_to_caught_count": 0
+      }
+    },
+    "toml-indiff": {
+      "sha": "bb7cf00b39c785431b978ae1179bbbc888a84f00",
+      "args": [],
+      "diff_range": "59f68fa~1..59f68fa",
+      "0.5.3": {
+        "version": "0.5.3",
+        "pre_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "cold": {
+          "wall_s": 11.461,
+          "exit_code": 0,
+          "report_exit_code": 0,
+          "total": 22,
+          "verdicts": {
+            "caught": 21,
+            "missed": 0,
+            "no_coverage": 0,
+            "timeout": 0,
+            "unviable": 1,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 100.0,
+          "skips_by_category": {
+            "const_context": 0,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 0,
+            "non_switchable_operator": 0,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 741,
+          "baseline_duration_ms": 278,
+          "cache": {
+            "hits": 0,
+            "misses": 21
+          },
+          "outcomes_bytes": 263973,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 0.1498,
+          "exit_code": 0,
+          "report_exit_code": 0,
+          "total": 22,
+          "verdicts": {
+            "caught": 21,
+            "missed": 0,
+            "no_coverage": 0,
+            "timeout": 0,
+            "unviable": 1,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 100.0,
+          "skips_by_category": {
+            "const_context": 0,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 0,
+            "non_switchable_operator": 0,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 741,
+          "baseline_duration_ms": 278,
+          "cache": {
+            "hits": 21,
+            "misses": 0
+          },
+          "outcomes_bytes": 263952,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "tree_immutable": true
+      },
+      "0.5.5": {
+        "version": "0.5.5",
+        "pre_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "cold": {
+          "wall_s": 10.5495,
+          "exit_code": 0,
+          "report_exit_code": 0,
+          "total": 22,
+          "verdicts": {
+            "caught": 21,
+            "missed": 0,
+            "no_coverage": 0,
+            "timeout": 0,
+            "unviable": 1,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 100.0,
+          "skips_by_category": {
+            "const_context": 0,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 0,
+            "non_switchable_operator": 0,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 0,
+            "non_default_return": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 703,
+          "baseline_duration_ms": 221,
+          "cache": {
+            "hits": 0,
+            "misses": 21
+          },
+          "outcomes_bytes": 56894,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "warm": {
+          "wall_s": 0.1123,
+          "exit_code": 0,
+          "report_exit_code": 0,
+          "total": 22,
+          "verdicts": {
+            "caught": 21,
+            "missed": 0,
+            "no_coverage": 0,
+            "timeout": 0,
+            "unviable": 1,
+            "equivalent": 0,
+            "declined": 0
+          },
+          "mutation_score": 100.0,
+          "skips_by_category": {
+            "const_context": 0,
+            "array_length": 0,
+            "pattern": 0,
+            "match_guard": 0,
+            "unsafe_block": 0,
+            "macro_invocation": 0,
+            "non_switchable_operator": 0,
+            "disjoint_bitflag": 0,
+            "inactive_cfg": 0,
+            "fn_value_excluded": 0,
+            "non_default_return": 0
+          },
+          "const_fallback": {
+            "const_fns_stripped": 0,
+            "const_fns_restored_e0015": 0,
+            "fallback_mutants_executed": 0,
+            "fallback_e0080_caught": 0,
+            "fallback_unviable": 0,
+            "fallback_timeouts": 0
+          },
+          "weak_mutation": {
+            "enabled": true,
+            "probed_sites": 0,
+            "infected_sites": 0,
+            "uninfected_short_circuited": 0,
+            "ipc_fallback_full_exec": 0
+          },
+          "baseline_tests_total": 703,
+          "baseline_duration_ms": 221,
+          "cache": {
+            "hits": 21,
+            "misses": 0
+          },
+          "outcomes_bytes": 56873,
+          "has_cache_misses_timeout_line": false,
+          "report_schema_version": 4
+        },
+        "post_tree_sha256": "7962c0381813e14fc480c1172712f522bb1855525cd77a082ef8e5359a65b26e",
+        "tree_immutable": true
+      },
+      "speedup_cold_x": 1.09,
+      "speedup_warm_x": 1.33,
+      "verdict_parity": {
+        "shared_sites": 22,
+        "only_in_053": 0,
+        "only_in_053_by_verdict": {},
+        "only_in_055": 0,
+        "only_in_055_by_verdict": {},
+        "verdict_transitions": {},
+        "missed_to_caught_count": 0
+      }
+    }
+  }
+}

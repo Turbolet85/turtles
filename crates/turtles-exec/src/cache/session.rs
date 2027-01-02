@@ -10,14 +10,15 @@ use turtles_model::{
 use super::keys::{
     CacheKeyBasis, CacheKeyEnvironment, compute_verdict_cache_key,
     empty_mirrored_sibling_assets_blake3, hash_normalized_cargo_lock, hash_reaching_test_inputs,
-    hash_workspace_and_sibling_sources,
+    hash_workspace_and_sibling_sources_parallel,
 };
 use super::store::{AppendResult, ShardSnapshot, VerdictCacheStore, current_utc_rfc3339};
 use super::{
     CACHE_FORMAT_VERSION, CacheInvalidationReason, CacheLookupOutcome, CacheMetrics,
-    CacheShardDescriptor, verdict_label,
+    CacheShardDescriptor, WorkspaceSourceSnapshot, verdict_label,
 };
 use crate::baseline::DiscoveredBaselineTest;
+use crate::cache_inputs::DEFAULT_HASH_WORKERS;
 use crate::execute::MutantDescriptor;
 use crate::workspace::TargetWorkspace;
 use crate::{ExecError, os_type_label};
@@ -53,11 +54,56 @@ impl VerdictCacheSession {
         mutant_shards: BTreeMap<MutantId, CacheShardDescriptor>,
         metrics: Option<CacheMetrics>,
     ) -> Result<Self, ExecError> {
+        Self::open_for_workspace_with_snapshot(
+            workspace,
+            scratch_workspace_root,
+            cache_dir,
+            output_dir,
+            rustc_version_verbose,
+            target_triple,
+            cargo_profile,
+            sorted_cargo_features,
+            encoded_rustflags_blake3,
+            mutant_shards,
+            metrics,
+            None,
+            DEFAULT_HASH_WORKERS,
+        )
+    }
+
+    /// Variant of [`Self::open_for_workspace`] that reuses a precomputed
+    /// [`WorkspaceSourceSnapshot`] when provided (e.g., from a warm-cache probe miss)
+    /// while always enforcing store confinement validation, key-basis loading, and
+    /// live normalized `Cargo.lock` hashing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_workspace_with_snapshot(
+        workspace: &TargetWorkspace,
+        scratch_workspace_root: Option<&Path>,
+        cache_dir: &WorkspaceRelPath,
+        output_dir: &WorkspaceRelPath,
+        rustc_version_verbose: String,
+        target_triple: String,
+        cargo_profile: &str,
+        sorted_cargo_features: Vec<String>,
+        encoded_rustflags_blake3: CacheKey,
+        mutant_shards: BTreeMap<MutantId, CacheShardDescriptor>,
+        metrics: Option<CacheMetrics>,
+        precomputed_source_snapshot: Option<WorkspaceSourceSnapshot>,
+        jobs: usize,
+    ) -> Result<Self, ExecError> {
         let store = VerdictCacheStore::open(&workspace.root, cache_dir, metrics.clone())?;
         let prior_basis = store.load_key_basis()?;
         let cargo_lock_blake3 = hash_normalized_cargo_lock(workspace, scratch_workspace_root)?;
-        let source_snapshot =
-            hash_workspace_and_sibling_sources(workspace, cache_dir, output_dir, metrics.as_ref())?;
+        let source_snapshot = match precomputed_source_snapshot {
+            Some(snapshot) => snapshot,
+            None => hash_workspace_and_sibling_sources_parallel(
+                workspace,
+                cache_dir,
+                output_dir,
+                jobs,
+                metrics.as_ref(),
+            )?,
+        };
 
         let mut member_dir_prefixes = BTreeMap::new();
         for member in &workspace.members {
@@ -1484,5 +1530,92 @@ mod tests {
             basis_a.classify_diff(&basis_base),
             Some(CacheInvalidationReason::ScopeChanged)
         );
+    }
+
+    #[test]
+    fn v5_parallel_snapshot_session_reuses_snapshot_or_hashes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = sample_workspace(dir.path());
+        let cache_rel = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let out_rel = WorkspaceRelPath::try_from("target/turtles").unwrap();
+        let rf =
+            hash_effective_rustflags_values("x86_64-unknown-linux-gnu", None, None, None, None);
+
+        let fresh = VerdictCacheSession::open_for_workspace_with_snapshot(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec![],
+            rf.clone(),
+            BTreeMap::new(),
+            None,
+            None,
+            4,
+        )
+        .unwrap();
+
+        let precomputed = super::super::keys::hash_workspace_and_sibling_sources_parallel(
+            &ws, &cache_rel, &out_rel, 2, None,
+        )
+        .unwrap();
+        let reused = VerdictCacheSession::open_for_workspace_with_snapshot(
+            &ws,
+            None,
+            &cache_rel,
+            &out_rel,
+            "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+            "test",
+            vec![],
+            rf.clone(),
+            BTreeMap::new(),
+            None,
+            Some(precomputed.clone()),
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fresh.environment().source_snapshot,
+            reused.environment().source_snapshot
+        );
+        let fp = Fingerprint::try_from("a".repeat(64)).unwrap();
+        let dummy = CacheKey::try_from("0".repeat(64)).unwrap();
+        assert_eq!(
+            compute_verdict_cache_key(fresh.environment(), &fp, "+", "-", &dummy, &dummy),
+            compute_verdict_cache_key(reused.environment(), &fp, "+", "-", &dummy, &dummy),
+        );
+
+        // Even with a precomputed snapshot, store confinement still rejects symlinked cache_dir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let sym_cache = WorkspaceRelPath::try_from(".turtles/sym_cache").unwrap();
+            std::fs::create_dir_all(dir.path().join(".turtles")).unwrap();
+            symlink(outside.path(), dir.path().join(".turtles/sym_cache")).unwrap();
+            assert!(
+                VerdictCacheSession::open_for_workspace_with_snapshot(
+                    &ws,
+                    None,
+                    &sym_cache,
+                    &out_rel,
+                    "rustc 1.89.0\nhost: x86_64-unknown-linux-gnu".to_owned(),
+                    "x86_64-unknown-linux-gnu".to_owned(),
+                    "test",
+                    vec![],
+                    rf,
+                    BTreeMap::new(),
+                    None,
+                    Some(precomputed),
+                    1,
+                )
+                .is_err()
+            );
+        }
     }
 }

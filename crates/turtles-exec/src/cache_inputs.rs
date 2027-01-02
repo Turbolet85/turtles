@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use tracing::warn;
+use tracing::{info_span, warn};
 use turtles_model::{
     CacheKey, DEFAULT_CACHE_DIR, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_OUTPUT_DIR, FramedHasher,
     MAX_CACHE_SHARD_BYTES, MAX_CONFIG_BYTES, PathContainmentError, ReadBoundedError, TurtlesError,
@@ -13,14 +13,17 @@ use turtles_model::{
     sanitize_diagnostic_fragment, scrub_host_path, validate_confined_dir_root,
 };
 
-use crate::ExecError;
 use crate::cache::{CacheMetrics, WorkspaceSourceSnapshot};
+use crate::cache_inputs_parallel::{bounded_hash_workers, run_parallel_batch};
 use crate::mirror_filter::{EntryAction, MirrorFilterError, WorkspaceMirrorFilter};
 use crate::scratch::DEFAULT_MAX_DIR_DEPTH;
 use crate::workspace::{
     MAX_SIBLING_MANIFEST_DEPTH, TargetWorkspace, WorkspaceMember, lexical_is_under,
     lexical_relative, lexical_resolve, local_path_deps,
 };
+use crate::{ExecError, os_type_label};
+
+pub(crate) const DEFAULT_HASH_WORKERS: usize = 4;
 
 const DEFAULT_OUTPUT_ALT_REL: &str = ".turtles/output";
 const CFG_FILES: &[&str] = &[
@@ -133,13 +136,6 @@ impl WalkCtx<'_> {
         })
     }
 
-    fn io_err(self, path: &Path, err: io::Error) -> ExecError {
-        ExecError::ScratchIo {
-            path: scrub_host_path(path, self.root),
-            kind: err.kind(),
-        }
-    }
-
     fn inspect(
         self,
         dir: &Path,
@@ -148,7 +144,15 @@ impl WalkCtx<'_> {
         filter: Option<&mut WorkspaceMirrorFilter>,
         entry: io::Result<fs::DirEntry>,
     ) -> Result<Option<(PathBuf, String, bool, usize)>, ExecError> {
-        let entry = entry.map_err(|e| self.io_err(dir, e))?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(ExecError::ScratchIo {
+                    path: scrub_host_path(dir, self.root),
+                    kind: e.kind(),
+                });
+            }
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             let reason = "non-UTF-8 path entry rejected during source hashing".to_owned();
             return Err(reject_conf(
@@ -157,17 +161,26 @@ impl WalkCtx<'_> {
             ));
         };
         let full = dir.join(&name);
-        let meta = fs::symlink_metadata(&full).map_err(|e| self.io_err(&full, e))?;
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e) => {
+                return Err(ExecError::ScratchIo {
+                    path: scrub_host_path(&full, self.root),
+                    kind: e.kind(),
+                });
+            }
+        };
         let child = if rel.is_empty() {
             name.clone()
         } else {
             format!("{rel}/{name}")
         };
         if let Some(ws_filter) = filter {
-            match ws_filter
-                .check_entry(dir, rel, &name, &child, &meta, scope_id)
-                .map_err(|e| map_filter_err(e, self.m))?
-            {
+            let action = match ws_filter.check_entry(dir, rel, &name, &child, &meta, scope_id) {
+                Ok(a) => a,
+                Err(e) => return Err(map_filter_err(e, self.m)),
+            };
+            match action {
                 EntryAction::Keep => {}
                 EntryAction::SkipDir | EntryAction::SkipEntry => return Ok(None),
             }
@@ -175,12 +188,17 @@ impl WalkCtx<'_> {
                 if !self.allow_confined_file_symlinks {
                     return Err(reject_symlink(&child, self.m));
                 }
-                let link_rel = WorkspaceRelPath::try_from(child.as_str())
-                    .map_err(|e| reject_conf(e, self.m))?;
-                crate::confined_symlink::resolve_confined_workspace_file_symlink(
+                let link_rel = match WorkspaceRelPath::try_from(child.as_str()) {
+                    Ok(p) => p,
+                    Err(e) => return Err(reject_conf(e, self.m)),
+                };
+                if crate::confined_symlink::resolve_confined_workspace_file_symlink(
                     self.root, &link_rel,
                 )
-                .map_err(|_| reject_symlink(&child, self.m))?;
+                .is_err()
+                {
+                    return Err(reject_symlink(&child, self.m));
+                }
                 return Ok(Some((full, child, false, scope_id)));
             }
             if meta.file_type().is_dir() {
@@ -190,9 +208,10 @@ impl WalkCtx<'_> {
                         PathContainmentError::InvalidRelativePath { reason },
                     )));
                 }
-                let child_scope = ws_filter
-                    .enter_dir(&full, &child, scope_id)
-                    .map_err(|e| map_filter_err(e, self.m))?;
+                let child_scope = match ws_filter.enter_dir(&full, &child, scope_id) {
+                    Ok(s) => s,
+                    Err(e) => return Err(map_filter_err(e, self.m)),
+                };
                 return Ok(Some((full, child, true, child_scope)));
             }
             return Ok(meta
@@ -204,10 +223,17 @@ impl WalkCtx<'_> {
             if !self.allow_confined_file_symlinks {
                 return Err(reject_symlink(&child, self.m));
             }
-            let link_rel =
-                WorkspaceRelPath::try_from(child.as_str()).map_err(|e| reject_conf(e, self.m))?;
-            crate::confined_symlink::resolve_confined_workspace_file_symlink(self.root, &link_rel)
-                .map_err(|_| reject_symlink(&child, self.m))?;
+            let link_rel = match WorkspaceRelPath::try_from(child.as_str()) {
+                Ok(p) => p,
+                Err(e) => return Err(reject_conf(e, self.m)),
+            };
+            if crate::confined_symlink::resolve_confined_workspace_file_symlink(
+                self.root, &link_rel,
+            )
+            .is_err()
+            {
+                return Err(reject_symlink(&child, self.m));
+            }
             return Ok(Some((full, child, false, scope_id)));
         }
         if meta.file_type().is_dir() {
@@ -236,15 +262,25 @@ impl WalkCtx<'_> {
         mut on_file: impl FnMut(WorkspaceRelPath) -> Result<(), ExecError>,
     ) -> Result<(), ExecError> {
         let start_scope = if let Some(ws_filter) = filter.as_deref_mut() {
-            ws_filter
-                .scope_for_dir(self.root, &start_rel)
-                .map_err(|e| map_filter_err(e, self.m))?
+            match ws_filter.scope_for_dir(self.root, &start_rel) {
+                Ok(s) => s,
+                Err(e) => return Err(map_filter_err(e, self.m)),
+            }
         } else {
             0
         };
         let mut stack = vec![(start_dir, start_rel, start_scope)];
         while let Some((dir, rel, scope_id)) = stack.pop() {
-            for entry in fs::read_dir(&dir).map_err(|e| self.io_err(&dir, e))? {
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) => {
+                    return Err(ExecError::ScratchIo {
+                        path: scrub_host_path(&dir, self.root),
+                        kind: e.kind(),
+                    });
+                }
+            };
+            for entry in entries {
                 let Some((full, child, is_dir, child_scope)) =
                     self.inspect(&dir, &rel, scope_id, filter.as_deref_mut(), entry)?
                 else {
@@ -253,8 +289,10 @@ impl WalkCtx<'_> {
                 if is_dir {
                     stack.push((full, child, child_scope));
                 } else {
-                    let p = WorkspaceRelPath::try_from(child.as_str())
-                        .map_err(|e| ExecError::Model(TurtlesError::PathContainment(e)))?;
+                    let p = match WorkspaceRelPath::try_from(child.as_str()) {
+                        Ok(p) => p,
+                        Err(e) => return Err(ExecError::Model(TurtlesError::PathContainment(e))),
+                    };
                     on_file(p)?;
                 }
             }
@@ -274,47 +312,73 @@ impl WalkCtx<'_> {
             Err(PathContainmentError::SymlinkDetected { .. })
                 if self.allow_confined_file_symlinks && !is_ignore_file =>
             {
-                crate::confined_symlink::resolve_confined_workspace_file_symlink(self.root, rel)
-                    .map_err(|_| reject_symlink(rel.as_str(), self.m))?
-                    .1
+                match crate::confined_symlink::resolve_confined_workspace_file_symlink(
+                    self.root, rel,
+                ) {
+                    Ok((_, f, _)) => f,
+                    Err(_) => return Err(reject_symlink(rel.as_str(), self.m)),
+                }
             }
             Err(err) => return Err(reject_conf(err, self.m)),
         };
-        read_bounded(&mut file, limit).map(Some).map_err(|err| {
-            let kind = match err {
-                ReadBoundedError::Io { kind } => kind,
-                _ => io::ErrorKind::InvalidData,
-            };
-            ExecError::ScratchIo {
-                path: rel.as_str().to_owned(),
-                kind,
+        match read_bounded(&mut file, limit) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) => {
+                let kind = match err {
+                    ReadBoundedError::Io { kind } => kind,
+                    _ => io::ErrorKind::InvalidData,
+                };
+                Err(ExecError::ScratchIo {
+                    path: rel.as_str().to_owned(),
+                    kind,
+                })
             }
-        })
+        }
     }
 
     fn read_manifest(self, rel: &WorkspaceRelPath) -> Result<Option<toml::Value>, ExecError> {
         let Some(bytes) = self.read_limited(rel, MAX_CONFIG_BYTES)? else {
             return Ok(None);
         };
-        let text = String::from_utf8(bytes).map_err(|_| ExecError::WorkspaceDiscovery {
-            detail: format!("manifest '{}' is not valid UTF-8", rel.as_str()),
-        })?;
-        toml::from_str(&text)
-            .map(Some)
-            .map_err(|e| ExecError::WorkspaceDiscovery {
+        let text = match String::from_utf8(bytes) {
+            Ok(t) => t,
+            Err(_) => {
+                return Err(ExecError::WorkspaceDiscovery {
+                    detail: format!("manifest '{}' is not valid UTF-8", rel.as_str()),
+                });
+            }
+        };
+        match toml::from_str(&text) {
+            Ok(val) => Ok(Some(val)),
+            Err(e) => Err(ExecError::WorkspaceDiscovery {
                 detail: format!("manifest '{}' parse failed: {e}", rel.as_str()),
-            })
+            }),
+        }
     }
 }
 
 #[derive(Default)]
 struct State {
     files: BTreeMap<String, CacheKey>,
+    queued_files: BTreeSet<WorkspaceRelPath>,
     scanned_rs: BTreeSet<String>,
-    rs_queue: VecDeque<(WorkspaceRelPath, String)>,
     path_dep_dirs: BTreeSet<String>,
     build_scripts: BTreeSet<String>,
     test_targets: BTreeSet<String>,
+}
+
+struct HashedWorkspaceFile {
+    rel: WorkspaceRelPath,
+    digest: CacheKey,
+    static_refs: Option<Vec<(bool, String, bool)>>,
+}
+
+struct SiblingHashTask {
+    root: PathBuf,
+    rel: WorkspaceRelPath,
+    key: String,
+    hash_label: String,
+    max_bytes: usize,
 }
 
 struct Collector<'a> {
@@ -325,20 +389,64 @@ struct Collector<'a> {
 }
 
 impl Collector<'_> {
-    fn hash_regular(&mut self, rel: &WorkspaceRelPath) -> Result<(), ExecError> {
+    fn enqueue_regular(&mut self, rel: &WorkspaceRelPath) {
         let r = rel.as_str();
-        if self.st.files.contains_key(r) {
-            return Ok(());
+        if !self.st.files.contains_key(r) {
+            self.st.queued_files.insert(rel.clone());
         }
-        let Some(bytes) = self.ctx.read_limited(rel, MAX_CACHE_SHARD_BYTES)? else {
-            return Ok(());
-        };
-        self.st.files.insert(r.to_owned(), hash_file(r, &bytes));
-        if r.ends_with(".rs")
-            && self.st.scanned_rs.insert(r.to_owned())
-            && let Ok(t) = String::from_utf8(bytes)
-        {
-            self.st.rs_queue.push_back((rel.clone(), t));
+    }
+
+    fn flush_queued_waves(&mut self, jobs: usize) -> Result<(), ExecError> {
+        while !self.st.queued_files.is_empty() {
+            let pending = std::mem::take(&mut self.st.queued_files);
+            let batch: Vec<(WorkspaceRelPath, bool)> = pending
+                .into_iter()
+                .filter(|rel| !self.st.files.contains_key(rel.as_str()))
+                .map(|rel| {
+                    let is_build = rel.as_str().rsplit('/').next() == Some("build.rs")
+                        || self.st.build_scripts.contains(rel.as_str());
+                    (rel, is_build)
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            let ctx = self.ctx;
+            let hashed = run_parallel_batch(&batch, jobs, |(rel, is_build)| {
+                let Some(bytes) = ctx.read_limited(rel, MAX_CACHE_SHARD_BYTES)? else {
+                    return Ok(None);
+                };
+                let r = rel.as_str();
+                let digest = hash_file(r, &bytes);
+                let static_refs = if r.ends_with(".rs") {
+                    String::from_utf8(bytes)
+                        .ok()
+                        .map(|text| scan_rs_static_refs(&text, *is_build))
+                } else {
+                    None
+                };
+                Ok(Some(HashedWorkspaceFile {
+                    rel: rel.clone(),
+                    digest,
+                    static_refs,
+                }))
+            })?;
+            for entry in hashed.into_iter().flatten() {
+                let r = entry.rel.as_str().to_owned();
+                self.st.files.insert(r.clone(), entry.digest);
+                if let Some(refs) = entry.static_refs
+                    && self.st.scanned_rs.insert(r)
+                {
+                    let rs_dir = entry.rel.parent().map_or_else(
+                        || self.ws.root.clone(),
+                        |p| p.to_confined_path(&self.ws.root),
+                    );
+                    let m_dir = self.manifest_dir_for(&entry.rel);
+                    for (from_m, path, allow_dir) in refs {
+                        self.include_res(if from_m { &m_dir } else { &rs_dir }, &path, allow_dir)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -346,26 +454,36 @@ impl Collector<'_> {
     fn include(&mut self, rel: &WorkspaceRelPath, allow_dir: bool) -> Result<bool, ExecError> {
         let r = rel.as_str();
         let is_ignore_file = r.rsplit('/').next() == Some(".gitignore");
-        if self.ctx.is_excluded(r) || (!allow_dir && self.st.files.contains_key(r)) {
-            return Ok(self.st.files.contains_key(r));
+        if self.ctx.is_excluded(r)
+            || (!allow_dir && (self.st.files.contains_key(r) || self.st.queued_files.contains(rel)))
+        {
+            return Ok(self.st.files.contains_key(r) || self.st.queued_files.contains(rel));
         }
         let full = rel.to_confined_path(&self.ws.root);
         let meta = match fs::symlink_metadata(&full) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(self.ctx.io_err(&full, e)),
+            Err(e) => {
+                return Err(ExecError::ScratchIo {
+                    path: scrub_host_path(&full, self.ctx.root),
+                    kind: e.kind(),
+                });
+            }
         };
         if is_symlink_or_reparse(&meta) {
             if !self.ctx.allow_confined_file_symlinks || is_ignore_file {
                 return Err(reject_symlink(r, self.ctx.m));
             }
-            crate::confined_symlink::resolve_confined_workspace_file_symlink(self.ctx.root, rel)
-                .map_err(|_| reject_symlink(r, self.ctx.m))?;
-            self.hash_regular(rel)?;
+            if crate::confined_symlink::resolve_confined_workspace_file_symlink(self.ctx.root, rel)
+                .is_err()
+            {
+                return Err(reject_symlink(r, self.ctx.m));
+            }
+            self.enqueue_regular(rel);
             return Ok(true);
         }
         if meta.file_type().is_file() {
-            self.hash_regular(rel)?;
+            self.enqueue_regular(rel);
             return Ok(true);
         }
         if allow_dir && meta.file_type().is_dir() {
@@ -375,7 +493,7 @@ impl Collector<'_> {
                 Ok(())
             })?;
             for f in found {
-                self.hash_regular(&f)?;
+                self.enqueue_regular(&f);
             }
             return Ok(true);
         }
@@ -608,22 +726,6 @@ impl Collector<'_> {
         self.ws.root.clone()
     }
 
-    fn scan_rs_refs(&mut self) -> Result<(), ExecError> {
-        while let Some((rs_rel, content)) = self.st.rs_queue.pop_front() {
-            let rs_dir = rs_rel.parent().map_or_else(
-                || self.ws.root.clone(),
-                |p| p.to_confined_path(&self.ws.root),
-            );
-            let m_dir = self.manifest_dir_for(&rs_rel);
-            let is_build = rs_rel.as_str().rsplit('/').next() == Some("build.rs")
-                || self.st.build_scripts.contains(rs_rel.as_str());
-            for (from_m, path, allow_dir) in scan_rs_static_refs(&content, is_build) {
-                self.include_res(if from_m { &m_dir } else { &rs_dir }, &path, allow_dir)?;
-            }
-        }
-        Ok(())
-    }
-
     fn classify(&self, r: &str) -> usize {
         if self
             .st
@@ -674,8 +776,36 @@ pub(crate) fn collect_workspace_source_snapshot(
     output_dir: &WorkspaceRelPath,
     metrics: Option<&CacheMetrics>,
 ) -> Result<WorkspaceSourceSnapshot, ExecError> {
-    validate_confined_dir_root(&ws.root).map_err(|e| reject_conf(e, metrics))?;
-    let mut ws_filter = WorkspaceMirrorFilter::new(
+    collect_workspace_source_snapshot_parallel(
+        ws,
+        cache_dir,
+        output_dir,
+        DEFAULT_HASH_WORKERS,
+        metrics,
+    )
+}
+
+pub(crate) fn collect_workspace_source_snapshot_parallel(
+    ws: &TargetWorkspace,
+    cache_dir: &WorkspaceRelPath,
+    output_dir: &WorkspaceRelPath,
+    jobs: usize,
+    metrics: Option<&CacheMetrics>,
+) -> Result<WorkspaceSourceSnapshot, ExecError> {
+    let worker_count = bounded_hash_workers(jobs);
+    let snapshot_span = info_span!(
+        "cache.source_snapshot",
+        "otel.kind" = "internal",
+        "os.type" = os_type_label(),
+        jobs = worker_count as u64,
+        count = tracing::field::Empty,
+    );
+    let _span_guard = snapshot_span.enter();
+
+    if let Err(e) = validate_confined_dir_root(&ws.root) {
+        return Err(reject_conf(e, metrics));
+    }
+    let mut ws_filter = match WorkspaceMirrorFilter::new(
         ws,
         &[
             cache_dir.as_str(),
@@ -684,8 +814,10 @@ pub(crate) fn collect_workspace_source_snapshot(
             DEFAULT_OUTPUT_DIR,
             DEFAULT_OUTPUT_ALT_REL,
         ],
-    )
-    .map_err(|e| map_filter_err(e, metrics))?;
+    ) {
+        Ok(f) => f,
+        Err(e) => return Err(map_filter_err(e, metrics)),
+    };
     let ctx = WalkCtx {
         root: &ws.root,
         ex: Some((cache_dir, output_dir)),
@@ -709,21 +841,29 @@ pub(crate) fn collect_workspace_source_snapshot(
         && !rel_raw.starts_with("../")
         && let Ok(ws_rel) = WorkspaceRelPath::try_from(rel_raw.as_str())
     {
-        let tc_files = crate::enclosing::discover_enclosing_toolchain_files(ceiling, &ws_rel, None)
-            .map_err(|err| reject_symlink(&err.to_string(), metrics))?;
+        let tc_files =
+            match crate::enclosing::discover_enclosing_toolchain_files(ceiling, &ws_rel, None) {
+                Ok(f) => f,
+                Err(err) => return Err(reject_symlink(&err.to_string(), metrics)),
+            };
         for entry in tc_files {
-            let mut file = open_confined_readonly(ceiling, &entry.rel_in_ceiling)
-                .map_err(|e| reject_conf(e, metrics))?;
-            let bytes = read_bounded(&mut file, MAX_CONFIG_BYTES).map_err(|err| {
-                let kind = match err {
-                    ReadBoundedError::Io { kind } => kind,
-                    _ => io::ErrorKind::InvalidData,
-                };
-                ExecError::ScratchIo {
-                    path: entry.rel_in_ceiling.as_str().to_owned(),
-                    kind,
+            let mut file = match open_confined_readonly(ceiling, &entry.rel_in_ceiling) {
+                Ok(f) => f,
+                Err(e) => return Err(reject_conf(e, metrics)),
+            };
+            let bytes = match read_bounded(&mut file, MAX_CONFIG_BYTES) {
+                Ok(b) => b,
+                Err(err) => {
+                    let kind = match err {
+                        ReadBoundedError::Io { kind } => kind,
+                        _ => io::ErrorKind::InvalidData,
+                    };
+                    return Err(ExecError::ScratchIo {
+                        path: entry.rel_in_ceiling.as_str().to_owned(),
+                        kind,
+                    });
                 }
-            })?;
+            };
             let key = format!("__enclosing__/{}", entry.rel_in_ceiling.as_str());
             c.st.files.insert(key.clone(), hash_file(&key, &bytes));
         }
@@ -732,13 +872,15 @@ pub(crate) fn collect_workspace_source_snapshot(
         c.collect_member(m)?;
     }
     c.collect_in_ws_path_deps()?;
-    c.scan_rs_refs()?;
+    c.flush_queued_waves(worker_count)?;
 
-    let mut sib_hashes = BTreeMap::new();
+    let mut sib_tasks: Vec<SiblingHashTask> = Vec::new();
     let mut siblings: Vec<&crate::SiblingDependency> = ws.siblings.iter().collect();
     siblings.sort_by(|a, b| a.slug.cmp(&b.slug).then(a.name.cmp(&b.name)));
     for sib in siblings {
-        validate_confined_dir_root(&sib.source_root).map_err(|e| reject_conf(e, metrics))?;
+        if let Err(e) = validate_confined_dir_root(&sib.source_root) {
+            return Err(reject_conf(e, metrics));
+        }
         let sctx = WalkCtx {
             root: &sib.source_root,
             ex: None,
@@ -746,32 +888,61 @@ pub(crate) fn collect_workspace_source_snapshot(
             allow_confined_file_symlinks: false,
         };
         sctx.walk(sib.source_root.clone(), String::new(), None, |rel| {
-            if let Some(bytes) = sctx.read_limited(&rel, MAX_CACHE_SHARD_BYTES)? {
-                sib_hashes.insert(
-                    format!("{}/{}", sib.slug, rel.as_str()),
-                    hash_file(rel.as_str(), &bytes),
-                );
-            }
+            let key = format!("{}/{}", sib.slug, rel.as_str());
+            let hash_label = rel.as_str().to_owned();
+            sib_tasks.push(SiblingHashTask {
+                root: sib.source_root.clone(),
+                rel,
+                key,
+                hash_label,
+                max_bytes: MAX_CACHE_SHARD_BYTES,
+            });
             Ok(())
         })?;
         if let Some(parent_ws_root) = &sib.parent_workspace_root {
-            validate_confined_dir_root(parent_ws_root).map_err(|e| reject_conf(e, metrics))?;
-            let pctx = WalkCtx {
-                root: parent_ws_root,
-                ex: None,
-                m: metrics,
-                allow_confined_file_symlinks: false,
-            };
-            let manifest_rel = WorkspaceRelPath::try_from("Cargo.toml")
-                .map_err(|e| ExecError::Model(TurtlesError::PathContainment(e)))?;
-            if let Some(bytes) = pctx.read_limited(&manifest_rel, MAX_CONFIG_BYTES)? {
-                let key = format!("{}/__parent_workspace_Cargo.toml", sib.slug);
-                sib_hashes.insert(key.clone(), hash_file(&key, &bytes));
+            if let Err(e) = validate_confined_dir_root(parent_ws_root) {
+                return Err(reject_conf(e, metrics));
             }
+            let manifest_rel = match WorkspaceRelPath::try_from("Cargo.toml") {
+                Ok(p) => p,
+                Err(e) => return Err(ExecError::Model(TurtlesError::PathContainment(e))),
+            };
+            let key = format!("{}/__parent_workspace_Cargo.toml", sib.slug);
+            sib_tasks.push(SiblingHashTask {
+                root: parent_ws_root.clone(),
+                rel: manifest_rel,
+                hash_label: key.clone(),
+                key,
+                max_bytes: MAX_CONFIG_BYTES,
+            });
         }
     }
+
+    let mut sib_hashes = BTreeMap::new();
+    let sib_results = run_parallel_batch(&sib_tasks, worker_count, |task| {
+        let sctx = WalkCtx {
+            root: &task.root,
+            ex: None,
+            m: metrics,
+            allow_confined_file_symlinks: false,
+        };
+        let Some(bytes) = sctx.read_limited(&task.rel, task.max_bytes)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            task.key.clone(),
+            hash_file(&task.hash_label, &bytes),
+        )))
+    })?;
+    for entry in sib_results.into_iter().flatten() {
+        sib_hashes.insert(entry.0, entry.1);
+    }
+
     let category_digests = c.category_digests(&sib_hashes);
     let workspace_file_hashes = c.st.files;
+    let total_hashed = (workspace_file_hashes.len() + sib_hashes.len()) as u64;
+    snapshot_span.record("count", total_hashed);
+
     let mut combined = FramedHasher::new("turtles:workspace-and-siblings:v1");
     for map in [&workspace_file_hashes, &sib_hashes] {
         combined.update_u64(map.len() as u64);
@@ -1504,5 +1675,144 @@ mod tests {
                 )))
             ));
         }
+    }
+
+    #[test]
+    fn v5_parallel_snapshot_determinism_multiwave_siblings_and_fail_closed() {
+        use super::collect_workspace_source_snapshot_parallel;
+
+        let base = tempfile::tempdir().unwrap();
+        let ws_root = base.path().join("ws");
+        let sib_root = base.path().join("sib");
+        wf(
+            &sib_root,
+            "Cargo.toml",
+            "[package]\nname=\"sib\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        );
+        wf(&sib_root, "src/lib.rs", "pub fn s() -> i32 { 7 }\n");
+        wf(&sib_root, "src/extra.rs", "pub fn e() -> i32 { 8 }\n");
+        wf(
+            &ws_root,
+            "Cargo.toml",
+            "[package]\nname=\"par_demo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nsib={path=\"../sib\"}\n",
+        );
+        wf(
+            &ws_root,
+            "src/lib.rs",
+            "#[path=\"../wave1/m1.rs\"] mod m1;\npub const A: &str = include_str!(\"../wave1/a.txt\");\npub fn f() -> i32 { sib::s() + m1::v() }\n",
+        );
+        wf(
+            &ws_root,
+            "wave1/m1.rs",
+            "#[path=\"../wave2/m2.rs\"] mod m2;\npub const B: &str = include_str!(\"../wave2/b.txt\");\npub fn v() -> i32 { m2::w() }\n",
+        );
+        wf(&ws_root, "wave1/a.txt", "wave1-a\n");
+        wf(&ws_root, "wave2/m2.rs", "pub fn w() -> i32 { 1 }\n");
+        wf(&ws_root, "wave2/b.txt", "wave2-b\n");
+        wf(&ws_root, "stray/ignored.log", "stray-1\n");
+
+        let ws = discover_workspace(&ws_root, &DiscoverOptions::default()).unwrap();
+        let c = WorkspaceRelPath::try_from(".turtles/cache").unwrap();
+        let o = WorkspaceRelPath::try_from("target/turtles").unwrap();
+
+        let s1 = collect_workspace_source_snapshot_parallel(&ws, &c, &o, 1, None).unwrap();
+        assert!(s1.workspace_file_hash("wave1/m1.rs").is_some());
+        assert!(s1.workspace_file_hash("wave2/m2.rs").is_some());
+        assert!(s1.workspace_file_hash("wave2/b.txt").is_some());
+        assert!(s1.sibling_file_hashes.contains_key("00-sib/src/lib.rs"));
+        assert!(s1.sibling_file_hashes.contains_key("00-sib/src/extra.rs"));
+
+        for jobs in [2, 4, 8] {
+            let sn = collect_workspace_source_snapshot_parallel(&ws, &c, &o, jobs, None).unwrap();
+            assert_eq!(sn, s1, "snapshot mismatch for jobs={jobs}");
+        }
+
+        // Stray file edit keeps digests unchanged across parallel runs.
+        wf(&ws_root, "stray/ignored.log", "stray-2\n");
+        let after_stray = collect_workspace_source_snapshot_parallel(&ws, &c, &o, 4, None).unwrap();
+        assert_eq!(after_stray, s1);
+
+        // Parallel sibling symlink rejection increments CacheMetrics confinement counter.
+        #[cfg(unix)]
+        {
+            use opentelemetry::metrics::MeterProvider as _;
+            use opentelemetry_sdk::error::OTelSdkResult;
+            use opentelemetry_sdk::metrics::data::{
+                AggregatedMetrics, MetricData, ResourceMetrics,
+            };
+            use opentelemetry_sdk::metrics::reader::MetricReader;
+            use opentelemetry_sdk::metrics::{
+                InstrumentKind, ManualReader, Pipeline, SdkMeterProvider, Temporality,
+            };
+            use std::os::unix::fs::symlink;
+            use std::sync::{Arc, Weak};
+            use std::time::Duration;
+
+            #[derive(Debug, Clone)]
+            struct LocalReader(Arc<ManualReader>);
+            impl MetricReader for LocalReader {
+                fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
+                    self.0.register_pipeline(pipeline);
+                }
+                fn collect(&self, rm: &mut ResourceMetrics) -> OTelSdkResult {
+                    self.0.collect(rm)
+                }
+                fn force_flush(&self) -> OTelSdkResult {
+                    self.0.force_flush()
+                }
+                fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+                    self.0.shutdown_with_timeout(timeout)
+                }
+                fn temporality(&self, kind: InstrumentKind) -> Temporality {
+                    self.0.temporality(kind)
+                }
+            }
+
+            let reader = LocalReader(Arc::new(ManualReader::builder().build()));
+            let provider = SdkMeterProvider::builder()
+                .with_reader(reader.clone())
+                .build();
+            let metrics = crate::cache::CacheMetrics::new(&provider.meter("turtles-exec"));
+            let outside = base.path().join("outside_secret.txt");
+            fs::write(&outside, "secret").unwrap();
+            let link_path = sib_root.join("src/esc.rs");
+            symlink(&outside, &link_path).unwrap();
+            let err = collect_workspace_source_snapshot_parallel(&ws, &c, &o, 4, Some(&metrics))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                ExecError::Model(TurtlesError::PathContainment(
+                    PathContainmentError::SymlinkDetected { .. }
+                ))
+            ));
+            let mut rm = ResourceMetrics::default();
+            reader.collect(&mut rm).unwrap();
+            let mut total = 0u64;
+            for scope in rm.scope_metrics() {
+                for metric in scope.metrics() {
+                    if metric.name() == "storage.confinement.rejected_total"
+                        && let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data()
+                    {
+                        for dp in sum.data_points() {
+                            total += dp.value();
+                        }
+                    }
+                }
+            }
+            assert!(
+                total >= 1,
+                "expected storage.confinement.rejected_total >= 1"
+            );
+            fs::remove_file(&link_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn strip_comments_skips_nested_and_unclosed_block_comments() {
+        let stripped = strip_comments(
+            "/* outer /* inner */ include_str!(\"ignored.txt\") */ let x = include_str!(\"kept.txt\"); /* unclosed",
+        );
+        assert!(!stripped.contains("ignored.txt"));
+        assert!(stripped.contains("kept.txt"));
     }
 }

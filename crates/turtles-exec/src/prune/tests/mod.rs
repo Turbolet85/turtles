@@ -32,6 +32,11 @@ mockall::mock! {
             request: &CargoBuildRequest,
             cancel: &CancellationToken,
         ) -> Result<CargoBuildOutput, ExecError>;
+        fn run_check_tests(
+            &self,
+            request: &CargoBuildRequest,
+            cancel: &CancellationToken,
+        ) -> Result<CargoBuildOutput, ExecError>;
     }
 }
 
@@ -375,6 +380,7 @@ fn fn_context_sample_map() -> WorkspaceAttributionMap {
             prologue_start_byte: 62,
             prologue_end_byte: 130,
             default_fallback_ids: vec![mid(11)],
+            result_or_option_default_fallback_ids: Vec::new(),
             all_prologue_ids: vec![mid(10), mid(11)],
         }],
     );

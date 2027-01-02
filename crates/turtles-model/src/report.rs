@@ -29,7 +29,7 @@ use crate::patterns::{
 };
 
 pub const REPORT_SCHEMA_VERSION: u32 = 4;
-pub const OUTCOME_SCHEMA_VERSION: u32 = 3;
+pub const OUTCOME_SCHEMA_VERSION: u32 = 4;
 pub const CACHE_ENTRY_SCHEMA_VERSION: u32 = 1;
 pub const SCORE_SERIES_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_SCORE_FORMULA: &str = "caught / viable";
@@ -290,6 +290,8 @@ pub struct SkipsByCategory {
     pub inactive_cfg: u64,
     #[serde(default)]
     pub fn_value_excluded: u64,
+    #[serde(default)]
+    pub non_default_return: u64,
 }
 
 impl SkipsByCategory {
@@ -309,6 +311,7 @@ impl SkipsByCategory {
             SkipCategory::DisjointBitflag => &mut self.disjoint_bitflag,
             SkipCategory::InactiveCfg => &mut self.inactive_cfg,
             SkipCategory::FnValueExcluded => &mut self.fn_value_excluded,
+            SkipCategory::NonDefaultReturn => &mut self.non_default_return,
         };
         *slot = slot.saturating_add(delta);
     }
@@ -328,6 +331,9 @@ impl SkipsByCategory {
         self.fn_value_excluded = self
             .fn_value_excluded
             .saturating_add(other.fn_value_excluded);
+        self.non_default_return = self
+            .non_default_return
+            .saturating_add(other.non_default_return);
     }
 
     pub const fn get(&self, category: SkipCategory) -> u64 {
@@ -342,6 +348,7 @@ impl SkipsByCategory {
             SkipCategory::DisjointBitflag => self.disjoint_bitflag,
             SkipCategory::InactiveCfg => self.inactive_cfg,
             SkipCategory::FnValueExcluded => self.fn_value_excluded,
+            SkipCategory::NonDefaultReturn => self.non_default_return,
         }
     }
 
@@ -356,6 +363,7 @@ impl SkipsByCategory {
             .saturating_add(self.disjoint_bitflag)
             .saturating_add(self.inactive_cfg)
             .saturating_add(self.fn_value_excluded)
+            .saturating_add(self.non_default_return)
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -739,13 +747,13 @@ pub struct RunReport {
     pub verification_gate: Option<VerificationGate>,
 }
 
-fn map_parse_err(err: serde_json::Error) -> SchemaError {
+pub(crate) fn map_parse_err(err: serde_json::Error) -> SchemaError {
     SchemaError::ParseFailed {
         detail: err.to_string(),
     }
 }
 
-fn validate_bounded_reason(field: &str, value: &str) -> Result<(), SchemaError> {
+pub(crate) fn validate_bounded_reason(field: &str, value: &str) -> Result<(), SchemaError> {
     if value.trim().is_empty()
         || value.len() > MAX_EQUIVALENT_REASON_BYTES
         || value.chars().any(|c| {
@@ -762,7 +770,7 @@ fn validate_bounded_reason(field: &str, value: &str) -> Result<(), SchemaError> 
     Ok(())
 }
 
-fn validate_source_snippet(snippet: &str) -> Result<(), SchemaError> {
+pub(crate) fn validate_source_snippet(snippet: &str) -> Result<(), SchemaError> {
     if snippet.trim().is_empty()
         || snippet.len() > MAX_SOURCE_SNIPPET_BYTES
         || snippet.chars().any(|c| {
@@ -779,7 +787,7 @@ fn validate_source_snippet(snippet: &str) -> Result<(), SchemaError> {
     Ok(())
 }
 
-fn validate_enclosing_item_path(path: &str) -> Result<(), SchemaError> {
+pub(crate) fn validate_enclosing_item_path(path: &str) -> Result<(), SchemaError> {
     if path.trim().is_empty()
         || path.len() > MAX_ENCLOSING_ITEM_PATH_BYTES
         || path.chars().any(|c| {
@@ -1348,76 +1356,107 @@ pub struct OutcomeRecord {
     pub not_infected: bool,
 }
 
+pub(crate) struct OutcomeFieldRefs<'a> {
+    pub schema_version: u32,
+    pub mutant_id: Option<MutantId>,
+    pub line: u32,
+    pub column: Option<u32>,
+    pub end_line: Option<u32>,
+    pub end_column: Option<u32>,
+    pub verdict: Verdict,
+    pub status_reason: Option<&'a str>,
+    pub source_snippet: Option<&'a str>,
+    pub enclosing_item_path: Option<&'a str>,
+    pub execution_mode: ExecutionMode,
+    pub not_infected: bool,
+}
+
+pub(crate) fn validate_outcome_fields(fields: OutcomeFieldRefs<'_>) -> Result<(), SchemaError> {
+    if fields.schema_version != OUTCOME_SCHEMA_VERSION {
+        return Err(SchemaError::UnsupportedSchemaVersion {
+            artifact: "outcomes.jsonl",
+            found: fields.schema_version,
+            expected: OUTCOME_SCHEMA_VERSION,
+        });
+    }
+    if fields.line == 0 {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record line must be >= 1".to_owned(),
+        });
+    }
+    if let Some(col) = fields.column
+        && col == 0
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record column must be >= 1".to_owned(),
+        });
+    }
+    if let Some(end_line) = fields.end_line
+        && end_line < fields.line
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record end_line must be >= line".to_owned(),
+        });
+    }
+    if let Some(end_col) = fields.end_column
+        && end_col == 0
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record end_column must be >= 1".to_owned(),
+        });
+    }
+    if fields.end_line == Some(fields.line)
+        && let (Some(start_col), Some(end_col)) = (fields.column, fields.end_column)
+        && end_col < start_col
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record end_column must be >= column on the same line".to_owned(),
+        });
+    }
+    if fields.mutant_id.is_none()
+        && !matches!(fields.verdict, Verdict::Equivalent | Verdict::Declined)
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record mutant_id may be null only for equivalent or declined verdicts"
+                .to_owned(),
+        });
+    }
+    if let Some(reason) = fields.status_reason {
+        validate_bounded_reason("status_reason", reason)?;
+    }
+    if let Some(snippet) = fields.source_snippet {
+        validate_source_snippet(snippet)?;
+    }
+    if let Some(path) = fields.enclosing_item_path {
+        validate_enclosing_item_path(path)?;
+    }
+    if fields.not_infected
+        && (fields.verdict != Verdict::Missed
+            || fields.execution_mode != ExecutionMode::SingleBuildSchemata)
+    {
+        return Err(SchemaError::InvariantViolation {
+            detail: "outcome record not_infected may be true only when verdict is missed and execution_mode is single_build_schemata".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl OutcomeRecord {
     pub fn validate(&self) -> Result<(), SchemaError> {
-        if self.schema_version != OUTCOME_SCHEMA_VERSION {
-            return Err(SchemaError::UnsupportedSchemaVersion {
-                artifact: "outcomes.jsonl",
-                found: self.schema_version,
-                expected: OUTCOME_SCHEMA_VERSION,
-            });
-        }
-        if self.line == 0 {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record line must be >= 1".to_owned(),
-            });
-        }
-        if let Some(col) = self.column
-            && col == 0
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record column must be >= 1".to_owned(),
-            });
-        }
-        if let Some(end_line) = self.end_line
-            && end_line < self.line
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record end_line must be >= line".to_owned(),
-            });
-        }
-        if let Some(end_col) = self.end_column
-            && end_col == 0
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record end_column must be >= 1".to_owned(),
-            });
-        }
-        if self.end_line == Some(self.line)
-            && let (Some(start_col), Some(end_col)) = (self.column, self.end_column)
-            && end_col < start_col
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record end_column must be >= column on the same line".to_owned(),
-            });
-        }
-        if self.mutant_id.is_none()
-            && !matches!(self.verdict, Verdict::Equivalent | Verdict::Declined)
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail:
-                    "outcome record mutant_id may be null only for equivalent or declined verdicts"
-                        .to_owned(),
-            });
-        }
-        if let Some(reason) = &self.status_reason {
-            validate_bounded_reason("status_reason", reason)?;
-        }
-        if let Some(snippet) = &self.source_snippet {
-            validate_source_snippet(snippet)?;
-        }
-        if let Some(path) = &self.enclosing_item_path {
-            validate_enclosing_item_path(path)?;
-        }
-        if self.not_infected
-            && (self.verdict != Verdict::Missed
-                || self.execution_mode != ExecutionMode::SingleBuildSchemata)
-        {
-            return Err(SchemaError::InvariantViolation {
-                detail: "outcome record not_infected may be true only when verdict is missed and execution_mode is single_build_schemata".to_owned(),
-            });
-        }
-        Ok(())
+        validate_outcome_fields(OutcomeFieldRefs {
+            schema_version: self.schema_version,
+            mutant_id: self.mutant_id,
+            line: self.line,
+            column: self.column,
+            end_line: self.end_line,
+            end_column: self.end_column,
+            verdict: self.verdict,
+            status_reason: self.status_reason.as_deref(),
+            source_snippet: self.source_snippet.as_deref(),
+            enclosing_item_path: self.enclosing_item_path.as_deref(),
+            execution_mode: self.execution_mode,
+            not_infected: self.not_infected,
+        })
     }
 
     pub fn from_json_line(line: &[u8]) -> Result<Self, SchemaError> {

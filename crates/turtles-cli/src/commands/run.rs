@@ -9,7 +9,7 @@ use tracing::level_filters::LevelFilter;
 use turtles_exec::{
     CacheMetrics, CancellationToken, ExecError, ExecMetrics, ProgressSink, ProgressSnapshot,
     PruneMetrics, ScratchMetrics, SiblingAssetCaps, validate_and_collect_sibling_assets,
-    validate_manifest_path_no_follow,
+    validate_diff_entries_no_follow, validate_manifest_path_no_follow,
 };
 use turtles_model::{
     CliConfigOverrides, ConfigError, DEFAULT_EQUIVALENTS_REL_PATH, ExitCode, OperatorFamily,
@@ -106,6 +106,7 @@ pub(crate) fn execute_run(
             max_mutants: args.max_mutants,
             jobs: args.jobs,
             cache_dir: args.cache_dir,
+            scratch_reuse: args.no_scratch_reuse.then_some(false),
             output_dir: args.output_dir,
             shard: args.shard,
             packages: (!args.package.is_empty()).then_some(args.package),
@@ -199,6 +200,13 @@ pub(crate) fn execute_run(
             None => (None, None),
         };
 
+        if let Some(ref parsed_diff) = diff_scope {
+            let diff_files: std::collections::BTreeSet<WorkspaceRelPath> =
+                parsed_diff.changed_files().cloned().collect();
+            validate_diff_entries_no_follow(&effective_workspace_root, &diff_files)
+                .inspect_err(|_| record_pre_init_input_rejected("path_escape"))?;
+        }
+
         (
             effective_workspace_root,
             resolved,
@@ -217,6 +225,7 @@ pub(crate) fn execute_run(
         effective_workspace_root.clone()
     };
     let pipeline_opts = pipeline::PipelineOptions {
+        scratch_reuse_enabled: resolved.scratch_reuse,
         manifest_path: manifest_path.clone(),
         enclosing_ceiling: Some(enclosing_ceiling),
         output_root: Some(output_root.clone()),
@@ -372,6 +381,7 @@ pub(crate) fn execute_run(
             "scope.exclude_operators" = scope_exclude_operators_str.as_deref(),
             "scope.active_operators" = scope_active_operators_str.as_str(),
             "scope.weak_mutation_enabled" = resolved.weak_mutation_enabled,
+            "scope.scratch_reuse" = resolved.scratch_reuse,
             "scope.min_score" = resolved.min_score.map(ScoreThreshold::get),
             "scope.timeout_as_caught" = resolved.timeout_as_caught,
             "scope.manifest_path" = manifest_path.as_ref().map(WorkspaceRelPath::as_str),
@@ -428,7 +438,7 @@ pub(crate) fn execute_run(
         let run_result = match cache_validated {
             Err(err) => Err(err.into()),
             Ok(()) => {
-                match pipeline::try_resolve_warm_run_prebuild(
+                match pipeline::try_resolve_warm_run_prebuild_with_snapshot(
                     &effective_workspace_root,
                     &resolved,
                     &pipeline_opts,
@@ -441,7 +451,7 @@ pub(crate) fn execute_run(
                     Some(&scratch_metrics),
                 ) {
                     Err(err) => Err(err),
-                    Ok(Some(artifacts)) => {
+                    Ok(pipeline::WarmRunPrebuildOutcome::Hit(artifacts)) => {
                         if let Some(ref sink) = progress_sink
                             && (artifacts.selected_viable > 0
                                 || artifacts.report.verdicts.unviable > 0
@@ -479,196 +489,248 @@ pub(crate) fn execute_run(
                             &guard,
                             run_started,
                             true,
+                            false,
                             stdout,
                         )
                     }
-                    Ok(None) => match pipeline::prepare_and_prune_workspace_filtered(
-                        &effective_workspace_root,
-                        &resolved,
-                        &pipeline_opts,
-                        &run_filter,
-                        cancel,
-                        Some(&rewrite_metrics),
-                        Some(&scratch_metrics),
-                        Some(&prune_metrics),
-                    ) {
-                        Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
-                            let series_break =
-                                pipeline::resolve_score_series_break_with_output_root(
-                                    &effective_workspace_root,
-                                    &declined.output_root,
-                                    &resolved,
-                                    Some(&rewrite_metrics),
-                                )?
-                                .0;
-                            match pipeline::emit_declined_workspace_run_with_series_break(
-                                *declined,
-                                &effective_workspace_root,
-                                &resolved,
-                                Some(&exec_metrics),
-                                series_break,
-                            ) {
-                                Ok(artifacts) => {
-                                    if let Some(ref rel_v2) = export_v2_path {
-                                        let v2 = build_v2_report(
-                                            &artifacts.report,
-                                            &artifacts.outcomes,
-                                            Some(&effective_workspace_root),
-                                            Some(&report_metrics),
-                                        )?;
-                                        write_v2_export_atomic(
-                                            &effective_workspace_root,
-                                            rel_v2,
-                                            &v2,
-                                        )?;
-                                    }
-                                    if let Some(ref rel_diff) = export_diff_path {
-                                        let diff = build_cargo_mutants_diff(
-                                            &artifacts.report,
-                                            &artifacts.outcomes,
-                                        )?;
-                                        write_cargo_mutants_diff_atomic(
-                                            &effective_workspace_root,
-                                            rel_diff,
-                                            &diff,
-                                        )?;
-                                    }
-                                    let summary = RunSummaryMetrics {
-                                        prune_rounds: artifacts.prune_rounds,
-                                        build_duration_ms: artifacts.build_duration_ms,
-                                        cache_hits: artifacts.cache_hits,
-                                        cache_misses: artifacts.cache_misses,
-                                    };
-                                    render_stdout_if_requested(
-                                        output_format,
-                                        &artifacts.report,
-                                        &artifacts.outcomes,
-                                        Some(&summary),
-                                        stdout,
-                                    )?;
-                                    let reason_label =
-                                        artifacts.report.declined_reason.as_deref().unwrap_or("");
-                                    let gate = artifacts.report.verification_gate.as_ref();
-                                    if let Some(gate) = gate {
-                                        root_span.record("gate.min_score", gate.min_score.get());
-                                        if let Some(actual) = gate.actual_score {
-                                            root_span.record("gate.actual_score", actual);
-                                        }
-                                        root_span.record("gate.status", gate.status.as_str());
-                                    }
-                                    tracing::warn!(
-                                        command = "run",
-                                        stage = "run_declined",
-                                        run_id = %run_id,
-                                        max_mutants = resolved.max_mutants.map(u64::from),
-                                        declined_reason = reason_label,
-                                        "scope.test_lib" = resolved.test_lib,
-                                        "scope.min_score" =
-                                            resolved.min_score.map(ScoreThreshold::get),
-                                        "scope.timeout_as_caught" = resolved.timeout_as_caught,
-                                        "gate.min_score" = gate.map(|g| g.min_score.get()),
-                                        "gate.actual_score" = gate.and_then(|g| g.actual_score),
-                                        "gate.status" = gate.map(|g| g.status.as_str()),
-                                        prune_rounds = artifacts.prune_rounds,
-                                        build_duration_ms = artifacts.build_duration_ms,
-                                        cache_hits = artifacts.cache_hits,
-                                        cache_misses = artifacts.cache_misses,
-                                        exit_code = i64::from(artifacts.report.exit_code.as_i32()),
-                                        count = artifacts.outcomes.len() as u64,
-                                        "mutation run declined pre-splice"
-                                    );
-                                    tracing::debug!(
-                                        command = "run",
-                                        stage = "run_summary",
-                                        run_id = %run_id,
-                                        prune_rounds = artifacts.prune_rounds,
-                                        build_duration_ms = artifacts.build_duration_ms,
-                                        cache_hits = artifacts.cache_hits,
-                                        cache_misses = artifacts.cache_misses,
-                                        "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
-                                        artifacts.prune_rounds,
-                                        artifacts.build_duration_ms,
-                                        artifacts.cache_hits,
-                                        artifacts.cache_misses,
-                                    );
-                                    Ok(artifacts.report.exit_code)
-                                }
-                                Err(err) => Err(err),
-                            }
+                    Ok(pipeline::WarmRunPrebuildOutcome::PartialHit(artifacts)) => {
+                        if let Some(ref sink) = progress_sink
+                            && (artifacts.selected_viable > 0
+                                || artifacts.report.verdicts.unviable > 0
+                                || artifacts.report.verdicts.equivalent > 0)
+                        {
+                            let viable_total = artifacts.selected_viable as u64;
+                            let unviable = artifacts.report.verdicts.unviable;
+                            let equivalent = artifacts.report.verdicts.equivalent;
+                            sink.on_progress(&ProgressSnapshot {
+                                completed: viable_total,
+                                viable_total,
+                                total: viable_total
+                                    .saturating_add(unviable)
+                                    .saturating_add(equivalent),
+                                unviable,
+                                equivalent,
+                                caught: artifacts.report.verdicts.caught,
+                                missed: artifacts.report.verdicts.missed,
+                                no_coverage: artifacts.report.verdicts.no_coverage,
+                                timeout: artifacts.report.verdicts.timeout,
+                                cached: artifacts.cache_hits,
+                                elapsed_ms: artifacts.duration_ms,
+                                is_final: true,
+                            });
                         }
-                        Ok(pipeline::PreparedWorkspaceOutcome::Ready(pruned)) => {
-                            tracing::info!(
-                                command = "run",
-                                stage = "prune_converged",
-                                prune_iteration = pruned.prune.iterations,
-                                prune_rounds = pruned.prune.iterations,
-                                build_duration_ms = pruned.prune.build_duration_ms,
-                                count = pruned.prune.compiled_test_binaries.len() as u64,
-                                "single-build pruning converged"
-                            );
-                            tracing::debug!(
-                                command = "run",
-                                stage = "prune_summary",
-                                run_id = %run_id,
-                                prune_rounds = pruned.prune.iterations,
-                                build_duration_ms = pruned.prune.build_duration_ms,
-                                "build summary: prune_rounds={} build_duration_ms={}",
-                                pruned.prune.iterations,
-                                pruned.prune.build_duration_ms,
-                            );
-                            match pipeline::execute_sharded_workspace_run_with_progress(
-                                *pruned,
-                                &effective_workspace_root,
-                                &resolved,
-                                &run_id,
-                                cancel,
-                                Some(&exec_metrics),
-                                Some(&cache_metrics),
-                                Some(&rewrite_metrics),
-                                progress_sink,
-                            ) {
-                                Ok(pipeline::ShardedRunOutcome::Completed(artifacts)) => {
-                                    finalize_run_artifacts_and_emit(
-                                        &artifacts,
+                        finalize_run_artifacts_and_emit(
+                            &artifacts,
+                            &effective_workspace_root,
+                            &resolved,
+                            &run_id,
+                            output_format,
+                            export_v2_path.as_ref(),
+                            export_diff_path.as_ref(),
+                            &report_metrics,
+                            &guard,
+                            run_started,
+                            true,
+                            true,
+                            stdout,
+                        )
+                    }
+                    Ok(pipeline::WarmRunPrebuildOutcome::Miss { source_snapshot }) => {
+                        match pipeline::prepare_and_prune_workspace_filtered(
+                            &effective_workspace_root,
+                            &resolved,
+                            &pipeline_opts,
+                            &run_filter,
+                            cancel,
+                            Some(&rewrite_metrics),
+                            Some(&scratch_metrics),
+                            Some(&prune_metrics),
+                        ) {
+                            Ok(pipeline::PreparedWorkspaceOutcome::Declined(declined)) => {
+                                let series_break =
+                                    pipeline::resolve_score_series_break_with_output_root(
                                         &effective_workspace_root,
+                                        &declined.output_root,
                                         &resolved,
-                                        &run_id,
-                                        output_format,
-                                        export_v2_path.as_ref(),
-                                        export_diff_path.as_ref(),
-                                        &report_metrics,
-                                        &guard,
-                                        run_started,
-                                        false,
-                                        stdout,
-                                    )
-                                }
-                                Ok(pipeline::ShardedRunOutcome::BaselineFailed {
-                                    report,
-                                    error,
-                                }) => {
-                                    if let Some(gate) = &report.verification_gate {
-                                        root_span.record("gate.min_score", gate.min_score.get());
-                                        if let Some(actual) = gate.actual_score {
-                                            root_span.record("gate.actual_score", actual);
+                                        Some(&rewrite_metrics),
+                                    )?
+                                    .0;
+                                match pipeline::emit_declined_workspace_run_with_series_break(
+                                    *declined,
+                                    &effective_workspace_root,
+                                    &resolved,
+                                    Some(&exec_metrics),
+                                    series_break,
+                                ) {
+                                    Ok(artifacts) => {
+                                        if let Some(ref rel_v2) = export_v2_path {
+                                            let v2 = build_v2_report(
+                                                &artifacts.report,
+                                                &artifacts.outcomes,
+                                                Some(&effective_workspace_root),
+                                                Some(&report_metrics),
+                                            )?;
+                                            write_v2_export_atomic(
+                                                &effective_workspace_root,
+                                                rel_v2,
+                                                &v2,
+                                            )?;
                                         }
-                                        root_span.record("gate.status", gate.status.as_str());
-                                    }
-                                    if matches!(output_format, Some(CliOutputFormat::Json)) {
-                                        let rendered = render_json_report(&report)?;
-                                        stdout.write_all(rendered.as_bytes()).map_err(|err| {
-                                            ReportError::Io {
-                                                detail: err.kind().to_string(),
+                                        if let Some(ref rel_diff) = export_diff_path {
+                                            let diff = build_cargo_mutants_diff(
+                                                &artifacts.report,
+                                                &artifacts.outcomes,
+                                            )?;
+                                            write_cargo_mutants_diff_atomic(
+                                                &effective_workspace_root,
+                                                rel_diff,
+                                                &diff,
+                                            )?;
+                                        }
+                                        let summary = RunSummaryMetrics {
+                                            prune_rounds: artifacts.prune_rounds,
+                                            build_duration_ms: artifacts.build_duration_ms,
+                                            cache_hits: artifacts.cache_hits,
+                                            cache_misses: artifacts.cache_misses,
+                                        };
+                                        render_stdout_if_requested(
+                                            output_format,
+                                            &artifacts.report,
+                                            &artifacts.outcomes,
+                                            Some(&summary),
+                                            stdout,
+                                        )?;
+                                        let reason_label = artifacts
+                                            .report
+                                            .declined_reason
+                                            .as_deref()
+                                            .unwrap_or("");
+                                        let gate = artifacts.report.verification_gate.as_ref();
+                                        if let Some(gate) = gate {
+                                            root_span
+                                                .record("gate.min_score", gate.min_score.get());
+                                            if let Some(actual) = gate.actual_score {
+                                                root_span.record("gate.actual_score", actual);
                                             }
-                                        })?;
+                                            root_span.record("gate.status", gate.status.as_str());
+                                        }
+                                        tracing::warn!(
+                                            command = "run",
+                                            stage = "run_declined",
+                                            run_id = %run_id,
+                                            max_mutants = resolved.max_mutants.map(u64::from),
+                                            declined_reason = reason_label,
+                                            "scope.test_lib" = resolved.test_lib,
+                                            "scope.min_score" =
+                                                resolved.min_score.map(ScoreThreshold::get),
+                                            "scope.timeout_as_caught" = resolved.timeout_as_caught,
+                                            "gate.min_score" = gate.map(|g| g.min_score.get()),
+                                            "gate.actual_score" = gate.and_then(|g| g.actual_score),
+                                            "gate.status" = gate.map(|g| g.status.as_str()),
+                                            prune_rounds = artifacts.prune_rounds,
+                                            build_duration_ms = artifacts.build_duration_ms,
+                                            cache_hits = artifacts.cache_hits,
+                                            cache_misses = artifacts.cache_misses,
+                                            exit_code = i64::from(artifacts.report.exit_code.as_i32()),
+                                            count = artifacts.outcomes.len() as u64,
+                                            "mutation run declined pre-splice"
+                                        );
+                                        tracing::debug!(
+                                            command = "run",
+                                            stage = "run_summary",
+                                            run_id = %run_id,
+                                            prune_rounds = artifacts.prune_rounds,
+                                            build_duration_ms = artifacts.build_duration_ms,
+                                            cache_hits = artifacts.cache_hits,
+                                            cache_misses = artifacts.cache_misses,
+                                            "run summary: prune_rounds={} build_duration_ms={} cache_hits={} cache_misses={}",
+                                            artifacts.prune_rounds,
+                                            artifacts.build_duration_ms,
+                                            artifacts.cache_hits,
+                                            artifacts.cache_misses,
+                                        );
+                                        Ok(artifacts.report.exit_code)
                                     }
-                                    Err(error.into())
+                                    Err(err) => Err(err),
                                 }
-                                Err(err) => Err(err),
                             }
+                            Ok(pipeline::PreparedWorkspaceOutcome::Ready(mut pruned)) => {
+                                pruned.precomputed_source_snapshot = source_snapshot.map(|s| *s);
+                                tracing::info!(
+                                    command = "run",
+                                    stage = "prune_converged",
+                                    prune_iteration = pruned.prune.iterations,
+                                    prune_rounds = pruned.prune.iterations,
+                                    build_duration_ms = pruned.prune.build_duration_ms,
+                                    count = pruned.prune.compiled_test_binaries.len() as u64,
+                                    "single-build pruning converged"
+                                );
+                                tracing::debug!(
+                                    command = "run",
+                                    stage = "prune_summary",
+                                    run_id = %run_id,
+                                    prune_rounds = pruned.prune.iterations,
+                                    build_duration_ms = pruned.prune.build_duration_ms,
+                                    "build summary: prune_rounds={} build_duration_ms={}",
+                                    pruned.prune.iterations,
+                                    pruned.prune.build_duration_ms,
+                                );
+                                match pipeline::execute_sharded_workspace_run_with_progress(
+                                    *pruned,
+                                    &effective_workspace_root,
+                                    &resolved,
+                                    &run_id,
+                                    cancel,
+                                    Some(&exec_metrics),
+                                    Some(&cache_metrics),
+                                    Some(&rewrite_metrics),
+                                    progress_sink,
+                                ) {
+                                    Ok(pipeline::ShardedRunOutcome::Completed(artifacts)) => {
+                                        finalize_run_artifacts_and_emit(
+                                            &artifacts,
+                                            &effective_workspace_root,
+                                            &resolved,
+                                            &run_id,
+                                            output_format,
+                                            export_v2_path.as_ref(),
+                                            export_diff_path.as_ref(),
+                                            &report_metrics,
+                                            &guard,
+                                            run_started,
+                                            false,
+                                            false,
+                                            stdout,
+                                        )
+                                    }
+                                    Ok(pipeline::ShardedRunOutcome::BaselineFailed {
+                                        report,
+                                        error,
+                                    }) => {
+                                        if let Some(gate) = &report.verification_gate {
+                                            root_span
+                                                .record("gate.min_score", gate.min_score.get());
+                                            if let Some(actual) = gate.actual_score {
+                                                root_span.record("gate.actual_score", actual);
+                                            }
+                                            root_span.record("gate.status", gate.status.as_str());
+                                        }
+                                        if matches!(output_format, Some(CliOutputFormat::Json)) {
+                                            let rendered = render_json_report(&report)?;
+                                            stdout.write_all(rendered.as_bytes()).map_err(
+                                                |err| ReportError::Io {
+                                                    detail: err.kind().to_string(),
+                                                },
+                                            )?;
+                                        }
+                                        Err(error.into())
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            Err(err) => Err(err),
                         }
-                        Err(err) => Err(err),
-                    },
+                    }
                 }
             }
         };

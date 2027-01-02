@@ -5,7 +5,7 @@
   <rect x="24" y="24" width="1232" height="592" fill="none" stroke="#393939" stroke-width="1"/>
 
   <!-- Top eyebrow bar -->
-  <text x="68" y="82" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="13" font-weight="600" letter-spacing="1.4" fill="#8d8d8d">STABLE RUST  /  EDITION 2024  /  RELEASE v0.5.3</text>
+  <text x="68" y="82" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="13" font-weight="600" letter-spacing="1.4" fill="#8d8d8d">STABLE RUST  /  EDITION 2024  /  RELEASE v0.5.5</text>
   <line x1="68" y1="100" x2="710" y2="100" stroke="#393939" stroke-width="1"/>
 
   <!-- Wordmark -->
@@ -20,21 +20,21 @@
   <g transform="translate(68, 376)">
     <rect x="0" y="0" width="204" height="104" fill="#262626" stroke="#393939" stroke-width="1"/>
     <rect x="0" y="0" width="204" height="3" fill="#4589ff"/>
-    <text x="16" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">SERDE_JSON (-j 8)</text>
-    <text x="16" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="30" font-weight="700" fill="#f4f4f4">22.2x</text>
-    <text x="16" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">77.1s vs 28m33s</text>
+    <text x="16" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">6-CRATE COLD SWEEP</text>
+    <text x="16" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="30" font-weight="700" fill="#f4f4f4">4m13s</text>
+    <text x="16" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">vs 59m07s cargo-mutants</text>
 
     <rect x="218" y="0" width="204" height="104" fill="#262626" stroke="#393939" stroke-width="1"/>
     <rect x="218" y="0" width="204" height="3" fill="#08bdba"/>
-    <text x="234" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">WARM PR --IN-DIFF</text>
-    <text x="234" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="30" font-weight="700" fill="#f4f4f4">&lt;0.25s</text>
-    <text x="234" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">BLAKE3 verdict cache</text>
+    <text x="234" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">UUID (v0.5.5 vs 0.5.3)</text>
+    <text x="234" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="30" font-weight="700" fill="#f4f4f4">4.27x</text>
+    <text x="234" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">110.6s cold / 29.0s warm</text>
 
     <rect x="436" y="0" width="206" height="104" fill="#262626" stroke="#393939" stroke-width="1"/>
     <rect x="436" y="0" width="206" height="3" fill="#a56eff"/>
-    <text x="452" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">SAFETY INVARIANT</text>
-    <text x="452" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="26" font-weight="700" fill="#f4f4f4">0 unsafe</text>
-    <text x="452" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">MSRV 1.89 · cargo-vet</text>
+    <text x="452" y="28" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#8d8d8d">OUTCOMES v4 SIZE</text>
+    <text x="452" y="66" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="28" font-weight="700" fill="#f4f4f4">-54%</text>
+    <text x="452" y="90" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12" fill="#c6c6c6">Interned test_table (-31-78%)</text>
   </g>
 
   <!-- Right-side IBM Cognos analytical scorecard panel -->
@@ -42,43 +42,46 @@
     <rect x="0" y="0" width="460" height="476" fill="#262626" stroke="#393939" stroke-width="1"/>
     <rect x="0" y="0" width="460" height="3" fill="#4589ff"/>
 
-    <text x="24" y="36" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="1.0" fill="#8d8d8d">BENCHMARK SCORECARD  /  SERDE_JSON</text>
-    <text x="24" y="60" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="16" font-weight="600" fill="#f4f4f4">2,300 Viable Mutants (AMD Ryzen 9, -j 8)</text>
+    <text x="24" y="36" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" font-weight="600" letter-spacing="1.0" fill="#8d8d8d">BENCHMARK SCORECARD  /  v0.5.5 (-j 8)</text>
+    <text x="24" y="60" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="16" font-weight="600" fill="#f4f4f4">serde_json &amp; uuid Head-to-Head</text>
     <line x1="24" y1="76" x2="436" y2="76" stroke="#393939" stroke-width="1"/>
 
-    <!-- Bar 1: cargo-mutants -->
-    <text x="24" y="106" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" fill="#c6c6c6">cargo-mutants (cargo test)</text>
-    <text x="436" y="106" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12.5" fill="#c6c6c6">28m33s  (0.71s/m)</text>
-    <rect x="24" y="116" width="412" height="20" fill="#525252"/>
-    <rect x="24" y="116" width="201" height="20" fill="#a56eff"/>
+    <!-- Bar 1: cargo-mutants serde_json -->
+    <text x="24" y="106" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" fill="#c6c6c6">serde_json  /  cargo-mutants (cargo test)</text>
+    <text x="436" y="106" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12" fill="#c6c6c6">28m33s  (0.71s/m)</text>
+    <rect x="24" y="116" width="412" height="18" fill="#525252"/>
 
-    <!-- Bar 2: turtles cold -->
-    <text x="24" y="168" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600" fill="#f4f4f4">turtles (cold, single-build)</text>
-    <text x="436" y="168" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12.5" font-weight="600" fill="#a6c8ff">77.1s  (0.03s/m)</text>
-    <rect x="24" y="178" width="19" height="20" fill="#4589ff"/>
+    <!-- Bar 2: turtles 0.5.5 serde_json cold -->
+    <text x="24" y="162" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600" fill="#f4f4f4">serde_json  /  turtles 0.5.5</text>
+    <text x="436" y="162" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12" font-weight="600" fill="#a6c8ff">43.9s / 16.3s  (19.5x/m)</text>
+    <rect x="24" y="172" width="12" height="18" fill="#4589ff"/>
+    <rect x="40" y="172" width="5" height="18" fill="#08bdba"/>
 
-    <!-- Bar 3: turtles warm -->
-    <text x="24" y="230" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" font-weight="600" fill="#f4f4f4">turtles (warm cache, 2,293 hit)</text>
-    <text x="436" y="230" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12.5" font-weight="600" fill="#9ef0f0">25.0s</text>
-    <rect x="24" y="240" width="7" height="20" fill="#08bdba"/>
+    <!-- Bar 3: turtles 0.5.3 vs 0.5.5 uuid -->
+    <text x="24" y="218" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" fill="#c6c6c6">uuid  /  turtles 0.5.3 -> 0.5.5 (cold)</text>
+    <text x="436" y="218" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12" font-weight="600" fill="#9ef0f0">471.6s -> 110.6s  (4.27x)</text>
+    <rect x="24" y="228" width="240" height="8" fill="#525252"/>
+    <rect x="24" y="238" width="56" height="8" fill="#08bdba"/>
 
-    <!-- Mini legend -->
-    <rect x="24" y="282" width="10" height="10" fill="#a56eff"/>
-    <text x="40" y="291" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="10.5" fill="#8d8d8d">Build time (13m55s vs 6.63s)</text>
+    <!-- Bar 4: url warm reuse -->
+    <text x="24" y="274" font-family="'IBM Plex Sans', 'Noto Sans', 'Liberation Sans', sans-serif" font-size="12.5" fill="#c6c6c6">url  /  warm v8 reuse (0.5.3 -> 0.5.5)</text>
+    <text x="436" y="274" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12" font-weight="600" fill="#d4bbff">19.4s -> 7.89s  (2.45x)</text>
+    <rect x="24" y="284" width="128" height="8" fill="#525252"/>
+    <rect x="24" y="294" width="52" height="8" fill="#a56eff"/>
 
-    <line x1="24" y1="316" x2="436" y2="316" stroke="#393939" stroke-width="1"/>
+    <line x1="24" y1="320" x2="436" y2="320" stroke="#393939" stroke-width="1"/>
 
     <!-- Architecture key-value rows -->
-    <text x="24" y="346" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">CATALOG</text>
-    <text x="436" y="346" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">13 families / 49 ops + const fn</text>
+    <text x="24" y="348" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">SCHEMAS</text>
+    <text x="436" y="348" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">report v4 · outcomes v4 · warm v8</text>
 
-    <text x="24" y="374" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">REACH</text>
-    <text x="436" y="374" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">lock-free AtomicU64 bitsets</text>
+    <text x="24" y="376" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">SCRATCH</text>
+    <text x="436" y="376" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">0700 reusable pool + stat sync</text>
 
-    <text x="24" y="402" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">ISOLATION</text>
-    <text x="436" y="402" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">O_NOFOLLOW 0700 + subreaper</text>
+    <text x="24" y="404" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#8d8d8d">SAFETY</text>
+    <text x="436" y="404" text-anchor="end" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="11.5" fill="#f4f4f4">0 unsafe · MSRV 1.89 · cargo-vet</text>
 
-    <line x1="24" y1="424" x2="436" y2="424" stroke="#393939" stroke-width="1"/>
+    <line x1="24" y1="426" x2="436" y2="426" stroke="#393939" stroke-width="1"/>
     <text x="24" y="454" font-family="'IBM Plex Mono', 'Liberation Mono', 'JetBrainsMono NF', monospace" font-size="12.5" font-weight="600" fill="#a6c8ff">$ cargo binstall turtles-cli</text>
   </g>
 

@@ -1888,7 +1888,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
 
     let readme = fs::read_to_string(root.join("README.md")).expect("read README.md");
     for required in [
-        "v0.5.3",
+        "v0.5.5",
+        "--no-scratch-reuse",
         "cargo-mutants",
         "docs/architecture.md",
         "docs/operators.md",
@@ -1927,13 +1928,13 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     ] {
         assert!(
             readme.contains(required),
-            "README.md missing expected 0.5.3 launch section/token: {required}"
+            "README.md missing expected 0.5.5 launch section/token: {required}"
         );
     }
 
     let arch = fs::read_to_string(root.join("docs/architecture.md")).expect("read architecture.md");
     for required in [
-        "0.5.3",
+        "0.5.5",
         "operator_set_digest",
         "skip_rule_version",
         "docs/operators.md",
@@ -1976,8 +1977,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).expect("read CHANGELOG.md");
     for ver in [
-        "[0.5.3]", "[0.5.2]", "[0.5.1]", "[0.5.0]", "[0.4.1]", "[0.4.0]", "[0.3.0]", "[0.2.0]",
-        "[0.1.5]", "[0.1.0]",
+        "[0.5.5]", "[0.5.3]", "[0.5.2]", "[0.5.1]", "[0.5.0]", "[0.4.1]", "[0.4.0]", "[0.3.0]",
+        "[0.2.0]", "[0.1.5]", "[0.1.0]",
     ] {
         assert!(
             changelog.contains(ver),
@@ -1988,16 +1989,16 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     let bug_template = fs::read_to_string(root.join(".github/ISSUE_TEMPLATE/bug_report.yml"))
         .expect("read bug_report.yml");
     assert!(
-        bug_template.contains("turtles 0.5.3"),
-        ".github/ISSUE_TEMPLATE/bug_report.yml placeholder must reference turtles 0.5.3"
+        bug_template.contains("turtles 0.5.5"),
+        ".github/ISSUE_TEMPLATE/bug_report.yml placeholder must reference turtles 0.5.5"
     );
 
     let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
     let root_doc: toml::Value = toml::from_str(&root_manifest).expect("parse Cargo.toml");
     assert_eq!(
         root_doc["workspace"]["package"]["version"].as_str(),
-        Some("0.5.3"),
-        "workspace version must be 0.5.3"
+        Some("0.5.5"),
+        "workspace version must be 0.5.5"
     );
     for dep in [
         "turtles-model",
@@ -2007,8 +2008,8 @@ fn public_launch_docs_templates_and_version_parity_are_clean() {
     ] {
         assert_eq!(
             root_doc["workspace"]["dependencies"][dep]["version"].as_str(),
-            Some("0.5.3"),
-            "workspace dependency {dep} version must be 0.5.3"
+            Some("0.5.5"),
+            "workspace dependency {dep} version must be 0.5.5"
         );
     }
 
@@ -2074,8 +2075,9 @@ fn operator_catalog_doc_covers_all_13_families_policy_trust_boundary_and_parity(
 
     // Bounds, default-off unsafe policy, CLI/TOML filters, trust boundary, and honest cargo-mutants parity matrix.
     for required in [
-        "0.5.3",
-        "SKIP_RULE_VERSION = 9",
+        "0.5.5",
+        "SKIP_RULE_VERSION = 10",
+        "non_default_return",
         "49 Operators",
         "MAX_FN_VALUE_TYPE_DEPTH",
         "MAX_FN_VALUE_CANDIDATES_PER_FN",

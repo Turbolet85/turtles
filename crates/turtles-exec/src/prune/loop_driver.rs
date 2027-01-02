@@ -26,6 +26,7 @@ struct PruneLoopState {
     workspace_root: PathBuf,
     const_fns_stripped: u64,
     pruned_mutant_ids: BTreeSet<MutantId>,
+    non_default_return_mutant_ids: BTreeSet<MutantId>,
     restored_const_fns: BTreeSet<StrippedConstFnKey>,
     stage2_routed_mutant_ids: BTreeSet<MutantId>,
     build_duration_ms: u64,
@@ -34,6 +35,7 @@ struct PruneLoopState {
 struct RoundDeltas {
     newly_restored: BTreeSet<StrippedConstFnKey>,
     newly_stage2_routed: BTreeSet<MutantId>,
+    newly_non_default_return: BTreeSet<MutantId>,
     newly_pruned: BTreeSet<MutantId>,
 }
 
@@ -43,6 +45,7 @@ impl PruneLoopState {
             workspace_root,
             const_fns_stripped,
             pruned_mutant_ids: BTreeSet::new(),
+            non_default_return_mutant_ids: BTreeSet::new(),
             restored_const_fns: BTreeSet::new(),
             stage2_routed_mutant_ids: BTreeSet::new(),
             build_duration_ms: 0,
@@ -72,12 +75,25 @@ impl PruneLoopState {
             .difference(&self.stage2_routed_mutant_ids)
             .copied()
             .collect();
+        let newly_non_default_return: BTreeSet<MutantId> = attr
+            .non_default_return_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self.non_default_return_mutant_ids.contains(id)
+                    && !self.pruned_mutant_ids.contains(id)
+                    && !self.stage2_routed_mutant_ids.contains(id)
+                    && !newly_stage2_routed.contains(id)
+            })
+            .collect();
         let newly_pruned: BTreeSet<MutantId> = attr
             .attributed_ids
             .iter()
             .copied()
             .filter(|id| {
                 !self.pruned_mutant_ids.contains(id)
+                    && !self.non_default_return_mutant_ids.contains(id)
+                    && !newly_non_default_return.contains(id)
                     && !self.stage2_routed_mutant_ids.contains(id)
                     && !newly_stage2_routed.contains(id)
             })
@@ -85,6 +101,7 @@ impl PruneLoopState {
         RoundDeltas {
             newly_restored,
             newly_stage2_routed,
+            newly_non_default_return,
             newly_pruned,
         }
     }
@@ -96,14 +113,19 @@ impl PruneLoopState {
             .extend(deltas.newly_stage2_routed.iter().copied());
         self.pruned_mutant_ids
             .retain(|id| !self.stage2_routed_mutant_ids.contains(id));
+        self.non_default_return_mutant_ids
+            .retain(|id| !self.stage2_routed_mutant_ids.contains(id));
+        self.non_default_return_mutant_ids
+            .extend(deltas.newly_non_default_return.iter().copied());
         self.pruned_mutant_ids
             .extend(deltas.newly_pruned.iter().copied());
     }
 
     fn stage1_disabled_ids(&self) -> BTreeSet<MutantId> {
         self.pruned_mutant_ids
-            .union(&self.stage2_routed_mutant_ids)
+            .union(&self.non_default_return_mutant_ids)
             .copied()
+            .chain(self.stage2_routed_mutant_ids.iter().copied())
             .collect()
     }
 }
@@ -145,11 +167,13 @@ fn build_cargo_request(scratch: &ScratchWorkspace, config: &PruneConfig) -> Carg
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_timed_build(
     runner: &dyn CargoBuildRunner,
     request: &CargoBuildRequest,
     cancel: &CancellationToken,
     iteration: u32,
+    stage: &'static str,
     state: &mut PruneLoopState,
     loop_span: &tracing::Span,
 ) -> Result<CargoBuildOutput, ExecError> {
@@ -157,11 +181,16 @@ fn run_timed_build(
         "exec.cargo_build_no_run",
         "otel.kind" = "client",
         prune_iteration = iteration,
+        stage = stage,
         duration_ms = tracing::field::Empty,
     );
     let _entered = build_span.enter();
     let build_started = Instant::now();
-    let result = runner.run_build_no_run(request, cancel);
+    let result = if stage == "check" {
+        runner.run_check_tests(request, cancel)
+    } else {
+        runner.run_build_no_run(request, cancel)
+    };
     let round_ms = u64::try_from(build_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     state.build_duration_ms = state.build_duration_ms.saturating_add(round_ms);
     build_span.record("duration_ms", round_ms);
@@ -295,6 +324,19 @@ fn emit_round_progress_logs(
         );
     }
 
+    if !deltas.newly_non_default_return.is_empty() {
+        let non_default_csv = format_mutant_ids(&deltas.newly_non_default_return);
+        info!(
+            prune_iteration = iteration + 1,
+            max_prune_iterations,
+            non_default_return_count = state.non_default_return_mutant_ids.len() as u64,
+            pruned_mutant_ids = %non_default_csv,
+            unattributable_error = false,
+            status = "non_default_return",
+            "skipped non-default Result/Option fallback mutants and resplicing scratch workspace"
+        );
+    }
+
     if !deltas.newly_pruned.is_empty() {
         if let Some(metrics) = metrics {
             metrics.record_unviable(deltas.newly_pruned.len() as u64);
@@ -327,7 +369,9 @@ fn resplice_stage1(
 
 fn should_abort_unattributable(attr: &AttributionOutcome) -> bool {
     attr.non_summary_error_count == 0
-        || (attr.attributed_ids.is_empty() && attr.restored_const_fns.is_empty())
+        || (attr.attributed_ids.is_empty()
+            && attr.non_default_return_ids.is_empty()
+            && attr.restored_const_fns.is_empty())
         || (attr.unattributable_error && !attr.unattributable_cascade_only)
 }
 
@@ -424,29 +468,75 @@ pub fn prune_and_build_workspace(
             return Err(ExecError::Cancelled);
         }
 
-        let build_out =
-            run_timed_build(runner, &request, cancel, iteration, &mut state, &loop_span)?;
-        check_build_transport_status(&build_out, iteration, config, &state, &loop_span)?;
+        let (build_out, parsed) = if config.check_before_link {
+            let check_out = run_timed_build(
+                runner, &request, cancel, iteration, "check", &mut state, &loop_span,
+            )?;
+            check_build_transport_status(&check_out, iteration, config, &state, &loop_span)?;
 
-        let parsed = parse_cargo_build_messages(&build_out.stdout).inspect_err(|_| {
-            state.record_span(&loop_span, iteration, true);
-        })?;
+            let check_parsed = parse_cargo_build_messages(&check_out.stdout).inspect_err(|_| {
+                state.record_span(&loop_span, iteration, true);
+            })?;
 
-        if build_out.exit_code == Some(0) {
-            state.record_span(&loop_span, iteration, false);
-            log_converged(&state, iteration, config.max_prune_iterations);
-            return Ok(PruneBuildOutcome {
-                iterations: iteration,
-                build_duration_ms: state.build_duration_ms,
-                pruned_mutant_ids: state.pruned_mutant_ids,
-                active_mutant_ids,
-                compiled_test_binaries: parsed.compiled_test_binaries,
-                attribution_map,
-                const_fns_stripped: state.const_fns_stripped,
-                const_fns_restored_e0015: state.restored_const_fns,
-                stage2_routed_mutant_ids: state.stage2_routed_mutant_ids,
-            });
-        }
+            if check_out.exit_code == Some(0) {
+                if cancel.is_cancelled() {
+                    state.record_span(&loop_span, iteration, false);
+                    return Err(ExecError::Cancelled);
+                }
+                let link_out = run_timed_build(
+                    runner, &request, cancel, iteration, "link", &mut state, &loop_span,
+                )?;
+                check_build_transport_status(&link_out, iteration, config, &state, &loop_span)?;
+                let link_parsed =
+                    parse_cargo_build_messages(&link_out.stdout).inspect_err(|_| {
+                        state.record_span(&loop_span, iteration, true);
+                    })?;
+                if link_out.exit_code == Some(0) {
+                    state.record_span(&loop_span, iteration, false);
+                    log_converged(&state, iteration, config.max_prune_iterations);
+                    return Ok(PruneBuildOutcome {
+                        iterations: iteration,
+                        build_duration_ms: state.build_duration_ms,
+                        pruned_mutant_ids: state.pruned_mutant_ids,
+                        non_default_return_mutant_ids: state.non_default_return_mutant_ids,
+                        active_mutant_ids,
+                        compiled_test_binaries: link_parsed.compiled_test_binaries,
+                        attribution_map,
+                        const_fns_stripped: state.const_fns_stripped,
+                        const_fns_restored_e0015: state.restored_const_fns,
+                        stage2_routed_mutant_ids: state.stage2_routed_mutant_ids,
+                    });
+                }
+                (link_out, link_parsed)
+            } else {
+                (check_out, check_parsed)
+            }
+        } else {
+            let link_out = run_timed_build(
+                runner, &request, cancel, iteration, "link", &mut state, &loop_span,
+            )?;
+            check_build_transport_status(&link_out, iteration, config, &state, &loop_span)?;
+            let link_parsed = parse_cargo_build_messages(&link_out.stdout).inspect_err(|_| {
+                state.record_span(&loop_span, iteration, true);
+            })?;
+            if link_out.exit_code == Some(0) {
+                state.record_span(&loop_span, iteration, false);
+                log_converged(&state, iteration, config.max_prune_iterations);
+                return Ok(PruneBuildOutcome {
+                    iterations: iteration,
+                    build_duration_ms: state.build_duration_ms,
+                    pruned_mutant_ids: state.pruned_mutant_ids,
+                    non_default_return_mutant_ids: state.non_default_return_mutant_ids,
+                    active_mutant_ids,
+                    compiled_test_binaries: link_parsed.compiled_test_binaries,
+                    attribution_map,
+                    const_fns_stripped: state.const_fns_stripped,
+                    const_fns_restored_e0015: state.restored_const_fns,
+                    stage2_routed_mutant_ids: state.stage2_routed_mutant_ids,
+                });
+            }
+            (link_out, link_parsed)
+        };
 
         let mut attr = attribute_compile_errors_with_targets(
             &state.workspace_root,
@@ -481,7 +571,10 @@ pub fn prune_and_build_workspace(
         }
 
         let deltas = state.compute_round_deltas(&attr);
-        if deltas.newly_pruned.is_empty() && deltas.newly_restored.is_empty() {
+        if deltas.newly_pruned.is_empty()
+            && deltas.newly_non_default_return.is_empty()
+            && deltas.newly_restored.is_empty()
+        {
             let detail = attr
                 .unattributable_detail
                 .unwrap_or_else(|| "pruning made zero progress on compiler diagnostics".to_owned());

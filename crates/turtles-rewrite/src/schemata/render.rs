@@ -237,6 +237,20 @@ fn build_fn_value_contexts(
             })
             .map(|arm| arm.id)
             .collect();
+        let result_or_option_default_fallback_ids = active_arms
+            .iter()
+            .filter(|arm| {
+                let expr = arm
+                    .replacement
+                    .emitted_op
+                    .as_deref()
+                    .unwrap_or(arm.replacement.label.as_ref());
+                expr.contains("::core::default::Default::default()")
+                    && (expr.starts_with("::core::result::Result::Ok(")
+                        || expr.starts_with("::core::option::Option::Some("))
+            })
+            .map(|arm| arm.id)
+            .collect();
 
         contexts.push(FnValuePrologueContext {
             sig_start_byte,
@@ -246,6 +260,7 @@ fn build_fn_value_contexts(
             prologue_start_byte,
             prologue_end_byte,
             default_fallback_ids,
+            result_or_option_default_fallback_ids,
             all_prologue_ids,
         });
     }
@@ -2713,5 +2728,80 @@ pub fn zero_mutants() -> i32 {
                 .starts_with("fn inner_only")
                 && s.active_mutant_ids.iter().all(|id| !disabled.contains(id))
         }));
+    }
+
+    #[test]
+    fn result_and_option_default_fallbacks_are_distinguished_from_bare_and_tuple_defaults() {
+        let code = r#"
+pub struct NoDef(pub i32);
+
+pub fn opt_no_def(x: i32) -> Option<NoDef> {
+    if x > 0 { Some(NoDef(x)) } else { None }
+}
+
+pub fn res_no_def(x: i32) -> Result<NoDef, ()> {
+    if x > 0 { Ok(NoDef(x)) } else { Err(()) }
+}
+
+pub fn bare_no_def(x: i32) -> NoDef {
+    NoDef(x + 1)
+}
+
+pub fn vec_no_def(x: i32) -> Vec<NoDef> {
+    vec![NoDef(x + 1)]
+}
+
+pub fn tuple_no_def(x: i32) -> (NoDef, i32) {
+    (NoDef(x + 1), x)
+}
+"#;
+        let source = src(code);
+        let mut cfg = RewriteConfig::new("demo");
+        cfg.registry = crate::operators::OperatorRegistry::default_v1().with_enabled_families(
+            [turtles_model::OperatorFamily::FnValue]
+                .into_iter()
+                .collect(),
+        );
+        let mut next_id = 1;
+        let out = rewrite_file(&source, &cfg, &mut next_id, None).unwrap();
+
+        let fallback_labels_for = |fn_name: &str| -> Vec<String> {
+            let ctx = out
+                .fn_value_contexts
+                .iter()
+                .find(|ctx| {
+                    out.rewritten_source[ctx.sig_start_byte..ctx.sig_end_byte]
+                        .contains(&format!("fn {fn_name}"))
+                })
+                .unwrap_or_else(|| panic!("missing fn_value context for {fn_name}"));
+            ctx.result_or_option_default_fallback_ids
+                .iter()
+                .map(|id| {
+                    out.active_sites
+                        .iter()
+                        .find(|s| s.id == *id)
+                        .unwrap()
+                        .replacement
+                        .emitted_op
+                        .as_deref()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+
+        let opt_ids = fallback_labels_for("opt_no_def");
+        assert_eq!(opt_ids.len(), 1);
+        assert!(opt_ids[0].starts_with("::core::option::Option::Some("));
+        assert!(opt_ids[0].contains("::core::default::Default::default()"));
+
+        let res_ids = fallback_labels_for("res_no_def");
+        assert_eq!(res_ids.len(), 1);
+        assert!(res_ids[0].starts_with("::core::result::Result::Ok("));
+        assert!(res_ids[0].contains("::core::default::Default::default()"));
+
+        assert!(fallback_labels_for("bare_no_def").is_empty());
+        assert!(fallback_labels_for("vec_no_def").is_empty());
+        assert!(fallback_labels_for("tuple_no_def").is_empty());
     }
 }

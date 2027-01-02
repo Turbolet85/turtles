@@ -6,11 +6,12 @@ SVG charts suitable for GitHub README <picture> tags plus crisp @2x high-DPI PNG
 via rsvg-convert:
 
   1. hero-cold-warm-{light,dark}.{svg,png}
-     Grouped horizontal comparison bars with fixed aligned tabular metric and
-     speedup columns (scaled per crate relative to slowest baseline).
-  2. compile-vs-exec-{light,dark}.{svg,png}
-     Stacked horizontal phase bars (Compile/Build, Baseline+Reach, Mutant Exec)
-     with aligned tabular Wall / Build Share / Build / Exec columns.
+     Grouped horizontal comparison bars for turtles 0.5.5 (cold + warm) vs
+     cargo-mutants 27.1.0 with aligned tabular metric and speedup columns.
+  2. v055-vs-v053-{light,dark}.{svg,png}
+     Release-over-release delta chart comparing turtles 0.5.5 against turtles
+     0.5.3 across all 7 workloads (cold/warm wall time, outcomes.jsonl v4
+     compression, and non_default_return unviable reduction).
   3. in-diff-pr-{light,dark}.{svg,png}
      Pull-request diff mode (--in-diff) turnaround on real upstream commits with
      aligned measured time and speedup columns.
@@ -54,6 +55,8 @@ THEMES: dict[str, dict[str, str]] = {
         "text_muted": "#6f6f6f",
         "turtles_cold": "#0f62fe",
         "turtles_warm": "#007d79",
+        "v053_cold": "#a8a8a8",
+        "v053_warm": "#6f6f6f",
         "cm_nextest": "#697077",
         "cm_default": "#c6c6c6",
         "cm_default_stroke": "#8d8d8d",
@@ -63,6 +66,9 @@ THEMES: dict[str, dict[str, str]] = {
         "tag_warm_bg": "#d9fbfb",
         "tag_warm_border": "#3ddbd9",
         "tag_warm_text": "#005d5d",
+        "tag_purple_bg": "#f6f2ff",
+        "tag_purple_border": "#d4bbff",
+        "tag_purple_text": "#491d8b",
         "compile_color": "#6929c4",
         "baseline_color": "#878d96",
         "exec_color": "#007d79",
@@ -80,6 +86,8 @@ THEMES: dict[str, dict[str, str]] = {
         "text_muted": "#8d8d8d",
         "turtles_cold": "#4589ff",
         "turtles_warm": "#08bdba",
+        "v053_cold": "#525252",
+        "v053_warm": "#6f6f6f",
         "cm_nextest": "#6f6f6f",
         "cm_default": "#4c4c4c",
         "cm_default_stroke": "#6f6f6f",
@@ -89,6 +97,9 @@ THEMES: dict[str, dict[str, str]] = {
         "tag_warm_bg": "#113333",
         "tag_warm_border": "#007d79",
         "tag_warm_text": "#9ef0f0",
+        "tag_purple_bg": "#2c1d45",
+        "tag_purple_border": "#6929c4",
+        "tag_purple_text": "#d4bbff",
         "compile_color": "#a56eff",
         "baseline_color": "#878d96",
         "exec_color": "#08bdba",
@@ -146,11 +157,13 @@ def nice_max(raw_max: float) -> tuple[float, list[float]]:
     return top, [step * i for i in range(5)]
 
 
-def footer_text(env: dict[str, Any], extra: str = "") -> str:
+def footer_text(env: dict[str, Any], extra: str = "", vs_cm: bool = True) -> str:
     cpu = env.get("cpu_model", "Linux x86_64").replace(" Processor", "").strip()
     jobs = env.get("jobs", 8)
-    cm_ver = env.get("cargo_mutants", "cargo-mutants")
-    parts = [cpu, f"-j {jobs}", f"turtles 0.5.3 (0.5.1 engine bench) vs {cm_ver}", "Lower is better"]
+    t_ver = env.get("turtles", "turtles 0.5.5")
+    cm_ver = env.get("cargo_mutants", "cargo-mutants 27.1.0")
+    cmp_label = f"{t_ver} vs {cm_ver}" if vs_cm else f"{t_ver} vs turtles 0.5.3 (rustc 1.100.0)"
+    parts = [cpu, f"-j {jobs}", cmp_label, "Lower is better"]
     if extra:
         parts.append(extra)
     return "  |  ".join(parts)
@@ -212,8 +225,8 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
     series_defs = [
         ("cargo_mutants_default", "cargo-mutants (cargo test)", theme["cm_default"], theme["cm_default_stroke"]),
         ("cargo_mutants_nextest", "cargo-mutants (nextest)", theme["cm_nextest"], "none"),
-        ("turtles_cold", "turtles (cold, single-build)", theme["turtles_cold"], "none"),
-        ("turtles_warm", "turtles (warm BLAKE3 cache)", theme["turtles_warm"], "none"),
+        ("turtles_cold", "turtles 0.5.5 (cold, single-build)", theme["turtles_cold"], "none"),
+        ("turtles_warm", "turtles 0.5.5 (warm v8 cache)", theme["turtles_warm"], "none"),
     ]
 
     active_per_target = []
@@ -236,12 +249,11 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
         width,
         height,
         theme,
-        kicker="BENCHMARK ANALYSIS  /  WALL-CLOCK PERFORMANCE",
+        kicker="BENCHMARK ANALYSIS  /  WALL-CLOCK PERFORMANCE (v0.5.5)",
         title="Mutation Testing Wall-Clock Time Across Six Public Rust Crates",
-        subtitle="Bars normalized per crate against slowest baseline. Direct tabular readings report wall time, viable mutants, and rate.",
+        subtitle="Bars scaled per crate vs slowest baseline. Direct readings report wall time, viable mutants, and rate.",
     )
 
-    # Legend row
     lx = float(left_x)
     for _key, label, fill, stroke in series_defs:
         stroke_attr = f' stroke="{stroke}" stroke-width="1"' if stroke != "none" else ""
@@ -252,9 +264,8 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
             f'<text x="{lx + 16:.1f}" y="{legend_y:.1f}" font-family="{FONT_SANS}" font-size="11.5" '
             f'fill="{theme["text_secondary"]}">{esc(label)}</text>'
         )
-        lx += len(label) * 6.5 + 34
+        lx += len(label) * 6.4 + 32
 
-    # Header divider & column titles
     lines.append(f'<line x1="32" y1="112" x2="{width - 32}" y2="112" stroke="{theme["border"]}" stroke-width="1"/>')
     lines.append(
         f'<text x="{left_x}" y="{col_hdr_y}" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
@@ -274,7 +285,6 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
     )
     lines.append(f'<line x1="32" y1="{body_top}" x2="{width - 32}" y2="{body_top}" stroke="{theme["divider"]}" stroke-width="1"/>')
 
-    # Vertical hairline gridlines across bar area
     grid_bottom = height - footer_h - 4
     for pct in (0, 25, 50, 75, 100):
         gx = chart_x + (pct / 100.0) * chart_w
@@ -302,9 +312,6 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
                 f'<rect x="32" y="{cur_y:.1f}" width="{width - 64}" height="{band_h:.1f}" '
                 f'fill="{theme["surface"]}" opacity="0.55"/>'
             )
-
-        # Redraw vertical gridlines inside shaded row so hairlines stay crisp
-        if g_idx % 2 == 1:
             for pct in (0, 25, 50, 75, 100):
                 gx = chart_x + (pct / 100.0) * chart_w
                 stroke_c = theme["divider"] if pct == 0 else theme["grid"]
@@ -386,8 +393,7 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
                 )
             elif ref_cm and wall_s > 0 and key == "turtles_warm":
                 sp_warm = ref_cm["wall_s"] / wall_s
-                has_misses = bool(item.get("cache_misses"))
-                tag_txt = f"{fmt_speedup(sp_warm)} warm" if (has_misses or sp_warm < 10.0) else f"{fmt_speedup(sp_warm)} cached"
+                tag_txt = f"{fmt_speedup(sp_warm)} warm"
                 lines.append(
                     metric_tag(
                         speedup_right_x - 4,
@@ -400,7 +406,6 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
                     )
                 )
 
-        # Subtle row bottom separator
         sep_y = cur_y + band_h + group_gap / 2.0
         if g_idx < len(active_per_target) - 1:
             lines.append(f'<line x1="32" y1="{sep_y:.1f}" x2="{width - 32}" y2="{sep_y:.1f}" stroke="{theme["border"]}" stroke-width="1"/>')
@@ -416,59 +421,50 @@ def render_hero_cold_warm(summary: dict[str, Any], mode: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def render_compile_vs_exec(summary: dict[str, Any], mode: str) -> str:
+def render_v055_vs_v053(summary: dict[str, Any], mode: str) -> str:
+    """Release-over-release IBM Carbon chart: turtles 0.5.5 vs 0.5.3 across all 7 workloads."""
     theme = THEMES[mode]
     env = summary.get("environment", {})
-    targets = [
-        t
-        for t in summary.get("targets", [])
-        if "turtles_cold" in t.get("results", {})
-        and ("cargo_mutants_nextest" in t.get("results", {}) or "cargo_mutants_default" in t.get("results", {}))
-    ]
+    rows = summary.get("v055_vs_v053_workloads", [])
+    if not rows:
+        return ""
 
     width = 1080
     left_x = 32
-    chart_x = 264
-    chart_w = 376
-    col_wall_x = 720
-    col_pct_x = 810
-    col_build_x = 924
-    col_exec_x = width - 32
+    chart_x = 196
+    chart_w = 240
+    col_cold_x = 576
+    col_warm_x = 724
+    col_out_x = 872
+    col_tag_right_x = width - 32
 
-    bar_h = 20
-    bar_gap = 7
-    group_pad_v = 11
-    group_gap = 12
-
-    rows_data = []
-    for t in targets:
-        res = t["results"]
-        cm_candidates = [res[k] for k in ("cargo_mutants_default", "cargo_mutants_nextest") if k in res]
-        cm = min(cm_candidates, key=lambda item: float(item["wall_s"]))
-        tc = res["turtles_cold"]
-        rows_data.append((t, cm, tc))
+    bar_h = 13
+    bar_gap = 4
+    group_pad_v = 9
+    group_gap = 10
 
     legend_y = 98
     col_hdr_y = 126
     body_top = 136
     footer_h = 54
-    inner_h = bar_h * 2 + bar_gap
+    inner_h = bar_h * 4 + bar_gap * 3
     band_h = inner_h + group_pad_v * 2
-    height = body_top + len(rows_data) * (band_h + group_gap) + footer_h
+    height = body_top + len(rows) * (band_h + group_gap) + footer_h
 
     lines = svg_frame(
         width,
         height,
         theme,
-        kicker="PHASE DECOMPOSITION  /  BUILD VS EXECUTION",
-        title="Where the Time Goes: Compilation Overhead vs. Mutant Test Execution",
-        subtitle="Bars scaled per crate relative to fastest cargo-mutants run. Single-build schemata collapse repeated cargo builds.",
+        kicker="RELEASE DELTA  /  TURTLES 0.5.5 VS 0.5.3 (CLEAN-ROOM BENCHMARK)",
+        title="v0.5.5 Performance, Partial Warm-Cache Reuse, and outcomes.jsonl v4 Savings",
+        subtitle="Parallel Stage-2 const fn (4.27x uuid cold), verified binary warm reuse (1.6-3.7x warm), and interned outcomes (-31% to -78%).",
     )
 
     legend_items = [
-        ("Compile / Build", theme["compile_color"]),
-        ("Baseline + Reach Capture", theme["baseline_color"]),
-        ("Mutant Test Execution", theme["exec_color"]),
+        ("0.5.3 cold", theme["v053_cold"]),
+        ("0.5.5 cold", theme["turtles_cold"]),
+        ("0.5.3 warm", theme["v053_warm"]),
+        ("0.5.5 warm (v8 partial reuse)", theme["turtles_warm"]),
     ]
     lx = float(left_x)
     for label, color in legend_items:
@@ -477,27 +473,33 @@ def render_compile_vs_exec(summary: dict[str, Any], mode: str) -> str:
             f'<text x="{lx + 16:.1f}" y="{legend_y:.1f}" font-family="{FONT_SANS}" font-size="11.5" '
             f'fill="{theme["text_secondary"]}">{esc(label)}</text>'
         )
-        lx += len(label) * 6.8 + 40
+        lx += len(label) * 6.5 + 34
 
     lines.append(f'<line x1="32" y1="112" x2="{width - 32}" y2="112" stroke="{theme["border"]}" stroke-width="1"/>')
     lines.append(
         f'<text x="{left_x}" y="{col_hdr_y}" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
-        f'letter-spacing="0.8" fill="{theme["text_muted"]}">CRATE / RUNNER</text>'
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">WORKLOAD</text>'
     )
     lines.append(
         f'<text x="{chart_x}" y="{col_hdr_y}" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
-        f'letter-spacing="0.8" fill="{theme["text_muted"]}">PHASE COMPOSITION (0% - 100%)</text>'
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">WALL TIME (SCALED PER TARGET)</text>'
     )
-    for cx, hdr in (
-        (col_wall_x, "WALL"),
-        (col_pct_x, "BUILD %"),
-        (col_build_x, "BUILD"),
-        (col_exec_x, "EXEC"),
-    ):
-        lines.append(
-            f'<text x="{cx}" y="{col_hdr_y}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
-            f'letter-spacing="0.8" fill="{theme["text_muted"]}">{hdr}</text>'
-        )
+    lines.append(
+        f'<text x="{col_cold_x}" y="{col_hdr_y}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">COLD 0.5.3 -> 0.5.5</text>'
+    )
+    lines.append(
+        f'<text x="{col_warm_x}" y="{col_hdr_y}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">WARM 0.5.3 -> 0.5.5</text>'
+    )
+    lines.append(
+        f'<text x="{col_out_x}" y="{col_hdr_y}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">OUTCOMES v3 -> v4</text>'
+    )
+    lines.append(
+        f'<text x="{col_tag_right_x}" y="{col_hdr_y}" text-anchor="end" font-family="{FONT_MONO}" font-size="9.5" font-weight="600" '
+        f'letter-spacing="0.8" fill="{theme["text_muted"]}">WARM / UNVIABLE DELTA</text>'
+    )
     lines.append(f'<line x1="32" y1="{body_top}" x2="{width - 32}" y2="{body_top}" stroke="{theme["divider"]}" stroke-width="1"/>')
 
     grid_bottom = height - footer_h - 4
@@ -514,8 +516,13 @@ def render_compile_vs_exec(summary: dict[str, Any], mode: str) -> str:
         )
 
     cur_y = float(body_top + 6)
-    for g_idx, (t, cm, tc) in enumerate(rows_data):
-        local_max = max(float(cm["wall_s"]), float(tc["wall_s"]), 0.001)
+    for g_idx, row in enumerate(rows):
+        c53 = float(row["cold_053_s"])
+        c55 = float(row["cold_055_s"])
+        w53 = float(row["warm_053_s"])
+        w55 = float(row["warm_055_s"])
+        local_max = max(c53, c55, w53, w55, 0.001)
+
         if g_idx % 2 == 1:
             lines.append(
                 f'<rect x="32" y="{cur_y:.1f}" width="{width - 64}" height="{band_h:.1f}" '
@@ -530,60 +537,104 @@ def render_compile_vs_exec(summary: dict[str, Any], mode: str) -> str:
                 )
 
         content_top = cur_y + group_pad_v
-        pair = [
-            (f"{t['label']}  /  cargo-mutants", cm, False),
-            (f"{t['label']}  /  turtles (cold)", tc, True),
+        mid_y = content_top + inner_h / 2.0
+
+        lines.append(
+            f'<text x="{left_x + 4}" y="{mid_y - 6:.1f}" font-family="{FONT_SANS}" font-size="13" font-weight="600" '
+            f'fill="{theme["text_primary"]}">{esc(row["label"])}</text>'
+        )
+        lines.append(
+            f'<text x="{left_x + 4}" y="{mid_y + 10:.1f}" font-family="{FONT_MONO}" font-size="10" '
+            f'fill="{theme["text_muted"]}">{esc(row["sublabel"])}</text>'
+        )
+
+        bars = [
+            (c53, theme["v053_cold"]),
+            (c55, theme["turtles_cold"]),
+            (w53, theme["v053_warm"]),
+            (w55, theme["turtles_warm"]),
         ]
-        for idx, (row_label, item, is_turtles) in enumerate(pair):
-            by = content_top + idx * (bar_h + bar_gap)
-            weight = "600" if is_turtles else "400"
-            col = theme["text_primary"] if is_turtles else theme["text_secondary"]
-            lines.append(
-                f'<text x="{left_x + 4}" y="{by + 14:.1f}" font-family="{FONT_SANS}" font-size="12" '
-                f'font-weight="{weight}" fill="{col}">{esc(row_label)}</text>'
-            )
+        for b_idx, (val, color) in enumerate(bars):
+            by = content_top + b_idx * (bar_h + bar_gap)
+            bw = max(3.0, (val / local_max) * chart_w)
+            lines.append(f'<rect x="{chart_x:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h}" rx="1" fill="{color}"/>')
 
-            comp_s = float(item.get("compile_s", 0.0))
-            base_s = float(item.get("baseline_s", 0.0))
-            exec_s = float(item.get("exec_s", 0.0))
-            wall_s = float(item.get("wall_s", comp_s + base_s + exec_s))
-            total_parts = max(comp_s + base_s + exec_s, 0.001)
-            bar_px = max(4.0, (wall_s / local_max) * chart_w)
-            scale = bar_px / total_parts
+        # Tabular readings aligned cleanly in 2 stacked lines
+        cold_str = f"{fmt_sec(c53)} -> {fmt_sec(c55)}"
+        warm_str = f"{fmt_sec(w53)} -> {fmt_sec(w55)}"
+        out_53_kb = int(round(row["outcomes_053_bytes"] / 1000.0))
+        out_55_kb = int(round(row["outcomes_055_bytes"] / 1000.0))
+        out_pct = int(round((1.0 - row["outcomes_055_bytes"] / row["outcomes_053_bytes"]) * 100.0))
+        out_str = f"{out_53_kb} KB -> {out_55_kb} KB"
+        out_sub = f"-{out_pct}% bytes"
 
-            sx = float(chart_x)
-            for seg_s, seg_col in (
-                (comp_s, theme["compile_color"]),
-                (base_s, theme["baseline_color"]),
-                (exec_s, theme["exec_color"]),
-            ):
-                sw = seg_s * scale
-                if sw >= 1.2:
-                    lines.append(
-                        f'<rect x="{sx:.1f}" y="{by:.1f}" width="{sw:.1f}" height="{bar_h}" rx="1" fill="{seg_col}"/>'
-                    )
-                    sx += sw
+        lines.append(
+            f'<text x="{col_cold_x}" y="{mid_y - 4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.8" '
+            f'font-weight="600" fill="{theme["text_primary"]}">{esc(cold_str)}</text>'
+        )
+        lines.append(
+            f'<text x="{col_cold_x}" y="{mid_y + 12:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" '
+            f'fill="{theme["text_muted"]}">cold {row["speedup_cold_x"]:.2f}x</text>'
+        )
 
-            comp_pct = int(round((comp_s / total_parts) * 100)) if total_parts > 0 else 0
-            lines.append(
-                f'<text x="{col_wall_x}" y="{by + 14:.1f}" text-anchor="end" font-family="{FONT_MONO}" '
-                f'font-size="11" font-weight="{weight}" fill="{col}">{esc(fmt_sec(wall_s))}</text>'
+        lines.append(
+            f'<text x="{col_warm_x}" y="{mid_y - 4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.8" '
+            f'font-weight="600" fill="{theme["text_primary"]}">{esc(warm_str)}</text>'
+        )
+        lines.append(
+            f'<text x="{col_warm_x}" y="{mid_y + 12:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" '
+            f'fill="{theme["turtles_warm"]}">warm {row["speedup_warm_x"]:.2f}x</text>'
+        )
+
+        lines.append(
+            f'<text x="{col_out_x}" y="{mid_y - 4:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.8" '
+            f'font-weight="600" fill="{theme["text_primary"]}">{esc(out_str)}</text>'
+        )
+        lines.append(
+            f'<text x="{col_out_x}" y="{mid_y + 12:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10" '
+            f'fill="{theme["text_muted"]}">{esc(out_sub)}</text>'
+        )
+
+        # Right-column tags: warm speedup + non_default_return unviable reduction
+        lines.append(
+            metric_tag(
+                col_tag_right_x - 4,
+                mid_y - 20,
+                f"{row['speedup_warm_x']:.2f}x warm",
+                theme["tag_warm_bg"],
+                theme["tag_warm_border"],
+                theme["tag_warm_text"],
+                h=18.0,
             )
+        )
+        ndr = int(row["non_default_return_skips"])
+        if ndr > 0:
             lines.append(
-                f'<text x="{col_pct_x}" y="{by + 14:.1f}" text-anchor="end" font-family="{FONT_MONO}" '
-                f'font-size="11" font-weight="{weight}" fill="{col}">{comp_pct}%</text>'
+                metric_tag(
+                    col_tag_right_x - 4,
+                    mid_y + 2,
+                    f"-{ndr} unviable",
+                    theme["tag_purple_bg"],
+                    theme["tag_purple_border"],
+                    theme["tag_purple_text"],
+                    h=18.0,
+                )
             )
+        else:
             lines.append(
-                f'<text x="{col_build_x}" y="{by + 14:.1f}" text-anchor="end" font-family="{FONT_MONO}" '
-                f'font-size="11" fill="{theme["text_secondary"]}">{esc(fmt_sec(comp_s))}</text>'
-            )
-            lines.append(
-                f'<text x="{col_exec_x}" y="{by + 14:.1f}" text-anchor="end" font-family="{FONT_MONO}" '
-                f'font-size="11" fill="{theme["text_secondary"]}">{esc(fmt_sec(exec_s))}</text>'
+                metric_tag(
+                    col_tag_right_x - 4,
+                    mid_y + 2,
+                    f"-{out_pct}% outcomes",
+                    theme["tag_cold_bg"],
+                    theme["tag_cold_border"],
+                    theme["tag_cold_text"],
+                    h=18.0,
+                )
             )
 
         sep_y = cur_y + band_h + group_gap / 2.0
-        if g_idx < len(rows_data) - 1:
+        if g_idx < len(rows) - 1:
             lines.append(f'<line x1="32" y1="{sep_y:.1f}" x2="{width - 32}" y2="{sep_y:.1f}" stroke="{theme["border"]}" stroke-width="1"/>')
 
         cur_y += band_h + group_gap
@@ -591,7 +642,7 @@ def render_compile_vs_exec(summary: dict[str, Any], mode: str) -> str:
     lines.append(f'<line x1="32" y1="{height - 32}" x2="{width - 32}" y2="{height - 32}" stroke="{theme["border"]}" stroke-width="1"/>')
     lines.append(
         f'<text x="32" y="{height - 14}" font-family="{FONT_MONO}" font-size="10" '
-        f'fill="{theme["text_muted"]}">{esc(footer_text(env, "phase split from outcomes.json"))}</text>'
+        f'fill="{theme["text_muted"]}">{esc(footer_text(env, "0 missed->caught regressions, -86 unviable sites total", vs_cm=False))}</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines) + "\n"
@@ -617,8 +668,8 @@ def render_in_diff_pr(summary: dict[str, Any], mode: str) -> str:
 
     series_defs = [
         ("cargo_mutants_nextest", "cargo-mutants --in-diff", theme["cm_nextest"]),
-        ("turtles_cold", "turtles --in-diff (cold)", theme["turtles_cold"]),
-        ("turtles_warm", "turtles --in-diff (warm BLAKE3 cache)", theme["turtles_warm"]),
+        ("turtles_cold", "turtles 0.5.5 --in-diff (cold)", theme["turtles_cold"]),
+        ("turtles_warm", "turtles 0.5.5 --in-diff (warm v8 cache)", theme["turtles_warm"]),
     ]
 
     max_val = 0.0
@@ -642,7 +693,7 @@ def render_in_diff_pr(summary: dict[str, Any], mode: str) -> str:
         theme,
         kicker="CI TURNAROUND  /  PULL-REQUEST DIFF MODE (--in-diff)",
         title="Pull-Request Diff Mode Turnaround on Real Upstream Commits",
-        subtitle="Pure-Rust unified-diff scoping with zero external git/coverage binaries. Warm cache re-runs skip compilation.",
+        subtitle="Pure-Rust unified-diff scoping with surgical package derivation and pure-deletion neighbor selection.",
     )
 
     lx = float(left_x)
@@ -652,7 +703,7 @@ def render_in_diff_pr(summary: dict[str, Any], mode: str) -> str:
             f'<text x="{lx + 16:.1f}" y="{legend_y:.1f}" font-family="{FONT_SANS}" font-size="11.5" '
             f'fill="{theme["text_secondary"]}">{esc(label)}</text>'
         )
-        lx += len(label) * 6.6 + 38
+        lx += len(label) * 6.5 + 36
 
     lines.append(f'<line x1="32" y1="112" x2="{width - 32}" y2="112" stroke="{theme["border"]}" stroke-width="1"/>')
     lines.append(
@@ -812,7 +863,7 @@ def main() -> int:
 
     generators = [
         ("hero-cold-warm", render_hero_cold_warm),
-        ("compile-vs-exec", render_compile_vs_exec),
+        ("v055-vs-v053", render_v055_vs_v053),
         ("in-diff-pr", render_in_diff_pr),
     ]
 

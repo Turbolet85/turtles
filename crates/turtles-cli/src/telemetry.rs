@@ -148,6 +148,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "scope.no_default_features",
     "scope.operators",
     "scope.packages",
+    "scope.scratch_reuse",
     "scope.shard",
     "scope.test_lib",
     "scope.test_packages",
@@ -157,7 +158,11 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "scope.weak_mutation_enabled",
     "score_series_break",
     "score_series_break_reason",
+    "scratch_evicted_bytes",
+    "scratch_evicted_slots",
     "scratch_reused",
+    "scratch_stat_hits",
+    "scratch_stat_misses",
     "service.name",
     "service.version",
     "shard",
@@ -178,6 +183,7 @@ const ALLOWED_TELEMETRY_KEYS: &[&str] = &[
     "unattributable_error",
     "unviable_count",
     "warm_fast_path",
+    "warm_partial_reuse",
     "weak_mutation.enabled",
     "weak_mutation.infected_count",
     "weak_mutation.ipc_fallback_count",
@@ -945,6 +951,7 @@ fn otel_span_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_default(LevelFilter::OFF)
         .with_target("turtles_cli", base)
         .with_target("turtles_exec::baseline", LevelFilter::OFF)
+        .with_target("turtles_exec::cache_inputs", base)
         .with_target("turtles_exec::cache", LevelFilter::OFF)
         .with_target("turtles_exec::warm_cache", LevelFilter::OFF)
         .with_target("turtles_exec::execute::backend", LevelFilter::OFF)
@@ -989,6 +996,8 @@ fn stderr_targets(verbosity: &Verbosity<InfoLevel>) -> Targets {
         .with_target("turtles_exec::process", LevelFilter::OFF)
         .with_target("turtles_exec::prune", LevelFilter::OFF)
         .with_target("turtles_exec::scope", LevelFilter::OFF)
+        .with_target("turtles_exec::scratch_reuse::lru", LevelFilter::OFF)
+        .with_target("turtles_exec::scratch_reuse::stat_index", LevelFilter::OFF)
         .with_target("turtles_exec::shard", LevelFilter::OFF)
         .with_target("turtles_exec::sibling_assets", LevelFilter::OFF)
         .with_target("turtles_exec::sibling_inherit", LevelFilter::OFF)

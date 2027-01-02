@@ -750,7 +750,26 @@ fn dual_cli_test_filters_transparency_cache_isolation_and_merge_e2e() {
     assert_no_ansi_or_osc(&dash_err);
     assert!(dash_err.contains("matched zero discovered tests"));
     assert!(!root.join("target/out-zero-match/report.json").exists());
-    assert!(!root.join(".turtles/cache").exists());
+    assert!(
+        !root.join(".turtles/cache/v1").exists(),
+        "post-build zero-match --test=--ignored must not write verdict cache shards"
+    );
+
+    let dash_no_reuse = turtles_bin()
+        .current_dir(root)
+        .args([
+            "run",
+            "--no-scratch-reuse",
+            "--test=--ignored",
+            "--cache-dir",
+            ".turtles/cache-no-reuse",
+            "--output-dir",
+            "target/out-zero-match-no-reuse",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dash_no_reuse.status.code(), Some(1));
+    assert!(!root.join(".turtles/cache-no-reuse").exists());
 
     // 2. .turtles.toml tests/exclude_tests defaults via `turtles run`: only `fast_add` runs -> `mul_fn` has no_coverage (exit 2).
     write_file(

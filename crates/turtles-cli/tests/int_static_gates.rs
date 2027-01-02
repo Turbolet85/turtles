@@ -1431,8 +1431,8 @@ fn manifests_enforce_msrv_1_89_0_and_zero_serde_in_turtles_exec() {
     );
     assert_eq!(
         root_doc["workspace"]["package"]["version"].as_str(),
-        Some("0.5.3"),
-        "root [workspace.package].version must be 0.5.3"
+        Some("0.5.5"),
+        "root [workspace.package].version must be 0.5.5"
     );
 
     let nextest_raw =

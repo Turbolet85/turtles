@@ -141,10 +141,14 @@ impl RewriteMetrics {
 
     pub fn record_skips(&self, breakdown: &SkipBreakdown) {
         for (category, count) in breakdown.entries() {
-            if count > 0 {
-                self.skips_total
-                    .add(count, &[KeyValue::new("category", category.as_str())]);
-            }
+            self.record_skip_count(category, count);
+        }
+    }
+
+    pub fn record_skip_count(&self, category: SkipMetricCategory, count: u64) {
+        if count > 0 {
+            self.skips_total
+                .add(count, &[KeyValue::new("category", category.as_str())]);
         }
     }
 
@@ -478,7 +482,7 @@ pub fn rewrite_file(
 
 fn format_skips_by_category(skips: &SkipsByCategory) -> String {
     format!(
-        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={},disjoint_bitflag={},inactive_cfg={},fn_value_excluded={}",
+        "const_context={},array_length={},pattern={},match_guard={},unsafe_block={},macro_invocation={},non_switchable_operator={},disjoint_bitflag={},inactive_cfg={},fn_value_excluded={},non_default_return={}",
         skips.const_context,
         skips.array_length,
         skips.pattern,
@@ -489,6 +493,7 @@ fn format_skips_by_category(skips: &SkipsByCategory) -> String {
         skips.disjoint_bitflag,
         skips.inactive_cfg,
         skips.fn_value_excluded,
+        skips.non_default_return,
     )
 }
 

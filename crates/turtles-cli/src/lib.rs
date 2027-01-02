@@ -4,6 +4,7 @@
 pub mod cli_error;
 mod commands;
 pub mod pipeline;
+mod pipeline_partial_warm;
 pub mod signal;
 pub mod stand;
 pub mod telemetry;

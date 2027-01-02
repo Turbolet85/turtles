@@ -1,5 +1,6 @@
-//! Bounded contiguous same-binary multi-test batching, libtest failing-test
-//! stdout parsing, and deterministic fastest-first winner attribution.
+//! Bounded binary-grouped same-binary multi-test batching, adaptive soft-probe
+//! timeout budgeting, libtest stdout parsing, and deterministic fastest-first
+//! winner attribution.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -11,10 +12,12 @@ use crate::ExecError;
 use crate::baseline::DiscoveredBaselineTest;
 
 /// Maximum number of tests grouped into a single test-binary invocation.
-pub const MAX_BATCH_TESTS: usize = 16;
+pub const MAX_BATCH_TESTS: usize = 64;
 
-/// Maximum total UTF-8 byte length of argv flags and test names in a single batch.
-pub const MAX_BATCH_ARGS_BYTES: usize = 8192;
+/// Maximum cross-OS UTF-8 byte length of executable path, quoting overhead, argv flags,
+/// and test names in a single multi-test batch (strictly below Windows `CreateProcessW`'s
+/// 32,767-char limit and Unix `ARG_MAX` with >= 8 KiB headroom).
+pub const MAX_BATCH_ARGS_BYTES: usize = 24 * 1024;
 
 /// Cumulative baseline duration ceiling (ms) for a multi-test batch so fast killers
 /// are never queued behind a long chain of moderate tests.
@@ -31,8 +34,30 @@ pub const DURATION_BUCKET_FLOOR_MS: u64 = 10;
 /// Maximum per-batch `libtest` `--test-threads=<N>` concurrency for Tier 2 slow batches.
 pub const MAX_PARALLEL_TEST_THREADS: usize = 8;
 
+/// Adaptive soft-probe timeout floor (ms) applied to initial multi-test batches.
+/// Isolated single-test confirmation always uses the full `effective_timeout_ms`.
+pub const ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS: u64 = 1_000;
+
+/// Adaptive soft-probe timeout floor (ms) applied to recursive bisect sub-batches.
+/// Isolated single-test confirmation always uses the full `effective_timeout_ms`.
+pub const ADAPTIVE_BISECT_FLOOR_MS: u64 = 250;
+
+/// Conservative per-test quoting and separator overhead in argv byte accounting.
+const ARG_QUOTE_OVERHEAD_BYTES: usize = 3;
+
+/// Conservative executable path quoting and separator overhead in argv byte accounting.
+const EXE_QUOTE_OVERHEAD_BYTES: usize = 4;
+
 fn multi_batch_base_args_bytes(test_threads: usize) -> usize {
     "--exact".len() + 1 + format!("--test-threads={test_threads}").len() + 1 + "--".len() + 1
+}
+
+fn executable_base_args_bytes(executable: &Path, test_threads: usize) -> usize {
+    executable
+        .as_os_str()
+        .len()
+        .saturating_add(EXE_QUOTE_OVERHEAD_BYTES)
+        .saturating_add(multi_batch_base_args_bytes(test_threads))
 }
 
 /// Computes bounded `--test-threads=<N>` concurrency for a planned test batch.
@@ -75,6 +100,7 @@ pub(crate) struct PlannedTestBatch<'a> {
     pub(crate) package_name: &'a str,
     pub(crate) tests: Vec<PlannedBatchTest<'a>>,
     pub(crate) min_baseline_ms: u64,
+    pub(crate) max_baseline_ms: u64,
     pub(crate) total_baseline_ms: u64,
     pub(crate) sum_timeout_ms: u64,
     pub(crate) max_single_timeout_ms: u64,
@@ -90,23 +116,58 @@ impl<'a> PlannedTestBatch<'a> {
         Self::new(first, 1, is_slow_tier)
     }
 
+    /// Constructs a finalized multi-test bisect sub-batch using `soft_floor_ms`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_slice_with_floor(
+        tests: &[PlannedBatchTest<'a>],
+        jobs: usize,
+        effective_workers: usize,
+        available_cpus: usize,
+        timeout_multiplier: TimeoutMultiplier,
+        is_slow_tier: bool,
+        soft_floor_ms: u64,
+    ) -> Self {
+        debug_assert!(!tests.is_empty());
+        let reserved = if is_slow_tier {
+            MAX_PARALLEL_TEST_THREADS
+        } else {
+            1
+        };
+        let mut batch = Self::new(tests[0], reserved, is_slow_tier);
+        for &item in &tests[1..] {
+            batch.push(item);
+        }
+        batch.finalize_schedule_with_floor(
+            jobs,
+            effective_workers,
+            available_cpus,
+            timeout_multiplier,
+            soft_floor_ms,
+        );
+        batch
+    }
+
     fn new(
         first: PlannedBatchTest<'a>,
         reserved_threads_for_budget: usize,
         is_slow_tier: bool,
     ) -> Self {
-        let first_arg_bytes = multi_batch_base_args_bytes(reserved_threads_for_budget)
-            + first.discovered.test_name.len()
-            + 1;
+        let first_arg_bytes = executable_base_args_bytes(
+            first.discovered.executable.as_path(),
+            reserved_threads_for_budget,
+        )
+        .saturating_add(first.discovered.test_name.len())
+        .saturating_add(ARG_QUOTE_OVERHEAD_BYTES);
         Self {
             executable: first.discovered.executable.as_path(),
             member_dir: first.discovered.member_dir.as_path(),
             package_name: first.discovered.package_name.as_str(),
             min_baseline_ms: first.timing.baseline_duration_ms,
+            max_baseline_ms: first.timing.baseline_duration_ms,
             total_baseline_ms: first.timing.baseline_duration_ms,
             sum_timeout_ms: first.effective_timeout_ms,
             max_single_timeout_ms: first.effective_timeout_ms,
-            total_timeout_ms: first.effective_timeout_ms,
+            total_timeout_ms: first.effective_timeout_ms.max(1),
             test_threads: 1,
             is_slow_tier,
             args_bytes: first_arg_bytes,
@@ -127,7 +188,7 @@ impl<'a> PlannedTestBatch<'a> {
         let next_args_bytes = self
             .args_bytes
             .saturating_add(next.discovered.test_name.len())
-            .saturating_add(1);
+            .saturating_add(ARG_QUOTE_OVERHEAD_BYTES);
         if next_args_bytes > MAX_BATCH_ARGS_BYTES {
             return false;
         }
@@ -155,7 +216,7 @@ impl<'a> PlannedTestBatch<'a> {
         let next_args_bytes = self
             .args_bytes
             .saturating_add(next.discovered.test_name.len())
-            .saturating_add(1);
+            .saturating_add(ARG_QUOTE_OVERHEAD_BYTES);
         if next_args_bytes > MAX_BATCH_ARGS_BYTES {
             return false;
         }
@@ -166,6 +227,7 @@ impl<'a> PlannedTestBatch<'a> {
 
     fn push(&mut self, next: PlannedBatchTest<'a>) {
         self.min_baseline_ms = self.min_baseline_ms.min(next.timing.baseline_duration_ms);
+        self.max_baseline_ms = self.max_baseline_ms.max(next.timing.baseline_duration_ms);
         self.total_baseline_ms = self
             .total_baseline_ms
             .saturating_add(next.timing.baseline_duration_ms);
@@ -177,7 +239,7 @@ impl<'a> PlannedTestBatch<'a> {
         self.args_bytes = self
             .args_bytes
             .saturating_add(next.discovered.test_name.len())
-            .saturating_add(1);
+            .saturating_add(ARG_QUOTE_OVERHEAD_BYTES);
         self.tests.push(next);
     }
 
@@ -188,6 +250,23 @@ impl<'a> PlannedTestBatch<'a> {
         available_cpus: usize,
         timeout_multiplier: TimeoutMultiplier,
     ) {
+        self.finalize_schedule_with_floor(
+            jobs,
+            effective_workers,
+            available_cpus,
+            timeout_multiplier,
+            ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS,
+        );
+    }
+
+    fn finalize_schedule_with_floor(
+        &mut self,
+        jobs: usize,
+        effective_workers: usize,
+        available_cpus: usize,
+        timeout_multiplier: TimeoutMultiplier,
+        floor_ms: u64,
+    ) {
         self.test_threads = compute_batch_test_threads(
             jobs,
             effective_workers,
@@ -195,23 +274,46 @@ impl<'a> PlannedTestBatch<'a> {
             self.tests.len(),
             self.is_slow_tier,
         );
-        self.args_bytes = multi_batch_base_args_bytes(self.test_threads)
-            + self
+        self.args_bytes = executable_base_args_bytes(self.executable, self.test_threads)
+            .saturating_add(
+                self.tests
+                    .iter()
+                    .map(|t| {
+                        t.discovered
+                            .test_name
+                            .len()
+                            .saturating_add(ARG_QUOTE_OVERHEAD_BYTES)
+                    })
+                    .fold(0usize, usize::saturating_add),
+            );
+        if self.tests.len() <= 1 {
+            self.total_timeout_ms = self
                 .tests
-                .iter()
-                .map(|t| t.discovered.test_name.len() + 1)
-                .sum::<usize>();
+                .first()
+                .map_or(1, |t| t.effective_timeout_ms.max(1));
+            return;
+        }
         let effective_baseline_ms = if self.test_threads <= 1 {
             self.total_baseline_ms
         } else {
-            self.total_baseline_ms.div_ceil(self.test_threads as u64)
+            self.total_baseline_ms
+                .div_ceil(self.test_threads as u64)
+                .max(self.max_baseline_ms)
         };
-        self.total_timeout_ms = crate::compute_test_timeout_ms(
+        let full_timeout_ms = crate::compute_test_timeout_ms(
             effective_baseline_ms,
             timeout_multiplier,
             self.max_single_timeout_ms,
         )
         .min(self.sum_timeout_ms);
+        let soft_floor_ms = floor_ms.min(self.max_single_timeout_ms);
+        self.total_timeout_ms = crate::compute_test_timeout_ms(
+            effective_baseline_ms,
+            timeout_multiplier,
+            soft_floor_ms,
+        )
+        .min(full_timeout_ms)
+        .max(1);
     }
 }
 
@@ -287,36 +389,54 @@ pub(crate) fn plan_same_binary_batches<'a>(
         return Ok(items.into_iter().map(PlannedTestBatch::single).collect());
     }
 
-    let mut fast_items: Vec<PlannedBatchTest<'a>> = Vec::new();
+    let mut fast_by_binary: BTreeMap<(&'a Path, &'a Path, &'a str), Vec<PlannedBatchTest<'a>>> =
+        BTreeMap::new();
     let mut slow_by_binary: BTreeMap<(&'a Path, &'a Path, &'a str), Vec<PlannedBatchTest<'a>>> =
         BTreeMap::new();
 
     for item in items {
+        let bin_key = (
+            item.discovered.executable.as_path(),
+            item.discovered.member_dir.as_path(),
+            item.discovered.package_name.as_str(),
+        );
         if item.timing.baseline_duration_ms <= MAX_BATCH_BASELINE_MS {
-            fast_items.push(item);
+            fast_by_binary.entry(bin_key).or_default().push(item);
         } else {
-            slow_by_binary
-                .entry((
-                    item.discovered.executable.as_path(),
-                    item.discovered.member_dir.as_path(),
-                    item.discovered.package_name.as_str(),
-                ))
-                .or_default()
-                .push(item);
+            slow_by_binary.entry(bin_key).or_default().push(item);
         }
     }
 
-    // Tier 1: contiguous fastest-first fast fail-fast batches (`--test-threads=1`).
+    // Tier 1: binary-grouped fast fail-fast batches (`--test-threads=1`).
+    let mut fast_groups: Vec<Vec<PlannedBatchTest<'a>>> = fast_by_binary.into_values().collect();
+    fast_groups.sort_by(|a, b| {
+        a[0].timing
+            .baseline_duration_ms
+            .cmp(&b[0].timing.baseline_duration_ms)
+            .then_with(|| a[0].ordered_index.cmp(&b[0].ordered_index))
+            .then_with(|| a[0].key.cmp(b[0].key))
+    });
+
     let mut batches: Vec<PlannedTestBatch<'a>> = Vec::new();
-    for item in fast_items {
-        if let Some(current) = batches.last_mut()
-            && current.can_accept_fast(&item)
-        {
-            current.push(item);
-        } else {
-            batches.push(PlannedTestBatch::new(item, 1, false));
+    for group in fast_groups {
+        let start_idx = batches.len();
+        for item in group {
+            if batches.len() > start_idx
+                && let Some(current) = batches.last_mut()
+                && current.can_accept_fast(&item)
+            {
+                current.push(item);
+            } else {
+                batches.push(PlannedTestBatch::new(item, 1, false));
+            }
         }
     }
+    batches.sort_by(|a, b| {
+        a.min_baseline_ms
+            .cmp(&b.min_baseline_ms)
+            .then_with(|| a.tests[0].ordered_index.cmp(&b.tests[0].ordered_index))
+            .then_with(|| a.tests[0].key.cmp(b.tests[0].key))
+    });
     finalize_batches_for_workers(
         &mut batches,
         jobs,
@@ -492,9 +612,11 @@ mod tests {
     use turtles_model::{CanonicalTestKey, MutantId, TestBaselineTiming, TimeoutMultiplier};
 
     use super::{
-        MAX_BATCH_ARGS_BYTES, MAX_BATCH_TESTS, MAX_PARALLEL_TEST_THREADS, build_batch_args,
-        compute_batch_test_threads, finalize_batches_for_workers, parse_libtest_failed_tests,
-        parse_libtest_passed_tests, plan_same_binary_batches, select_fastest_failing_test,
+        ADAPTIVE_BISECT_FLOOR_MS, ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS, MAX_BATCH_ARGS_BYTES,
+        MAX_BATCH_TESTS, MAX_PARALLEL_TEST_THREADS, PlannedBatchTest, PlannedTestBatch,
+        build_batch_args, compute_batch_test_threads, finalize_batches_for_workers,
+        parse_libtest_failed_tests, parse_libtest_passed_tests, plan_same_binary_batches,
+        select_fastest_failing_test,
     };
     use crate::baseline::DiscoveredBaselineTest;
 
@@ -571,14 +693,22 @@ mod tests {
             false,
         )
         .unwrap();
-        // Batch 0: [k1, k2] (/bin/a, 5+12=17ms, single floor = 5_000ms)
-        // Batch 1: [k3] (/bin/b, interrupts contiguity!)
-        // Batch 2: [k4] (/bin/a, 18ms)
-        // Batch 3: [k5] (/bin/a, 120ms > 4*18=72ms -> split!)
-        assert_eq!(batches.len(), 4);
-        assert_eq!(batches[0].tests.len(), 2);
-        assert_eq!(batches[0].total_baseline_ms, 17);
-        assert_eq!(batches[0].total_timeout_ms, 5_000);
+        // Group by binary first, then partition by duration bucket:
+        // Batch 0: [k1(5), k2(12), k4(18)] (/bin/a, 5+12+18=35ms, soft floor = 1_000ms)
+        // Batch 1: [k3(15)] (/bin/b, single -> 5_000ms)
+        // Batch 2: [k5(120)] (/bin/a, 120ms > 4*10=40ms -> split, single -> 5_000ms)
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].tests.len(), 3);
+        assert_eq!(
+            batches[0]
+                .tests
+                .iter()
+                .map(|t| t.ordered_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 3]
+        );
+        assert_eq!(batches[0].total_baseline_ms, 35);
+        assert_eq!(batches[0].total_timeout_ms, ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS);
         assert_eq!(
             build_batch_args(&batches[0]),
             vec![
@@ -587,20 +717,26 @@ mod tests {
                 OsString::from("--"),
                 OsString::from("t_fast_1"),
                 OsString::from("t_fast_2"),
+                OsString::from("t_fast_3"),
             ]
         );
         assert_eq!(batches[1].tests.len(), 1);
+        assert_eq!(batches[1].tests[0].key, &k3);
+        assert_eq!(batches[1].total_timeout_ms, 5_000);
         assert_eq!(batches[2].tests.len(), 1);
-        assert_eq!(batches[3].tests.len(), 1);
+        assert_eq!(batches[2].tests[0].key, &k5);
+        assert_eq!(batches[2].total_timeout_ms, 5_000);
     }
 
     #[test]
     fn enforces_max_batch_tests_max_args_bytes_and_dash_prefixed_isolation() {
-        // 1. MAX_BATCH_TESTS cap (20 fast tests -> 16 + 4)
+        // 1. MAX_BATCH_TESTS cap (70 fast tests -> 64 + 6)
+        assert_eq!(MAX_BATCH_TESTS, 64);
+        assert_eq!(MAX_BATCH_ARGS_BYTES, 24 * 1024);
         let mut ordered = Vec::new();
         let mut timings = BTreeMap::new();
         let mut discovered = BTreeMap::new();
-        for i in 0..20 {
+        for i in 0..70 {
             let name = format!("t_{i:02}");
             let k = tkey(&name);
             timings.insert(k.clone(), make_timing(&k, 2, 5_000));
@@ -623,26 +759,19 @@ mod tests {
         .unwrap();
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].tests.len(), MAX_BATCH_TESTS);
-        assert_eq!(batches[1].tests.len(), 4);
+        assert_eq!(batches[1].tests.len(), 6);
 
-        // 2. MAX_BATCH_ARGS_BYTES cap (3 valid keys x ~3.5 KiB > 8192 B budget)
-        let long_a = format!("a_{}", "x".repeat(3_500));
-        let long_b = format!("b_{}", "y".repeat(3_500));
-        let long_c = format!("c_{}", "z".repeat(3_500));
-        let ka = tkey(&long_a);
-        let kb = tkey(&long_b);
-        let kc = tkey(&long_c);
-        let long_ordered = vec![ka.clone(), kb.clone(), kc.clone()];
-        let long_timings = BTreeMap::from([
-            (ka.clone(), make_timing(&ka, 1, 5_000)),
-            (kb.clone(), make_timing(&kb, 1, 5_000)),
-            (kc.clone(), make_timing(&kc, 1, 5_000)),
-        ]);
-        let long_disc = BTreeMap::from([
-            (ka.clone(), make_disc(&ka, "/bin/a", "demo", &long_a)),
-            (kb.clone(), make_disc(&kb, "/bin/a", "demo", &long_b)),
-            (kc.clone(), make_disc(&kc, "/bin/a", "demo", &long_c)),
-        ]);
+        // 2. MAX_BATCH_ARGS_BYTES cap (8 valid keys x ~3.5 KiB > 24 KiB cross-OS budget)
+        let mut long_ordered = Vec::new();
+        let mut long_timings = BTreeMap::new();
+        let mut long_disc = BTreeMap::new();
+        for i in 0..8 {
+            let long_name = format!("k{i}_{}", "x".repeat(3_500));
+            let k = tkey(&long_name);
+            long_timings.insert(k.clone(), make_timing(&k, 1, 5_000));
+            long_disc.insert(k.clone(), make_disc(&k, "/bin/a", "demo", &long_name));
+            long_ordered.push(k);
+        }
         let long_batches = plan_same_binary_batches(
             mid(1),
             &long_ordered,
@@ -659,6 +788,7 @@ mod tests {
         assert_eq!(long_batches.len(), 2);
         assert!(long_batches[0].args_bytes <= MAX_BATCH_ARGS_BYTES);
         assert!(long_batches[1].args_bytes <= MAX_BATCH_ARGS_BYTES);
+        assert_eq!(long_batches.iter().map(|b| b.tests.len()).sum::<usize>(), 8);
 
         // 3. Dash-prefixed single test name gets isolated after `--`
         let dash_key = tkey("-dash_test");
@@ -858,7 +988,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
 
         assert_eq!(batches[0].tests.len(), 2);
         assert_eq!(batches[0].test_threads, 1);
-        assert_eq!(batches[0].total_timeout_ms, 5_000);
+        assert_eq!(batches[0].total_timeout_ms, ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS);
         assert_eq!(
             build_batch_args(&batches[0])[1],
             OsString::from("--test-threads=1")
@@ -868,7 +998,8 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
         assert_eq!(batches[1].tests[0].key, &k_slow_a1);
         assert_eq!(batches[1].tests[1].key, &k_slow_a2);
         assert_eq!(batches[1].test_threads, 2);
-        assert_eq!(batches[1].total_timeout_ms, 7_000);
+        // max(ceil(700/2), 400) * 5.0 = 2_000ms (adaptive soft probe capped at 7_000ms full)
+        assert_eq!(batches[1].total_timeout_ms, 2_000);
         assert_eq!(
             build_batch_args(&batches[1]),
             vec![
@@ -884,15 +1015,16 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
         assert_eq!(batches[2].tests[0].key, &k_slow_b1);
         assert_eq!(batches[2].tests[1].key, &k_slow_b2);
         assert_eq!(batches[2].test_threads, 2);
-        assert_eq!(batches[2].total_timeout_ms, 6_000);
+        // max(ceil(850/2), 500) * 5.0 = 2_500ms
+        assert_eq!(batches[2].total_timeout_ms, 2_500);
 
         assert_eq!(batches[3].tests.len(), 1);
         assert_eq!(batches[3].tests[0].key, &k_soak_a3);
         assert_eq!(batches[3].test_threads, 1);
         assert_eq!(batches[3].total_timeout_ms, 20_000);
 
-        // With jobs=1, Tier 2 strictly forces `--test-threads=1` and computes a single-floor
-        // baseline-relative budget (700ms * 5.0 = 3_500ms < 7_000ms floor -> 7_000ms).
+        // With jobs=1, Tier 2 strictly forces `--test-threads=1` and computes a baseline-scaled
+        // adaptive soft-probe budget (700ms * 5.0 = 3_500ms).
         let serial_batches = plan_same_binary_batches(
             mid(1),
             &ordered,
@@ -907,7 +1039,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
         )
         .unwrap();
         assert_eq!(serial_batches[1].test_threads, 1);
-        assert_eq!(serial_batches[1].total_timeout_ms, 7_000);
+        assert_eq!(serial_batches[1].total_timeout_ms, 3_500);
         assert_eq!(
             build_batch_args(&serial_batches[1])[1],
             OsString::from("--test-threads=1")
@@ -918,7 +1050,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
     fn batch_timeout_uses_single_floor_not_n_times_min_timeout() {
         let mult_default = TimeoutMultiplier::default(); // 5.0x
 
-        // 1. 8-test and 16-test fast Tier-1 batches get a single 5_000ms floor (not 40_000ms / 80_000ms).
+        // 1. 8-test and 16-test fast Tier-1 batches get adaptive 1_000ms soft-probe floor (not 40_000ms / 80_000ms).
         for count in [8usize, 16usize] {
             let mut ordered = Vec::new();
             let mut timings = BTreeMap::new();
@@ -946,7 +1078,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out\r
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].tests.len(), count);
             assert_eq!(batches[0].test_threads, 1);
-            assert_eq!(batches[0].total_timeout_ms, 5_000);
+            assert_eq!(batches[0].total_timeout_ms, ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS);
         }
 
         // 2. Baseline-dominated Tier-1 batch scales by timeout_multiplier above floor up to sum_timeout_ms.
@@ -1285,5 +1417,203 @@ test result: FAILED. 2 passed; 1 failed; 0 ignored\r\n";
             passed,
             BTreeSet::from(["tests::a_first".to_owned(), "tests::z_second".to_owned()])
         );
+    }
+
+    #[test]
+    fn binary_groups_interleaved_fast_tests_and_accounts_for_executable_path_budget() {
+        // 1. Six interleaved fast tests across two binaries collapse into exactly 2 cohesive batches.
+        let mut ordered = Vec::new();
+        let mut timings = BTreeMap::new();
+        let mut discovered = BTreeMap::new();
+        for i in 0..6 {
+            let bin = if i % 2 == 0 { "/bin/a" } else { "/bin/b" };
+            let name = format!("interleaved_{i}");
+            let k = tkey(&name);
+            timings.insert(k.clone(), make_timing(&k, 5 + i as u64, 5_000));
+            discovered.insert(k.clone(), make_disc(&k, bin, "demo", &name));
+            ordered.push(k);
+        }
+        let mult = TimeoutMultiplier::default();
+        let batches = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            2,
+            8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].executable, std::path::Path::new("/bin/a"));
+        assert_eq!(
+            batches[0]
+                .tests
+                .iter()
+                .map(|t| t.ordered_index)
+                .collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
+        assert_eq!(batches[1].executable, std::path::Path::new("/bin/b"));
+        assert_eq!(
+            batches[1]
+                .tests
+                .iter()
+                .map(|t| t.ordered_index)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 5]
+        );
+
+        // 2. Long executable path consumes argv byte budget and splits cleanly without dropping tests.
+        let long_bin = format!("/scratch/{}/demo", "d".repeat(20_000));
+        let mut exe_ordered = Vec::new();
+        let mut exe_timings = BTreeMap::new();
+        let mut exe_disc = BTreeMap::new();
+        for i in 0..3 {
+            let name = format!("t_{i}_{}", "n".repeat(2_000));
+            let k = tkey(&name);
+            exe_timings.insert(k.clone(), make_timing(&k, 2, 5_000));
+            exe_disc.insert(k.clone(), make_disc(&k, &long_bin, "demo", &name));
+            exe_ordered.push(k);
+        }
+        let exe_batches = plan_same_binary_batches(
+            mid(1),
+            &exe_ordered,
+            &exe_timings,
+            &exe_disc,
+            None,
+            mult,
+            2,
+            1,
+            4,
+            false,
+        )
+        .unwrap();
+        assert_eq!(exe_batches.len(), 2);
+        assert!(exe_batches[0].args_bytes <= MAX_BATCH_ARGS_BYTES);
+        assert!(exe_batches[1].args_bytes <= MAX_BATCH_ARGS_BYTES);
+        assert_eq!(exe_batches.iter().map(|b| b.tests.len()).sum::<usize>(), 3);
+
+        // 3. Single oversized entry exceeding MAX_BATCH_ARGS_BYTES is still emitted (never dropped).
+        let huge_bin = format!("/scratch/{}/demo", "p".repeat(MAX_BATCH_ARGS_BYTES + 100));
+        let kh = tkey("solo");
+        let h_timings = BTreeMap::from([(kh.clone(), make_timing(&kh, 1, 5_000))]);
+        let h_disc = BTreeMap::from([(kh.clone(), make_disc(&kh, &huge_bin, "demo", "solo"))]);
+        let solo_batches = plan_same_binary_batches(
+            mid(1),
+            std::slice::from_ref(&kh),
+            &h_timings,
+            &h_disc,
+            None,
+            mult,
+            1,
+            1,
+            4,
+            false,
+        )
+        .unwrap();
+        assert_eq!(solo_batches.len(), 1);
+        assert_eq!(solo_batches[0].tests.len(), 1);
+    }
+
+    #[test]
+    fn parallel_skewed_max_baseline_floor_bisect_floor_and_overflow_safety() {
+        // 1. Skewed parallel Tier-2 batch uses max(ceil(total/threads), max_baseline_ms).
+        let mut ordered = Vec::new();
+        let mut timings = BTreeMap::new();
+        let mut discovered = BTreeMap::new();
+        for (idx, dur) in [300u64, 300, 300, 1_000].into_iter().enumerate() {
+            let name = format!("skew_{idx}");
+            let k = tkey(&name);
+            timings.insert(k.clone(), make_timing(&k, dur, 5_000));
+            discovered.insert(k.clone(), make_disc(&k, "/bin/a", "demo", &name));
+            ordered.push(k);
+        }
+        let mult = TimeoutMultiplier::default();
+        let skewed = plan_same_binary_batches(
+            mid(1),
+            &ordered,
+            &timings,
+            &discovered,
+            None,
+            mult,
+            4,
+            1,
+            4,
+            false,
+        )
+        .unwrap();
+        assert_eq!(skewed.len(), 1);
+        assert_eq!(skewed[0].test_threads, 4);
+        assert_eq!(skewed[0].max_baseline_ms, 1_000);
+        // ceil(1900 / 4) = 475, max(475, 1000) = 1000, * 5.0 = 5_000ms (capped at max_single=5_000)
+        assert_eq!(skewed[0].total_timeout_ms, 5_000);
+
+        // 2. from_slice_with_floor uses ADAPTIVE_BISECT_FLOOR_MS (250ms) and stays overflow-safe.
+        let k_a = tkey("bi_a");
+        let k_b = tkey("bi_b");
+        let t_a = make_timing(&k_a, 5, 5_000);
+        let t_b = make_timing(&k_b, 5, 5_000);
+        let d_a = make_disc(&k_a, "/bin/a", "demo", "bi_a");
+        let d_b = make_disc(&k_b, "/bin/a", "demo", "bi_b");
+        let slice = [
+            PlannedBatchTest {
+                ordered_index: 0,
+                key: &k_a,
+                discovered: &d_a,
+                timing: &t_a,
+                effective_timeout_ms: 5_000,
+            },
+            PlannedBatchTest {
+                ordered_index: 1,
+                key: &k_b,
+                discovered: &d_b,
+                timing: &t_b,
+                effective_timeout_ms: 5_000,
+            },
+        ];
+        let bisect_batch = PlannedTestBatch::from_slice_with_floor(
+            &slice,
+            4,
+            1,
+            4,
+            mult,
+            false,
+            ADAPTIVE_BISECT_FLOOR_MS,
+        );
+        assert_eq!(bisect_batch.total_timeout_ms, ADAPTIVE_BISECT_FLOOR_MS);
+
+        // Overflow-safe saturating arithmetic with u64::MAX baseline/timeout values.
+        let t_huge_a = make_timing(&k_a, u64::MAX, u64::MAX);
+        let t_huge_b = make_timing(&k_b, u64::MAX, u64::MAX);
+        let huge_slice = [
+            PlannedBatchTest {
+                ordered_index: 0,
+                key: &k_a,
+                discovered: &d_a,
+                timing: &t_huge_a,
+                effective_timeout_ms: u64::MAX,
+            },
+            PlannedBatchTest {
+                ordered_index: 1,
+                key: &k_b,
+                discovered: &d_b,
+                timing: &t_huge_b,
+                effective_timeout_ms: u64::MAX,
+            },
+        ];
+        let huge_batch = PlannedTestBatch::from_slice_with_floor(
+            &huge_slice,
+            4,
+            1,
+            4,
+            mult,
+            true,
+            ADAPTIVE_SOFT_TIMEOUT_FLOOR_MS,
+        );
+        assert_eq!(huge_batch.total_timeout_ms, u64::MAX);
     }
 }

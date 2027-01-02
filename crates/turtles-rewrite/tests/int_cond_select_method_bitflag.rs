@@ -629,7 +629,7 @@ fn main() {
 
 #[test]
 fn v4_10_module_local_const_bitflags_suppress_only_disjoint_xor_and_keep_unsafe_cases_mutated() {
-    assert_eq!(SKIP_RULE_VERSION, 9);
+    assert_eq!(SKIP_RULE_VERSION, 10);
     let tc = TestToolchain::new();
     let linux_cfg = HostCfg::parse_rustc_print_cfg(
         "unix\ntarget_os=\"linux\"\ntarget_family=\"unix\"\ntarget_arch=\"x86_64\"\n",

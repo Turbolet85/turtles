@@ -8,43 +8,40 @@
 //! unviable, or fail-closed infrastructure errors), and running active baseline
 //! tests fastest-first and fail-fast on clean compiles.
 
+mod parallel;
+mod slot_pool;
+mod staging;
 mod test_exec;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use cargo_metadata::diagnostic::{Diagnostic, DiagnosticSpan};
-use tracing::{error, info, info_span, warn};
+use tracing::{info, info_span};
 use turtles_model::{
-    CacheKey, CanonicalTestKey, DEFAULT_MAX_DIAGNOSTIC_BYTES, DEFAULT_MIN_TIMEOUT_MS,
-    ExecutionMode, MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES, MutantId,
-    OUTCOME_SCHEMA_VERSION, OutcomeRecord, OutcomeSink, ReachGraph, Stage2MutantPatch,
-    TestBaselineTiming, TimeoutMultiplier, TurtlesError, UnviableBuildError, Verdict,
-    VerdictSummary, WorkspaceRelPath, open_confined_truncate_writable,
-    sanitize_diagnostic_with_paths,
+    CacheKey, CanonicalTestKey, ExecutionMode, MAX_BUILD_STDERR_BYTES, MAX_BUILD_STDOUT_BYTES,
+    MutantId, OutcomeRecord, OutcomeSink, ReachGraph, TestBaselineTiming, TimeoutMultiplier,
+    Verdict, VerdictSummary, WorkspaceRelPath,
 };
 
-use self::test_exec::run_stage2_tests_batched_fail_fast;
+use self::parallel::{UncachedStage2Task, execute_stage2_parallel};
+pub use self::slot_pool::STAGE2_SLOTS_DIR_REL;
+pub(crate) use self::slot_pool::purge_stale_stage2_slots;
+use self::staging::{Stage2UninstrumentedWorkspaceGuard, evaluate_single_stage2_mutant};
 use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest};
 use crate::cache::{CacheShardDescriptor, VerdictCacheSession};
 use crate::execute::{
     DEFAULT_HEARTBEAT_INTERVAL_SECS, ExecMetrics, MutantDescriptor, ProgressSink, ProgressSnapshot,
-    order_reaching_tests,
 };
-use crate::process::{ChildFaultKind, termination_mechanism_label};
 use crate::prune::{
-    CargoBuildOutput, CargoBuildRequest, CargoBuildRunner, CompiledTestBinary,
-    MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH, format_unattributable_diagnostic_detail,
-    normalize_diagnostic_file_path, parse_cargo_build_messages,
+    CargoBuildRequest, CargoBuildRunner, MAX_DIAGNOSTIC_CHILD_DEPTH, MAX_MACRO_EXPANSION_DEPTH,
+    format_unattributable_diagnostic_detail, normalize_diagnostic_file_path,
 };
 use crate::scratch::ScratchWorkspace;
-use crate::workspace::lexical_relative;
 use crate::{CancellationToken, ExecError, os_type_label};
 
 /// Canonical `OutcomeRecord.status_reason` emitted for mutants caught by a
@@ -134,7 +131,7 @@ impl Default for ConstFnFallbackConfig {
             max_stdout_bytes: MAX_BUILD_STDOUT_BYTES,
             max_stderr_bytes: MAX_BUILD_STDERR_BYTES,
             timeout_multiplier: TimeoutMultiplier::default(),
-            min_timeout_ms: DEFAULT_MIN_TIMEOUT_MS,
+            min_timeout_ms: turtles_model::DEFAULT_MIN_TIMEOUT_MS,
             progress_sink: None,
             progress_offset: 0,
             viable_total: 0,
@@ -152,7 +149,7 @@ impl Default for ConstFnFallbackConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage2MutantTask {
     pub descriptor: MutantDescriptor,
-    pub patch: Stage2MutantPatch,
+    pub patch: turtles_model::Stage2MutantPatch,
 }
 
 /// Classification of a single Stage-2 Cargo build result.
@@ -323,316 +320,6 @@ fn classify_stage2_build_diagnostics_with_targets(
     }
 }
 
-fn write_confined_with_monotonic_mtime(
-    scratch_workspace_root: &Path,
-    file: &WorkspaceRelPath,
-    contents: &str,
-    last_build_started_at: SystemTime,
-    last_mtime_floor: &mut SystemTime,
-) -> Result<SystemTime, ExecError> {
-    let confined_path = file.to_confined_path(scratch_workspace_root);
-    let prev_mtime = fs::symlink_metadata(&confined_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
-
-    let mut handle = open_confined_truncate_writable(scratch_workspace_root, file)
-        .map_err(|err| ExecError::Model(TurtlesError::PathContainment(err)))?;
-    handle
-        .write_all(contents.as_bytes())
-        .map_err(|err| ExecError::ScratchIo {
-            path: file.as_str().to_owned(),
-            kind: err.kind(),
-        })?;
-    handle.flush().map_err(|err| ExecError::ScratchIo {
-        path: file.as_str().to_owned(),
-        kind: err.kind(),
-    })?;
-
-    let cur_mtime = handle
-        .metadata()
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .unwrap_or_else(SystemTime::now);
-
-    let mut floor = (*last_mtime_floor)
-        .max(last_build_started_at)
-        .max(cur_mtime);
-    if let Some(prev) = prev_mtime {
-        floor = floor.max(prev);
-    }
-    let next_mtime = floor + Duration::from_secs(1);
-    handle
-        .set_modified(next_mtime)
-        .map_err(|err| ExecError::ScratchIo {
-            path: file.as_str().to_owned(),
-            kind: err.kind(),
-        })?;
-    *last_mtime_floor = next_mtime;
-    Ok(next_mtime)
-}
-
-struct Stage2FileRestoreGuard<'a> {
-    scratch_workspace_root: &'a Path,
-    file: &'a WorkspaceRelPath,
-    clean_source: &'a str,
-    last_mtime_floor: &'a mut SystemTime,
-    last_build_started_at: SystemTime,
-    restored: bool,
-}
-
-impl<'a> Stage2FileRestoreGuard<'a> {
-    fn apply_overlay(
-        scratch_workspace_root: &'a Path,
-        file: &'a WorkspaceRelPath,
-        mutated_source: &str,
-        clean_source: &'a str,
-        last_build_started_at: SystemTime,
-        last_mtime_floor: &'a mut SystemTime,
-    ) -> Result<Self, ExecError> {
-        write_confined_with_monotonic_mtime(
-            scratch_workspace_root,
-            file,
-            mutated_source,
-            last_build_started_at,
-            last_mtime_floor,
-        )?;
-        Ok(Self {
-            scratch_workspace_root,
-            file,
-            clean_source,
-            last_mtime_floor,
-            last_build_started_at,
-            restored: false,
-        })
-    }
-
-    fn note_build_started(&mut self, started_at: SystemTime) {
-        self.last_build_started_at = self.last_build_started_at.max(started_at);
-    }
-
-    fn restore(mut self) -> Result<(), ExecError> {
-        self.restored = true;
-        write_confined_with_monotonic_mtime(
-            self.scratch_workspace_root,
-            self.file,
-            self.clean_source,
-            self.last_build_started_at,
-            self.last_mtime_floor,
-        )?;
-        Ok(())
-    }
-}
-
-impl Drop for Stage2FileRestoreGuard<'_> {
-    fn drop(&mut self) {
-        if self.restored {
-            return;
-        }
-        self.restored = true;
-        if let Err(err) = write_confined_with_monotonic_mtime(
-            self.scratch_workspace_root,
-            self.file,
-            self.clean_source,
-            self.last_build_started_at,
-            self.last_mtime_floor,
-        ) {
-            let clean_err = sanitize_diagnostic_with_paths(
-                &err.to_string(),
-                Some(self.scratch_workspace_root),
-                DEFAULT_MAX_DIAGNOSTIC_BYTES,
-            );
-            warn!(
-                fallback_stage = "stage2_restore",
-                file = %self.file,
-                error = %clean_err,
-                "failed to restore stage-2 scratch file on guard drop"
-            );
-        }
-    }
-}
-
-struct Stage2UninstrumentedWorkspaceGuard<'a> {
-    scratch_workspace_root: &'a Path,
-    files: &'a BTreeMap<WorkspaceRelPath, (String, String)>,
-    last_mtime_floor: &'a Cell<SystemTime>,
-    last_build_started_at: &'a Cell<SystemTime>,
-    activated: bool,
-    written_paths: Vec<WorkspaceRelPath>,
-}
-
-impl<'a> Stage2UninstrumentedWorkspaceGuard<'a> {
-    fn new(
-        scratch_workspace_root: &'a Path,
-        files: &'a BTreeMap<WorkspaceRelPath, (String, String)>,
-        last_mtime_floor: &'a Cell<SystemTime>,
-        last_build_started_at: &'a Cell<SystemTime>,
-    ) -> Self {
-        Self {
-            scratch_workspace_root,
-            files,
-            last_mtime_floor,
-            last_build_started_at,
-            activated: false,
-            written_paths: Vec::new(),
-        }
-    }
-
-    fn activate_if_needed(&mut self) -> Result<(), ExecError> {
-        if self.activated || self.files.is_empty() {
-            return Ok(());
-        }
-        self.activated = true;
-        let mut floor = self.last_mtime_floor.get();
-        let build_started = self.last_build_started_at.get();
-        for (rel_path, (uninstrumented, converged)) in self.files {
-            // Never touch Cargo.lock or files that are already identical to uninstrumented source.
-            if rel_path.as_str() == "Cargo.lock" || uninstrumented == converged {
-                continue;
-            }
-            self.written_paths.push(rel_path.clone());
-            let res = write_confined_with_monotonic_mtime(
-                self.scratch_workspace_root,
-                rel_path,
-                uninstrumented,
-                build_started,
-                &mut floor,
-            );
-            self.last_mtime_floor.set(floor);
-            res?;
-        }
-        Ok(())
-    }
-
-    fn per_mutant_restore_source<'b>(
-        &'b self,
-        file: &WorkspaceRelPath,
-        stage1_clean: &'b str,
-    ) -> &'b str {
-        if self.activated
-            && let Some((uninstrumented, _converged)) = self.files.get(file)
-        {
-            return uninstrumented.as_str();
-        }
-        stage1_clean
-    }
-
-    fn restore_all(mut self) -> Result<(), ExecError> {
-        let paths = std::mem::take(&mut self.written_paths);
-        let mut floor = self.last_mtime_floor.get();
-        let build_started = self.last_build_started_at.get();
-        for rel_path in paths {
-            let Some((_, converged)) = self.files.get(&rel_path) else {
-                continue;
-            };
-            let res = write_confined_with_monotonic_mtime(
-                self.scratch_workspace_root,
-                &rel_path,
-                converged,
-                build_started,
-                &mut floor,
-            );
-            self.last_mtime_floor.set(floor);
-            res?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Stage2UninstrumentedWorkspaceGuard<'_> {
-    fn drop(&mut self) {
-        if self.written_paths.is_empty() {
-            return;
-        }
-        let paths = std::mem::take(&mut self.written_paths);
-        let mut floor = self.last_mtime_floor.get();
-        let build_started = self.last_build_started_at.get();
-        for rel_path in paths {
-            let Some((_, converged)) = self.files.get(&rel_path) else {
-                continue;
-            };
-            if let Err(err) = write_confined_with_monotonic_mtime(
-                self.scratch_workspace_root,
-                &rel_path,
-                converged,
-                build_started,
-                &mut floor,
-            ) {
-                let clean_err = sanitize_diagnostic_with_paths(
-                    &err.to_string(),
-                    Some(self.scratch_workspace_root),
-                    DEFAULT_MAX_DIAGNOSTIC_BYTES,
-                );
-                warn!(
-                    fallback_stage = "stage2_restore",
-                    file = %rel_path,
-                    error = %clean_err,
-                    "failed to restore stage-2 scratch file on guard drop"
-                );
-            }
-            self.last_mtime_floor.set(floor);
-        }
-    }
-}
-
-fn resolve_primary_target_kind(target_kinds: &[String]) -> Option<&'static str> {
-    if target_kinds.iter().any(|k| k == "test") {
-        Some("test")
-    } else if target_kinds.iter().any(|k| k == "bin") {
-        Some("bin")
-    } else if target_kinds.iter().any(|k| {
-        matches!(
-            k.as_str(),
-            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"
-        )
-    }) {
-        Some("lib")
-    } else {
-        None
-    }
-}
-
-fn normalized_dir_key(scratch_root: &Path, dir: &Path) -> String {
-    lexical_relative(scratch_root, dir).unwrap_or_else(|| dir.to_string_lossy().replace('\\', "/"))
-}
-
-fn map_rebuilt_test_executables(
-    scratch_workspace_root: &Path,
-    compiled_test_binaries: &[CompiledTestBinary],
-    discovered_tests: &BTreeMap<CanonicalTestKey, DiscoveredBaselineTest>,
-) -> BTreeMap<CanonicalTestKey, PathBuf> {
-    let mut by_target: BTreeMap<(String, String, String), PathBuf> = BTreeMap::new();
-    for bin in compiled_test_binaries {
-        let Some(kind) = resolve_primary_target_kind(&bin.target_kinds) else {
-            continue;
-        };
-        let parent = bin.manifest_path.parent().unwrap_or_else(|| Path::new(""));
-        let dir_key = normalized_dir_key(scratch_workspace_root, parent);
-        by_target.insert(
-            (dir_key, kind.to_owned(), bin.target_name.clone()),
-            bin.executable.clone(),
-        );
-    }
-
-    let mut resolved = BTreeMap::new();
-    for (test_key, discovered) in discovered_tests {
-        let mut parts = test_key.as_str().splitn(4, "::");
-        let _pkg = parts.next();
-        let kind = parts.next();
-        let target_name = parts.next();
-        let exe = if let (Some(kind), Some(target_name)) = (kind, target_name) {
-            let dir_key = normalized_dir_key(scratch_workspace_root, &discovered.member_dir);
-            by_target
-                .get(&(dir_key, kind.to_owned(), target_name.to_owned()))
-                .cloned()
-                .unwrap_or_else(|| discovered.executable.clone())
-        } else {
-            discovered.executable.clone()
-        };
-        resolved.insert(test_key.clone(), exe);
-    }
-    resolved
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_stage2_outcome_record(
     descriptor: &MutantDescriptor,
@@ -645,7 +332,7 @@ fn build_stage2_outcome_record(
     status_reason: Option<String>,
 ) -> OutcomeRecord {
     OutcomeRecord {
-        schema_version: OUTCOME_SCHEMA_VERSION,
+        schema_version: turtles_model::OUTCOME_SCHEMA_VERSION,
         mutant_id: Some(descriptor.mutant_id),
         fingerprint: descriptor.fingerprint.clone(),
         cache_key,
@@ -686,6 +373,7 @@ fn emit_stage2_heartbeat(
     run_id: &str,
     completed_mutants: u64,
     total_mutants: u64,
+    active_workers: u64,
     cache_hits: u64,
     timeouts: u64,
     elapsed_ms: u64,
@@ -696,7 +384,7 @@ fn emit_stage2_heartbeat(
         run_id = %run_id,
         completed_mutants,
         total_mutants,
-        active_workers = 1_u64,
+        active_workers,
         cache_hits,
         timeouts,
         elapsed_ms,
@@ -739,95 +427,10 @@ fn emit_stage2_progress(
     }
 }
 
-fn evaluate_stage2_build_output(
-    out: &CargoBuildOutput,
-    workspace_root: &Path,
-) -> Result<
-    (
-        Stage2BuildClassification,
-        Vec<CompiledTestBinary>,
-        Option<String>,
-    ),
-    ExecError,
-> {
-    if out.cancelled {
-        return Err(ExecError::Cancelled);
-    }
-    if out.timed_out {
-        return Ok((
-            Stage2BuildClassification::LongRunningConstEval,
-            Vec::new(),
-            Some("stage2_build_timeout".to_owned()),
-        ));
-    }
-    if let Some(stream) = out.output_limit_exceeded {
-        return Ok((
-            Stage2BuildClassification::LongRunningConstEval,
-            Vec::new(),
-            Some(format!("stage2_build_output_limit_exceeded:{stream}")),
-        ));
-    }
-
-    let parsed = parse_cargo_build_messages(&out.stdout)?;
-    if out.exit_code == Some(0) {
-        return Ok((
-            Stage2BuildClassification::Compiled,
-            parsed.compiled_test_binaries,
-            None,
-        ));
-    }
-
-    let classification = classify_stage2_build_diagnostics_with_targets(
-        &parsed.error_diagnostics,
-        &parsed.error_diagnostic_targets,
-        workspace_root,
-    );
-    let reason = match &classification {
-        Stage2BuildClassification::ConstEvalE0080 => {
-            Some(CONST_EVAL_E0080_STATUS_REASON.to_owned())
-        }
-        Stage2BuildClassification::LongRunningConstEval => {
-            Some("long_running_const_eval".to_owned())
-        }
-        Stage2BuildClassification::UnviableNonConstEval => {
-            Some("stage2_unviable_compile_error".to_owned())
-        }
-        Stage2BuildClassification::Compiled => None,
-        Stage2BuildClassification::UnattributableInfra { detail } => Some(detail.clone()),
-    };
-    Ok((classification, Vec::new(), reason))
-}
-
-fn emit_stage2_timeout_warning(
-    descriptor: &MutantDescriptor,
-    config: &ConstFnFallbackConfig,
-    detail: &test_exec::Stage2TimeoutDetail,
-) {
-    let message = if detail.output_limit_stream.is_some() {
-        "stage-2 mutant test output limit exceeded; classified as non-cached timeout"
-    } else {
-        "stage-2 mutant test timed out; classified as non-cached timeout"
-    };
-    warn!(
-        run_id = %config.run_id,
-        fallback_stage = "stage2_test",
-        mutant_id = u64::from(descriptor.mutant_id.get()),
-        test_key = %detail.test_key,
-        timeout_limit_ms = detail.timeout_ms,
-        termination_mechanism = termination_mechanism_label(),
-        fault = ChildFaultKind::Timeout.as_str(),
-        status = "timeout",
-        cache_written = false,
-        reason = %detail.status_reason,
-        "{message}"
-    );
-}
-
-/// Executes Stage-2 isolated compile-time `const fn` fallback mutants sequentially
-/// inside `scratch`, reusing Stage-1's `CARGO_TARGET_DIR`, enforcing confined
-/// no-follow single-file overlays with strictly monotonic `mtime` bumps and RAII
-/// restoration, consulting and updating `cache` under `ExecutionMode::ConstFnFallback`,
-/// and streaming every outcome to `sink`.
+/// Executes Stage-2 isolated compile-time `const fn` fallback mutants using
+/// Phase-2a `cargo check` CTFE fast-paths, Phase-2b `--lib`-first test staging,
+/// and (when `min(jobs, uncached_tasks) >= 2`) parallel confined `stage2-slots`
+/// worker pools with deterministic `MutantId`-ordered results and cache writes.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_const_fn_fallback_mutants(
     tasks: &[Stage2MutantTask],
@@ -894,38 +497,15 @@ pub fn execute_const_fn_fallback_mutants(
         }
     }
 
-    let workspace_root = scratch.workspace_root();
-    let cargo_target_dir = scratch.cargo_target_dir();
-    let build_request = CargoBuildRequest {
-        scratch_workspace_root: workspace_root.clone(),
-        cargo_target_dir,
-        cargo_path: config.cargo_path.clone(),
-        offline: config.offline,
-        locked: config.locked,
-        timeout: config.build_timeout,
-        packages: config.packages.clone(),
-        test_targets: config.test_targets.clone(),
-        test_lib: config.test_lib,
-        features: config.features.clone(),
-        all_features: config.all_features,
-        no_default_features: config.no_default_features,
-    };
+    let mut ordered_ids: Vec<MutantId> = tasks.iter().map(|t| t.descriptor.mutant_id).collect();
+    ordered_ids.sort();
 
-    let initial_time = SystemTime::now();
-    let last_mtime_floor = Cell::new(initial_time);
-    let last_build_started_at = Cell::new(initial_time);
-    let mut uninstrumented_guard = Stage2UninstrumentedWorkspaceGuard::new(
-        &workspace_root,
-        &config.uninstrumented_workspace_files,
-        &last_mtime_floor,
-        &last_build_started_at,
-    );
     let heartbeat_interval_ms = u64::try_from(config.heartbeat_interval.as_millis())
         .unwrap_or(u64::MAX)
         .max(1);
     let mut last_heartbeat_ms = started_ms;
-
-    let mut outcomes = Vec::with_capacity(tasks.len());
+    let mut outcomes_map: BTreeMap<MutantId, OutcomeRecord> = BTreeMap::new();
+    let mut next_emit_idx = 0usize;
     let mut summary = VerdictSummary::default();
     let mut cache_hits = 0u64;
     let mut cache_misses = 0u64;
@@ -934,16 +514,15 @@ pub fn execute_const_fn_fallback_mutants(
     let mut fallback_unviable = 0u64;
     let mut fallback_timeouts = 0u64;
     let mut worker_tmp_confined = false;
+    let mut uncached: Vec<UncachedStage2Task<'_>> = Vec::new();
 
+    // Pre-resolve verdict cache lookups sequentially on coordinator before creating slots.
     for task in tasks {
         if cancel.is_cancelled() {
             return Err(ExecError::Cancelled);
         }
-
         let descriptor = &task.descriptor;
         let reaching_tests = reach_graph.tests_for_mutant(descriptor.mutant_id).to_vec();
-
-        // Check verdict cache before writing overlay or invoking Cargo.
         let key_info: Option<(CacheShardDescriptor, CacheKey)> = if let Some(session) =
             cache.as_deref_mut()
         {
@@ -971,33 +550,9 @@ pub fn execute_const_fn_fallback_mutants(
                     true,
                     status_reason,
                 );
-                emit_to_sink(&mut sink, &record)?;
-                outcomes.push(record);
+                outcomes_map.insert(descriptor.mutant_id, record);
                 cache_hits += 1;
                 fallback_mutants_executed += 1;
-
-                let now_ms = clock.now_ms();
-                let elapsed_ms = now_ms.saturating_sub(started_ms);
-                emit_stage2_progress(
-                    config,
-                    &summary,
-                    fallback_mutants_executed,
-                    cache_hits,
-                    fallback_unviable,
-                    elapsed_ms,
-                    false,
-                );
-                if now_ms.saturating_sub(last_heartbeat_ms) >= heartbeat_interval_ms {
-                    last_heartbeat_ms = now_ms;
-                    emit_stage2_heartbeat(
-                        &config.run_id,
-                        fallback_mutants_executed,
-                        total_tasks,
-                        cache_hits,
-                        fallback_timeouts,
-                        elapsed_ms,
-                    );
-                }
                 continue;
             }
             cache_misses += 1;
@@ -1005,208 +560,209 @@ pub fn execute_const_fn_fallback_mutants(
         } else {
             None
         };
-
-        let mutant_started_ms = clock.now_ms();
-        let stage1_clean_source = clean_files
-            .get(&task.patch.file)
-            .expect("validated clean restore snapshot exists");
-
-        // Lazy activation strictly on the first uncached Stage-2 mutant: writes clean
-        // uninstrumented sibling sources for Stage-2-owning packages once and restores
-        // converged Stage-1 sources on drop.
-        uninstrumented_guard.activate_if_needed()?;
-        let per_mutant_restore_source =
-            uninstrumented_guard.per_mutant_restore_source(&task.patch.file, stage1_clean_source);
-
-        // Scoped single-file overlay + Cargo build + guaranteed RAII clean restoration.
-        let (classification, rebuilt_binaries, build_reason) = {
-            let mut floor = last_mtime_floor.get();
-            let build_floor = last_build_started_at.get();
-            let mut guard = Stage2FileRestoreGuard::apply_overlay(
-                &workspace_root,
-                &task.patch.file,
-                &task.patch.mutated_source,
-                per_mutant_restore_source,
-                build_floor,
-                &mut floor,
-            )?;
-
-            if cancel.is_cancelled() {
-                drop(guard);
-                last_mtime_floor.set(floor);
-                return Err(ExecError::Cancelled);
-            }
-
-            let build_started_at = SystemTime::now();
-            guard.note_build_started(build_started_at);
-            let build_out = build_runner.run_build_no_run(&build_request, cancel)?;
-            let eval = evaluate_stage2_build_output(&build_out, &workspace_root);
-            let restore_res = guard.restore();
-            last_mtime_floor.set(floor);
-            last_build_started_at.set(build_floor.max(build_started_at));
-            restore_res?;
-            eval?
-        };
-
-        let (verdict, killing_test, status_reason) = match classification {
-            Stage2BuildClassification::UnattributableInfra { detail } => {
-                let clean_detail = sanitize_diagnostic_with_paths(
-                    &detail,
-                    Some(&workspace_root),
-                    DEFAULT_MAX_DIAGNOSTIC_BYTES,
-                );
-                error!(
-                    run_id = %config.run_id,
-                    fallback_stage = "stage2_build",
-                    mutant_id = u64::from(descriptor.mutant_id.get()),
-                    fingerprint = %descriptor.fingerprint,
-                    unattributable_error = true,
-                    exit_code = 1_i64,
-                    error = %clean_detail,
-                    "stage-2 build failed with unattributable infrastructure error"
-                );
-                return Err(ExecError::UnviableBuild(UnviableBuildError {
-                    detail: clean_detail,
-                }));
-            }
-            Stage2BuildClassification::ConstEvalE0080 => {
-                fallback_e0080_caught += 1;
-                (
-                    Verdict::Caught,
-                    None,
-                    Some(CONST_EVAL_E0080_STATUS_REASON.to_owned()),
-                )
-            }
-            Stage2BuildClassification::LongRunningConstEval => {
-                fallback_timeouts += 1;
-                let reason = sanitize_diagnostic_with_paths(
-                    build_reason.as_deref().unwrap_or("long_running_const_eval"),
-                    Some(&workspace_root),
-                    DEFAULT_MAX_DIAGNOSTIC_BYTES,
-                );
-                warn!(
-                    run_id = %config.run_id,
-                    fallback_stage = "stage2_build",
-                    mutant_id = u64::from(descriptor.mutant_id.get()),
-                    fingerprint = %descriptor.fingerprint,
-                    status = "timeout",
-                    cache_written = false,
-                    reason = %reason,
-                    "stage-2 build timed out or exceeded const eval limit; non-cached"
-                );
-                (Verdict::Timeout, None, Some(reason))
-            }
-            Stage2BuildClassification::UnviableNonConstEval => {
-                fallback_unviable += 1;
-                (Verdict::Unviable, None, build_reason)
-            }
-            Stage2BuildClassification::Compiled => {
-                let ordered_tests =
-                    order_reaching_tests(descriptor.mutant_id, reach_graph, timings)?;
-                let rebuilt_map = map_rebuilt_test_executables(
-                    &workspace_root,
-                    &rebuilt_binaries,
-                    discovered_tests,
-                );
-                let decision = run_stage2_tests_batched_fail_fast(
-                    descriptor,
-                    &ordered_tests,
-                    &rebuilt_map,
-                    timings,
-                    discovered_tests,
-                    &workspace_root,
-                    test_runner,
-                    config,
-                    cancel,
-                    metrics,
-                )?;
-                worker_tmp_confined |= decision.worker_tmp_confined;
-                if let Some(timeout_detail) = &decision.timeout_detail {
-                    emit_stage2_timeout_warning(descriptor, config, timeout_detail);
-                }
-                if decision.verdict == Verdict::Timeout {
-                    fallback_timeouts += 1;
-                }
-                let status_reason = decision
-                    .timeout_detail
-                    .as_ref()
-                    .map(|detail| detail.status_reason.clone());
-                (decision.verdict, decision.killing_test, status_reason)
-            }
-        };
-
-        let mutant_duration_ms = clock.now_ms().saturating_sub(mutant_started_ms);
-        summary.record(verdict);
-        if let Some(m) = metrics {
-            m.record_verdict(verdict);
-        }
-
-        let cache_key = if let Some((shard, key)) = key_info {
-            if verdict.is_cacheable()
-                && !cancel.is_cancelled()
-                && let Some(session) = cache.as_deref_mut()
-            {
-                session.record_verdict(
-                    &shard,
-                    &key,
-                    &descriptor.fingerprint,
-                    verdict,
-                    mutant_duration_ms,
-                    killing_test.clone(),
-                )?;
-            }
-            Some(key)
-        } else {
-            None
-        };
-
-        let record = build_stage2_outcome_record(
-            descriptor,
-            cache_key,
-            verdict,
-            mutant_duration_ms,
-            killing_test,
+        uncached.push(UncachedStage2Task {
+            task,
+            key_info,
             reaching_tests,
-            false,
-            status_reason,
-        );
-        emit_to_sink(&mut sink, &record)?;
-        outcomes.push(record);
-        fallback_mutants_executed += 1;
-
-        let now_ms = clock.now_ms();
-        let elapsed_ms = now_ms.saturating_sub(started_ms);
-        emit_stage2_progress(
-            config,
-            &summary,
-            fallback_mutants_executed,
-            cache_hits,
-            fallback_unviable,
-            elapsed_ms,
-            false,
-        );
-        if now_ms.saturating_sub(last_heartbeat_ms) >= heartbeat_interval_ms {
-            last_heartbeat_ms = now_ms;
-            emit_stage2_heartbeat(
-                &config.run_id,
-                fallback_mutants_executed,
-                total_tasks,
-                cache_hits,
-                fallback_timeouts,
-                elapsed_ms,
-            );
-        }
+        });
     }
 
-    uninstrumented_guard.restore_all()?;
+    while let Some(id) = ordered_ids.get(next_emit_idx) {
+        let Some(record) = outcomes_map.get(id) else {
+            break;
+        };
+        emit_to_sink(&mut sink, record)?;
+        next_emit_idx += 1;
+    }
 
-    outcomes.sort_by_key(|record| record.mutant_id.map(MutantId::get).unwrap_or(u32::MAX));
+    let slot_count = config.jobs.max(1).min(uncached.len());
+    if slot_count >= 2 {
+        let par = execute_stage2_parallel(
+            slot_count,
+            &ordered_ids,
+            uncached,
+            clean_files,
+            scratch,
+            reach_graph,
+            timings,
+            discovered_tests,
+            build_runner,
+            test_runner,
+            clock,
+            config,
+            cancel,
+            metrics,
+            &mut cache,
+            &mut sink,
+            &mut summary,
+            &mut outcomes_map,
+            &mut next_emit_idx,
+            cache_hits,
+            total_tasks,
+            started_ms,
+            fallback_mutants_executed,
+        )?;
+        fallback_mutants_executed = par.fallback_mutants_executed;
+        fallback_e0080_caught = fallback_e0080_caught.saturating_add(par.fallback_e0080_caught);
+        fallback_unviable = fallback_unviable.saturating_add(par.fallback_unviable);
+        fallback_timeouts = fallback_timeouts.saturating_add(par.fallback_timeouts);
+        worker_tmp_confined |= par.worker_tmp_confined;
+    } else if !uncached.is_empty() {
+        let workspace_root = scratch.workspace_root();
+        let build_request = CargoBuildRequest {
+            scratch_workspace_root: workspace_root.clone(),
+            cargo_target_dir: scratch.cargo_target_dir(),
+            cargo_path: config.cargo_path.clone(),
+            offline: config.offline,
+            locked: config.locked,
+            timeout: config.build_timeout,
+            packages: config.packages.clone(),
+            test_targets: config.test_targets.clone(),
+            test_lib: config.test_lib,
+            features: config.features.clone(),
+            all_features: config.all_features,
+            no_default_features: config.no_default_features,
+        };
+        let initial_time = SystemTime::now();
+        let last_mtime_floor = Cell::new(initial_time);
+        let last_build_started_at = Cell::new(initial_time);
+        let mut uninstrumented_guard = Stage2UninstrumentedWorkspaceGuard::new(
+            &workspace_root,
+            &config.uninstrumented_workspace_files,
+            &last_mtime_floor,
+            &last_build_started_at,
+        );
+
+        for item in uncached {
+            if cancel.is_cancelled() {
+                return Err(ExecError::Cancelled);
+            }
+            let descriptor = &item.task.descriptor;
+            let mutant_started_ms = clock.now_ms();
+            let stage1_clean_source = clean_files
+                .get(&item.task.patch.file)
+                .expect("validated clean restore snapshot exists");
+
+            uninstrumented_guard.activate_if_needed()?;
+            let per_mutant_restore_source = uninstrumented_guard
+                .per_mutant_restore_source(&item.task.patch.file, stage1_clean_source);
+
+            let mut floor = last_mtime_floor.get();
+            let mut build_floor = last_build_started_at.get();
+            let eval_res = evaluate_single_stage2_mutant(
+                item.task,
+                per_mutant_restore_source,
+                &workspace_root,
+                &workspace_root,
+                &build_request,
+                reach_graph,
+                timings,
+                discovered_tests,
+                build_runner,
+                test_runner,
+                config,
+                cancel,
+                metrics,
+                &mut floor,
+                &mut build_floor,
+                None,
+                None,
+            );
+            last_mtime_floor.set(floor);
+            last_build_started_at.set(build_floor);
+            let eval = eval_res?;
+
+            worker_tmp_confined |= eval.worker_tmp_confined;
+            if eval.is_e0080 {
+                fallback_e0080_caught += 1;
+            }
+            if eval.is_unviable {
+                fallback_unviable += 1;
+            }
+            if eval.is_timeout {
+                fallback_timeouts += 1;
+            }
+
+            let mutant_duration_ms = clock.now_ms().saturating_sub(mutant_started_ms);
+            summary.record(eval.verdict);
+            if let Some(m) = metrics {
+                m.record_verdict(eval.verdict);
+            }
+
+            let cache_key = if let Some((shard, key)) = item.key_info {
+                if eval.verdict.is_cacheable()
+                    && !cancel.is_cancelled()
+                    && let Some(session) = cache.as_deref_mut()
+                {
+                    session.record_verdict(
+                        &shard,
+                        &key,
+                        &descriptor.fingerprint,
+                        eval.verdict,
+                        mutant_duration_ms,
+                        eval.killing_test.clone(),
+                    )?;
+                }
+                Some(key)
+            } else {
+                None
+            };
+
+            let record = build_stage2_outcome_record(
+                descriptor,
+                cache_key,
+                eval.verdict,
+                mutant_duration_ms,
+                eval.killing_test,
+                item.reaching_tests,
+                false,
+                eval.status_reason,
+            );
+            outcomes_map.insert(descriptor.mutant_id, record);
+            while let Some(id) = ordered_ids.get(next_emit_idx) {
+                let Some(rec) = outcomes_map.get(id) else {
+                    break;
+                };
+                emit_to_sink(&mut sink, rec)?;
+                next_emit_idx += 1;
+            }
+            fallback_mutants_executed += 1;
+
+            let now_ms = clock.now_ms();
+            let elapsed_ms = now_ms.saturating_sub(started_ms);
+            emit_stage2_progress(
+                config,
+                &summary,
+                fallback_mutants_executed,
+                cache_hits,
+                fallback_unviable,
+                elapsed_ms,
+                false,
+            );
+            if now_ms.saturating_sub(last_heartbeat_ms) >= heartbeat_interval_ms {
+                last_heartbeat_ms = now_ms;
+                emit_stage2_heartbeat(
+                    &config.run_id,
+                    fallback_mutants_executed,
+                    total_tasks,
+                    1,
+                    cache_hits,
+                    fallback_timeouts,
+                    elapsed_ms,
+                );
+            }
+        }
+        uninstrumented_guard.restore_all()?;
+    }
+
+    let outcomes: Vec<OutcomeRecord> = outcomes_map.into_values().collect();
     let duration_ms = clock.now_ms().saturating_sub(started_ms);
     if total_tasks > 0 {
         emit_stage2_heartbeat(
             &config.run_id,
             fallback_mutants_executed,
             total_tasks,
+            0,
             cache_hits,
             fallback_timeouts,
             duration_ms,
@@ -1261,10 +817,11 @@ mod tests {
         WorkspaceRelPath,
     };
 
+    use super::slot_pool::{STAGE2_SLOTS_DIR_REL, Stage2SlotPool, purge_stale_stage2_slots};
+    use super::staging::{Stage2FileRestoreGuard, build_lib_stage_request};
     use super::{
         CONST_EVAL_E0080_STATUS_REASON, ConstFnFallbackConfig, Stage2BuildClassification,
-        Stage2FileRestoreGuard, Stage2MutantTask, classify_stage2_build_diagnostics,
-        execute_const_fn_fallback_mutants,
+        Stage2MutantTask, classify_stage2_build_diagnostics, execute_const_fn_fallback_mutants,
     };
     use crate::baseline::{BaselineCommandRunner, Clock, DiscoveredBaselineTest};
     use crate::cache::{
@@ -1282,6 +839,11 @@ mod tests {
         BuildRunner {}
         impl CargoBuildRunner for BuildRunner {
             fn run_build_no_run(
+                &self,
+                request: &CargoBuildRequest,
+                cancel: &CancellationToken,
+            ) -> Result<CargoBuildOutput, ExecError>;
+            fn run_check_tests(
                 &self,
                 request: &CargoBuildRequest,
                 cancel: &CancellationToken,
@@ -1819,14 +1381,17 @@ mod tests {
         ];
 
         let mut build_runner = MockBuildRunner::new();
-        let build_call = Arc::new(AtomicU64::new(0));
-        let build_call_clone = Arc::clone(&build_call);
+        let check_call = Arc::new(AtomicU64::new(0));
+        let check_call_clone = Arc::clone(&check_call);
+        let link_call = Arc::new(AtomicU64::new(0));
+        let link_call_clone = Arc::clone(&link_call);
         let manifest_path = ws_root.join("Cargo.toml");
         let rebuilt_exe_clone = rebuilt_exe.clone();
         build_runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
+            .times(7)
             .returning(move |_req, _cancel| {
-                let n = build_call_clone.fetch_add(1, Ordering::AcqRel);
+                let n = check_call_clone.fetch_add(1, Ordering::AcqRel);
                 match n {
                     // Mutant 1: E0080 trap
                     0 => Ok(CargoBuildOutput {
@@ -1842,10 +1407,10 @@ mod tests {
                         cancelled: false,
                         output_limit_exceeded: None,
                     }),
-                    // Mutant 2, 3, 6, 7: Clean compile with rebuilt test binary
+                    // Mutant 2, 3, 6, 7: Clean check
                     1 | 2 | 5 | 6 => Ok(CargoBuildOutput {
                         exit_code: Some(0),
-                        stdout: artifact_line(&manifest_path, &rebuilt_exe_clone).into_bytes(),
+                        stdout: Vec::new(),
                         stderr: Vec::new(),
                         timed_out: false,
                         cancelled: false,
@@ -1875,8 +1440,23 @@ mod tests {
                         cancelled: false,
                         output_limit_exceeded: None,
                     }),
-                    _ => panic!("unexpected extra build call {n}"),
+                    _ => panic!("unexpected extra check call {n}"),
                 }
+            });
+        // Only compiling mutants with reaching tests (2, 3, 6) trigger a link; mutant 7 (NoCoverage) skips linking.
+        build_runner
+            .expect_run_build_no_run()
+            .times(3)
+            .returning(move |_req, _cancel| {
+                link_call_clone.fetch_add(1, Ordering::AcqRel);
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: artifact_line(&manifest_path, &rebuilt_exe_clone).into_bytes(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
             });
 
         let test_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1947,7 +1527,8 @@ mod tests {
         assert_eq!(first.fallback_timeouts, 2);
         assert_eq!(first.cache_hits, 0);
         assert_eq!(first.cache_misses, 7);
-        assert_eq!(build_call.load(Ordering::Acquire), 7);
+        assert_eq!(check_call.load(Ordering::Acquire), 7);
+        assert_eq!(link_call.load(Ordering::Acquire), 3);
         assert_eq!(outcome_sink.records.len(), 7);
         assert_eq!(
             *test_order.lock().unwrap(),
@@ -1996,7 +1577,7 @@ mod tests {
         let mut cache2 = make_cache_session(temp.path(), &[1, 2, 3, 4, 5, 6, 7]);
         let mut build_runner2 = MockBuildRunner::new();
         build_runner2
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(3)
             .returning(move |_, _| {
                 Ok(CargoBuildOutput {
@@ -2009,6 +1590,7 @@ mod tests {
                     output_limit_exceeded: None,
                 })
             });
+        build_runner2.expect_run_build_no_run().times(0);
         let test_runner2 = MockTestRunner::new();
         let second = execute_const_fn_fallback_mutants(
             &tasks,
@@ -2071,7 +1653,7 @@ mod tests {
         // Unattributable infra failure -> ExecError::UnviableBuild AND clean file restored.
         let mut infra_runner = MockBuildRunner::new();
         infra_runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(1)
             .returning(|_, _| {
                 Ok(CargoBuildOutput {
@@ -2083,6 +1665,7 @@ mod tests {
                     output_limit_exceeded: None,
                 })
             });
+        infra_runner.expect_run_build_no_run().times(0);
         let test_runner = MockTestRunner::new();
         let err = execute_const_fn_fallback_mutants(
             &tasks,
@@ -2157,7 +1740,7 @@ mod tests {
         let captured_clone = Arc::clone(&captured_targets);
         let mut runner = MockBuildRunner::new();
         runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(1)
             .returning(move |req, _| {
                 *captured_clone.lock().unwrap() = req.test_targets.clone();
@@ -2175,6 +1758,7 @@ mod tests {
                     output_limit_exceeded: None,
                 })
             });
+        runner.expect_run_build_no_run().times(0);
 
         let test_runner = MockTestRunner::new();
         let outcome = execute_const_fn_fallback_mutants(
@@ -2256,7 +1840,7 @@ mod tests {
         let sibling_path_clone = sibling_path.clone();
         let mut build_runner = MockBuildRunner::new();
         build_runner
-            .expect_run_build_no_run()
+            .expect_run_check_tests()
             .times(1)
             .returning(move |_req, _| {
                 *observed_clone.lock().unwrap() = fs::read_to_string(&sibling_path_clone).unwrap();
@@ -2274,6 +1858,7 @@ mod tests {
                     output_limit_exceeded: None,
                 })
             });
+        build_runner.expect_run_build_no_run().times(0);
 
         let test_runner = MockTestRunner::new();
         let cold = execute_const_fn_fallback_mutants(
@@ -2322,6 +1907,7 @@ mod tests {
 
         // Warm re-run: 100% cache hit with zero Cargo rebuilds and zero guard writes.
         let mut zero_build_runner = MockBuildRunner::new();
+        zero_build_runner.expect_run_check_tests().times(0);
         zero_build_runner.expect_run_build_no_run().times(0);
         let warm = execute_const_fn_fallback_mutants(
             &tasks,
@@ -2343,5 +1929,473 @@ mod tests {
         assert_eq!(warm.cache_hits, 1);
         assert_eq!(warm.cache_misses, 0);
         assert_eq!(warm.fallback_e0080_caught, 1);
+    }
+
+    #[test]
+    fn v5_06_stage2_lib_first_staging_and_bin_only_package_filtering() {
+        let (_temp, scratch) = build_mini_scratch();
+        let ws_root = scratch.workspace_root();
+        let clean_lib = fs::read_to_string(ws_root.join("src/lib.rs")).unwrap();
+        let clean_files = BTreeMap::from([(rel("src/lib.rs"), clean_lib)]);
+
+        let t_lib = tkey("unit_fast");
+        let t_it = CanonicalTestKey::from_parts("demo", "test", "it_suite", "it_slow").unwrap();
+        let reached = BTreeSet::from([mid(1), mid(2)]);
+        let hits = BTreeMap::from([(t_lib.clone(), reached.clone()), (t_it.clone(), reached)]);
+        let reach_graph = ReachGraph::from_active_and_hits(&[mid(1), mid(2)], hits);
+        let timings = BTreeMap::from([
+            (
+                t_lib.clone(),
+                TestBaselineTiming {
+                    test_key: t_lib.clone(),
+                    baseline_duration_ms: 5,
+                    timeout_limit_ms: 500,
+                },
+            ),
+            (
+                t_it.clone(),
+                TestBaselineTiming {
+                    test_key: t_it.clone(),
+                    baseline_duration_ms: 50,
+                    timeout_limit_ms: 500,
+                },
+            ),
+        ]);
+        let lib_exe = ws_root.join("target/debug/deps/demo-lib");
+        let it_exe = ws_root.join("target/debug/deps/it_suite-1");
+        let discovered_tests = BTreeMap::from([
+            (
+                t_lib.clone(),
+                DiscoveredBaselineTest {
+                    key: t_lib.clone(),
+                    package_name: "demo".to_owned(),
+                    executable: lib_exe.clone(),
+                    member_dir: ws_root.clone(),
+                    test_name: "unit_fast".to_owned(),
+                },
+            ),
+            (
+                t_it.clone(),
+                DiscoveredBaselineTest {
+                    key: t_it.clone(),
+                    package_name: "demo".to_owned(),
+                    executable: it_exe.clone(),
+                    member_dir: ws_root.clone(),
+                    test_name: "it_slow".to_owned(),
+                },
+            ),
+        ]);
+
+        // Verify bin-only package specs are filtered out when building `--lib` request.
+        let multi_req = CargoBuildRequest {
+            scratch_workspace_root: ws_root.clone(),
+            cargo_target_dir: scratch.cargo_target_dir(),
+            cargo_path: None,
+            offline: true,
+            locked: false,
+            timeout: Duration::from_secs(30),
+            packages: vec!["demo@0.1.0".to_owned(), "bin_only@0.1.0".to_owned()],
+            test_targets: Vec::new(),
+            test_lib: false,
+            features: Vec::new(),
+            all_features: false,
+            no_default_features: false,
+        };
+        let lib_req =
+            build_lib_stage_request(&multi_req, std::slice::from_ref(&t_lib), &discovered_tests);
+        assert!(lib_req.test_lib);
+        assert_eq!(lib_req.packages, vec!["demo@0.1.0".to_owned()]);
+
+        let manifest_path = ws_root.join("Cargo.toml");
+        let manifest_str = manifest_path.to_string_lossy().into_owned();
+        let it_artifact = format!(
+            r#"{{"reason":"compiler-artifact","package_id":"path+file:///ws#demo@0.1.0","manifest_path":{manifest_str:?},"target":{{"kind":["test"],"crate_types":["bin"],"name":"it_suite","src_path":"tests/it_suite.rs","edition":"2024","doc":false,"doctest":false,"test":true}},"profile":{{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true}},"features":[],"filenames":[{it:?}],"executable":{it:?},"fresh":false}}"#,
+            it = it_exe.to_string_lossy()
+        );
+        let lib_art = artifact_line(&manifest_path, &lib_exe);
+
+        // Mutant 1: caught by unit_fast -> links ONLY --lib (1 link call, no integration link).
+        // Mutant 2: missed by unit_fast -> links --lib then full suite (2 link calls).
+        let seen_links = Arc::new(Mutex::new(Vec::<(bool, Vec<String>)>::new()));
+        let seen_links_clone = Arc::clone(&seen_links);
+        let mut build_runner = MockBuildRunner::new();
+        build_runner
+            .expect_run_check_tests()
+            .times(2)
+            .returning(|_, _| {
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            });
+        build_runner
+            .expect_run_build_no_run()
+            .times(3)
+            .returning(move |req, _| {
+                seen_links_clone
+                    .lock()
+                    .unwrap()
+                    .push((req.test_lib, req.packages.clone()));
+                let stdout = if req.test_lib {
+                    lib_art.clone()
+                } else {
+                    format!("{lib_art}\n{it_artifact}")
+                };
+                Ok(CargoBuildOutput {
+                    exit_code: Some(0),
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                    timed_out: false,
+                    cancelled: false,
+                    output_limit_exceeded: None,
+                })
+            });
+
+        let test_call = Arc::new(AtomicU64::new(0));
+        let test_call_clone = Arc::clone(&test_call);
+        let mut test_runner = MockTestRunner::new();
+        test_runner
+            .expect_run_command()
+            .times(3)
+            .returning(move |_spec, _| {
+                let n = test_call_clone.fetch_add(1, Ordering::AcqRel);
+                match n {
+                    0 => Ok(cmd_out(Some(101), false, None)), // Mutant 1 killed by lib
+                    1 => Ok(cmd_out(Some(0), false, None)),   // Mutant 2 survives lib
+                    2 => Ok(cmd_out(Some(101), false, None)), // Mutant 2 killed by it_suite
+                    _ => panic!("unexpected test call {n}"),
+                }
+            });
+
+        let tasks = vec![
+            make_task(
+                1,
+                "pub const fn calc(x: i32) -> i32 { x - 1 }\npub const K: i32 = calc(1);\n",
+                'a',
+            ),
+            make_task(
+                2,
+                "pub const fn calc(x: i32) -> i32 { x * 1 }\npub const K: i32 = calc(1);\n",
+                'b',
+            ),
+        ];
+        let cfg = ConstFnFallbackConfig {
+            packages: vec!["demo@0.1.0".to_owned(), "bin_only@0.1.0".to_owned()],
+            ..ConstFnFallbackConfig::default()
+        };
+        let out = execute_const_fn_fallback_mutants(
+            &tasks,
+            &clean_files,
+            &scratch,
+            &reach_graph,
+            &timings,
+            &discovered_tests,
+            &build_runner,
+            &test_runner,
+            &FakeClock::new(5),
+            &cfg,
+            &CancellationToken::new(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.outcomes[0].killing_test.as_ref(), Some(&t_lib));
+        assert_eq!(out.outcomes[1].killing_test.as_ref(), Some(&t_it));
+        assert_eq!(
+            *seen_links.lock().unwrap(),
+            vec![
+                (true, vec!["demo@0.1.0".to_owned()]),
+                (true, vec!["demo@0.1.0".to_owned()]),
+                (
+                    false,
+                    vec!["demo@0.1.0".to_owned(), "bin_only@0.1.0".to_owned()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn v5_07_slot_pool_confinement_cargo_lock_skip_readonly_teardown_and_purge() {
+        let (_temp, scratch) = build_mini_scratch();
+        let scratch_root = scratch.scratch_root();
+
+        // Populate target/.cargo-lock (must be excluded) + artifact + read-only enclosing file.
+        let target_dir = scratch.cargo_target_dir();
+        fs::create_dir_all(target_dir.join("debug")).unwrap();
+        fs::write(target_dir.join(".cargo-lock"), "locked").unwrap();
+        fs::write(target_dir.join("debug/artifact.rlib"), "bytes").unwrap();
+        let enclosing_dir = scratch_root.join("enclosing");
+        fs::create_dir_all(&enclosing_dir).unwrap();
+        let tc_file = enclosing_dir.join("rust-toolchain.toml");
+        fs::write(&tc_file, "[toolchain]\nchannel = \"1.89.0\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tc_file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+
+        let slots_root = scratch_root.join(STAGE2_SLOTS_DIR_REL);
+        {
+            let pool = Stage2SlotPool::create(&scratch, 2, &BTreeMap::new(), None).unwrap();
+            assert_eq!(pool.slots().len(), 2);
+            assert_eq!(pool.slots_root(), slots_root);
+            for slot_id in 1..=2u64 {
+                let slot = pool.slot(slot_id).unwrap();
+                assert_eq!(slot.slot_id(), slot_id);
+                assert!(!slot.cargo_target_dir().join(".cargo-lock").exists());
+                assert!(
+                    slot.cargo_target_dir()
+                        .join("debug/artifact.rlib")
+                        .is_file()
+                );
+                assert!(slot.workspace_root().join("src/lib.rs").is_file());
+                assert!(
+                    slot.slot_root()
+                        .join("enclosing/rust-toolchain.toml")
+                        .is_file()
+                );
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::symlink_metadata(slot.slot_root())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700);
+                    let ro_mode = fs::symlink_metadata(
+                        slot.slot_root().join("enclosing/rust-toolchain.toml"),
+                    )
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                        & 0o777;
+                    assert_eq!(ro_mode, 0o400);
+                }
+            }
+        }
+        assert!(
+            !slots_root.exists(),
+            "Stage2SlotPool::drop must remove stage2-slots"
+        );
+
+        // Restore write bit on test-created enclosing file so TempDir cleanup succeeds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tc_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // purge_stale_stage2_slots removes leftover read-only slot trees and rejects symlink/file traps.
+        let stale_ro = slots_root.join("slot-1/enclosing");
+        fs::create_dir_all(&stale_ro).unwrap();
+        let stale_file = stale_ro.join("rust-toolchain.toml");
+        fs::write(&stale_file, "old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale_file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        purge_stale_stage2_slots(&slots_root).unwrap();
+        assert!(!slots_root.exists());
+
+        fs::write(&slots_root, "not-a-dir").unwrap();
+        assert!(matches!(
+            purge_stale_stage2_slots(&slots_root),
+            Err(ExecError::ScratchMirror { .. })
+        ));
+        fs::remove_file(&slots_root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let sentinel = outside.path().join("keep.txt");
+            fs::write(&sentinel, "safe").unwrap();
+            symlink(outside.path(), &slots_root).unwrap();
+            assert!(matches!(
+                Stage2SlotPool::create(&scratch, 2, &BTreeMap::new(), None),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            assert!(matches!(
+                purge_stale_stage2_slots(&slots_root),
+                Err(ExecError::ScratchMirror { .. })
+            ));
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "safe");
+            fs::remove_file(&slots_root).unwrap();
+        }
+    }
+
+    #[test]
+    fn v5_07_parallel_stage2_matches_serial_verdicts_order_and_cache_parity() {
+        let (temp, scratch) = build_mini_scratch();
+        let ws_root = scratch.workspace_root();
+        let clean_lib = fs::read_to_string(ws_root.join("src/lib.rs")).unwrap();
+        let clean_files = BTreeMap::from([(rel("src/lib.rs"), clean_lib)]);
+        let tasks = vec![
+            make_task(
+                3,
+                "pub const fn calc(x: i32) -> i32 { x + 3 }\npub const K: i32 = calc(1);\n",
+                'c',
+            ),
+            make_task(
+                1,
+                "pub const fn calc(x: i32) -> i32 { x / 0 }\npub const K: i32 = calc(1);\n",
+                'a',
+            ),
+            make_task(
+                2,
+                "pub const fn calc(x: i32) -> i32 { x + true }\npub const K: i32 = calc(1);\n",
+                'b',
+            ),
+            make_task(
+                4,
+                "pub const fn calc(x: i32) -> i32 { x + 4 }\npub const K: i32 = calc(1);\n",
+                'd',
+            ),
+        ];
+        let reach_graph = ReachGraph::default();
+        let timings = BTreeMap::new();
+        let discovered_tests = BTreeMap::new();
+
+        struct DeterministicCheckRunner;
+        impl CargoBuildRunner for DeterministicCheckRunner {
+            fn run_build_no_run(
+                &self,
+                _req: &CargoBuildRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<CargoBuildOutput, ExecError> {
+                panic!("parallel check fast-path must not link when zero reaching tests");
+            }
+
+            fn run_check_tests(
+                &self,
+                req: &CargoBuildRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<CargoBuildOutput, ExecError> {
+                let src =
+                    fs::read_to_string(req.scratch_workspace_root.join("src/lib.rs")).unwrap();
+                if src.contains("x / 0") {
+                    std::thread::sleep(Duration::from_millis(25));
+                    Ok(CargoBuildOutput {
+                        exit_code: Some(101),
+                        stdout: compiler_msg_line(Some("E0080"), "div by zero", "src/lib.rs")
+                            .into_bytes(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                        cancelled: false,
+                        output_limit_exceeded: None,
+                    })
+                } else if src.contains("x + true") {
+                    Ok(CargoBuildOutput {
+                        exit_code: Some(101),
+                        stdout: compiler_msg_line(Some("E0308"), "type mismatch", "src/lib.rs")
+                            .into_bytes(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                        cancelled: false,
+                        output_limit_exceeded: None,
+                    })
+                } else {
+                    Ok(CargoBuildOutput {
+                        exit_code: Some(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        timed_out: false,
+                        cancelled: false,
+                        output_limit_exceeded: None,
+                    })
+                }
+            }
+        }
+
+        let runner = DeterministicCheckRunner;
+        let test_runner = MockTestRunner::new();
+        let clock = FakeClock::new(5);
+        let serial_cfg = ConstFnFallbackConfig {
+            jobs: 1,
+            run_id: "serial".to_owned(),
+            ..ConstFnFallbackConfig::default()
+        };
+        let mut serial_sink = RecordingOutcomeSink {
+            records: Vec::new(),
+        };
+        let serial = execute_const_fn_fallback_mutants(
+            &tasks,
+            &clean_files,
+            &scratch,
+            &reach_graph,
+            &timings,
+            &discovered_tests,
+            &runner,
+            &test_runner,
+            &clock,
+            &serial_cfg,
+            &CancellationToken::new(),
+            None,
+            None,
+            Some(&mut serial_sink),
+        )
+        .unwrap();
+
+        let par_cfg = ConstFnFallbackConfig {
+            jobs: 4,
+            run_id: "parallel".to_owned(),
+            worker_tmp_root: Some(scratch.worker_tmp_root()),
+            heartbeat_interval: Duration::from_millis(5),
+            ..ConstFnFallbackConfig::default()
+        };
+        let mut par_cache = make_cache_session(temp.path(), &[1, 2, 3, 4]);
+        let mut par_sink = RecordingOutcomeSink {
+            records: Vec::new(),
+        };
+        let parallel = execute_const_fn_fallback_mutants(
+            &tasks,
+            &clean_files,
+            &scratch,
+            &reach_graph,
+            &timings,
+            &discovered_tests,
+            &runner,
+            &test_runner,
+            &clock,
+            &par_cfg,
+            &CancellationToken::new(),
+            None,
+            Some(&mut par_cache),
+            Some(&mut par_sink),
+        )
+        .unwrap();
+
+        let proj = |records: &[OutcomeRecord]| -> Vec<(u32, Verdict, Option<String>)> {
+            records
+                .iter()
+                .map(|r| {
+                    (
+                        r.mutant_id.unwrap().get(),
+                        r.verdict,
+                        r.status_reason.clone(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(proj(&parallel.outcomes), proj(&serial.outcomes));
+        assert_eq!(proj(&par_sink.records), proj(&serial_sink.records));
+        assert_eq!(
+            par_sink
+                .records
+                .iter()
+                .map(|r| r.mutant_id.unwrap().get())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert!(parallel.worker_tmp_confined);
+        assert!(!scratch.scratch_root().join(STAGE2_SLOTS_DIR_REL).exists());
+        assert!(!scratch.worker_tmp_root().exists());
     }
 }

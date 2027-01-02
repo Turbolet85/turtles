@@ -57,6 +57,8 @@ pub struct ProjectConfig {
     #[serde(default)]
     pub cache_dir: Option<WorkspaceRelPath>,
     #[serde(default)]
+    pub scratch_reuse: Option<bool>,
+    #[serde(default)]
     pub output_dir: Option<WorkspaceRelPath>,
     #[serde(default)]
     pub shard: Option<ShardSpec>,
@@ -217,6 +219,7 @@ pub struct CliConfigOverrides {
     pub max_mutants: Option<u32>,
     pub jobs: Option<u32>,
     pub cache_dir: Option<WorkspaceRelPath>,
+    pub scratch_reuse: Option<bool>,
     pub output_dir: Option<WorkspaceRelPath>,
     pub shard: Option<ShardSpec>,
     pub packages: Option<Vec<String>>,
@@ -252,6 +255,7 @@ pub struct ResolvedRunConfig {
     pub max_mutants: Option<u32>,
     pub jobs: Option<u32>,
     pub cache_dir: WorkspaceRelPath,
+    pub scratch_reuse: bool,
     pub output_dir: WorkspaceRelPath,
     pub shard: Option<ShardSpec>,
     pub packages: Vec<String>,
@@ -338,6 +342,11 @@ impl ResolvedRunConfig {
                 WorkspaceRelPath::try_from(DEFAULT_CACHE_DIR)
                     .expect("default cache_dir is a valid workspace-relative path")
             });
+
+        let scratch_reuse = cli
+            .scratch_reuse
+            .or_else(|| file_cfg.and_then(|c| c.scratch_reuse))
+            .unwrap_or(true);
 
         let output_dir = cli
             .output_dir
@@ -569,6 +578,7 @@ impl ResolvedRunConfig {
             max_mutants,
             jobs,
             cache_dir,
+            scratch_reuse,
             output_dir,
             shard,
             packages,

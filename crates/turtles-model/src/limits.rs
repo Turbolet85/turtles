@@ -14,6 +14,18 @@ pub const MAX_PREVIEW_JSON_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_REPORT_JSON_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_OUTCOMES_JSONL_BYTES: usize = 128 * 1024 * 1024;
 
+pub const MAX_TEST_TABLE_ENTRIES: usize = 65_536;
+pub const MAX_TEST_TABLE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MUTANT_REACHING_INDICES: usize = 65_536;
+pub const MAX_EXPANDED_REACHING_ENTRIES: usize = 4_000_000;
+pub const MAX_EXPANDED_REACHING_BYTES: usize = 512 * 1024 * 1024;
+
+pub const DEFAULT_SCRATCH_POOL_SUBDIR: &str = "scratch-pool";
+pub const DEFAULT_SCRATCH_POOL_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const MAX_SCRATCH_SYNC_INDEX_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SCRATCH_SYNC_INDEX_ENTRIES: usize = 250_000;
+pub const MAX_COMPILED_SCRATCH_BINARIES: usize = 4_096;
+
 pub const MAX_DELIMITER_NESTING_DEPTH: usize = 128;
 pub const MAX_CONSECUTIVE_UNARY_OPS: usize = 128;
 pub const MAX_WORKSPACE_MUTANT_SITES: u32 = 1_000_000;
